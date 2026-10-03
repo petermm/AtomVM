@@ -7,6 +7,7 @@
 # factory  @ 0x10000  size 0x400000  (4MB app; OTBR + Matter + AtomVM)
 # boot.avm @ 0x410000 size 0x100000  (1MB; fits elixir_esp32boot.avm ~500KB)
 # main.avm @ 0x510000 size 0x100000  (1MB application pack)
+# cfg      @ 0x610000 size 0x1000    (device table; `mix matter.config`)
 #
 # main.avm offset 0x510000 is recognized by GetBootAVM.cmake.
 #
@@ -16,3 +17,4 @@ phy_init,   data, phy,     0xf000,   0x1000,
 factory,    app,  factory, 0x10000,  0x400000,
 boot.avm,   data, phy,     0x410000, 0x100000,
 main.avm,   data, phy,     0x510000, 0x100000,
+matter_cfg, data, 0x40,    0x610000, 0x1000,
