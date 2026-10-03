@@ -36,6 +36,19 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_ESP_MATTER_MEM_ALLOC_MODE_EXTERNAL=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 
+# --- mbedTLS SHA: run in software ---
+# IDF 6.1 added the ESP SHA PSA driver (only in v6.1). With hardware SHA
+# enabled, esp_config.h defines MBEDTLS_PSA_ACCEL_ALG_SHA_256 and undefines
+# MBEDTLS_PSA_BUILTIN_ALG_SHA_256, so the PSA core has no software fallback.
+# The driver allocates a DMA-capable internal-RAM context per hash operation
+# (heap_caps_malloc(..., MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL)) and returns
+# PSA_ERROR_INSUFFICIENT_MEMORY when that fails; OpenThread's SRP client then
+# aborts (assert at openthread/src/core/crypto/sha256.cpp:47 ->
+# otPlatCryptoSha256Start -> psa_hash_setup), rebooting the controller during
+# commissioning. Software SHA has no per-operation allocation. ECC/AES
+# accelerators are separate options and stay enabled.
+CONFIG_MBEDTLS_HARDWARE_SHA=n
+
 # Wi-Fi buffers — keep lean on HP SRAM; OTBR + BLE + Matter share it.
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=8
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=24

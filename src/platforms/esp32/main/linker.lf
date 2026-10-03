@@ -1,32 +1,17 @@
 # Move large BSS into PSRAM for Matter controller builds (C5 HP SRAM is ~320KB).
 # Requires CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 #
+# The Matter SDK archives (libCHIP.a, libesp_matter.a,
+# libesp_matter_controller.a) are placed in PSRAM by the esp_matter
+# component's own linker.lf, so they are deliberately not mapped here.
+# Only AtomVM's own archives are covered below. The important one is
+# libavm_matter.a: the linker resolves esp-matter's weak
+# matter_controller_client::get_instance()::s_instance (the ~125KB CHIP
+# controller singleton) into the object of whichever translation unit
+# first references it, which is our NIF.
+#
 # Fragment names must not collide with IDF component linker.lf files
 # (wpa_supplicant, lwip, bt, mbedtls already define their own).
-
-[mapping:avm_chip]
-archive: libCHIP.a
-entries:
-  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
-    * (extram_bss)
-  else:
-    * (default)
-
-[mapping:avm_esp_matter]
-archive: libesp_matter.a
-entries:
-  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
-    * (extram_bss)
-  else:
-    * (default)
-
-[mapping:avm_esp_matter_controller]
-archive: libesp_matter_controller.a
-entries:
-  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
-    * (extram_bss)
-  else:
-    * (default)
 
 [mapping:avm_main]
 archive: libmain.a
