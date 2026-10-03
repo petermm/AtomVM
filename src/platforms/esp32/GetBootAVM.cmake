@@ -22,10 +22,28 @@ partition_table_get_partition_info(app_offset "--partition-name main.avm" "offse
 set(AVM_APP_OFFSET "${app_offset}")
 partition_table_get_partition_info(lib_offset "--partition-name boot.avm" "offset")
 set(AVM_LIB_OFFSET "${lib_offset}")
+
+# Fallback when partition_table_get_partition_info is empty (e.g. first configure
+# before the table is generated, or custom Matter layout already selected).
+if("${app_offset}" STREQUAL "" AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig")
+    file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/sdkconfig" _boot_avm_sdk_lines)
+    if("CONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"partitions-matter-c5.csv\"" IN_LIST _boot_avm_sdk_lines
+            OR "CONFIG_AVM_ENABLE_MATTER_NIF=y" IN_LIST _boot_avm_sdk_lines)
+        # OTBR 16MB layout: boot.avm@0x410000 main.avm@0x510000
+        set(app_offset "0x510000")
+        set(lib_offset "0x410000")
+        set(AVM_APP_OFFSET "${app_offset}")
+        set(AVM_LIB_OFFSET "${lib_offset}")
+        message(STATUS "GetBootAVM: using Matter OTBR partition offsets main@${app_offset} boot@${lib_offset}")
+    endif()
+endif()
+
 # partitions.csv and partitions-elixir.csv use 0x250000 for main.avm (non-JIT).
 # partitions-jit.csv uses 0x300000 for main.avm (JIT: AOT boot.avm 1.375MB on 4MB flash).
+# partitions-matter-c5.csv uses 0x510000 for main.avm (Matter OTBR controller, 16MB flash).
 # Use ATOMVM_ELIXIR_SUPPORT to select the elixir boot library flavor.
-if ("${app_offset}" STREQUAL "0x250000")
+if ("${app_offset}" STREQUAL "0x250000" OR "${app_offset}" STREQUAL "0x510000")
+    # Matter OTBR boot.avm is 1MB — elixir_esp32boot.avm (~500KB) fits.
     if (ATOMVM_ELIXIR_SUPPORT)
         set(BOOT_LIBS "elixir_esp32boot.avm")
         set(ATOMVM_FLAVOR "-elixir")

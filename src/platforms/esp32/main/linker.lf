@@ -1,0 +1,82 @@
+# Move large BSS into PSRAM for Matter controller builds (C5 HP SRAM is ~320KB).
+# Requires CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
+#
+# Fragment names must not collide with IDF component linker.lf files
+# (wpa_supplicant, lwip, bt, mbedtls already define their own).
+
+[mapping:avm_chip]
+archive: libCHIP.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_esp_matter]
+archive: libesp_matter.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_esp_matter_controller]
+archive: libesp_matter_controller.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_main]
+archive: libmain.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_openthread]
+archive: libopenthread.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y && OPENTHREAD_ENABLED = y:
+    # The native radio port hands its static TX buffer (s_transmit_psdu)
+    # straight to the 802.15.4 DMA (esp_ieee802154_transmit -> dma_tx_addr),
+    # so it must stay in internal DRAM. With it in PSRAM the radio transmits
+    # garbage: TX completes but no peer ever ACKs, while RX keeps working.
+    esp_openthread_radio (default)
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_libatomvm]
+archive: liblibAtomVM.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_sys_bss]
+archive: libavm_sys.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_builtins_bss]
+archive: libavm_builtins.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)
+
+[mapping:avm_matter_bss]
+archive: libavm_matter.a
+entries:
+  if SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+    * (extram_bss)
+  else:
+    * (default)

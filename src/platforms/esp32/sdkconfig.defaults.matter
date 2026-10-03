@@ -1,0 +1,45 @@
+# AtomVM + Matter controller overlay
+# Usage:
+#   idf.py -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.matter" \
+#          set-target esp32s3 build
+#
+# Requires ESP_MATTER_PATH and a board with enough flash/SPIRAM (S3 OTBR recommended).
+# For full Thread BR, also merge esp-matter examples/controller/sdkconfig.defaults.otbr.
+
+CONFIG_AVM_ENABLE_MATTER_NIF=y
+
+# Matter needs IPv6 (AtomVM default sdkconfig disables it)
+CONFIG_LWIP_IPV6=y
+CONFIG_LWIP_IPV6_AUTOCONFIG=y
+CONFIG_LWIP_IPV6_NUM_ADDRESSES=12
+CONFIG_LWIP_HOOK_IP6_ROUTE_DEFAULT=y
+CONFIG_LWIP_HOOK_ND6_GET_GW_DEFAULT=y
+CONFIG_LWIP_MULTICAST_PING=y
+
+# BLE commissioning
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+
+# Flash / partitions — Matter is large
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+
+# CHIP / esp-matter controller
+CONFIG_ENABLE_CHIP_CONTROLLER_BUILD=y
+CONFIG_ESP_MATTER_CONTROLLER_ENABLE=y
+CONFIG_ESP_MATTER_COMMISSIONER_ENABLE=y
+CONFIG_ESP_MATTER_ENABLE_MATTER_SERVER=n
+CONFIG_ENABLE_ESP32_BLE_CONTROLLER=y
+
+# Stack sizes
+CONFIG_CHIP_TASK_STACK_SIZE=15360
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=10240
+CONFIG_NUM_UDP_ENDPOINTS=16
+
+# mDNS
+CONFIG_USE_MINIMAL_MDNS=n
+CONFIG_MDNS_MULTIPLE_INSTANCE=y
+
+# Optional: OpenThread Border Router (uncomment on S3 Thread BR DevKit + RCP)
+# CONFIG_OPENTHREAD_ENABLED=y
+# CONFIG_OPENTHREAD_BORDER_ROUTER=y
+# CONFIG_THREAD_TASK_STACK_SIZE=8192

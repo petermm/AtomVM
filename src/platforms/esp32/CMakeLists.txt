@@ -21,6 +21,22 @@
 cmake_minimum_required (VERSION 3.13)
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 
+# Optional Matter controller stack (esp-matter). When ESP_MATTER_PATH is set,
+# pull CHIP + esp_matter* components into the build (same pattern as
+# esp-matter/examples/controller). Enable via CONFIG_AVM_ENABLE_MATTER_NIF.
+if(DEFINED ENV{ESP_MATTER_PATH})
+    set(ESP_MATTER_PATH $ENV{ESP_MATTER_PATH})
+    if(NOT EXISTS "${ESP_MATTER_PATH}/components/esp_matter")
+        message(FATAL_ERROR "ESP_MATTER_PATH=${ESP_MATTER_PATH} does not contain components/esp_matter")
+    endif()
+    set(MATTER_SDK_PATH "${ESP_MATTER_PATH}/connectedhomeip/connectedhomeip")
+    set(EXTRA_COMPONENT_DIRS
+        "${MATTER_SDK_PATH}/config/esp32/components"
+        "${ESP_MATTER_PATH}/components"
+        ${EXTRA_COMPONENT_DIRS})
+    message(STATUS "esp-matter enabled: ESP_MATTER_PATH=${ESP_MATTER_PATH}")
+endif()
+
 # Don't try to link when testing availability of functions
 set(CMAKE_TRY_COMPILE_TARGET_TYPE "STATIC_LIBRARY")
 
@@ -69,7 +85,24 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sdkconfig")
     endif()
 endif()
 
-if (_jit_partition)
+# Matter controller needs a larger factory app partition; do not clobber it.
+set(_matter_partition NO)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sdkconfig")
+    file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/sdkconfig" _sdkconfig_lines_matter)
+    if("CONFIG_AVM_ENABLE_MATTER_NIF=y" IN_LIST _sdkconfig_lines_matter)
+        set(_matter_partition YES)
+    endif()
+endif()
+if(DEFINED ENV{ESP_MATTER_PATH} AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/partitions-matter-c5.csv")
+    # Prefer matter layout when building with esp-matter for C5/controller targets
+    if(_matter_partition OR "${IDF_TARGET}" STREQUAL "esp32c5")
+        set(_matter_partition YES)
+    endif()
+endif()
+
+if (_matter_partition AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/partitions-matter-c5.csv")
+    set(AVM_PARTITION_TABLE_FILENAME "partitions-matter-c5.csv")
+elseif (_jit_partition)
     # JIT partition layout: fully AOT boot.avm (estdlib + esp32init, no JIT compiler)
     set(AVM_PARTITION_TABLE_FILENAME "partitions-jit.csv")
 elseif (ATOMVM_ELIXIR_SUPPORT)
@@ -105,6 +138,17 @@ else()
 endif()
 
 project(atomvm-esp32)
+
+# Matter / CHIP require C++17 and CHIP_HAVE_CONFIG_H (same as esp-matter examples).
+if(DEFINED ENV{ESP_MATTER_PATH})
+    idf_build_set_property(CXX_COMPILE_OPTIONS
+        "-std=gnu++17;-Os;-DCHIP_HAVE_CONFIG_H;-Wno-overloaded-virtual;-Wno-error=unused-result"
+        APPEND)
+    idf_build_set_property(C_COMPILE_OPTIONS "-Os" APPEND)
+    idf_build_set_property(COMPILE_OPTIONS
+        "-D_NO_GENERIC_THREAD_NETWORK_COMMISSIONING_DRIVER_;-Wno-format-nonliteral;-Wno-format-security;-Wformat=0"
+        APPEND)
+endif()
 
 # JIT configuration is handled in components/libatomvm/CMakeLists.txt after
 # idf_component_register, where CONFIG_* variables are available.
