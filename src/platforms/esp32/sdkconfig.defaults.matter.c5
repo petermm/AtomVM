@@ -64,6 +64,10 @@ CONFIG_ESP_WIFI_MGMT_SBUF_NUM=24
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM=0
+# The dashboard serves a ~15 KB page: a 4*MSS (5760) send buffer makes
+# tcp_write hit ERR_MEM mid-reply, and the socket layer reports backpressure
+# that the HTTP server has to retry. A 32 KB buffer holds the whole page.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
 # SoftAP support must stay on: AtomVM network_driver references
 # esp_netif_create_default_wifi_ap even when AP mode is unused.
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
