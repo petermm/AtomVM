@@ -67,10 +67,27 @@
 
 #define EVENT_QUEUE_LEN 16
 
+// Maximum number of events drained per sys_poll_events call. The scheduler
+// calls sys_poll_events again right after running any ready process, so
+// returning early only costs the remaining events one scheduler pass, while
+// draining without a bound would let a flood of events keep this task away
+// from the FreeRTOS scheduler.
+#define EVENT_BATCH_LEN 16
+
+// Minimum interval between positive FreeRTOS delays in sys_poll_events. While
+// any Erlang process is runnable, the scheduler polls events with a zero
+// timeout (SYS_POLL_EVENTS_DO_NOT_WAIT) and never yields, so the FreeRTOS idle
+// task (priority 0) is starved and the task watchdog panics after its timeout.
+// A positive delay is the only wait that lets the idle task run: taskYIELD()
+// and a zero-tick delay do not.
+#define OS_YIELD_INTERVAL_US 100000
+
 #define TAG "sys"
 
 static void *select_thread_loop(void *);
 static void select_thread_signal(struct ESP32PlatformData *platform);
+
+static uint64_t last_os_yield_us = 0;
 
 // clang-format off
 static const char *const esp_free_heap_size_atom = "\x14" "esp32_free_heap_size";
@@ -133,7 +150,9 @@ static void receive_events(GlobalContext *glb, TickType_t wait_ticks)
 {
     void *sender = NULL;
     QueueSetMemberHandle_t event_source;
-    while ((event_source = xQueueSelectFromSet(event_set, wait_ticks))) {
+    int budget = EVENT_BATCH_LEN;
+    while (budget > 0 && (event_source = xQueueSelectFromSet(event_set, wait_ticks))) {
+        budget--;
         // Drain without re-blocking after the first event, then return so the
         // scheduler loop can run any process a listener just made ready
         wait_ticks = 0;
@@ -169,6 +188,17 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
         wait_ticks = portMAX_DELAY;
     } else {
         wait_ticks = timeout_ms / portTICK_PERIOD_MS;
+    }
+    if (wait_ticks == 0) {
+        // Non-blocking poll: the scheduler has runnable work and would
+        // otherwise never come back through here with a positive timeout. Give
+        // the FreeRTOS idle task (and any equal-priority task) a turn at most
+        // every OS_YIELD_INTERVAL_US so the task watchdog is fed.
+        uint64_t now = (uint64_t) esp_timer_get_time();
+        if (now - last_os_yield_us >= OS_YIELD_INTERVAL_US) {
+            vTaskDelay(1);
+            last_os_yield_us = (uint64_t) esp_timer_get_time();
+        }
     }
     receive_events(glb, wait_ticks);
 }
