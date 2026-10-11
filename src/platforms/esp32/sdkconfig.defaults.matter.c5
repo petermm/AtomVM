@@ -178,3 +178,19 @@ CONFIG_MBEDTLS_KEY_EXCHANGE_ECJPAKE=y
 CONFIG_MBEDTLS_ECJPAKE_C=y
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=30
+
+# --- HomeKit bridge (esp-homekit-sdk) ---
+# The bridge shares the station AtomVM already runs and the mDNS CHIP already
+# started, so it needs neither Wi-Fi provisioning nor its own mDNS. Sockets:
+# the HAP server wants 8 open at once and the dashboard holds more, so raise
+# the lwIP ceiling the example raises. MFi stays off: this is the open-source
+# SDK, and the Home app will show the accessory as uncertified.
+CONFIG_AVM_ENABLE_HOMEKIT_NIF=y
+CONFIG_LWIP_MAX_SOCKETS=16
+CONFIG_HAP_MFI_ENABLE=n
+# HomeKit announces through mDNS, and the default puts the mDNS task and its
+# buffers in internal RAM. That is most of the internal RAM HomeKit costs, and
+# the BLE scan allocator needs a contiguous block of it. PSRAM is fine here:
+# mDNS does no radio DMA.
+CONFIG_MDNS_TASK_CREATE_FROM_SPIRAM=y
+CONFIG_MDNS_MEMORY_ALLOC_SPIRAM=y

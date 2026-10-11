@@ -24,6 +24,25 @@ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 # Optional Matter controller stack (esp-matter). When ESP_MATTER_PATH is set,
 # pull CHIP + esp_matter* components into the build (same pattern as
 # esp-matter/examples/controller). Enable via CONFIG_AVM_ENABLE_MATTER_NIF.
+# Optional HomeKit bridge (esp-homekit-sdk). The NIF lives in the showcase
+# project; the HAP components it links live in the SDK checkout.
+if(DEFINED ENV{ESP_HOMEKIT_SDK_PATH})
+    set(ESP_HOMEKIT_SDK_PATH $ENV{ESP_HOMEKIT_SDK_PATH})
+    if(NOT EXISTS "${ESP_HOMEKIT_SDK_PATH}/components/homekit/esp_hap_core")
+        message(FATAL_ERROR "ESP_HOMEKIT_SDK_PATH=${ESP_HOMEKIT_SDK_PATH} does not contain components/homekit/esp_hap_core")
+    endif()
+    # The SDK keeps several HAP components in one directory, so each has to be
+    # listed. hkdf-sha and mu_srp are private requirements of esp_hap_core.
+    list(APPEND EXTRA_COMPONENT_DIRS
+        "${ESP_HOMEKIT_SDK_PATH}/components/homekit/esp_hap_core"
+        "${ESP_HOMEKIT_SDK_PATH}/components/homekit/esp_hap_apple_profiles"
+        "${ESP_HOMEKIT_SDK_PATH}/components/homekit/esp_hap_platform"
+        "${ESP_HOMEKIT_SDK_PATH}/components/homekit/esp_hap_extras"
+        "${ESP_HOMEKIT_SDK_PATH}/components/homekit/hkdf-sha"
+        "${ESP_HOMEKIT_SDK_PATH}/components/homekit/mu_srp")
+    message(STATUS "esp-homekit-sdk enabled: ESP_HOMEKIT_SDK_PATH=${ESP_HOMEKIT_SDK_PATH}")
+endif()
+
 if(DEFINED ENV{ESP_MATTER_PATH})
     set(ESP_MATTER_PATH $ENV{ESP_MATTER_PATH})
     if(NOT EXISTS "${ESP_MATTER_PATH}/components/esp_matter")
