@@ -80,7 +80,13 @@
 // task (priority 0) is starved and the task watchdog panics after its timeout.
 // A positive delay is the only wait that lets the idle task run: taskYIELD()
 // and a zero-tick delay do not.
-#define OS_YIELD_INTERVAL_US 100000
+//
+// Keep the window short: on single-core parts this loop also starves the
+// Wi-Fi/lwIP tasks, and a long window turns every TCP round trip into
+// retransmit-timer latency (a TLS handshake needs several: at 100 ms it took
+// 12.7 s just to connect to the DCL). 5 ms costs the VM a fraction of its
+// speed and leaves the network stack the time it needs.
+#define OS_YIELD_INTERVAL_US 5000
 
 #define TAG "sys"
 
