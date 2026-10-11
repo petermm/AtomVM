@@ -45,9 +45,21 @@ CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 # PSA_ERROR_INSUFFICIENT_MEMORY when that fails; OpenThread's SRP client then
 # aborts (assert at openthread/src/core/crypto/sha256.cpp:47 ->
 # otPlatCryptoSha256Start -> psa_hash_setup), rebooting the controller during
-# commissioning. Software SHA has no per-operation allocation. ECC/AES
-# accelerators are separate options and stay enabled.
+# commissioning. Software SHA has no per-operation allocation.
 CONFIG_MBEDTLS_HARDWARE_SHA=n
+
+# --- mbedTLS AES: run in software ---
+# The same failure as SHA, one handshake later: hardware AES on this part goes
+# through the crypto-DMA, which allocates DMA-capable internal-RAM buffers (and
+# descriptors) per operation. Once Matter and the HomeKit bridge have taken the
+# internal pool (~11 KB free against a 24 KB DMA reserve), that allocation
+# fails, esp-aes logs "Failed to allocate memory" and every TLS handshake dies
+# with MBEDTLS_ERR_SSL_ALLOC_FAILED ({ssl,-132}) -- which silently took the
+# DCL version checks with it (the dashboard lost its update offers while the
+# ledger was fine). IDF's own help notes hardware AES gives no speed boost at
+# 240 MHz, so software AES costs nothing here. ECC (bignum) acceleration is a
+# separate option and stays enabled.
+CONFIG_MBEDTLS_HARDWARE_AES=n
 
 # Wi-Fi buffers — keep lean on HP SRAM; OTBR + BLE + Matter share it.
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=4
@@ -66,8 +78,10 @@ CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_ESPNOW_MAX_ENCRYPT_NUM=0
 # The dashboard serves a ~15 KB page: a 4*MSS (5760) send buffer makes
 # tcp_write hit ERR_MEM mid-reply, and the socket layer reports backpressure
-# that the HTTP server has to retry. A 32 KB buffer holds the whole page.
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=32768
+# that the HTTP server has to retry. 24 KB still holds the page, and the 8 KB
+# saved stays in internal RAM for the BLE controller's scan allocator, which
+# refuses a scan (HCI 0x207) once that pool is down to a few KB.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=24576
 # SoftAP support must stay on: AtomVM network_driver references
 # esp_netif_create_default_wifi_ap even when AP mode is unused.
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=y
