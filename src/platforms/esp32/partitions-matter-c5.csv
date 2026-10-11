@@ -8,6 +8,7 @@
 # boot.avm @ 0x410000 size 0x100000  (1MB; fits elixir_esp32boot.avm ~500KB)
 # main.avm @ 0x510000 size 0x100000  (1MB application pack)
 # cfg      @ 0x610000 size 0x1000    (device table; `mix matter.config`)
+# ota_cache @ 0x611000 size 0x100000 (1MB firmware image; `mix matter.ota`)
 #
 # main.avm offset 0x510000 is recognized by GetBootAVM.cmake.
 #
@@ -18,3 +19,4 @@ factory,    app,  factory, 0x10000,  0x400000,
 boot.avm,   data, phy,     0x410000, 0x100000,
 main.avm,   data, phy,     0x510000, 0x100000,
 matter_cfg, data, 0x40,    0x610000, 0x1000,
+ota_cache,  data, 0x40,    0x611000, 0x100000,
