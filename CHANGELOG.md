@@ -242,6 +242,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lack of memory
 - Fixed a use-after-free of the exception reason when the heap shrink fails while building a raw
   stacktrace
+- Fixed atomic operations on rp2 with SMP not being atomic across cores: each compilation unit
+  had its own critical section and only one was initialized, so messages sent between processes
+  running on different cores could be lost
 
 ## [0.7.0-beta.0] - 2026-09-28
 
