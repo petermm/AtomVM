@@ -56,6 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.avm` files, binaries and the pack embedded in an escript must now end exactly with the pack
   terminator: data after the end of the pack (for example a padded partition dump passed to
   `atomvm:add_avm_pack_binary/2`) is rejected when loaded
+- rp2 builds with the `usb_cdc` port driver now also reboot into BOOTSEL mode when AtomVM exits,
+  if `AVM_WAIT_BOOTSEL_ON_EXIT` is on (the default)
 - ESP32, STM32 and RP2 builds now enable `AVM_MINIMAL_OPCODES` by default: modules compiled with
   the `no_bs_create_bin`, `no_bs_match` or `no_ssa_opt_bs_ensure` compiler options can abort with
   `Undecoded opcode` unless the VM is built with `-DAVM_MINIMAL_OPCODES=OFF`
