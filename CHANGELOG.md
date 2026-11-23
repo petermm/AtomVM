@@ -242,6 +242,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connecting socket silently dropping the process trapped in `socket:connect/2`
 - Fixed selecting on a socket that is already closed leaving the caller as the select owner with
   a monitor that no event would ever release
+- Fixed a use-after-free of the platform data at VM shutdown, when a process owning a
+  socket with a registered select is destroyed after the platform data was freed
 - Fixed a lost wake up in the ESP32 select thread: a select event registered while the thread was
   rebuilding its poll set was not polled until another one was registered or unregistered
 - Fixed `crypto:mac/4` (and mac init) rejecting empty HMAC keys, which PSA refuses to
