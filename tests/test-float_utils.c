@@ -294,6 +294,86 @@ static void test_double_parse(void)
     check_double_parse_err(long_buf, 256);
 }
 
+static void check_double_fmt(
+    double v, float_format_t fmt, int prec, const char *expected)
+{
+    char buf[DOUBLE_WRITE_TO_ASCII_BUF_LEN];
+    int len = double_write_to_ascii_buf(v, fmt, prec, buf);
+    if (expected == NULL) {
+        TEST_ASSERT(len == -1);
+    } else {
+        TEST_ASSERT(len > 0 && len < DOUBLE_WRITE_TO_ASCII_BUF_LEN);
+        TEST_ASSERT((int) strlen(buf) == len);
+        TEST_ASSERT(strcmp(buf, expected) == 0);
+    }
+}
+
+static void test_double_fixed_and_scientific(void)
+{
+    static const struct
+    {
+        double v;
+        float_format_t fmt;
+        int prec;
+        const char *expected;
+    } vectors[] = {
+        /* Zeros (positive & negative sign preservation) */
+        { 0.0, FloatFormatDecimals, 0, "0" },
+        { -0.0, FloatFormatDecimals, 0, "-0" },
+        { 0.0, FloatFormatDecimals, 3, "0.000" },
+        { -0.0, FloatFormatDecimals, 3, "-0.000" },
+        { 0.0, FloatFormatDecimalsCompact, 0, "0" },
+        { 0.0, FloatFormatDecimalsCompact, 5, "0.0" },
+        { -0.0, FloatFormatDecimalsCompact, 5, "-0.0" },
+        { 0.0, FloatFormatScientific, 0, "0e+00" },
+        { -0.0, FloatFormatScientific, 0, "-0e+00" },
+        { 0.0, FloatFormatScientific, 2, "0.00e+00" },
+        { -0.0, FloatFormatScientific, 20, "-0.00000000000000000000e+00" },
+        /* Half-to-even rounding */
+        { 0.5, FloatFormatDecimals, 0, "0" },
+        { 1.5, FloatFormatDecimals, 0, "2" },
+        { 2.5, FloatFormatDecimals, 0, "2" },
+        { -1.5, FloatFormatDecimals, 0, "-2" },
+        { 0.125, FloatFormatDecimals, 2, "0.12" },
+        { 0.375, FloatFormatDecimals, 2, "0.38" },
+        { 1.25, FloatFormatDecimals, 1, "1.2" },
+        { 1.75, FloatFormatDecimals, 1, "1.8" },
+        { 0.125, FloatFormatScientific, 1, "1.2e-01" },
+        { 0.375, FloatFormatScientific, 1, "3.8e-01" },
+        /* Carry-out across 9s */
+        { 9.999, FloatFormatDecimals, 2, "10.00" },
+        { 9.999, FloatFormatDecimalsCompact, 2, "10.0" },
+        { 9.999, FloatFormatScientific, 2, "1.00e+01" },
+        { 0.999, FloatFormatDecimals, 2, "1.00" },
+        { 0.099, FloatFormatDecimals, 2, "0.10" },
+        { 99.999, FloatFormatDecimals, 2, "100.00" },
+        /* High-precision exact expansion */
+        { 0.1, FloatFormatDecimals, 55,
+            "0.1000000000000000055511151231257827021181583404541015625" },
+        { 0.1, FloatFormatDecimalsCompact, 60,
+            "0.1000000000000000055511151231257827021181583404541015625" },
+        { 1.5, FloatFormatDecimalsCompact, 5, "1.5" },
+        { 1001.0, FloatFormatDecimalsCompact, 5, "1001.0" },
+        { -1.0, FloatFormatScientific, 3, "-1.000e+00" },
+        /* Subnormals, DBL_MAX, and truncation errors */
+        { 5.0e-324, FloatFormatScientific, 0, "5e-324" },
+        { 5.0e-324, FloatFormatScientific, 4, "4.9407e-324" },
+        { DBL_MAX, FloatFormatScientific, 4, "1.7977e+308" },
+        { DBL_MAX, FloatFormatDecimals, 2, NULL },
+        { -1.0e100, FloatFormatScientific, 249, NULL },
+    };
+
+    for (size_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); i++) {
+        check_double_fmt(
+            vectors[i].v, vectors[i].fmt, vectors[i].prec, vectors[i].expected);
+    }
+
+#ifndef AVM_FLOAT_SHORT_LOW_FLASH
+    check_double_fmt(1.0, FloatFormatDecimals, -1, NULL);
+    check_double_fmt(1.0, FloatFormatScientific, -1, NULL);
+#endif
+}
+
 #else /* FLOAT_UTILS_ENABLE_FLOAT_API */
 
 static uint32_t float_to_u32(float f)
@@ -342,6 +422,7 @@ int main(void)
 #ifdef FLOAT_UTILS_ENABLE_DOUBLE_API
     test_double_short();
     test_double_parse();
+    test_double_fixed_and_scientific();
 #else
     test_float_short();
 #endif

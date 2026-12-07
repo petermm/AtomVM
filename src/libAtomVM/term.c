@@ -24,6 +24,7 @@
 #include "atom_table.h"
 #include "context.h"
 #include "defaultatoms.h"
+#include "float_utils.h"
 #include "interop.h"
 #include "intn.h"
 #include "module.h"
@@ -469,7 +470,16 @@ int term_funprint(PrinterFun *fun, term t, const GlobalContext *global)
 
     } else if (term_is_float(t)) {
         avm_float_t f = term_to_float(t);
+#if defined(FLOAT_UTILS_ENABLE_DOUBLE_API) && !defined(AVM_FLOAT_SHORT_LOW_FLASH)
+        char float_buf[DOUBLE_WRITE_TO_ASCII_BUF_LEN];
+        if (double_write_to_ascii_buf(f, FloatFormatDecimals, 6, float_buf) > 0
+            || double_write_to_ascii_buf(f, FloatFormatShort, 0, float_buf) > 0) {
+            return fun->print(fun, "%s", float_buf);
+        }
+        return fun->print(fun, "%s", "nan");
+#else
         return fun->print(fun, AVM_FLOAT_FMT, f);
+#endif
 
     } else {
         return fun->print(fun, "Unknown term type: %" TERM_U_FMT, t);

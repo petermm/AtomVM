@@ -1006,11 +1006,434 @@ static int dtoa_uscale(double f, char *buf)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Exact ASCII to double parser (uscale + base-10^9 fallback)        */
+/*  Shared base-10^9 big-decimal shift engine                         */
 /* ------------------------------------------------------------------ */
 
 #define FP_DEC_BASE UINT32_C(1000000000)
 #define FP_DEC_MAX_LIMBS 90
+
+typedef struct
+{
+    uint32_t limbs[FP_DEC_MAX_LIMBS];
+    int n;
+    int dp9;
+    bool trunc;
+} FpDecBig;
+
+static FP_NOINLINE void fp_dec_rshift(FpDecBig *dec, int k)
+{
+    uint64_t rem = 0;
+    uint64_t mask = (UINT64_C(1) << k) - 1;
+    int out = 0;
+
+    for (int i = 0; i < dec->n; i++) {
+        uint64_t v = rem * FP_DEC_BASE + dec->limbs[i];
+        uint32_t q = (uint32_t) (v >> k);
+        rem = v & mask;
+        if (out == 0 && q == 0) {
+            dec->dp9--;
+        } else {
+            dec->limbs[out++] = q;
+        }
+    }
+    while (rem != 0 && out < FP_DEC_MAX_LIMBS) {
+        uint64_t v = rem * FP_DEC_BASE;
+        uint32_t q = (uint32_t) (v >> k);
+        rem = v & mask;
+        if (out == 0 && q == 0) {
+            dec->dp9--;
+        } else {
+            dec->limbs[out++] = q;
+        }
+    }
+    if (rem != 0) {
+        dec->trunc = true;
+    }
+    dec->n = out;
+    while (dec->n > 0 && dec->limbs[dec->n - 1] == 0) {
+        dec->n--;
+    }
+}
+
+static FP_NOINLINE void fp_dec_lshift(FpDecBig *dec, int k)
+{
+    uint64_t carry = 0;
+
+    for (int i = dec->n - 1; i >= 0; i--) {
+        uint64_t v = ((uint64_t) dec->limbs[i] << k) + carry;
+        carry = v / FP_DEC_BASE;
+        dec->limbs[i] = (uint32_t) (v - carry * FP_DEC_BASE);
+    }
+    if (carry != 0) {
+        if (dec->n < FP_DEC_MAX_LIMBS) {
+            memmove(&dec->limbs[1], &dec->limbs[0], (size_t) dec->n * sizeof(uint32_t));
+            dec->n++;
+        } else {
+            if (dec->limbs[dec->n - 1] != 0) {
+                dec->trunc = true;
+            }
+            memmove(&dec->limbs[1], &dec->limbs[0], (size_t) (dec->n - 1) * sizeof(uint32_t));
+        }
+        dec->limbs[0] = (uint32_t) carry;
+        dec->dp9++;
+    }
+    while (dec->n > 0 && dec->limbs[dec->n - 1] == 0) {
+        dec->n--;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Exact fixed-point & scientific double formatting                  */
+/* ------------------------------------------------------------------ */
+
+static int fp_write_sci_exp(char *dst, int exp)
+{
+    int n = 0;
+
+    dst[n++] = 'e';
+    if (exp < 0) {
+        dst[n++] = '-';
+        exp = -exp;
+    } else {
+        dst[n++] = '+';
+    }
+    if (exp >= 100) {
+        int h = exp / 100;
+        dst[n++] = (char) ('0' + h);
+        exp -= h * 100;
+    }
+    int t = exp / 10;
+    dst[n++] = (char) ('0' + t);
+    dst[n++] = (char) ('0' + (exp - t * 10));
+    return n;
+}
+
+static FP_NOINLINE int dtoa_fixed_exact(
+    double value, float_format_t format, int precision, char *buf)
+{
+    assert(buf);
+    if (UNLIKELY(precision < 0)) {
+        return -1;
+    }
+
+    uint64_t bits = fp_double_to_bits(value);
+    int sign = (int) (bits >> 63);
+    uint64_t abs_bits = bits & UINT64_C(0x7fffffffffffffff);
+
+    if (UNLIKELY(abs_bits >= UINT64_C(0x7ff0000000000000))) {
+        buf[0] = '\0';
+        return -1;
+    }
+
+    bool is_sci = (format == FloatFormatScientific);
+    bool is_compact = (format == FloatFormatDecimalsCompact);
+
+    if (UNLIKELY(abs_bits == 0)) {
+        int out_prec = (is_compact && precision > 0) ? 1 : precision;
+        int need = sign + 1 + (out_prec > 0 ? 1 + out_prec : 0) + (is_sci ? 4 : 0);
+        if (UNLIKELY(need >= DOUBLE_WRITE_TO_ASCII_BUF_LEN)) {
+            return -1;
+        }
+        int n = 0;
+        if (sign) {
+            buf[n++] = '-';
+        }
+        buf[n++] = '0';
+        if (out_prec > 0) {
+            buf[n++] = '.';
+            memset(buf + n, '0', (size_t) out_prec);
+            n += out_prec;
+        }
+        if (is_sci) {
+            memcpy(buf + n, "e+00", 4);
+            n += 4;
+        }
+        buf[n] = '\0';
+        return n;
+    }
+
+    uint64_t frac = abs_bits & ((UINT64_C(1) << 52) - 1);
+    int exp_bits = (int) (abs_bits >> 52);
+    uint64_t m;
+    int e;
+
+    if (exp_bits == 0) {
+        m = frac;
+        e = -1074;
+    } else {
+        m = (UINT64_C(1) << 52) | frac;
+        e = exp_bits - 1075;
+    }
+
+    /* Quick early reject for huge fixed-point values that cannot fit in 255 bytes. */
+    if (!is_sci && exp_bits > 0) {
+        int approx_int_digits = fp_log10_pow2(e + 52) + 1;
+        int min_frac
+            = is_compact ? (precision > 0 ? 2 : 0) : (precision > 0 ? 1 + precision : 0);
+        if (approx_int_digits > 0
+            && sign + approx_int_digits + min_frac >= DOUBLE_WRITE_TO_ASCII_BUF_LEN) {
+            return -1;
+        }
+    }
+
+    FpDecBig dec;
+    dec.trunc = false;
+    if (m >= FP_DEC_BASE) {
+        uint64_t hi = m / FP_DEC_BASE;
+        dec.limbs[0] = (uint32_t) hi;
+        dec.limbs[1] = (uint32_t) (m - hi * FP_DEC_BASE);
+        dec.n = 2;
+        dec.dp9 = 2;
+    } else {
+        dec.limbs[0] = (uint32_t) m;
+        dec.n = 1;
+        dec.dp9 = 1;
+    }
+
+    if (e > 0) {
+        int rem = e;
+        while (rem > 0) {
+            int k = rem > 29 ? 29 : rem;
+            fp_dec_lshift(&dec, k);
+            rem -= k;
+        }
+    } else if (e < 0) {
+        int rem = -e;
+        while (rem > 0) {
+            int k = rem > 29 ? 29 : rem;
+            fp_dec_rshift(&dec, k);
+            rem -= k;
+        }
+    }
+
+    /*
+     * Unpack decimal digits from dec.limbs into digs[0..nd-1] with dp10 such that
+     * value = 0.digs[0]digs[1]... * 10^dp10 (digs[0] != 0).
+     */
+    char digs[DOUBLE_WRITE_TO_ASCII_BUF_LEN + 8];
+    int max_digs = DOUBLE_WRITE_TO_ASCII_BUF_LEN + 4;
+    int nd = 0;
+    int dp10 = dec.dp9 * 9;
+    bool has_tail = dec.trunc;
+
+    {
+        uint32_t v = dec.limbs[0];
+        char tmp[9];
+        for (int j = 8; j >= 0; j--) {
+            uint32_t q = v / 10U;
+            tmp[j] = (char) (v - q * 10U);
+            v = q;
+        }
+        int start = 0;
+        while (start < 9 && tmp[start] == 0) {
+            start++;
+            dp10--;
+        }
+        for (int j = start; j < 9; j++) {
+            digs[nd++] = tmp[j];
+        }
+    }
+    for (int i = 1; i < dec.n; i++) {
+        uint32_t v = dec.limbs[i];
+        if (nd + 9 <= max_digs) {
+            for (int j = 8; j >= 0; j--) {
+                uint32_t q = v / 10U;
+                digs[nd + j] = (char) (v - q * 10U);
+                v = q;
+            }
+            nd += 9;
+        } else if (nd < max_digs) {
+            char tmp[9];
+            for (int j = 8; j >= 0; j--) {
+                uint32_t q = v / 10U;
+                tmp[j] = (char) (v - q * 10U);
+                v = q;
+            }
+            int j = 0;
+            while (nd < max_digs) {
+                digs[nd++] = tmp[j++];
+            }
+            while (j < 9) {
+                if (tmp[j++] != 0) {
+                    has_tail = true;
+                }
+            }
+        } else if (v != 0) {
+            has_tail = true;
+        }
+    }
+
+    int round_n = is_sci ? (precision + 1) : (dp10 + precision);
+
+    if (round_n <= 0) {
+        bool round_up = false;
+        if (round_n == 0) {
+            bool tail = has_tail;
+            for (int i = 1; i < nd; i++) {
+                if (digs[i] != 0) {
+                    tail = true;
+                    break;
+                }
+            }
+            /* Preceding digit is 0 (even), so round up only when strictly > 0.5. */
+            round_up = (digs[0] > 5) || (digs[0] == 5 && tail);
+        }
+        if (!round_up) {
+            int out_prec = (is_compact && precision > 0) ? 1 : precision;
+            int need = sign + 1 + (out_prec > 0 ? 1 + out_prec : 0);
+            if (UNLIKELY(need >= DOUBLE_WRITE_TO_ASCII_BUF_LEN)) {
+                return -1;
+            }
+            int n = 0;
+            if (sign) {
+                buf[n++] = '-';
+            }
+            buf[n++] = '0';
+            if (out_prec > 0) {
+                buf[n++] = '.';
+                memset(buf + n, '0', (size_t) out_prec);
+                n += out_prec;
+            }
+            buf[n] = '\0';
+            return n;
+        }
+        digs[0] = 1;
+        nd = 1;
+        dp10 = 1 - precision;
+    } else if (round_n < nd) {
+        int rdig = digs[round_n];
+        bool tail = has_tail;
+        if (!tail) {
+            for (int i = round_n + 1; i < nd; i++) {
+                if (digs[i] != 0) {
+                    tail = true;
+                    break;
+                }
+            }
+        }
+        bool round_up = (rdig > 5) || (rdig == 5 && (tail || (digs[round_n - 1] & 1)));
+        nd = round_n;
+        if (round_up) {
+            int i = round_n - 1;
+            while (i >= 0 && digs[i] == 9) {
+                digs[i] = 0;
+                i--;
+            }
+            if (i >= 0) {
+                digs[i]++;
+            } else {
+                digs[0] = 1;
+                dp10++;
+                if (!is_sci && round_n < max_digs) {
+                    digs[round_n] = 0;
+                    nd = round_n + 1;
+                }
+            }
+        }
+    }
+
+    if (is_sci) {
+        int exp = dp10 - 1;
+        int exp_len = 2 + (exp <= -100 || exp >= 100 ? 3 : 2);
+        int total = sign + 1 + (precision > 0 ? 1 + precision : 0) + exp_len;
+        if (UNLIKELY(total >= DOUBLE_WRITE_TO_ASCII_BUF_LEN)) {
+            return -1;
+        }
+        int n = 0;
+        if (sign) {
+            buf[n++] = '-';
+        }
+        buf[n++] = (char) ('0' + digs[0]);
+        if (precision > 0) {
+            buf[n++] = '.';
+            int avail = nd - 1;
+            if (avail > precision) {
+                avail = precision;
+            }
+            for (int i = 0; i < avail; i++) {
+                buf[n++] = (char) ('0' + digs[1 + i]);
+            }
+            if (avail < precision) {
+                memset(buf + n, '0', (size_t) (precision - avail));
+                n += (precision - avail);
+            }
+        }
+        n += fp_write_sci_exp(buf + n, exp);
+        buf[n] = '\0';
+        return n;
+    }
+
+    int int_digits = (dp10 > 0) ? dp10 : 1;
+    int frac_digits = precision;
+    if (is_compact && frac_digits > 0) {
+        int last_nz_pos = -1;
+        int total_frac_avail = nd - dp10;
+        if (total_frac_avail > frac_digits) {
+            total_frac_avail = frac_digits;
+        }
+        for (int f = total_frac_avail - 1; f >= 0; f--) {
+            int idx = dp10 + f;
+            if (idx >= 0 && idx < nd && digs[idx] != 0) {
+                last_nz_pos = f;
+                break;
+            }
+        }
+        frac_digits = (last_nz_pos >= 0) ? (last_nz_pos + 1) : 1;
+    }
+
+    int total = sign + int_digits + (frac_digits > 0 ? 1 + frac_digits : 0);
+    if (UNLIKELY(total >= DOUBLE_WRITE_TO_ASCII_BUF_LEN)) {
+        return -1;
+    }
+
+    int n = 0;
+    if (sign) {
+        buf[n++] = '-';
+    }
+    if (dp10 > 0) {
+        int copy_int = nd < dp10 ? nd : dp10;
+        for (int i = 0; i < copy_int; i++) {
+            buf[n++] = (char) ('0' + digs[i]);
+        }
+        if (copy_int < dp10) {
+            memset(buf + n, '0', (size_t) (dp10 - copy_int));
+            n += (dp10 - copy_int);
+        }
+    } else {
+        buf[n++] = '0';
+    }
+
+    if (frac_digits > 0) {
+        buf[n++] = '.';
+        int lead_zeros = (dp10 < 0) ? (-dp10) : 0;
+        if (lead_zeros > frac_digits) {
+            lead_zeros = frac_digits;
+        }
+        if (lead_zeros > 0) {
+            memset(buf + n, '0', (size_t) lead_zeros);
+            n += lead_zeros;
+        }
+        int f_rem = frac_digits - lead_zeros;
+        int d_start = (dp10 > 0) ? dp10 : 0;
+        int avail = (nd > d_start) ? (nd - d_start) : 0;
+        if (avail > f_rem) {
+            avail = f_rem;
+        }
+        for (int i = 0; i < avail; i++) {
+            buf[n++] = (char) ('0' + digs[d_start + i]);
+        }
+        if (avail < f_rem) {
+            memset(buf + n, '0', (size_t) (f_rem - avail));
+            n += (f_rem - avail);
+        }
+    }
+    buf[n] = '\0';
+    return n;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Exact ASCII to double parser (uscale + base-10^9 fallback)        */
+/* ------------------------------------------------------------------ */
 
 static FP_NOINLINE int fp_parse_decimal_exact(
     const char *buf, size_t len, int sign, int exp10, double *result)
@@ -1055,10 +1478,10 @@ static FP_NOINLINE int fp_parse_decimal_exact(
     dp10 += exp10;
 
     /* Pack into base-10^9 limbs aligned to the decimal point. */
-    uint32_t limbs[FP_DEC_MAX_LIMBS];
-    int dp9 = (dp10 + 9008) / 9 - 1000;
-    int lead = dp10 - (dp9 - 1) * 9; /* 1..9 */
-    int n = 0;
+    FpDecBig dec;
+    dec.dp9 = (dp10 + 9008) / 9 - 1000;
+    int lead = dp10 - (dec.dp9 - 1) * 9; /* 1..9 */
+    dec.n = 0;
     int di = 0;
     {
         uint32_t acc = 0;
@@ -1069,7 +1492,7 @@ static FP_NOINLINE int fp_parse_decimal_exact(
         for (; i < lead; i++) {
             acc *= 10U;
         }
-        limbs[n++] = acc;
+        dec.limbs[dec.n++] = acc;
     }
     while (di < nd) {
         uint32_t acc = 0;
@@ -1080,24 +1503,24 @@ static FP_NOINLINE int fp_parse_decimal_exact(
         for (; i < 9; i++) {
             acc *= 10U;
         }
-        limbs[n++] = acc;
+        dec.limbs[dec.n++] = acc;
     }
-    while (n > 0 && limbs[n - 1] == 0) {
-        n--;
+    while (dec.n > 0 && dec.limbs[dec.n - 1] == 0) {
+        dec.n--;
     }
+    dec.trunc = false;
 
-    bool trunc = false;
     int bin_exp = 0; /* value = limbs_val * 2^bin_exp */
 
     /* Right-shift until integer part < 2^53 (never undershoots 2^52). */
     for (;;) {
         int k = 0;
-        if (dp9 >= 4) {
+        if (dec.dp9 >= 4) {
             k = 29;
-        } else if (dp9 == 3) {
+        } else if (dec.dp9 == 3) {
             k = 7;
-        } else if (dp9 == 2) {
-            uint64_t iv = (uint64_t) limbs[0] * FP_DEC_BASE + (n > 1 ? limbs[1] : 0);
+        } else if (dec.dp9 == 2) {
+            uint64_t iv = (uint64_t) dec.limbs[0] * FP_DEC_BASE + (dec.n > 1 ? dec.limbs[1] : 0);
             if (iv < (UINT64_C(1) << 53)) {
                 break;
             }
@@ -1105,36 +1528,7 @@ static FP_NOINLINE int fp_parse_decimal_exact(
         } else {
             break;
         }
-        uint64_t rem = 0;
-        uint64_t mask = (UINT64_C(1) << k) - 1;
-        int out = 0;
-        for (int i = 0; i < n; i++) {
-            uint64_t v = rem * FP_DEC_BASE + limbs[i];
-            uint32_t q = (uint32_t) (v >> k);
-            rem = v & mask;
-            if (out == 0 && q == 0) {
-                dp9--;
-            } else {
-                limbs[out++] = q;
-            }
-        }
-        while (rem != 0 && out < FP_DEC_MAX_LIMBS) {
-            uint64_t v = rem * FP_DEC_BASE;
-            uint32_t q = (uint32_t) (v >> k);
-            rem = v & mask;
-            if (out == 0 && q == 0) {
-                dp9--;
-            } else {
-                limbs[out++] = q;
-            }
-        }
-        if (rem != 0) {
-            trunc = true;
-        }
-        n = out;
-        while (n > 0 && limbs[n - 1] == 0) {
-            n--;
-        }
+        fp_dec_rshift(&dec, k);
         bin_exp += k;
     }
 
@@ -1142,12 +1536,12 @@ static FP_NOINLINE int fp_parse_decimal_exact(
     while (bin_exp > -1074) {
         int rem_exp = bin_exp + 1074;
         int k = 0;
-        if (dp9 <= 0) {
+        if (dec.dp9 <= 0) {
             k = 29;
-        } else if (dp9 == 1) {
+        } else if (dec.dp9 == 1) {
             k = 22;
         } else {
-            uint64_t iv = (uint64_t) limbs[0] * FP_DEC_BASE + (n > 1 ? limbs[1] : 0);
+            uint64_t iv = (uint64_t) dec.limbs[0] * FP_DEC_BASE + (dec.n > 1 ? dec.limbs[1] : 0);
             if (iv >= (UINT64_C(1) << 52)) {
                 break;
             }
@@ -1157,50 +1551,29 @@ static FP_NOINLINE int fp_parse_decimal_exact(
         if (k > rem_exp) {
             k = rem_exp;
         }
-        uint64_t carry = 0;
-        for (int i = n - 1; i >= 0; i--) {
-            uint64_t v = ((uint64_t) limbs[i] << k) + carry;
-            carry = v / FP_DEC_BASE;
-            limbs[i] = (uint32_t) (v - carry * FP_DEC_BASE);
-        }
-        if (carry != 0) {
-            if (n < FP_DEC_MAX_LIMBS) {
-                memmove(&limbs[1], &limbs[0], (size_t) n * sizeof(uint32_t));
-                n++;
-            } else {
-                if (limbs[n - 1] != 0) {
-                    trunc = true;
-                }
-                memmove(&limbs[1], &limbs[0], (size_t) (n - 1) * sizeof(uint32_t));
-            }
-            limbs[0] = (uint32_t) carry;
-            dp9++;
-        }
-        while (n > 0 && limbs[n - 1] == 0) {
-            n--;
-        }
+        fp_dec_lshift(&dec, k);
         bin_exp -= k;
     }
 
     /* Extract integer part m (0 <= m < 2^53) and round to nearest-even. */
     uint64_t m = 0;
-    if (dp9 == 2) {
-        m = (uint64_t) limbs[0] * FP_DEC_BASE + (n > 1 ? limbs[1] : 0);
-    } else if (dp9 == 1) {
-        m = limbs[0];
+    if (dec.dp9 == 2) {
+        m = (uint64_t) dec.limbs[0] * FP_DEC_BASE + (dec.n > 1 ? dec.limbs[1] : 0);
+    } else if (dec.dp9 == 1) {
+        m = dec.limbs[0];
     }
 
-    uint32_t frac0 = (dp9 >= 0 && dp9 < n) ? limbs[dp9] : 0;
-    bool has_tail = trunc;
-    for (int i = (dp9 < 0 ? 0 : dp9 + 1); i < n; i++) {
-        if (limbs[i] != 0) {
+    uint32_t frac0 = (dec.dp9 >= 0 && dec.dp9 < dec.n) ? dec.limbs[dec.dp9] : 0;
+    bool has_tail = dec.trunc;
+    for (int i = (dec.dp9 < 0 ? 0 : dec.dp9 + 1); i < dec.n; i++) {
+        if (dec.limbs[i] != 0) {
             has_tail = true;
             break;
         }
     }
 
     int round_up = 0;
-    if (dp9 < 0) {
+    if (dec.dp9 < 0) {
         round_up = 0;
     } else if (frac0 > (FP_DEC_BASE / 2)) {
         round_up = 1;
@@ -1422,6 +1795,7 @@ int double_parse_ascii_buf(const char buf[], size_t len, double *result)
 /*  Public API                                                        */
 /* ------------------------------------------------------------------ */
 
+#if defined(FLOAT_UTILS_ENABLE_FLOAT_API) || defined(AVM_FLOAT_SHORT_LOW_FLASH)
 static void strip_trailing_zeros(char *buf, size_t *len)
 {
     char *dot = memchr(buf, '.', *len);
@@ -1456,19 +1830,17 @@ static void strip_trailing_zeros(char *buf, size_t *len)
     }
     buf[*len] = '\0';
 }
+#endif
 
 #ifdef FLOAT_UTILS_ENABLE_DOUBLE_API
 int double_write_to_ascii_buf(double value, float_format_t format, int precision, char *buf)
 {
+#ifdef AVM_FLOAT_SHORT_LOW_FLASH
     int ret;
 
     switch (format) {
         case FloatFormatShort:
-#ifdef AVM_FLOAT_SHORT_LOW_FLASH
             return dtoa_short_snprintf(value, buf);
-#else
-            return dtoa_uscale(value, buf);
-#endif
 
         case FloatFormatScientific:
             ret = unlocalized_snprintf(
@@ -1499,6 +1871,21 @@ int double_write_to_ascii_buf(double value, float_format_t format, int precision
         return -1;
     }
     return ret;
+#else
+    switch (format) {
+        case FloatFormatShort:
+            return dtoa_uscale(value, buf);
+
+        case FloatFormatScientific:
+        case FloatFormatDecimals:
+        case FloatFormatDecimalsCompact:
+            return dtoa_fixed_exact(value, format, precision, buf);
+
+        default:
+            buf[0] = '\0';
+            return -1;
+    }
+#endif
 }
 #endif /* FLOAT_UTILS_ENABLE_DOUBLE_API */
 

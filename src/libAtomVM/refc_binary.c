@@ -213,10 +213,14 @@ COLD_FUNC void refc_binary_dump_info(Context *ctx)
     fprintf(stderr, "\nTop %d largest refc binaries:\n", TOP_N);
     for (size_t i = 0; i < TOP_N && top[i] != NULL; i++) {
         struct RefcBinary *refc = top[i];
-        fprintf(stderr, "  [%zu] size=%d bytes (%.1f%%), refcount=%d",
+        unsigned permille = total_size > 0
+            ? (unsigned) (((uint64_t) refc->size * 1000 + total_size / 2) / total_size)
+            : 0;
+        fprintf(stderr, "  [%zu] size=%d bytes (%u.%u%%), refcount=%d",
             top_indices[i],
             (int) refc->size,
-            (double) refc->size * 100.0 / (double) total_size,
+            permille / 10,
+            permille % 10,
             (int) refc_binary_get_refcount(refc));
 
         if (refc->resource_type) {
