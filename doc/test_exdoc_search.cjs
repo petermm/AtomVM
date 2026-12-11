@@ -1,0 +1,51 @@
+// Copyright 2026 AtomVM contributors
+// SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+// Run the generated sidebar and search scripts with just the search input mounted.
+const input = Object.assign(new EventTarget(), { dataset: {} });
+let destination;
+global.window = Object.assign(new EventTarget(), { navigator: { userAgent: '' } });
+global.document = {
+    querySelector: selector => selector === 'form.search-bar input' ? input : null,
+    getElementById: () => null,
+    body: { appendChild() {}, classList: { remove() {} } },
+    createElement: () => ({
+        setAttribute(name, value) { this[name] = value; },
+        click() { destination = this.href; },
+        remove() {}
+    })
+};
+require(path.resolve(process.argv[2]));
+window.sidebarNodes = global.sidebarNodes;
+require(path.resolve(process.argv[3]));
+
+const { getAutocompleteSuggestions, runFullTextSearch } = window.__avmSearchEngine;
+const suggestions = getAutocompleteSuggestions('gpio:init/1', window.sidebarNodes);
+
+function submit(query, ...keys) {
+    destination = undefined;
+    input.value = query;
+    input.dispatchEvent(new Event('input'));
+    for (const key of [...keys, 'Enter']) {
+        input.dispatchEvent(Object.assign(new Event('keydown'), { key }));
+    }
+    return destination;
+}
+assert.equal(submit('gpio:init/1'), 'search.html?q=gpio%3Ainit%2F1');
+assert.equal(submit('gpio:init/1', 'ArrowDown'), suggestions[0].link);
+assert.equal(submit('nonexistentxyz'), 'search.html?q=nonexistentxyz');
+
+const items = [
+    { ref: 'runtime.html', type: 'module', title: 'read_pin', doc: 'read-pin' },
+    { ref: 'gpio.html', type: 'function', title: 'read', doc: 'read pin' }
+];
+const sidebar = { modules: [{ id: 'runtime', group: 'libAtomVM (C)' }] };
+const search = query => runFullTextSearch(query, items, sidebar).results.map(r => r.ref);
+assert.deepEqual(search('lang:c nonexistentxyz'), []);
+assert.deepEqual(search('lang:c read missing'), ['runtime.html']);
+assert.deepEqual(search('type:function read missing'), ['gpio.html']);
+assert.deepEqual(search('"read pin"'), ['gpio.html']);
+assert.deepEqual(search('readpin'), ['runtime.html', 'gpio.html']);
