@@ -24,6 +24,10 @@ require(path.resolve(process.argv[3]));
 
 const { getAutocompleteSuggestions, runFullTextSearch } = window.__avmSearchEngine;
 const suggestions = getAutocompleteSuggestions('gpio:init/1', window.sidebarNodes);
+for (const platform of ['rp2', 'esp32', 'stm32', 'unix']) {
+    const result = suggestions.find(s => s.link === `${platform}-gpio.html#init/1`);
+    assert.ok(result.labels.some(l => l.text === `avm_${platform}`));
+}
 
 function submit(query, ...keys) {
     destination = undefined;

@@ -110,6 +110,8 @@ defmodule AtomVM.UnifiedDocs do
     "avm_network" => "avm_network__",
     "avm_esp32" => "avm_esp32__",
     "avm_rp2" => "avm_rp2__",
+    "avm_stm32" => "avm_stm32__",
+    "avm_unix" => "avm_unix__",
     "avm_emscripten" => "avm_emscripten__",
     "alisp" => "avm_alisp__",
     "etest" => "avm_etest__",
@@ -117,11 +119,21 @@ defmodule AtomVM.UnifiedDocs do
   }
   @ex_prefix "AvmEx__"
 
+  @platform_shared_modules ~w(gpio i2c spi uart usb_cdc)
+  @platform_id_prefixes %{
+    "avm_esp32" => "esp32-",
+    "avm_rp2" => "rp2-",
+    "avm_stm32" => "stm32-",
+    "avm_unix" => "unix-"
+  }
+
   @group_estdlib "estdlib (Erlang)"
   @group_eavmlib "eavmlib (Erlang)"
   @group_avm_network "avm_network (Erlang)"
   @group_avm_esp32 "avm_esp32 (Erlang)"
   @group_avm_rp2 "avm_rp2 (Erlang)"
+  @group_avm_stm32 "avm_stm32 (Erlang)"
+  @group_avm_unix "avm_unix (Erlang)"
   @group_avm_emscripten "avm_emscripten (Erlang)"
   @group_alisp "alisp (Erlang)"
   @group_etest "etest (Erlang)"
@@ -133,7 +145,9 @@ defmodule AtomVM.UnifiedDocs do
     {"eavmlib", @group_eavmlib, :all},
     {"avm_network", @group_avm_network, :all},
     {"avm_esp32", @group_avm_esp32, :all},
-    {"avm_rp2", @group_avm_rp2, ["pico.erl"]},
+    {"avm_rp2", @group_avm_rp2, :all},
+    {"avm_stm32", @group_avm_stm32, :all},
+    {"avm_unix", @group_avm_unix, :all},
     {"avm_emscripten", @group_avm_emscripten, :all},
     {"alisp", @group_alisp, :all},
     {"etest", @group_etest, :all},
@@ -145,6 +159,8 @@ defmodule AtomVM.UnifiedDocs do
     @group_avm_network,
     @group_avm_esp32,
     @group_avm_rp2,
+    @group_avm_stm32,
+    @group_avm_unix,
     @group_avm_emscripten,
     @group_alisp,
     @group_etest,
@@ -392,10 +408,12 @@ defmodule AtomVM.UnifiedDocs do
     ]
 
     {erlang_nodes, erlang_filtered} =
-      Enum.reduce(compiled_erlang, {[], []}, fn {lib_name, group_title, ebin, _prefix}, {acc_n, acc_f} ->
+      Enum.reduce(compiled_erlang, {[], []}, fn {lib_name, group_title, ebin, prefix}, {acc_n, acc_f} ->
         {nodes, filtered} =
           retrieve_lib_nodes(ebin, base_opts, :erlang, fn node ->
-            %{node | group: group_title}
+            clean_name = strip_prefixes(node.id, [prefix])
+            node_id = platform_module_id(lib_name, clean_name) || node.id
+            %{node | id: node_id, group: group_title}
           end)
 
         if flags.fail_on_empty and nodes == [] do
@@ -1503,7 +1521,7 @@ defmodule AtomVM.UnifiedDocs do
 
   defp build_erl_anchor_map(erlang_nodes, erl_prefixes) do
     Enum.reduce(erlang_nodes, %{}, fn node, acc ->
-      mod_name = strip_prefixes(node.id, erl_prefixes)
+      mod_name = strip_prefixes(node.title, erl_prefixes)
 
       anchors =
         Enum.flat_map(node.docs_groups, & &1.docs)
@@ -1744,7 +1762,8 @@ defmodule AtomVM.UnifiedDocs do
     )
   end
 
-  defp rewrite_guide_links(content, rel_path, erl_anchor_map) do
+  @doc false
+  def rewrite_guide_links(content, rel_path, erl_anchor_map) do
     content
     |> String.replace(~r/\]\((?:\.\/)?apidocs\/erlang\/estdlib\/README\.md\)/, "](api-reference.html)")
     |> String.replace(~r/\]\((?:\.\/)?api-reference-documentation\.rst\)/, "](api-reference.html)")
@@ -1772,11 +1791,21 @@ defmodule AtomVM.UnifiedDocs do
     )
     |> then(fn s ->
       Regex.replace(
-        ~r/\]\((?:\.\/)?apidocs\/erlang\/[a-zA-Z0-9_]+\/([a-zA-Z0-9_]+)(?:\.md)?(?:#([^)\s]+))?\)/,
+        ~r/\]\((?:\.\/)?apidocs\/erlang\/([a-zA-Z0-9_]+)\/([a-zA-Z0-9_]+)(?:\.md)?(?:#([^)\s]+))?\)/,
         s,
-        fn _full, mod_name, anchor ->
+        fn _full, library, mod_name, anchor ->
+          # The RP2 initialization example predates platform-specific driver pages.
+          platform =
+            case {rel_path, library, mod_name, anchor} do
+              {"doc/src/programmers-guide.md", "eavmlib", "gpio", "init1"} -> "avm_rp2"
+              {_, "eavmlib", _, _} -> "avm_esp32"
+              _ -> library
+            end
+
+          target_page = platform_module_id(platform, mod_name) || mod_name
+
           if anchor == "" do
-            "](#{mod_name}.html)"
+            "](#{target_page}.html)"
           else
             resolved =
               cond do
@@ -1787,7 +1816,7 @@ defmodule AtomVM.UnifiedDocs do
                 true -> anchor
               end
 
-            "](#{mod_name}.html##{resolved})"
+            "](#{target_page}.html##{resolved})"
           end
         end
       )
@@ -2091,9 +2120,29 @@ defmodule AtomVM.UnifiedDocs do
   end
 
   @doc false
+  def platform_module_id(lib_name, clean_name) do
+    if clean_name in @platform_shared_modules do
+      case Map.fetch(@platform_id_prefixes, lib_name) do
+        {:ok, id_prefix} -> id_prefix <> clean_name
+        :error -> nil
+      end
+    else
+      nil
+    end
+  end
+
+  @doc false
   def strip_prefixes(str, prefixes) do
+    shared_pattern = Enum.join(@platform_shared_modules, "|")
+
     str
     |> String.replace(~r/#{@ex_prefix}([A-Z][A-Za-z0-9_.]*)\.(html|md|xhtml)/, "elixir-\\1.\\2")
+    |> then(fn s ->
+      Enum.reduce(@platform_id_prefixes, s, fn {lib_name, id_prefix}, acc ->
+        erl_prefix = Map.fetch!(@erl_prefixes, lib_name)
+        String.replace(acc, ~r/#{erl_prefix}(#{shared_pattern})\.(html|md|xhtml)/, "#{id_prefix}\\1.\\2")
+      end)
+    end)
     |> then(fn s -> Enum.reduce(prefixes, s, &String.replace(&2, &1, "")) end)
   end
 
@@ -3293,6 +3342,10 @@ defmodule AtomVM.UnifiedDocs do
               modLabels.push({ text: "module", cls: "" });
             }
 
+            const modKw = makeKeywordData(
+              [info.libLabel, mod.id].join(" ").replace(/[-_]/g, " ") + " " + info.libLabel + " " + mod.id
+            );
+
             candidates.push({
               kind: "module",
               link: modLink,
@@ -3304,8 +3357,8 @@ defmodule AtomVM.UnifiedDocs do
               description: null,
               descLower: "",
               descCompact: "",
-              kwRaw: [],
-              kwCompact: [],
+              kwRaw: modKw.rawTokens,
+              kwCompact: modKw.compactTokens,
               labels: modLabels,
               isGuide: false,
               isProjectMeta: false,
@@ -3358,7 +3411,7 @@ defmodule AtomVM.UnifiedDocs do
                   kwRaw: [],
                   kwCompact: [],
                   labels: [
-                    { text: info.langLabel, cls: "avm-label-lang" },
+                    ...modLabels,
                     { text: ci.label, cls: ci.isInternal ? "avm-label-internal" : "" }
                   ],
                   isGuide: false,
