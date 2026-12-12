@@ -292,11 +292,17 @@ defmodule AtomVM.UnifiedDocsTest do
 
       xhtml_set = MapSet.new(["gpio.xhtml", "nav.xhtml"])
       input_xhtml = ~s(<a href="gpio.html#init/1">gpio</a> <a href="api-reference.html">API</a> <a href="https://example.com/foo.html">ext</a>)
-      output_xhtml = UnifiedDocs.rewrite_epub_html_links(input_xhtml, xhtml_set)
+      output_xhtml = UnifiedDocs.rewrite_epub_html_links(input_xhtml, xhtml_set, MapSet.new(["gpio"]))
 
       assert output_xhtml =~ ~s(href="gpio.xhtml#init/1")
       assert output_xhtml =~ ~s(href="nav.xhtml")
       assert output_xhtml =~ ~s(href="https://example.com/foo.html")
+    end
+
+    test "preserves the text of cross-book links and uses the runtime table of contents" do
+      input = ~s(<a href="erlang.xhtml#send/2"><code>send/2</code></a> <a href="c-api-reference.html">API</a>)
+      assert UnifiedDocs.rewrite_epub_html_links(input, MapSet.new(["nav.xhtml"]), MapSet.new(["erlang"])) ==
+               ~s(<code>send/2</code> <a href="nav.xhtml">API</a>)
     end
   end
 
@@ -546,8 +552,8 @@ defmodule AtomVM.UnifiedDocsTest do
     end
   end
 
-  describe "patch_search_html/1" do
-    test "replaces #search host with #avm-search and captures window.__avmSearchData" do
+  describe "patch_search_html/3" do
+    test "exposes both search indexes without loading either one eagerly" do
       html = """
       <main>
       <div id="search">
@@ -561,16 +567,18 @@ defmodule AtomVM.UnifiedDocsTest do
       </main>
       """
 
-      patched = UnifiedDocs.patch_search_html(html)
-      assert patched =~ ~s(<div id="avm-search" class="avm-search" data-search-data-src="dist/search_data-ABC123.js">)
+      patched = UnifiedDocs.patch_search_html(html, "dist/c-sidebar.js", "dist/c-search.js")
+      assert patched =~ ~s(data-search-data-src="dist/search_data-ABC123.js")
+      assert patched =~ ~s(data-runtime-sidebar="dist/c-sidebar.js")
+      assert patched =~ ~s(data-runtime-search="dist/c-search.js")
       assert patched =~ ~s(<div id="search" hidden aria-hidden="true"></div>)
-      assert patched =~ ~s(<script src="dist/search_data-ABC123.js"></script>)
-      assert patched =~ "window.__avmSearchData = window.searchData; window.searchData = { items: [] };"
+      refute patched =~ ~s(<script src="dist/search_data-ABC123.js"></script>)
+      assert patched =~ "window.searchData = { items: [] };"
     end
 
     test "raises when search container is missing" do
       assert_raise Mix.Error, ~r/Unexpected search\.html markup/, fn ->
-        UnifiedDocs.patch_search_html("<html><body>no search</body></html>")
+        UnifiedDocs.patch_search_html("<html><body>no search</body></html>", "sidebar.js", "search.js")
       end
     end
   end

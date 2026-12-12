@@ -13,6 +13,15 @@ AtomVM documentation is built using the following tools:
 * Rebar3, for Erlang library documentation (requires active internet connection during build to retrieve tool dependancies)
 * Graphviz, for image generation
 
+The unified ExDoc site opens on the application guides. Search covers those
+guides and the Erlang and Elixir APIs by default. Choose **C Runtime** for
+internals, contributor guides and the libAtomVM reference, or **All** to search
+both sections. The C sidebar and search index load only when needed.
+
+The same build produces `AtomVM.epub` and `llms.txt` for applications, and
+`AtomVM-C-Runtime.epub` and `c-runtime-llms.txt` for the runtime. The HTML site
+links across sections. Each book keeps references to the other book as text.
+
 The unified ExDoc generator uses the unmodified `dist/mermaid.tiny.js` from
 [`@mermaid-js/tiny@12.4.1`](https://cdn.jsdelivr.net/npm/@mermaid-js/tiny@12.4.1/dist/mermaid.tiny.js)
 and its MIT license in `doc/vendor`. HTML loads the local script when you expand

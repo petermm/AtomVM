@@ -53,3 +53,21 @@ assert.deepEqual(search('lang:c read missing'), ['runtime.html']);
 assert.deepEqual(search('type:function read missing'), ['gpio.html']);
 assert.deepEqual(search('"read pin"'), ['gpio.html']);
 assert.deepEqual(search('readpin'), ['runtime.html', 'gpio.html']);
+
+// Loading the runtime index for a search must not change the application sidebar.
+document.currentScript = { hasAttribute: () => false };
+require(path.resolve(process.argv[4]));
+require(path.resolve(process.argv[5]));
+require(path.resolve(process.argv[6]));
+const runtime = window.runtimeSidebarNodes;
+const runtimePages = new Set(window.sidebarNodes.runtimePages);
+assert.ok(runtimePages.has('c-runtime.html'));
+assert.ok(runtimePages.has('libatomvm-context.html'));
+assert.ok(window.sidebarNodes.modules.every(m => !runtimePages.has(`${m.id}.html`)));
+assert.ok(global.searchData.items.every(i => !runtimePages.has(i.ref.split('#')[0])));
+assert.ok(window.runtimeSearchData.items.every(i => runtimePages.has(i.ref.split('#')[0])));
+const matches = runFullTextSearch('lang:c mailbox', window.runtimeSearchData.items, runtime).results;
+assert.ok(matches.some(r => r.ref.startsWith('libatomvm-mailbox.html')));
+assert.ok(matches.some(r => r.ref.startsWith('atomvm-internals.html')));
+document.getElementById = id => id === 'c-list-tab-button' ? { hasAttribute: () => true } : null;
+assert.equal(submit('mailbox'), 'search.html?q=mailbox&filter=c');

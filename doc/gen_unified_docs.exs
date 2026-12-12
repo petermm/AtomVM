@@ -555,26 +555,48 @@ defmodule AtomVM.UnifiedDocs do
         groups_for_extras: staged_groups_for_extras
       )
 
-    all_modules =
-      sort_unified_modules(erlang_nodes ++ exavmlib_nodes ++ c_nodes, all_prefixes)
-
+    modules = sort_unified_modules(erlang_nodes ++ exavmlib_nodes ++ c_nodes, all_prefixes)
     filtered_modules = erlang_filtered ++ exavmlib_filtered
 
     # Run extras relative to repo_dir so relative asset links match cleanly
     File.cd!(repo_dir, fn ->
       retriever_config = ExDoc.Config.build(common_opts)
       formatter_config = ExDoc.Formatter.Config.build("AtomVM", version, common_opts)
-      built_extras = ExDoc.Extras.build(staged_extras, retriever_config)
+      extras = ExDoc.Extras.build(staged_extras, retriever_config)
+
+      runtime_dir = Path.join(stage_dir, "runtime")
+      runtime_config = %{formatter_config | output: runtime_dir, main: "c-runtime"}
 
       prepare_output(out_dir)
 
       for formatter <- [ExDoc.Formatter.HTML, ExDoc.Formatter.MARKDOWN, ExDoc.Formatter.EPUB] do
         IO.puts("Rendering #{inspect(formatter)}...")
+
+        # Resolve cross-guide links against the whole site before splitting the indexes.
+        {nodes, guides} =
+          if formatter == ExDoc.Formatter.MARKDOWN do
+            {modules, extras}
+          else
+            ExDoc.Formatter.autolink(formatter_config, modules, filtered_modules, extras, formatter.autolink_options())
+          end
+
+        {runtime_modules, app_modules} = Enum.split_with(nodes, &(&1.group == @group_c))
+        {runtime_guides, app_guides} = Enum.split_with(guides, &(to_string(&1.group) == "C Runtime"))
+        formatter.run(formatter_config, app_modules, app_guides)
+
         if formatter == ExDoc.Formatter.EPUB, do: render_epub_diagrams(diagrams, stage_dir, staged_static)
-        entrypoint = ExDoc.Formatter.run(formatter, formatter_config, all_modules, filtered_modules, built_extras)
-        IO.puts("  -> #{entrypoint}")
+
+        config =
+          if formatter == ExDoc.Formatter.HTML do
+            runtime_config
+          else
+            %{runtime_config | project: "AtomVM C Runtime"}
+          end
+
+        formatter.run(config, runtime_modules, runtime_guides)
       end
 
+      merge_runtime_docs(out_dir, runtime_dir)
       apply_c_signature_highlighting(out_dir, c_type_to_target)
       publish_diagrams(out_dir, diagrams, xml_dir)
 
@@ -584,10 +606,43 @@ defmodule AtomVM.UnifiedDocs do
       write_custom_html_assets(out_dir, custom_assets)
 
       IO.puts("Enriching search index in #{out_dir}...")
-      enrich_search_assets(out_dir)
+      enrich_search_assets(out_dir, runtime_dir)
     end)
 
     IO.puts("Unified documentation generated in #{out_dir}")
+  end
+
+  # Keep existing URLs while letting ExDoc build independent indexes and books.
+  defp merge_runtime_docs(out_dir, runtime_dir) do
+    File.cp!(Path.join(runtime_dir, "AtomVM C Runtime.epub"), Path.join(out_dir, "AtomVM-C-Runtime.epub"))
+    File.cp!(Path.join(runtime_dir, "llms.txt"), Path.join(out_dir, "c-runtime-llms.txt"))
+
+    for path <- Path.wildcard(Path.join(runtime_dir, "*.{md,html}")),
+        ext = Path.extname(path),
+        id = Path.basename(path, ext),
+        id not in ["index", "404", "search"] do
+      target = if id == "api-reference", do: "c-api-reference", else: id
+      content = File.read!(path)
+
+      content =
+        case {id, ext} do
+          {"api-reference", _} ->
+            content
+            |> String.replace("api-reference.md", "c-api-reference.md")
+            |> String.replace("API Reference", "C API Reference")
+
+          {"c-runtime", ".html"} ->
+            downloads = """
+            <p><a href="AtomVM-C-Runtime.epub" download>Download EPUB</a> · <a href="c-runtime-llms.txt">llms.txt</a></p>
+            """
+
+            String.replace(content, "<p>", downloads <> "<p>", global: false)
+
+          _ -> content
+        end
+
+      File.write!(Path.join(out_dir, target <> ext), content)
+    end
   end
 
   defp retrieve_lib_nodes(ebin_dir, common_opts, proglang, transform_fn) do
@@ -2124,9 +2179,10 @@ defmodule AtomVM.UnifiedDocs do
       "doc/src/differences-with-beam.md",
       "doc/src/stubbed-functions.md",
       "doc/src/distributed-erlang.md",
-      "doc/src/jit.md",
-      "doc/src/memory-management.md",
+      "doc/c-runtime.md",
       "doc/src/atomvm-internals.md",
+      "doc/src/memory-management.md",
+      "doc/src/jit.md",
       "doc/src/packbeam-format.md",
       {"README.Md", [filename: "readme", title: "README"]},
       "CHANGELOG.md",
@@ -2173,20 +2229,23 @@ defmodule AtomVM.UnifiedDocs do
         "doc/src/differences-with-beam.md",
         "doc/src/stubbed-functions.md"
       ],
-      "Internals & Advanced": [
+      "Advanced": [
         "doc/src/distributed-erlang.md",
-        "doc/src/jit.md",
-        "doc/src/memory-management.md",
-        "doc/src/atomvm-internals.md",
         "doc/src/packbeam-format.md"
       ],
       "Project Information": [
         "CHANGELOG.md",
         "UPDATING.md",
-        "CONTRIBUTING.md",
-        "C_CODING_STYLE.md",
         "CODE_OF_CONDUCT.md",
         "SECURITY.md"
+      ],
+      "C Runtime": [
+        "doc/c-runtime.md",
+        "doc/src/atomvm-internals.md",
+        "doc/src/memory-management.md",
+        "doc/src/jit.md",
+        "CONTRIBUTING.md",
+        "C_CODING_STYLE.md"
       ]
     ]
   end
@@ -2236,6 +2295,10 @@ defmodule AtomVM.UnifiedDocs do
     raw_bin = File.read!(path)
     {:ok, entries} = :zip.unzip(raw_bin, [:memory])
 
+    site_pages =
+      Path.wildcard(Path.join(Path.dirname(path), "*.html"))
+      |> MapSet.new(&strip_prefixes(Path.basename(&1, ".html"), prefixes))
+
     stripped_entries =
       Enum.map(entries, fn {name, bin} ->
         name_str = List.to_string(name)
@@ -2273,7 +2336,7 @@ defmodule AtomVM.UnifiedDocs do
               ensure_epub_manifest_entries(bin, oebps_files)
 
             String.starts_with?(name_str, "OEBPS/") and String.ends_with?(name_str, ".xhtml") ->
-              html = rewrite_epub_html_links(bin, xhtml_set)
+              html = rewrite_epub_html_links(bin, xhtml_set, site_pages)
               # Non-strict builds without Graphviz have no static diagrams.
               Regex.replace(~r|<p><img src="(_static/diagrams/[^"]+)"[^>]*></p>|, html, fn image, path ->
                 if path in oebps_files, do: image, else: ""
@@ -2377,7 +2440,20 @@ defmodule AtomVM.UnifiedDocs do
   end
 
   @doc false
-  def rewrite_epub_html_links(xhtml, xhtml_set) do
+  def rewrite_epub_html_links(xhtml, xhtml_set, site_pages) do
+    # Keep the text of references to the companion book without a dead local link.
+    local_link = ~r/<a\b[^>]*href="([^"\/:#]+)\.x?html(?:#[^"]*)?"[^>]*>(.*?)<\/a>/s
+
+    xhtml =
+      Regex.replace(local_link, xhtml, fn link, base, text ->
+        if base in site_pages and base not in ["api-reference", "c-api-reference"] and
+             not MapSet.member?(xhtml_set, base <> ".xhtml") do
+          text
+        else
+          link
+        end
+      end)
+
     Regex.replace(~r/href="([^":#]+)\.html(#[^"]*)?"/, xhtml, fn full, base, frag ->
       cond do
         String.starts_with?(base, "//") ->
@@ -2386,7 +2462,7 @@ defmodule AtomVM.UnifiedDocs do
         MapSet.member?(xhtml_set, base <> ".xhtml") ->
           ~s(href="#{base}.xhtml#{frag}")
 
-        base == "api-reference" and MapSet.member?(xhtml_set, "nav.xhtml") ->
+        base in ["api-reference", "c-api-reference"] and MapSet.member?(xhtml_set, "nav.xhtml") ->
           ~s(href="nav.xhtml#{frag}")
 
         true ->
@@ -2441,8 +2517,7 @@ defmodule AtomVM.UnifiedDocs do
     value values warning when where which while will with www
   ))
 
-  @doc false
-  def enrich_search_assets(out_dir) do
+  defp read_search_assets(out_dir) do
     sidebar_path =
       case Path.wildcard(Path.join(out_dir, "dist/sidebar_items-*.js")) do
         [path] -> path
@@ -2455,12 +2530,6 @@ defmodule AtomVM.UnifiedDocs do
         other -> Mix.raise("Expected single dist/search_data-*.js in #{out_dir}, found: #{inspect(other)}")
       end
 
-    search_html_path = Path.join(out_dir, "search.html")
-
-    unless File.regular?(search_html_path) do
-      Mix.raise("Missing expected search page: #{search_html_path}")
-    end
-
     sidebar_nodes =
       sidebar_path
       |> File.read!()
@@ -2471,13 +2540,49 @@ defmodule AtomVM.UnifiedDocs do
       |> File.read!()
       |> decode_js_assignment!("searchData=")
 
-    enriched_sidebar = enrich_sidebar_nodes(sidebar_nodes, search_data)
-    File.write!(sidebar_path, "sidebarNodes=" <> IO.iodata_to_binary(:json.encode(enriched_sidebar)))
+    {sidebar_path, enrich_sidebar_nodes(sidebar_nodes, search_data), search_data}
+  end
 
-    patched_search_html =
-      search_html_path
-      |> File.read!()
-      |> patch_search_html()
+  defp enrich_search_assets(out_dir, runtime_dir) do
+    {sidebar_path, sidebar, _} = read_search_assets(out_dir)
+    {runtime_path, runtime, search} = read_search_assets(runtime_dir)
+    [%{"id" => "api-reference"} = api | guides] = runtime["extras"]
+    api = %{api | "id" => "c-api-reference", "title" => "C API Reference"}
+    runtime = %{runtime | "extras" => Enum.map(List.insert_at(guides, 1, api), &Map.put(&1, "group", "C Runtime"))}
+    pages = Enum.map(runtime["extras"] ++ runtime["modules"], &(&1["id"] <> ".html"))
+
+    runtime_js = """
+    window.runtimeSidebarNodes = #{:json.encode(runtime)};
+    if (document.currentScript.hasAttribute("data-runtime")) {
+      window.applicationSidebarNodes = sidebarNodes;
+      window.sidebarNodes = {
+        ...sidebarNodes,
+        modules: sidebarNodes.modules.concat(runtimeSidebarNodes.modules),
+        extras: sidebarNodes.extras.concat(runtimeSidebarNodes.extras)
+      };
+    }
+    """
+
+    search_js = "window.runtimeSearchData=" <> IO.iodata_to_binary(:json.encode(search))
+    runtime_src = "dist/c-sidebar-#{content_digest8(runtime_js)}.js"
+    search_src = "dist/c-search-#{content_digest8(search_js)}.js"
+    File.write!(Path.join(out_dir, runtime_src), runtime_js)
+    File.write!(Path.join(out_dir, search_src), search_js)
+    File.write!(sidebar_path, ["sidebarNodes=", :json.encode(Map.put(sidebar, "runtimePages", pages))])
+
+    scripts = """
+    <script defer src="dist/#{Path.basename(sidebar_path)}"></script>
+    <script defer data-runtime src="#{runtime_src}"></script>
+    """
+
+    for page <- pages do
+      path = Path.join(out_dir, page)
+      html = File.read!(path)
+      File.write!(path, String.replace(html, ~s(<script defer src="dist/#{Path.basename(runtime_path)}"></script>), scripts))
+    end
+
+    search_html_path = Path.join(out_dir, "search.html")
+    patched_search_html = patch_search_html(File.read!(search_html_path), runtime_src, search_src)
 
     File.write!(search_html_path, patched_search_html)
     :ok
@@ -2562,7 +2667,7 @@ defmodule AtomVM.UnifiedDocs do
   end
 
   @doc false
-  def patch_search_html(html) when is_binary(html) do
+  def patch_search_html(html, runtime_src, search_src) when is_binary(html) do
     pattern =
       ~r/<div id="search">\s*<h1>\s*<span><\/span>\s*<\/h1>\s*<div class="loading">(?:<div><\/div>)*<\/div>\s*<\/div>\s*<script src="(dist\/search_data-[^"]+\.js)"><\/script>/s
 
@@ -2572,13 +2677,13 @@ defmodule AtomVM.UnifiedDocs do
 
     Regex.replace(pattern, html, fn _full, src ->
       """
-      <div id="avm-search" class="avm-search" data-search-data-src="#{src}">
+      <div id="avm-search" class="avm-search" data-search-data-src="#{src}"
+           data-runtime-sidebar="#{runtime_src}" data-runtime-search="#{search_src}">
         <h1><span></span></h1>
         <div class="loading"><div></div><div></div><div></div><div></div></div>
       </div>
       <div id="search" hidden aria-hidden="true"></div>
-      <script src="#{src}"></script>
-      <script>if (window.searchData) { window.__avmSearchData = window.searchData; window.searchData = { items: [] }; }</script>\
+      <script>window.searchData = { items: [] };</script>\
       """
     end, global: false)
   end
@@ -2846,7 +2951,8 @@ defmodule AtomVM.UnifiedDocs do
   def sidebar_css do
     ~S"""
       #sidebar .sidebar-list-nav button {
-        padding: 4px 10px;
+        padding: 4px 6px;
+        white-space: nowrap;
       }
 
       #sidebar .full-list li,
@@ -3348,7 +3454,7 @@ defmodule AtomVM.UnifiedDocs do
               ...createTabPanel("elixir-tab-panel", "elixir-list-tab-button")
             },
             c: {
-              btn: createTabButton("c-list-tab-button", "C", "c-tab-panel"),
+              btn: createTabButton("c-list-tab-button", "C Runtime", "c-tab-panel"),
               ...createTabPanel("c-tab-panel", "c-list-tab-button")
             }
           };
@@ -3365,6 +3471,21 @@ defmodule AtomVM.UnifiedDocs do
           });
 
           if (modulesNavLi) modulesNavLi.remove();
+
+          // ExDoc renders every extra in Guides. Move the runtime group with its section links.
+          const extras = sidebar.querySelector("#extras-tab-panel ul.full-list");
+          let runtimeGroup = false;
+          for (const row of Array.from(extras.children)) {
+            if (row.classList.contains("group")) {
+              runtimeGroup = row.textContent.trim() === "C Runtime";
+              if (runtimeGroup) row.textContent = "Runtime guides";
+            }
+            if (runtimeGroup) tabs.c.list.appendChild(row);
+          }
+          if (!tabs.c.list.childElementCount) {
+            tabs.c.list.innerHTML = '<li><a href="./c-runtime.html">C Runtime</a></li>';
+            tabs.c.btn.addEventListener("click", () => window.location.assign("c-runtime.html"));
+          }
 
           let route = null;
           Array.from(modulesList.children).forEach((li) => {
@@ -3499,6 +3620,19 @@ defmodule AtomVM.UnifiedDocs do
           const observer = new MutationObserver(() => enhanceSidebar());
           observer.observe(sidebar, { childList: true });
         }
+
+        // ExDoc swaps only #main for bare filenames. Use normal page navigation
+        // across sections so the new sidebar loads, even for dynamically added links.
+        window.addEventListener("click", event => {
+          const link = event.target.closest("a[href]");
+          if (!link) return;
+          const href = link.getAttribute("href");
+          const page = href.split("#")[0];
+          if (!/^[^/:]+\.html$/.test(page)) return;
+          if (window.sidebarNodes.runtimePages.includes(page) !== Boolean(window.applicationSidebarNodes)) {
+            link.setAttribute("href", "./" + href);
+          }
+        }, true);
 
         window.addEventListener("exdoc:loaded", () => {
           enhanceSidebar();
@@ -3662,11 +3796,11 @@ defmodule AtomVM.UnifiedDocs do
             const isProjectMeta = isProjectMetaExtra(extra);
             const badge = extra.id === "changelog" ? "Changelog" : (isProjectMeta ? "Project" : "Guide");
             pages.set(page, {
-              tab: "guides",
+              tab: extra.group === "C Runtime" ? "c" : "guides",
               group: extra.group || "",
               isProjectMeta,
               isInternal: false,
-              badges: [badge]
+              badges: [extra.group === "C Runtime" ? "C Runtime" : badge]
             });
           }
 
@@ -4508,7 +4642,7 @@ defmodule AtomVM.UnifiedDocs do
           const countText = suggestions.length > 0
             ? "Autocompletion results within this project"
             : "No autocompletion results within this project";
-          const searchHref = `search.html?q=${encodeURIComponent(term)}`;
+          const searchHref = searchUrl(term);
 
           const itemsHtml = suggestions.map((s, idx) => {
             const descHtml = s.descriptionHtml
@@ -4544,7 +4678,9 @@ defmodule AtomVM.UnifiedDocs do
             return;
           }
 
-          acState.suggestions = getAutocompleteSuggestions(val, window.sidebarNodes);
+          const nodes = document.getElementById("avm-search")?.searchNodes ||
+            (inRuntime() ? window.runtimeSidebarNodes : window.applicationSidebarNodes) || window.sidebarNodes;
+          acState.suggestions = getAutocompleteSuggestions(val, nodes);
           acState.selectedIdx = -1;
           renderAutocomplete(val, acState.suggestions);
           showAutocomplete();
@@ -4559,6 +4695,18 @@ defmodule AtomVM.UnifiedDocs do
           anchor.remove();
         }
 
+        function inRuntime() {
+          // On mobile ExDoc builds the tabs only when the menu opens.
+          return document.getElementById("c-list-tab-button")?.hasAttribute("aria-selected") ?? Boolean(window.applicationSidebarNodes);
+        }
+
+        function searchUrl(query) {
+          const scope = document.getElementById("avm-search")?.dataset.filter;
+          const filter = scope || (inRuntime() ? "c" : "app");
+          const suffix = filter === "app" ? "" : "&filter=" + filter;
+          return `search.html?q=${encodeURIComponent(query)}${suffix}`;
+        }
+
         function handleSubmit(event, input) {
           event.preventDefault();
           event.stopImmediatePropagation();
@@ -4566,7 +4714,7 @@ defmodule AtomVM.UnifiedDocs do
           const selected = acState.selectedIdx >= 0 ? acState.suggestions[acState.selectedIdx] : null;
           const targetUrl = selected
             ? selected.link
-            : `search.html?q=${encodeURIComponent(input.value)}`;
+            : searchUrl(input.value);
 
           navigateTo(targetUrl, newTab);
           if (!newTab) {
@@ -4649,45 +4797,58 @@ defmodule AtomVM.UnifiedDocs do
 
         // === Full-text search page UI (#avm-search) ===
 
-        let loadingSearchDataPromise = null;
-
-        function ensureSearchData(src) {
-          if (window.__avmSearchData && Array.isArray(window.__avmSearchData.items)) {
-            return Promise.resolve(window.__avmSearchData);
-          }
-          if (window.searchData && Array.isArray(window.searchData.items) && window.searchData.items.length > 0) {
-            window.__avmSearchData = window.searchData;
-            window.searchData = { items: [] };
-            return Promise.resolve(window.__avmSearchData);
-          }
-          if (!src) return Promise.resolve({ items: [] });
-          if (loadingSearchDataPromise) return loadingSearchDataPromise;
-
-          loadingSearchDataPromise = new Promise((resolve, reject) => {
+        const indexes = new Map();
+        function loadIndex(src, name) {
+          if (indexes.has(src)) return indexes.get(src);
+          const loading = new Promise((resolve, reject) => {
             const script = document.createElement("script");
             script.src = src;
             script.onload = () => {
-              if (window.searchData && Array.isArray(window.searchData.items)) {
-                window.__avmSearchData = window.searchData;
-                window.searchData = { items: [] };
-              }
-              resolve(window.__avmSearchData || { items: [] });
+              resolve(window[name]);
+              if (name === "searchData") window.searchData = { items: [] };
             };
-            script.onerror = (err) => reject(err);
+            script.onerror = () => {
+              indexes.delete(src);
+              reject(new Error("Could not load " + src));
+            };
             document.head.appendChild(script);
           });
-
-          return loadingSearchDataPromise;
+          indexes.set(src, loading);
+          return loading;
         }
 
-        function renderSearchPage(hostEl, query, outcome, activeFilter, shownLimit) {
-          const filter = activeFilter || "all";
+        async function searchScope(host, query, filter) {
+          const data = host.dataset;
+          data.filter = filter;
+          try {
+            const runtime = filter === "c" || filter === "all";
+            const [app, c, nodes] = await Promise.all([
+              filter !== "c" && loadIndex(data.searchDataSrc, "searchData"),
+              runtime && loadIndex(data.runtimeSearch, "runtimeSearchData"),
+              runtime && loadIndex(data.runtimeSidebar, "runtimeSidebarNodes")
+            ]);
+            if (data.filter !== filter) return;
+            let items = app ? app.items : c.items;
+            let sidebar = app ? window.sidebarNodes : nodes;
+            if (filter === "all") {
+              items = items.concat(c.items);
+              sidebar = { modules: sidebar.modules.concat(nodes.modules), extras: sidebar.extras.concat(nodes.extras) };
+            }
+            host.searchNodes = sidebar;
+            const outcome = runFullTextSearch(query, items, sidebar);
+            renderSearchPage(host, query, outcome, filter, PAGE_RESULT_LIMIT);
+          } catch (err) {
+            if (data.filter === filter) host.innerHTML = `<h1>Search error</h1><p>${escapeHtml(err.message)}</p>`;
+          }
+        }
+
+        function renderSearchPage(hostEl, query, outcome, filter, shownLimit) {
           const limit = shownLimit || PAGE_RESULT_LIMIT;
 
           if (!String(query || "").trim()) {
             hostEl.innerHTML =
               `<h1>Search documentation</h1>` +
-              `<p>Type a keyword into the search bar to search across Guides, Erlang, Elixir, and libAtomVM C docs.</p>` +
+              `<p>Search application guides, Erlang and Elixir by default. Choose C Runtime or All to include runtime documentation.</p>` +
               `<p>Search tips:</p>` +
               `<ul>` +
               `<li>Separators like <code>-</code>, <code>_</code>, and <code>:</code> are handled automatically (e.g. <code>espnow</code> finds both <code>espnow</code> and <code>ESP-NOW</code>)</li>` +
@@ -4698,21 +4859,23 @@ defmodule AtomVM.UnifiedDocs do
           }
 
           const { results, counts, usedOrFallback } = outcome;
-          const filtered = filter === "all" ? results : results.filter((r) => r.tab === filter);
+          const filtered = filter === "all" || filter === "app" ? results : results.filter((r) => r.tab === filter);
           const visible = filtered.slice(0, limit);
 
           const tabs = [
-            { key: "all", label: "All", count: counts.all },
-            { key: "guides", label: "Guides", count: counts.guides },
-            { key: "erlang", label: "Erlang", count: counts.erlang },
-            { key: "elixir", label: "Elixir", count: counts.elixir },
-            { key: "c", label: "C", count: counts.c }
+            { key: "app", label: "Applications", count: filter === "c" ? null : counts.all - counts.c },
+            { key: "guides", label: "Guides", count: filter === "c" ? null : counts.guides },
+            { key: "erlang", label: "Erlang", count: filter === "c" ? null : counts.erlang },
+            { key: "elixir", label: "Elixir", count: filter === "c" ? null : counts.elixir },
+            { key: "c", label: "C Runtime", count: filter === "c" || filter === "all" ? counts.c : null },
+            { key: "all", label: "All", count: filter === "all" ? counts.all : null }
           ];
 
           const pillsHtml = tabs.map((t) => {
             const pressed = t.key === filter ? "true" : "false";
             const emptyCls = t.count === 0 ? " avm-filter-empty" : "";
-            return `<button type="button" class="avm-filter-pill${emptyCls}" data-avm-filter="${t.key}" aria-pressed="${pressed}">${escapeHtml(t.label)} (${t.count})</button>`;
+            const count = t.count === null ? "" : ` (${t.count})`;
+            return `<button type="button" class="avm-filter-pill${emptyCls}" data-avm-filter="${t.key}" aria-pressed="${pressed}">${escapeHtml(t.label)}${count}</button>`;
           }).join("");
 
           const metaText = usedOrFallback
@@ -4754,13 +4917,12 @@ defmodule AtomVM.UnifiedDocs do
               const nextFilter = btn.dataset.avmFilter;
               try {
                 const url = new URL(window.location.href);
-                if (nextFilter === "all") url.searchParams.delete("filter");
-                else url.searchParams.set("filter", nextFilter);
+                url.searchParams.set("filter", nextFilter);
                 window.history.replaceState({}, "", url.toString());
               } catch (_err) {
                 // ignore history errors on restricted origins
               }
-              renderSearchPage(hostEl, query, outcome, nextFilter, PAGE_RESULT_LIMIT);
+              searchScope(hostEl, query, nextFilter);
             });
           });
 
@@ -4778,7 +4940,9 @@ defmodule AtomVM.UnifiedDocs do
 
           const params = new URLSearchParams(window.location.search);
           const query = params.get("q") || "";
-          const activeFilter = params.get("filter") || "all";
+          const explicitC = parseFullTextQuery(query).some(c => c.field === "lang" && c.mode !== "exclude" && normalizeLangFilter(c.lower) === "c");
+          const selected = params.get("filter");
+          const activeFilter = ["app", "c", "all", "guides", "erlang", "elixir"].includes(selected) ? selected : (explicitC ? "c" : "app");
           const { input } = getSearchEls();
           if (input && query) input.value = query;
 
@@ -4787,14 +4951,7 @@ defmodule AtomVM.UnifiedDocs do
             return;
           }
 
-          ensureSearchData(hostEl.dataset.searchDataSrc)
-            .then((data) => {
-              const outcome = runFullTextSearch(query, data.items || [], window.sidebarNodes);
-              renderSearchPage(hostEl, query, outcome, activeFilter, PAGE_RESULT_LIMIT);
-            })
-            .catch((err) => {
-              hostEl.innerHTML = `<h1>Search error</h1><p>${escapeHtml(err && err.message ? err.message : String(err))}</p>`;
-            });
+          searchScope(hostEl, query, activeFilter);
         }
 
         function onLoaded() {
