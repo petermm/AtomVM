@@ -140,11 +140,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Doxygen and Graphviz
-        run: |
-          sudo apt-get update -y
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y doxygen graphviz
-
       - uses: erlef/setup-beam@v1
         with:
           otp-version: "28"
@@ -163,13 +158,33 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-exdoc-otp28-ex1.19-
 
+      - name: Verify the default application-only build
+        env:
+          SOURCE_REF: ${{ github.sha }}
+          DOXYGEN_EX_PATH: /missing
+          DOXYGEN_XML_DIR: /missing
+        run: |
+          elixir doc/gen_unified_docs.exs --strict
+          test -s doc/unified/AtomVM.epub
+          test -s doc/unified/erlang.html
+          grep -Fq "/blob/$SOURCE_REF/doc/src/memory-management.md#heap-growth-strategies" doc/unified/programmers-guide.html
+          if grep -Fq 'data-runtime-' doc/unified/search.html; then exit 1; fi
+          shopt -s nullglob
+          runtime_files=(doc/unified/{libatomvm-*,c-runtime*,c-api-reference.*,AtomVM-C-*,dist/c-*,dist/mermaid*})
+          test ${#runtime_files[@]} -eq 0
+
+      - name: Install Doxygen and Graphviz
+        run: |
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y doxygen graphviz
+
       - name: Test ExDoc generator
         run: elixir doc/test_gen_unified_docs.exs
 
       - name: Build unified ExDoc documentation
         env:
           SOURCE_REF: ${{ github.sha }}
-        run: elixir doc/gen_unified_docs.exs --strict
+        run: elixir doc/gen_unified_docs.exs --strict --with-c
 
       - name: Verify ExDoc and EPUB outputs
         run: |

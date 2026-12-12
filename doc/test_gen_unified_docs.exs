@@ -20,6 +20,7 @@
 #
 
 System.put_env("ATOMVM_UNIFIED_DOCS_NO_RUN", "1")
+System.argv(["--with-c"])
 Code.require_file("gen_unified_docs.exs", __DIR__)
 
 ExUnit.start()
@@ -28,6 +29,7 @@ defmodule AtomVM.UnifiedDocsTest do
   use ExUnit.Case, async: false
 
   alias AtomVM.UnifiedDocs
+  alias AtomVM.UnifiedDocs.Options
 
   setup do
     tmp = Path.join(System.tmp_dir!(), "atomvm_unified_docs_test_#{System.unique_integer([:positive])}")
@@ -205,25 +207,30 @@ defmodule AtomVM.UnifiedDocsTest do
   end
 
   describe "parse_args/2" do
+    test "strict builds only include C when requested", %{tmp: tmp} do
+      assert {_, _, %{with_c: false}} = Options.parse_args(["--strict"], tmp)
+      assert {_, _, %{with_c: true, fail_on_empty: true}} = Options.parse_args(["--strict", "--with-c"], tmp)
+    end
+
     test "parses defaults, positional args, and strict flags", %{tmp: tmp} do
       version_cmake = Path.join(tmp, "version.cmake")
       File.write!(version_cmake, ~s(set(ATOMVM_BASE_VERSION "0.7.1-rc.1"\)\n))
 
       assert {"0.7.1-rc.1", "doc/unified", %{fail_on_empty: false, fail_on_no_dot: false, fail_on_missing_guide: false}} =
-               UnifiedDocs.parse_args([], tmp)
+               Options.parse_args([], tmp)
 
       assert {"1.2.3", "out/docs", %{fail_on_empty: true, fail_on_no_dot: true, fail_on_missing_guide: true}} =
-               UnifiedDocs.parse_args(["1.2.3", "out/docs", "--strict"], tmp)
+               Options.parse_args(["1.2.3", "out/docs", "--strict"], tmp)
 
       assert {"0.7.1-rc.1", "doc/unified", %{fail_on_empty: false, fail_on_no_dot: true, fail_on_missing_guide: false}} =
-               UnifiedDocs.parse_args(["--fail-on-no-dot"], tmp)
+               Options.parse_args(["--fail-on-no-dot"], tmp)
 
       assert_raise Mix.Error, ~r/Usage:/, fn ->
-        UnifiedDocs.parse_args(["--unknown-flag"], tmp)
+        Options.parse_args(["--unknown-flag"], tmp)
       end
 
       assert_raise Mix.Error, ~r/Usage:/, fn ->
-        UnifiedDocs.parse_args(["a", "b", "c"], tmp)
+        Options.parse_args(["a", "b", "c"], tmp)
       end
     end
   end
@@ -568,6 +575,7 @@ defmodule AtomVM.UnifiedDocsTest do
       """
 
       patched = UnifiedDocs.patch_search_html(html, "dist/c-sidebar.js", "dist/c-search.js")
+      refute UnifiedDocs.patch_search_html(html, nil, nil) =~ "data-runtime-"
       assert patched =~ ~s(data-search-data-src="dist/search_data-ABC123.js")
       assert patched =~ ~s(data-runtime-sidebar="dist/c-sidebar.js")
       assert patched =~ ~s(data-runtime-search="dist/c-search.js")
@@ -646,9 +654,16 @@ defmodule AtomVM.UnifiedDocsTest do
     assert dot =~ ~s(n2 [color="#3182ce", penwidth=3])
   end
 
-  describe "custom_html_assets/0" do
+  describe "custom_html_assets/1" do
+    test "only includes the diagram viewer for C documentation" do
+      assets = UnifiedDocs.custom_html_assets(false)
+      assert assets.vendor == []
+      refute assets.js_content =~ "mermaid.render"
+      assert UnifiedDocs.custom_html_assets(true).js_content =~ "mermaid.render"
+    end
+
     test "builds hashed dist CSS and JS tags with autocomplete meta" do
-      assets = UnifiedDocs.custom_html_assets()
+      assets = UnifiedDocs.custom_html_assets(false)
       assert assets.css_rel =~ ~r/^dist\/avm-docs-[0-9A-F]{8}\.css$/
       assert assets.js_rel =~ ~r/^dist\/avm-docs-[0-9A-F]{8}\.js$/
       assert assets.head_html =~ ~s(<meta name="exdoc:autocomplete" content="off">)

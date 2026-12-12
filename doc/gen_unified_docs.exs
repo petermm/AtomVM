@@ -31,6 +31,7 @@
 #   Use an empty directory for the first build. Rebuilds replace .atomvm-exdoc marked directories.
 #
 # Options:
+#   --with-c               Include the C runtime, contributor guides and diagrams
 #   --strict               Enable all --fail-on-* checks
 #   --fail-on-empty        Fail if any library, C runtime, or guides section is empty
 #   --fail-on-no-dot       Fail if Graphviz `dot` is missing when rendering .dot diagrams
@@ -53,8 +54,60 @@ env_path = System.get_env("DOXYGEN_EX_PATH")
 env_repo = System.get_env("DOXYGEN_EX_REPO")
 env_ref = System.get_env("DOXYGEN_EX_REF")
 
-doxygen_ex_dep =
+defmodule AtomVM.UnifiedDocs.Options do
+  def parse_args(args, repo_dir) do
+    {opts, positional, invalid} =
+      OptionParser.parse(args,
+        strict: [
+          with_c: :boolean,
+          fail_on_empty: :boolean,
+          fail_on_no_dot: :boolean,
+          fail_on_missing_guide: :boolean,
+          strict: :boolean
+        ]
+      )
+
+    if invalid != [] or length(positional) > 2 do
+      Mix.raise(
+        "Usage: elixir doc/gen_unified_docs.exs [VERSION] [OUTPUT_DIR] [--with-c] [--strict] [--fail-on-empty] [--fail-on-no-dot] [--fail-on-missing-guide]"
+      )
+    end
+
+    strict? = Keyword.get(opts, :strict, false)
+
+    flags = %{
+      with_c: Keyword.get(opts, :with_c, false),
+      fail_on_empty: strict? or Keyword.get(opts, :fail_on_empty, false),
+      fail_on_no_dot: strict? or Keyword.get(opts, :fail_on_no_dot, false),
+      fail_on_missing_guide: strict? or Keyword.get(opts, :fail_on_missing_guide, false)
+    }
+
+    case positional do
+      [] -> {read_default_version(repo_dir), "doc/unified", flags}
+      [version] -> {version, "doc/unified", flags}
+      [version, out_dir] -> {version, out_dir, flags}
+    end
+  end
+
+  defp read_default_version(repo_dir) do
+    version_cmake = Path.join(repo_dir, "version.cmake")
+
+    with {:ok, bin} <- File.read(version_cmake),
+         [_, vsn] <- Regex.run(~r/set\(ATOMVM_BASE_VERSION\s+"([^"]+)"\)/, bin) do
+      vsn
+    else
+      _ -> "0.1.0"
+    end
+  end
+end
+
+{version, output, flags} = AtomVM.UnifiedDocs.Options.parse_args(System.argv(), repo_dir)
+
+dependency =
   cond do
+    not flags.with_c ->
+      {:ex_doc, "~> 0.40.5"}
+
     is_binary(env_path) and env_path != "" ->
       expanded = Path.expand(env_path)
 
@@ -76,12 +129,11 @@ doxygen_ex_dep =
       {:doxygen_ex, github: default_doxygen_ex_repo, ref: default_doxygen_ex_ref}
   end
 
-Mix.install([
-  doxygen_ex_dep
-])
+Mix.install([dependency])
 
 defmodule AtomVM.UnifiedDocs.LanguageC do
   @moduledoc false
+  unless Code.ensure_loaded?(DoxygenEx.LanguageC), do: @compile({:no_warn_undefined, DoxygenEx.LanguageC})
 
   def info do
     %{
@@ -184,7 +236,9 @@ end
 defmodule AtomVM.UnifiedDocs do
   @moduledoc false
   require Record
-  import SweetXml, only: [sigil_x: 2, xpath: 2]
+  unless Code.ensure_loaded?(DoxygenEx.Parser) do
+    @compile {:no_warn_undefined, [DoxygenEx.Parser, DoxygenEx.ParseStructs]}
+  end
 
   Record.defrecordp(:xml_element, :xmlElement, Record.extract(:xmlElement, from_lib: "xmerl/include/xmerl.hrl"))
 
@@ -343,8 +397,7 @@ defmodule AtomVM.UnifiedDocs do
     "LEDC" => "Hardware & AtomVM"
   }
 
-  def main(args, repo_dir) do
-    {version, out_dir_arg, flags} = parse_args(args, repo_dir)
+  def main(version, out_dir_arg, flags, repo_dir) do
     out_dir = Path.expand(out_dir_arg, repo_dir)
 
     source_ref =
@@ -365,50 +418,6 @@ defmodule AtomVM.UnifiedDocs do
       else
         File.rm_rf!(stage_dir)
       end
-    end
-  end
-
-  @doc false
-  def parse_args(args, repo_dir) do
-    {opts, positional, invalid} =
-      OptionParser.parse(args,
-        strict: [
-          fail_on_empty: :boolean,
-          fail_on_no_dot: :boolean,
-          fail_on_missing_guide: :boolean,
-          strict: :boolean
-        ]
-      )
-
-    if invalid != [] or length(positional) > 2 do
-      Mix.raise(
-        "Usage: elixir doc/gen_unified_docs.exs [VERSION] [OUTPUT_DIR] [--strict] [--fail-on-empty] [--fail-on-no-dot] [--fail-on-missing-guide]"
-      )
-    end
-
-    strict? = Keyword.get(opts, :strict, false)
-
-    flags = %{
-      fail_on_empty: strict? or Keyword.get(opts, :fail_on_empty, false),
-      fail_on_no_dot: strict? or Keyword.get(opts, :fail_on_no_dot, false),
-      fail_on_missing_guide: strict? or Keyword.get(opts, :fail_on_missing_guide, false)
-    }
-
-    case positional do
-      [] -> {read_default_version(repo_dir), "doc/unified", flags}
-      [version] -> {version, "doc/unified", flags}
-      [version, out_dir] -> {version, out_dir, flags}
-    end
-  end
-
-  defp read_default_version(repo_dir) do
-    version_cmake = Path.join(repo_dir, "version.cmake")
-
-    with {:ok, bin} <- File.read(version_cmake),
-         [_, vsn] <- Regex.run(~r/set\(ATOMVM_BASE_VERSION\s+"([^"]+)"\)/, bin) do
-      vsn
-    else
-      _ -> "0.1.0"
     end
   end
 
@@ -458,16 +467,21 @@ defmodule AtomVM.UnifiedDocs do
     ebin_paths = Enum.map(compiled_erlang, fn {_, _, ebin, _} -> ebin end) ++ [exavmlib_ebin]
     Code.prepend_paths(ebin_paths, cache: true)
 
-    xml_dir = ensure_doxygen_xml(repo_dir, stage_dir)
-    {c_nodes, c_symbol_to_target, c_type_to_target, diagrams} = build_c_nodes(repo_dir, stage_dir, xml_dir, source_ref)
+    xml_dir = flags.with_c && ensure_doxygen_xml(repo_dir, stage_dir)
+    {c_nodes, c_symbol_to_target, c_type_to_target, diagrams} =
+      if flags.with_c do
+        build_c_nodes(repo_dir, stage_dir, xml_dir, source_ref)
+      else
+        {[], %{}, %{}, %{}}
+      end
 
-    if flags.fail_on_empty and c_nodes == [] do
+    if flags.with_c and flags.fail_on_empty and c_nodes == [] do
       Mix.raise("No documentable C (libAtomVM) modules produced")
     end
 
     staged_static = prepare_static_assets(repo_dir, stage_dir, flags)
     source_url_pattern_fn = build_source_url_pattern(repo_dir, stage_dir, source_ref)
-    custom_assets = custom_html_assets()
+    custom_assets = custom_html_assets(flags.with_c)
 
     base_opts = [
       source_url: "https://github.com/atomvm/AtomVM",
@@ -542,8 +556,9 @@ defmodule AtomVM.UnifiedDocs do
     all_prefixes = erl_prefixes ++ exavmlib_prefixes
     erl_anchor_map = build_erl_anchor_map(erlang_nodes, erl_prefixes)
 
+    runtime_links = if flags.with_c, do: {c_symbol_to_target, diagrams}, else: {:source, source_ref}
     {staged_extras, staged_groups_for_extras} =
-      stage_guides(repo_dir, stage_dir, {c_symbol_to_target, diagrams}, erl_anchor_map, version, flags)
+      stage_guides(repo_dir, stage_dir, runtime_links, erl_anchor_map, version, flags)
 
     if flags.fail_on_empty and staged_extras == [] do
       Mix.raise("No guide files staged for documentation")
@@ -564,8 +579,7 @@ defmodule AtomVM.UnifiedDocs do
       formatter_config = ExDoc.Formatter.Config.build("AtomVM", version, common_opts)
       extras = ExDoc.Extras.build(staged_extras, retriever_config)
 
-      runtime_dir = Path.join(stage_dir, "runtime")
-      runtime_config = %{formatter_config | output: runtime_dir, main: "c-runtime"}
+      runtime_dir = flags.with_c && Path.join(stage_dir, "runtime")
 
       prepare_output(out_dir)
 
@@ -584,21 +598,19 @@ defmodule AtomVM.UnifiedDocs do
         {runtime_guides, app_guides} = Enum.split_with(guides, &(to_string(&1.group) == "C Runtime"))
         formatter.run(formatter_config, app_modules, app_guides)
 
-        if formatter == ExDoc.Formatter.EPUB, do: render_epub_diagrams(diagrams, stage_dir, staged_static)
-
-        config =
-          if formatter == ExDoc.Formatter.HTML do
-            runtime_config
-          else
-            %{runtime_config | project: "AtomVM C Runtime"}
-          end
-
-        formatter.run(config, runtime_modules, runtime_guides)
+        if flags.with_c do
+          if formatter == ExDoc.Formatter.EPUB, do: render_epub_diagrams(diagrams, stage_dir, staged_static)
+          project = if formatter == ExDoc.Formatter.HTML, do: "AtomVM", else: "AtomVM C Runtime"
+          config = %{formatter_config | output: runtime_dir, main: "c-runtime", project: project}
+          formatter.run(config, runtime_modules, runtime_guides)
+        end
       end
 
-      merge_runtime_docs(out_dir, runtime_dir)
-      apply_c_signature_highlighting(out_dir, c_type_to_target)
-      publish_diagrams(out_dir, diagrams, xml_dir)
+      if flags.with_c do
+        merge_runtime_docs(out_dir, runtime_dir)
+        apply_c_signature_highlighting(out_dir, c_type_to_target)
+        publish_diagrams(out_dir, diagrams, xml_dir)
+      end
 
       IO.puts("Stripping temporary prefixes from #{out_dir}...")
       strip_prefixes_in_dir(out_dir, all_prefixes)
@@ -1448,22 +1460,27 @@ defmodule AtomVM.UnifiedDocs do
     |> Kernel.<>("}\n")
   end
 
-  @doc false
-  def dependency_diagrams(xml) do
-    compound = xpath(xml, ~x"/doxygen/compounddef")
-    name = xpath(compound, ~x"./compoundname/text()"s) |> Path.basename()
+  if Code.ensure_loaded?(SweetXml) do
+    @doc false
+    def dependency_diagrams(xml) do
+      import SweetXml, only: [sigil_x: 2, xpath: 2]
+      compound = xpath(xml, ~x"/doxygen/compounddef")
+      name = xpath(compound, ~x"./compoundname/text()"s) |> Path.basename()
 
-    graphs = [
-      {"#{name} includes", xpath(compound, ~x"./incdepgraph")},
-      {"Files including #{name}", xpath(compound, ~x"./invincdepgraph")}
-    ]
+      graphs = [
+        {"#{name} includes", xpath(compound, ~x"./incdepgraph")},
+        {"Files including #{name}", xpath(compound, ~x"./invincdepgraph")}
+      ]
 
-    for {title, graph} <- graphs, graph, xpath(graph, ~x"./node/childnode") do
-      # All three Doxygen graph types use the same node, link and childnode schema.
-      content = [xpath(compound, ~x"./compoundname"), xml_element(graph, name: :collaborationgraph)]
-      mermaid = DoxygenEx.Mermaid.collaboration_graph(xml_element(compound, content: content))
-      {Path.rootname(name), title, String.replace(mermaid, "[\"src/libAtomVM/", "[\"")}
+      for {title, graph} <- graphs, graph, xpath(graph, ~x"./node/childnode") do
+        # All three Doxygen graph types use the same node, link and childnode schema.
+        content = [xpath(compound, ~x"./compoundname"), xml_element(graph, name: :collaborationgraph)]
+        mermaid = DoxygenEx.Mermaid.collaboration_graph(xml_element(compound, content: content))
+        {Path.rootname(name), title, String.replace(mermaid, "[\"src/libAtomVM/", "[\"")}
+      end
     end
+  else
+    def dependency_diagrams(_xml), do: Mix.raise("Dependency diagrams require --with-c")
   end
 
   defp publish_diagrams(out_dir, diagrams, xml_dir) do
@@ -1824,7 +1841,7 @@ defmodule AtomVM.UnifiedDocs do
     staged_static = Path.join(stage_dir, "_static")
     File.cp_r!(Path.join(repo_dir, "doc/src/_static"), staged_static)
 
-    dot_files = Path.wildcard(Path.join(repo_dir, "doc/graphviz/*.dot"))
+    dot_files = if flags.with_c, do: Path.wildcard(Path.join(repo_dir, "doc/graphviz/*.dot")), else: []
 
     if dot_files != [] do
       case System.find_executable("dot") do
@@ -1886,45 +1903,45 @@ defmodule AtomVM.UnifiedDocs do
     String.replace_suffix(rel_path, ".md.in", ".md")
   end
 
-  defp stage_guides(repo_dir, stage_dir, c_symbol_to_target, erl_anchor_map, version, flags) do
+  defp stage_guides(repo_dir, stage_dir, runtime_links, erl_anchor_map, version, flags) do
     guides_root = Path.join(stage_dir, "guides")
 
     staged_extras =
       Enum.map(extras(repo_dir, flags), fn
         {rel_path, opts} ->
           staged_path = Path.join(guides_root, staged_guide_rel(rel_path))
-          stage_single_guide(repo_dir, rel_path, staged_path, c_symbol_to_target, erl_anchor_map, version)
+          stage_single_guide(repo_dir, rel_path, staged_path, runtime_links, erl_anchor_map, version)
           {staged_path, opts}
 
         rel_path ->
           staged_path = Path.join(guides_root, staged_guide_rel(rel_path))
-          stage_single_guide(repo_dir, rel_path, staged_path, c_symbol_to_target, erl_anchor_map, version)
+          stage_single_guide(repo_dir, rel_path, staged_path, runtime_links, erl_anchor_map, version)
           staged_path
       end)
 
     staged_groups =
-      Enum.map(groups_for_extras(repo_dir), fn {group_title, paths} ->
+      Enum.map(groups_for_extras(), fn {group_title, paths} ->
         {group_title, Enum.map(paths, &Path.join(guides_root, staged_guide_rel(&1)))}
       end)
 
     {staged_extras, staged_groups}
   end
 
-  defp stage_single_guide(repo_dir, rel_path, staged_path, c_symbol_to_target, erl_anchor_map, version) do
+  defp stage_single_guide(repo_dir, rel_path, staged_path, runtime_links, erl_anchor_map, version) do
     File.mkdir_p!(Path.dirname(staged_path))
 
     repo_dir
     |> Path.join(rel_path)
     |> File.read!()
-    |> transform_guide_markdown(rel_path, c_symbol_to_target, erl_anchor_map, version)
+    |> transform_guide_markdown(rel_path, runtime_links, erl_anchor_map, version)
     |> then(&File.write!(staged_path, &1))
   end
 
-  defp transform_guide_markdown(content, rel_path, c_symbol_to_target, erl_anchor_map, version) do
+  defp transform_guide_markdown(content, rel_path, runtime_links, erl_anchor_map, version) do
     content
     |> substitute_guide_vars(rel_path, version)
     |> maybe_add_welcome_banner(rel_path)
-    |> rewrite_breathe_directives(c_symbol_to_target)
+    |> rewrite_runtime_links(runtime_links)
     |> convert_myst_fences()
     |> rewrite_guide_links(rel_path, erl_anchor_map)
   end
@@ -2075,7 +2092,14 @@ defmodule AtomVM.UnifiedDocs do
   defp reindent("", _indent), do: ""
   defp reindent(line, indent), do: indent <> line
 
-  defp rewrite_breathe_directives(content, {c_symbol_to_target, diagrams}) do
+  defp rewrite_runtime_links(content, {:source, ref}) do
+    Enum.reduce(groups_for_extras()[:"C Runtime"], content, fn path, markdown ->
+      file = Regex.escape(Path.basename(path))
+      String.replace(markdown, ~r/\]\((?:\.\/)?#{file}(?=[#)])/, "](https://github.com/atomvm/AtomVM/blob/#{ref}/#{path}")
+    end)
+  end
+
+  defp rewrite_runtime_links(content, {c_symbol_to_target, diagrams}) do
     Regex.replace(
       ~r/^>?\s*:{3,}\{doxygen(?:struct|function|enum|typedef|define)\}[ \t]+([A-Za-z0-9_]+)[ \t]*(?:\r?\n(?:>?\s*:[a-z-]+:.*\r?\n?|>?\s*\r?\n?)*>?\s*:{3,})?/m,
       content,
@@ -2179,19 +2203,15 @@ defmodule AtomVM.UnifiedDocs do
       "doc/src/differences-with-beam.md",
       "doc/src/stubbed-functions.md",
       "doc/src/distributed-erlang.md",
-      "doc/c-runtime.md",
-      "doc/src/atomvm-internals.md",
-      "doc/src/memory-management.md",
-      "doc/src/jit.md",
       "doc/src/packbeam-format.md",
       {"README.Md", [filename: "readme", title: "README"]},
       "CHANGELOG.md",
       "UPDATING.md",
-      "CONTRIBUTING.md",
-      "C_CODING_STYLE.md",
       "CODE_OF_CONDUCT.md",
       "SECURITY.md"
     ]
+
+    candidates = if flags.with_c, do: candidates ++ groups_for_extras()[:"C Runtime"], else: candidates
 
     {existing, missing} =
       Enum.split_with(candidates, fn
@@ -2213,7 +2233,7 @@ defmodule AtomVM.UnifiedDocs do
     existing
   end
 
-  defp groups_for_extras(_repo_dir) do
+  defp groups_for_extras do
     [
       "Getting Started": [
         "doc/src/welcome-to-atomvm.md",
@@ -2545,6 +2565,19 @@ defmodule AtomVM.UnifiedDocs do
 
   defp enrich_search_assets(out_dir, runtime_dir) do
     {sidebar_path, sidebar, _} = read_search_assets(out_dir)
+    {runtime_src, search_src} =
+      if runtime_dir do
+        add_runtime_indexes(out_dir, runtime_dir, sidebar_path, sidebar)
+      else
+        File.write!(sidebar_path, ["sidebarNodes=", :json.encode(sidebar)])
+        {nil, nil}
+      end
+
+    path = Path.join(out_dir, "search.html")
+    File.write!(path, patch_search_html(File.read!(path), runtime_src, search_src))
+  end
+
+  defp add_runtime_indexes(out_dir, runtime_dir, sidebar_path, sidebar) do
     {runtime_path, runtime, search} = read_search_assets(runtime_dir)
     [%{"id" => "api-reference"} = api | guides] = runtime["extras"]
     api = %{api | "id" => "c-api-reference", "title" => "C API Reference"}
@@ -2581,11 +2614,7 @@ defmodule AtomVM.UnifiedDocs do
       File.write!(path, String.replace(html, ~s(<script defer src="dist/#{Path.basename(runtime_path)}"></script>), scripts))
     end
 
-    search_html_path = Path.join(out_dir, "search.html")
-    patched_search_html = patch_search_html(File.read!(search_html_path), runtime_src, search_src)
-
-    File.write!(search_html_path, patched_search_html)
-    :ok
+    {runtime_src, search_src}
   end
 
   defp decode_js_assignment!(content, prefix) do
@@ -2675,10 +2704,11 @@ defmodule AtomVM.UnifiedDocs do
       Mix.raise("Unexpected search.html markup: missing #search container or search_data script")
     end
 
+    runtime_attrs = if runtime_src, do: ~s( data-runtime-sidebar="#{runtime_src}" data-runtime-search="#{search_src}")
+
     Regex.replace(pattern, html, fn _full, src ->
       """
-      <div id="avm-search" class="avm-search" data-search-data-src="#{src}"
-           data-runtime-sidebar="#{runtime_src}" data-runtime-search="#{search_src}">
+      <div id="avm-search" class="avm-search" data-search-data-src="#{src}"#{runtime_attrs}>
         <h1><span></span></h1>
         <div class="loading"><div></div><div></div><div></div><div></div></div>
       </div>
@@ -2785,15 +2815,16 @@ defmodule AtomVM.UnifiedDocs do
   @mermaid_bundle "mermaid-12.4.1.tiny.js"
 
   @doc false
-  def custom_html_assets do
+  def custom_html_assets(with_c) do
     css_content = sidebar_css()
-    js_content = sidebar_js() <> "\n" <> search_js() <> "\n" <> mermaid_js()
+    js_content = sidebar_js() <> "\n" <> search_js() <> if(with_c, do: mermaid_js(), else: "")
     css_hash = content_digest8(css_content)
     js_hash = content_digest8(js_content)
     css_rel = "dist/avm-docs-#{css_hash}.css"
     js_rel = "dist/avm-docs-#{js_hash}.js"
 
     %{
+      vendor: if(with_c, do: [@mermaid_bundle, "mermaid-LICENSE.txt"], else: []),
       css_rel: css_rel,
       js_rel: js_rel,
       css_content: css_content,
@@ -2818,7 +2849,7 @@ defmodule AtomVM.UnifiedDocs do
     File.write!(css_path, custom_assets.css_content)
     File.write!(js_path, custom_assets.js_content)
 
-    for file <- [@mermaid_bundle, "mermaid-LICENSE.txt"] do
+    for file <- custom_assets.vendor do
       File.cp!(Path.join([__DIR__, "vendor", file]), Path.join([out_dir, "dist", file]))
     end
 
@@ -3452,18 +3483,20 @@ defmodule AtomVM.UnifiedDocs do
             elixir: {
               btn: createTabButton("elixir-list-tab-button", "Elixir", "elixir-tab-panel"),
               ...createTabPanel("elixir-tab-panel", "elixir-list-tab-button")
-            },
-            c: {
-              btn: createTabButton("c-list-tab-button", "C Runtime", "c-tab-panel"),
-              ...createTabPanel("c-tab-panel", "c-list-tab-button")
             }
           };
+          if (window.sidebarNodes.runtimePages) {
+            tabs.c = {
+              btn: createTabButton("c-list-tab-button", "C Runtime", "c-tab-panel"),
+              ...createTabPanel("c-tab-panel", "c-list-tab-button")
+            };
+          }
 
           const wasModulesSelected = modulesBtn.hasAttribute("aria-selected");
           const modulesNavLi = modulesBtn.closest("li");
           const insertRef = modulesNavLi ? modulesNavLi.nextSibling : null;
 
-          ["erlang", "elixir", "c"].forEach((key) => {
+          Object.keys(tabs).forEach((key) => {
             const tabLi = document.createElement("li");
             tabLi.appendChild(tabs[key].btn);
             nav.insertBefore(tabLi, insertRef);
@@ -3482,7 +3515,7 @@ defmodule AtomVM.UnifiedDocs do
             }
             if (runtimeGroup) tabs.c.list.appendChild(row);
           }
-          if (!tabs.c.list.childElementCount) {
+          if (tabs.c && !tabs.c.list.childElementCount) {
             tabs.c.list.innerHTML = '<li><a href="./c-runtime.html">C Runtime</a></li>';
             tabs.c.btn.addEventListener("click", () => window.location.assign("c-runtime.html"));
           }
@@ -3533,7 +3566,7 @@ defmodule AtomVM.UnifiedDocs do
             });
           };
 
-          ["erlang", "elixir", "c"].forEach((key) => bindTabEvents(tabs[key].btn));
+          Object.values(tabs).forEach((tab) => bindTabEvents(tab.btn));
           return true;
         }
 
@@ -3621,15 +3654,18 @@ defmodule AtomVM.UnifiedDocs do
           observer.observe(sidebar, { childList: true });
         }
 
-        // ExDoc swaps only #main for bare filenames. Use normal page navigation
-        // across sections so the new sidebar loads, even for dynamically added links.
+        // ExDoc swaps only #main for bare filenames and loses fragments when
+        // .html redirects to a clean URL. Let the browser handle those links
+        // and section changes that need a new sidebar.
         window.addEventListener("click", event => {
           const link = event.target.closest("a[href]");
           if (!link) return;
           const href = link.getAttribute("href");
           const page = href.split("#")[0];
           if (!/^[^/:]+\.html$/.test(page)) return;
-          if (window.sidebarNodes.runtimePages.includes(page) !== Boolean(window.applicationSidebarNodes)) {
+          const cleanAnchor = href.includes("#") && !window.location.pathname.endsWith(".html");
+          const runtimePages = window.sidebarNodes.runtimePages;
+          if (cleanAnchor || (runtimePages && runtimePages.includes(page) !== Boolean(window.applicationSidebarNodes))) {
             link.setAttribute("href", "./" + href);
           }
         }, true);
@@ -4844,16 +4880,17 @@ defmodule AtomVM.UnifiedDocs do
 
         function renderSearchPage(hostEl, query, outcome, filter, shownLimit) {
           const limit = shownLimit || PAGE_RESULT_LIMIT;
+          const withC = Boolean(hostEl.dataset.runtimeSearch);
 
           if (!String(query || "").trim()) {
             hostEl.innerHTML =
               `<h1>Search documentation</h1>` +
-              `<p>Search application guides, Erlang and Elixir by default. Choose C Runtime or All to include runtime documentation.</p>` +
+              `<p>Search application guides, Erlang and Elixir.${withC ? " Choose C Runtime or All to include runtime documentation." : ""}</p>` +
               `<p>Search tips:</p>` +
               `<ul>` +
               `<li>Separators like <code>-</code>, <code>_</code>, and <code>:</code> are handled automatically (e.g. <code>espnow</code> finds both <code>espnow</code> and <code>ESP-NOW</code>)</li>` +
               `<li>Use <code>"..."</code> for exact phrases, <code>-word</code> to exclude, <code>+word</code> to require</li>` +
-              `<li>Filter by field with <code>title:word</code>, <code>doc:word</code>, or <code>lang:guides|erlang|elixir|c</code></li>` +
+              `<li>Filter by field with <code>title:word</code>, <code>doc:word</code>, or <code>lang:guides|erlang|elixir${withC ? "|c" : ""}</code></li>` +
               `</ul>`;
             return;
           }
@@ -4863,13 +4900,15 @@ defmodule AtomVM.UnifiedDocs do
           const visible = filtered.slice(0, limit);
 
           const tabs = [
-            { key: "app", label: "Applications", count: filter === "c" ? null : counts.all - counts.c },
+            { key: "app", label: withC ? "Applications" : "All", count: filter === "c" ? null : counts.all - counts.c },
             { key: "guides", label: "Guides", count: filter === "c" ? null : counts.guides },
             { key: "erlang", label: "Erlang", count: filter === "c" ? null : counts.erlang },
             { key: "elixir", label: "Elixir", count: filter === "c" ? null : counts.elixir },
+          ];
+          if (withC) tabs.push(
             { key: "c", label: "C Runtime", count: filter === "c" || filter === "all" ? counts.c : null },
             { key: "all", label: "All", count: filter === "all" ? counts.all : null }
-          ];
+          );
 
           const pillsHtml = tabs.map((t) => {
             const pressed = t.key === filter ? "true" : "false";
@@ -4942,7 +4981,9 @@ defmodule AtomVM.UnifiedDocs do
           const query = params.get("q") || "";
           const explicitC = parseFullTextQuery(query).some(c => c.field === "lang" && c.mode !== "exclude" && normalizeLangFilter(c.lower) === "c");
           const selected = params.get("filter");
-          const activeFilter = ["app", "c", "all", "guides", "erlang", "elixir"].includes(selected) ? selected : (explicitC ? "c" : "app");
+          const filters = ["app", "guides", "erlang", "elixir"];
+          if (hostEl.dataset.runtimeSearch) filters.push("c", "all");
+          const activeFilter = filters.includes(selected) ? selected : (explicitC && hostEl.dataset.runtimeSearch ? "c" : "app");
           const { input } = getSearchEls();
           if (input && query) input.value = query;
 
@@ -4977,5 +5018,5 @@ defmodule AtomVM.UnifiedDocs do
 end
 
 unless System.get_env("ATOMVM_UNIFIED_DOCS_NO_RUN") == "1" do
-  AtomVM.UnifiedDocs.main(System.argv(), repo_dir)
+  AtomVM.UnifiedDocs.main(version, output, flags, repo_dir)
 end
