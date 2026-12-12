@@ -177,6 +177,12 @@ jobs:
           grep -Fq "/blob/$(git rev-parse HEAD)/libs/avm_rp2/src/gpio.erl#L" doc/unified/rp2-gpio.html
           grep -Fq 'href="rp2-gpio.html#init/1"' doc/unified/programmers-guide.html
           grep -Fq 'id="init/1"' doc/unified/rp2-gpio.html
+          grep -Fq '<code class="mermaid">flowchart LR' doc/unified/atomvm-internals.html
+          grep -Fq '<summary>context.h includes</summary>' doc/unified/libatomvm-context.html
+          grep -Fq '<summary>Files including context.h</summary>' doc/unified/libatomvm-context.html
+          grep -Fq '**context.c includes**' doc/unified/libatomvm-context.md
+          grep -Fq '```mermaid' doc/unified/libatomvm-context.md
+          cmp doc/vendor/mermaid-*.tiny.js doc/unified/dist/mermaid-*.tiny.js
           node doc/test_exdoc_search.cjs doc/unified/dist/sidebar_items-*.js doc/unified/dist/avm-docs-*.js
           for f in doc/unified/index.html \
                    doc/unified/welcome-to-atomvm.html \
@@ -201,6 +207,9 @@ jobs:
               missing = sorted(oebps - hrefs)
               assert not missing, f"Missing from EPUB manifest: {missing}"
               assert "_static/AtomVM-logo.png" in hrefs
+              assert any(path.endswith(".Context.svg") for path in hrefs)
+              assert not any(path.endswith(".tiny.js") for path in hrefs)
+              assert b"Files including context.h" not in zf.read("OEBPS/libatomvm-context.xhtml")
               xhtmls = {f for f in oebps if f.endswith(".xhtml")}
               broken_html = []
               for f in xhtmls:

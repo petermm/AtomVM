@@ -584,6 +584,60 @@ defmodule AtomVM.UnifiedDocsTest do
     end
   end
 
+  test "include graphs keep Doxygen's direction, root and module name" do
+    xml = """
+    <doxygen><compounddef id="a__b_8h"><compoundname>a_b.h</compoundname>
+      <incdepgraph>
+        <node id="9"><label>stdint.h</label></node>
+        <node id="7"><label>src/libAtomVM/a_b.h</label><link refid="a__b_8h"/><childnode refid="9"/></node>
+      </incdepgraph>
+      <invincdepgraph>
+        <node id="4"><label>a_b.h</label><childnode refid="5"/></node>
+        <node id="5"><label>caller.c</label></node>
+      </invincdepgraph>
+    </compounddef></doxygen>
+    """
+
+    assert [{"a_b", "a_b.h includes", forward}, {"a_b", "Files including a_b.h", reverse}] =
+             UnifiedDocs.dependency_diagrams(xml)
+
+    assert forward =~ ~s(n2["a_b.h"])
+    assert forward =~ "n2 --> n1"
+    assert forward =~ "style n2 "
+    assert reverse =~ ~s(n2["caller.c"])
+    assert reverse =~ "n1 --> n2"
+    assert [] == UnifiedDocs.dependency_diagrams(String.replace(xml, ~r/<childnode [^>]+\/>/, ""))
+  end
+
+  test "collaboration diagrams preserve module identity and quoted Markdown fences" do
+    graph = "flowchart LR\n    n1[\"Node\"]\n    n1 -->|\"next\"| n1\n"
+    diagrams = %{"list.Node" => graph, "tree.Node" => "other graph"}
+    html = ~s(<p><img src="_static/diagrams/list.Node.svg" alt="Node"/></p>)
+    rendered = UnifiedDocs.format_diagrams(html, ".html", diagrams)
+    assert rendered =~ ~s(<summary>Node collaboration diagram</summary>)
+    assert rendered =~ ~s(<pre><code class="mermaid">#{graph}</code></pre>)
+
+    md = "> ![Node](_static/diagrams/list.Node.svg)"
+    assert UnifiedDocs.format_diagrams(md, ".md", diagrams) ==
+             "> ```mermaid\n> flowchart LR\n>     n1[\"Node\"]\n>     n1 -->|\"next\"| n1\n> ```"
+  end
+
+  test "EPUB diagrams preserve directed fields, unlabelled edges and root styling" do
+    dot = UnifiedDocs.diagram_dot("""
+    flowchart LR
+        n1["Heap"]
+        n2["Context"]
+        n2 -->|"heap"| n1
+        n1 --> n1
+        style n2 stroke:#3182ce,stroke-width:3px
+    """)
+
+    assert dot =~ ~s(n1[label="Heap"])
+    assert dot =~ ~s(n2 -> n1 [label="heap"])
+    assert dot =~ "n1 -> n1"
+    assert dot =~ ~s(n2 [color="#3182ce", penwidth=3])
+  end
+
   describe "custom_html_assets/0" do
     test "builds hashed dist CSS and JS tags with autocomplete meta" do
       assets = UnifiedDocs.custom_html_assets()

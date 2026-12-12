@@ -13,6 +13,14 @@ AtomVM documentation is built using the following tools:
 * Rebar3, for Erlang library documentation (requires active internet connection during build to retrieve tool dependancies)
 * Graphviz, for image generation
 
+The unified ExDoc generator uses the unmodified `dist/mermaid.tiny.js` from
+[`@mermaid-js/tiny@12.4.1`](https://cdn.jsdelivr.net/npm/@mermaid-js/tiny@12.4.1/dist/mermaid.tiny.js)
+and its MIT license in `doc/vendor`. HTML loads the local script when you expand
+the first diagram. Drag to pan, use the zoom controls or open the diagram in
+fullscreen. Markdown keeps Mermaid fences. EPUB includes static Graphviz SVGs
+for struct collaboration diagrams and omits file dependencies. No npm installation
+or CDN access is needed to render diagrams.
+
 Dependencies and make files are generated via the standard CMake tooling used in AtomVM builds.  However, the documentation sets are not built by default.  Instead, issue the following make targets after a CMake
 
 * `make sphinx-html` to build the Sphinx HTML documentation (includes libAtomVM 'C' and Erlang APIs)

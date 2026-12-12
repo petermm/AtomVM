@@ -47,7 +47,7 @@
 repo_dir = Path.expand("..", __DIR__)
 local_doxygen_ex = Path.expand("../doxygen_ex", repo_dir)
 default_doxygen_ex_repo = "petermm/doxygen_ex"
-default_doxygen_ex_ref = "a0f6eb07df79c4f6819ef1cff73be7e674fd06cf"
+default_doxygen_ex_ref = "7ee3efa86b8a8dbc2d535dea9ede150806bf0347"
 
 env_path = System.get_env("DOXYGEN_EX_PATH")
 env_repo = System.get_env("DOXYGEN_EX_REPO")
@@ -183,6 +183,10 @@ end
 
 defmodule AtomVM.UnifiedDocs do
   @moduledoc false
+  require Record
+  import SweetXml, only: [sigil_x: 2, xpath: 2]
+
+  Record.defrecordp(:xml_element, :xmlElement, Record.extract(:xmlElement, from_lib: "xmerl/include/xmerl.hrl"))
 
   @erl_prefixes %{
     "estdlib" => "avm_estdlib__",
@@ -455,7 +459,7 @@ defmodule AtomVM.UnifiedDocs do
     Code.prepend_paths(ebin_paths, cache: true)
 
     xml_dir = ensure_doxygen_xml(repo_dir, stage_dir)
-    {c_nodes, c_symbol_to_target, c_type_to_target} = build_c_nodes(repo_dir, stage_dir, xml_dir, source_ref)
+    {c_nodes, c_symbol_to_target, c_type_to_target, diagrams} = build_c_nodes(repo_dir, stage_dir, xml_dir, source_ref)
 
     if flags.fail_on_empty and c_nodes == [] do
       Mix.raise("No documentable C (libAtomVM) modules produced")
@@ -539,7 +543,7 @@ defmodule AtomVM.UnifiedDocs do
     erl_anchor_map = build_erl_anchor_map(erlang_nodes, erl_prefixes)
 
     {staged_extras, staged_groups_for_extras} =
-      stage_guides(repo_dir, stage_dir, c_symbol_to_target, erl_anchor_map, version, flags)
+      stage_guides(repo_dir, stage_dir, {c_symbol_to_target, diagrams}, erl_anchor_map, version, flags)
 
     if flags.fail_on_empty and staged_extras == [] do
       Mix.raise("No guide files staged for documentation")
@@ -566,11 +570,13 @@ defmodule AtomVM.UnifiedDocs do
 
       for formatter <- [ExDoc.Formatter.HTML, ExDoc.Formatter.MARKDOWN, ExDoc.Formatter.EPUB] do
         IO.puts("Rendering #{inspect(formatter)}...")
+        if formatter == ExDoc.Formatter.EPUB, do: render_epub_diagrams(diagrams, stage_dir, staged_static)
         entrypoint = ExDoc.Formatter.run(formatter, formatter_config, all_modules, filtered_modules, built_extras)
         IO.puts("  -> #{entrypoint}")
       end
 
       apply_c_signature_highlighting(out_dir, c_type_to_target)
+      publish_diagrams(out_dir, diagrams, xml_dir)
 
       IO.puts("Stripping temporary prefixes from #{out_dir}...")
       strip_prefixes_in_dir(out_dir, all_prefixes)
@@ -1250,6 +1256,11 @@ defmodule AtomVM.UnifiedDocs do
     c_symbol_to_target = build_c_symbol_to_target(parsed_modules, h_modules)
     c_type_to_target = build_c_symbol_to_target(parsed_modules, h_modules, &(&1 in [:type, :enum]))
 
+    diagrams =
+      for {mod, items} <- parsed_modules, %{mermaid: graph} = item <- items, is_binary(graph), into: %{} do
+        {"#{mod}.#{item_doc_id(item)}", graph}
+      end
+
     c_valid_targets =
       for {mod_name, items} <- parsed_modules, item <- items, into: MapSet.new() do
         "#{mod_name}##{item_doc_id(item)}"
@@ -1301,6 +1312,7 @@ defmodule AtomVM.UnifiedDocs do
               Enum.map(group.docs, fn doc_node ->
                 raw_md = Map.get(raw_doc_map, {orig_id, doc_node.id}, "")
                 cleaned_md = clean_c_doc_md(raw_md, c_symbol_to_target, c_mod_set, c_valid_targets)
+                cleaned_md = cleaned_md <> diagram_image(diagrams, orig_id, doc_node.id)
 
                 if cleaned_md == "" do
                   %{doc_node | doc: nil, source_doc: nil}
@@ -1341,7 +1353,122 @@ defmodule AtomVM.UnifiedDocs do
       end)
       |> Enum.reject(fn node -> Enum.all?(node.docs_groups, &(&1.docs == [])) end)
 
-    {nodes, c_symbol_to_target, c_type_to_target}
+    {nodes, c_symbol_to_target, c_type_to_target, diagrams}
+  end
+
+  defp diagram_image(diagrams, mod, name) do
+    key = "#{mod}.#{name}"
+
+    if Map.has_key?(diagrams, key) do
+      "\n\n![#{name} collaboration diagram](_static/diagrams/#{key}.svg)"
+    else
+      ""
+    end
+  end
+
+  # EPUB readers cannot run Mermaid. Only translate the flowchart subset emitted by DoxygenEx.
+  defp render_epub_diagrams(diagrams, stage_dir, staged_static) do
+    if dot = System.find_executable("dot") do
+      output = Path.join(staged_static, "diagrams")
+      File.mkdir_p!(output)
+
+      for {key, graph} <- diagrams do
+        source = Path.join(stage_dir, key <> ".dot")
+        svg = Path.join(output, key <> ".svg")
+        File.write!(source, diagram_dot(graph))
+        {out, status} = System.cmd(dot, ["-Tsvg", source, "-o", svg], stderr_to_stdout: true)
+        if status != 0, do: Mix.raise("dot failed on #{key}: #{out}")
+      end
+    end
+  end
+
+  @doc false
+  def diagram_dot(graph) do
+    graph
+    |> String.replace("flowchart LR\n", "digraph {\nrankdir=LR; node [shape=box];\n", global: false)
+    |> String.replace(~r/^    (n\d+)\["/m, "    \\1[label=\"")
+    |> String.replace(~r/^    (n\d+) -->\|"(.*)"\| (n\d+)$/m, "    \\1 -> \\3 [label=\"\\2\"]")
+    |> String.replace(" --> ", " -> ")
+    |> String.replace(~r/^    style (n\d+) .*$/m, "    \\1 [color=\"#3182ce\", penwidth=3]")
+    |> Kernel.<>("}\n")
+  end
+
+  @doc false
+  def dependency_diagrams(xml) do
+    compound = xpath(xml, ~x"/doxygen/compounddef")
+    name = xpath(compound, ~x"./compoundname/text()"s) |> Path.basename()
+
+    graphs = [
+      {"#{name} includes", xpath(compound, ~x"./incdepgraph")},
+      {"Files including #{name}", xpath(compound, ~x"./invincdepgraph")}
+    ]
+
+    for {title, graph} <- graphs, graph, xpath(graph, ~x"./node/childnode") do
+      # All three Doxygen graph types use the same node, link and childnode schema.
+      content = [xpath(compound, ~x"./compoundname"), xml_element(graph, name: :collaborationgraph)]
+      mermaid = DoxygenEx.Mermaid.collaboration_graph(xml_element(compound, content: content))
+      {Path.rootname(name), title, String.replace(mermaid, "[\"src/libAtomVM/", "[\"")}
+    end
+  end
+
+  defp publish_diagrams(out_dir, diagrams, xml_dir) do
+    dependencies =
+      Path.wildcard(Path.join(xml_dir, "*_8{h,c}.xml"))
+      |> Enum.sort_by(&String.ends_with?(&1, "_8c.xml"))
+      |> Enum.flat_map(fn path -> dependency_diagrams(File.read!(path)) end)
+      |> Enum.group_by(&elem(&1, 0), fn {_, title, graph} -> {title, graph} end)
+
+    for file <- Path.wildcard(Path.join(out_dir, "{libatomvm-*,atomvm-internals}.{html,md}")) do
+      content = File.read!(file)
+      mod = file |> Path.basename() |> Path.rootname() |> String.replace_prefix("libatomvm-", "")
+      ext = Path.extname(file)
+
+      updated =
+        content
+        |> format_diagrams(ext, diagrams)
+        |> add_dependencies(ext, Map.get(dependencies, mod, []))
+
+      if updated != content, do: File.write!(file, updated)
+    end
+  end
+
+  defp add_dependencies(content, _, []), do: content
+
+  defp add_dependencies(content, ".html", graphs) do
+    blocks = Enum.map_join(graphs, fn {title, graph} -> diagram_html(title, graph) end)
+    marker = ~s(<section id="moduledoc">)
+    String.replace(content, marker, marker <> blocks, global: false)
+  end
+
+  defp add_dependencies(content, ".md", graphs) do
+    blocks = Enum.map_join(graphs, fn {title, graph} -> "\n\n**#{title}**\n\n```mermaid\n#{graph}```" end)
+    marker = "from `src/libAtomVM`."
+    String.replace(content, marker, marker <> blocks, global: false)
+  end
+
+  defp diagram_html(title, graph) do
+    source = graph |> String.replace("&", "&amp;") |> String.replace("<", "&lt;")
+
+    """
+    <details class="avm-diagram">
+      <summary>#{escape_xml_attr(title)}</summary>
+      <pre><code class="mermaid">#{source}</code></pre>
+    </details>
+    """
+  end
+
+  @doc false
+  def format_diagrams(content, ".html", diagrams) do
+    Regex.replace(~r|<p><img src="_static/diagrams/([\w-]+\.(\w+))\.svg"[^>]*></p>|, content, fn _, key, name ->
+      diagram_html("#{name} collaboration diagram", Map.fetch!(diagrams, key))
+    end)
+  end
+
+  def format_diagrams(content, ".md", diagrams) do
+    Regex.replace(~r/^([> ]*)!\[[^\]]+\]\(_static\/diagrams\/([\w-]+\.\w+)\.svg\)/m, content, fn _, indent, key ->
+      graph = Map.fetch!(diagrams, key)
+      String.replace("```mermaid\n#{graph}```", ~r/^/m, indent)
+    end)
   end
 
   defp prepare_split_xml_dirs(xml_dir, xml_h, xml_c) do
@@ -1893,14 +2020,23 @@ defmodule AtomVM.UnifiedDocs do
   defp reindent("", _indent), do: ""
   defp reindent(line, indent), do: indent <> line
 
-  defp rewrite_breathe_directives(content, c_symbol_to_target) do
+  defp rewrite_breathe_directives(content, {c_symbol_to_target, diagrams}) do
     Regex.replace(
       ~r/^>?\s*:{3,}\{doxygen(?:struct|function|enum|typedef|define)\}[ \t]+([A-Za-z0-9_]+)[ \t]*(?:\r?\n(?:>?\s*:[a-z-]+:.*\r?\n?|>?\s*\r?\n?)*>?\s*:{3,})?/m,
       content,
-      fn _full, name ->
+      fn full, name ->
         case Map.get(c_symbol_to_target, name) do
           nil -> "See `#{name}` in the C API reference.\n"
-          target -> "See [`#{name}`](#{target}) in the C API reference.\n"
+          "libatomvm-" <> path = target ->
+            image =
+              if String.contains?(full, ":allow-dot-graphs:") do
+                [mod, id] = String.split(path, ".html#")
+                diagram_image(diagrams, mod, id)
+              else
+                ""
+              end
+
+            "See [`#{name}`](#{target}) in the C API reference.#{image}\n"
         end
       end
     )
@@ -2137,7 +2273,11 @@ defmodule AtomVM.UnifiedDocs do
               ensure_epub_manifest_entries(bin, oebps_files)
 
             String.starts_with?(name_str, "OEBPS/") and String.ends_with?(name_str, ".xhtml") ->
-              rewrite_epub_html_links(bin, xhtml_set)
+              html = rewrite_epub_html_links(bin, xhtml_set)
+              # Non-strict builds without Graphviz have no static diagrams.
+              Regex.replace(~r|<p><img src="(_static/diagrams/[^"]+)"[^>]*></p>|, html, fn image, path ->
+                if path in oebps_files, do: image, else: ""
+              end)
 
             true ->
               bin
@@ -2537,10 +2677,12 @@ defmodule AtomVM.UnifiedDocs do
 
   ## Custom HTML sidebar navigation (GUIDES | ERLANG | ELIXIR | C + foldable groups)
 
+  @mermaid_bundle "mermaid-12.4.1.tiny.js"
+
   @doc false
   def custom_html_assets do
     css_content = sidebar_css()
-    js_content = sidebar_js() <> "\n" <> search_js()
+    js_content = sidebar_js() <> "\n" <> search_js() <> "\n" <> mermaid_js()
     css_hash = content_digest8(css_content)
     js_hash = content_digest8(js_content)
     css_rel = "dist/avm-docs-#{css_hash}.css"
@@ -2570,7 +2712,134 @@ defmodule AtomVM.UnifiedDocs do
     File.mkdir_p!(Path.dirname(css_path))
     File.write!(css_path, custom_assets.css_content)
     File.write!(js_path, custom_assets.js_content)
+
+    for file <- [@mermaid_bundle, "mermaid-LICENSE.txt"] do
+      File.cp!(Path.join([__DIR__, "vendor", file]), Path.join([out_dir, "dist", file]))
+    end
+
     :ok
+  end
+
+  defp mermaid_js do
+    """
+      (() => {
+        let loaded, id = 0;
+        function loadMermaid() {
+          return loaded ??= new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = "dist/#{@mermaid_bundle}";
+            script.onload = () => {
+              mermaid.initialize({
+                startOnLoad: false,
+                theme: document.body.classList.contains("dark") ? "dark" : "default",
+                flowchart: {useMaxWidth: false}
+              });
+              resolve();
+            };
+            script.onerror = reject;
+            document.head.appendChild(script);
+          });
+        }
+
+        function addControls(graph) {
+          const svg = graph.querySelector("svg");
+          const {width, height} = svg.viewBox.baseVal;
+          const viewer = document.createElement("div");
+          viewer.className = "avm-viewer";
+          const bar = document.createElement("div");
+          bar.className = "avm-controls";
+          graph.replaceWith(viewer);
+          viewer.append(bar, graph);
+          graph.tabIndex = 0;
+
+          function button(text, label, action) {
+            const el = document.createElement("button");
+            el.type = "button";
+            el.textContent = text;
+            el.title = label;
+            el.onclick = action;
+            bar.append(el);
+            return el;
+          }
+
+          let scale = 1;
+          const minus = button("−", "Zoom out", () => zoom(scale / 1.4));
+          const reset = button("100%", "Reset zoom", () => zoom(1));
+          const plus = button("+", "Zoom in", () => zoom(scale * 1.4));
+          function fitScale() {
+            const limit = viewer.matches(":fullscreen") ? viewer.clientHeight - bar.offsetHeight : innerHeight * 0.7;
+            return Math.min(1, viewer.clientWidth / width, limit / height);
+          }
+          button("Fit", "Fit diagram", () => zoom(fitScale()));
+          if (document.fullscreenEnabled) {
+            const full = button("Fullscreen", "Toggle fullscreen", () =>
+              document.fullscreenElement ? document.exitFullscreen() : viewer.requestFullscreen());
+            viewer.onfullscreenchange = () => {
+              full.textContent = document.fullscreenElement ? "Exit fullscreen" : "Fullscreen";
+              zoom(scale);
+            };
+          }
+
+          function zoom(next) {
+            const x = (graph.scrollLeft + Math.min(width * scale, graph.clientWidth) / 2) / scale;
+            const y = (graph.scrollTop + Math.min(height * scale, graph.clientHeight) / 2) / scale;
+            scale = Math.max(fitScale(), Math.min(4, next));
+            svg.style.width = width * scale + "px";
+            svg.style.height = height * scale + "px";
+            graph.scrollLeft = x * scale - graph.clientWidth / 2;
+            graph.scrollTop = y * scale - graph.clientHeight / 2;
+            reset.textContent = Math.round(scale * 100) + "%";
+            minus.disabled = scale <= fitScale();
+            plus.disabled = scale >= 4;
+          }
+
+          // Touch devices use native scrolling. Drag with a mouse or pen to pan.
+          graph.onpointerdown = event => {
+            if (event.pointerType === "touch" || event.button !== 0) return;
+            graph.setPointerCapture(event.pointerId);
+            const x = graph.scrollLeft + event.clientX, y = graph.scrollTop + event.clientY;
+            graph.onpointermove = e => {
+              graph.scrollLeft = x - e.clientX;
+              graph.scrollTop = y - e.clientY;
+            };
+          };
+          graph.onlostpointercapture = () => graph.onpointermove = null;
+          zoom(1);
+          const root = svg.querySelector(".node rect[style*='3182ce']");
+          if (root) {
+            const box = root.getBoundingClientRect(), frame = graph.getBoundingClientRect();
+            graph.scrollLeft += box.left - frame.left + (box.width - graph.clientWidth) / 2;
+            graph.scrollTop += box.top - frame.top + (box.height - graph.clientHeight) / 2;
+          }
+        }
+
+        window.addEventListener("exdoc:loaded", () => {
+          for (const code of document.querySelectorAll("pre code.mermaid")) {
+            const details = code.closest("details");
+            if (code.dataset.bound) continue;
+            code.dataset.bound = "1";
+            async function render() {
+              if (details && !details.open) return;
+              details?.removeEventListener("toggle", render);
+              try {
+                await loadMermaid();
+                const {svg, bindFunctions} = await mermaid.render("mermaid-graph-" + id++, code.textContent);
+                const graph = document.createElement("div");
+                graph.className = "avm-graph";
+                graph.innerHTML = svg;
+                bindFunctions?.(graph);
+                code.parentElement.replaceWith(graph);
+                addControls(graph);
+              } catch (error) {
+                console.warn("Showing Mermaid source instead of diagram", error);
+              }
+            }
+            details?.addEventListener("toggle", render);
+            render();
+          }
+        });
+      })();
+    """
   end
 
   @doc false
@@ -2701,6 +2970,32 @@ defmodule AtomVM.UnifiedDocs do
         box-sizing: border-box;
         display: block;
       }
+
+      .avm-diagram {
+        margin: 1em 0;
+        border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+        border-radius: 8px;
+        overflow: hidden;
+      }
+
+      .avm-diagram summary { cursor: pointer; font-weight: 700; padding: .65em 1em; }
+      .avm-diagram summary:hover { background: color-mix(in srgb, currentColor 5%, transparent); }
+      .avm-viewer { background: white; }
+      body.dark .avm-viewer { background: #080e18; }
+      .avm-viewer:fullscreen { display: flex; flex-direction: column; }
+      .avm-viewer:fullscreen .avm-graph { max-height: none; flex: 1; }
+      .avm-controls { display: flex; gap: .25em; padding: .4em .6em; flex-wrap: wrap; background: color-mix(in srgb, currentColor 5%, transparent); }
+      .avm-controls button {
+        border: 1px solid color-mix(in srgb, currentColor 20%, transparent);
+        border-radius: 5px; padding: .35em .7em; background: transparent;
+        font: inherit; font-size: .85em; color: inherit; cursor: pointer;
+      }
+      .avm-controls button:last-child { margin-left: auto; }
+      .avm-controls button:disabled { opacity: .45; cursor: default; }
+      .avm-controls button:enabled:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+      .avm-graph { position: relative; overflow: auto; max-height: 70vh; cursor: grab; user-select: none; }
+      .avm-graph:active { cursor: grabbing; }
+      .avm-graph svg { display: block; max-width: none; margin: auto; }
 
       .autocomplete-results a.press-return {
         color: inherit;
