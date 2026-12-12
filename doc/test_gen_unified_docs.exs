@@ -114,12 +114,13 @@ defmodule AtomVM.UnifiedDocsTest do
     end
   end
 
-  describe "rewrite_erl_module/5 and compilation" do
+  describe "rewrite_erl_module/6 and compilation" do
     test "rewrites custom behaviours while keeping OTP behaviours intact", %{tmp: tmp} do
       src = Path.join(tmp, "driver.erl")
       dst = Path.join(tmp, "avm_esp32__driver.erl")
 
       File.write!(src, """
+      %% @doc Uses {@link custom_test_hal} and {@link gen_server}.
       -module(driver).
       -behaviour(custom_test_hal).
       -behavior(other_custom_hal).
@@ -135,10 +136,12 @@ defmodule AtomVM.UnifiedDocsTest do
         "other_custom_hal" => "avm_eavmlib__other_custom_hal"
       }
 
+      local = %{"gen_server" => "avm_estdlib__gen_server"}
       assert {false, true} ==
-               UnifiedDocs.rewrite_erl_module(src, dst, "driver", "avm_esp32__driver", known)
+               UnifiedDocs.rewrite_erl_module(src, dst, "driver", "avm_esp32__driver", known, local)
 
       rewritten = File.read!(dst)
+      assert rewritten =~ "Uses {@link avm_eavmlib__custom_test_hal} and {@link avm_estdlib__gen_server}."
       assert rewritten =~ "-module(avm_esp32__driver)."
       assert rewritten =~ "-behaviour(avm_eavmlib__custom_test_hal)."
       assert rewritten =~ "-behavior(avm_eavmlib__other_custom_hal)."
@@ -366,10 +369,13 @@ defmodule AtomVM.UnifiedDocsTest do
     file = String.to_charlist(source)
     {:tagged, xml, entries} = :edoc.get_doc(file, [:return_entries])
 
-    {:docs_v1, _, _, _, _, _, docs} =
-      xml
-      |> AtomVM.UnifiedDocs.EdocLayout.module(source: file, entries: entries)
-      |> :erlang.binary_to_term()
+    {chunk, output} =
+      ExUnit.CaptureIO.with_io(fn ->
+        AtomVM.UnifiedDocs.EdocLayout.module(xml, source: file, entries: entries)
+      end)
+
+    refute output =~ "skipping tag"
+    {:docs_v1, _, _, _, _, _, docs} = :erlang.binary_to_term(chunk)
 
     rendered =
       Map.new(docs, fn {{:function, name, _}, _, _, %{"en" => html}, _} ->
@@ -415,6 +421,11 @@ defmodule AtomVM.UnifiedDocsTest do
       md = "<table><tr><th>A</th><th>B</th></tr><tr><td>multi\n   line</td></tr></table>"
 
       assert UnifiedDocs.convert_html_tables(md) =~ "| A | B |\n| --- | --- |\n| multi line |  |"
+    end
+
+    test "keeps the first data row of a headerless table in the body" do
+      md = "<table><tr><td>type</td><td>stream</td></tr></table>"
+      assert String.trim(UnifiedDocs.convert_html_tables(md)) == "|  |  |\n| --- | --- |\n| type | stream |"
     end
 
     test "converts every table in the text" do

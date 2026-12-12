@@ -158,11 +158,28 @@ defmodule AtomVM.UnifiedDocs.EdocLayout do
   require Record
 
   Record.defrecordp(:xml_element, :xmlElement, Record.extract(:xmlElement, from_lib: "xmerl/include/xmerl.hrl"))
+  Record.defrecordp(:xml_text, :xmlText, Record.extract(:xmlText, from_lib: "xmerl/include/xmerl.hrl"))
 
-  # EDoc parses these tags, but its EEP-48 layout only emits the function description.
-  def module(doc, opts), do: :edoc_layout_chunks.module(add_sections(doc), opts)
+  def module(doc, opts), do: :edoc_layout_chunks.module(add_sections(preserve_tables(doc)), opts)
   def overview(doc, opts), do: :edoc_layout_chunks.overview(doc, opts)
 
+  # EEP-48 has no table tags. Keep just the delimiters as text for
+  # convert_html_tables/1, leaving inline code and links for EDoc to format.
+  defp preserve_tables(xml_element(content: children) = el) do
+    content =
+      Enum.flat_map(children, fn
+        xml_element(name: tag) = child when tag in [:table, :tr, :th, :td] ->
+          xml_element(content: body) = preserve_tables(child)
+          [xml_text(value: ~c"<#{tag}>") | body] ++ [xml_text(value: ~c"</#{tag}>")]
+
+        xml_element() = child -> [preserve_tables(child)]
+        child -> [child]
+      end)
+
+    xml_element(el, content: content)
+  end
+
+  # EDoc parses these tags, but its EEP-48 layout only emits the function description.
   defp add_sections(xml_element(name: :function, content: content) = fun) do
     params =
       for arg <- :xmerl_xpath.string(~c"./args/arg", fun),
@@ -488,6 +505,11 @@ defmodule AtomVM.UnifiedDocs do
       source_ref: source_ref,
       source_url_pattern: source_url_pattern_fn,
       homepage_url: "https://atomvm.org",
+      # These callback helpers are private. The JIT compiler is outside the
+      # documented libraries and Protocol.__concat__/2 is an internal shim.
+      skip_code_autolink_to: ~w(t:init_result/1 t:init_result/2 t:handle_continue_result/1
+                               t:handle_call_result/1 t:handle_cast_result/1 t:handle_info/1
+                               t:jit:stream/0 Protocol.__concat__/2),
       logo: Path.join(staged_static, "logo-mark.svg"),
       favicon: Path.join(staged_static, "logo-mark.svg"),
       assets: %{
@@ -772,13 +794,19 @@ defmodule AtomVM.UnifiedDocs do
 
     local_behaviours = collect_custom_behaviours(erl_files, prefix)
     behaviours_map = Map.merge(local_behaviours, known_behaviours)
+    local_modules =
+      Map.new(erl_files, fn file ->
+        name = Path.basename(file, ".erl")
+        {name, prefix <> name}
+      end)
 
     staged =
       Enum.map(erl_files, fn erl_path ->
         mod_name = Path.basename(erl_path, ".erl")
         staged_name = prefix <> mod_name
         dst_path = Path.join(stage_src, staged_name <> ".erl")
-        {defines_beh?, uses_beh?} = rewrite_erl_module(erl_path, dst_path, mod_name, staged_name, behaviours_map)
+        {defines_beh?, uses_beh?} =
+          rewrite_erl_module(erl_path, dst_path, mod_name, staged_name, behaviours_map, local_modules)
         {mod_name, staged_name, defines_beh?, uses_beh?}
       end)
 
@@ -961,11 +989,13 @@ defmodule AtomVM.UnifiedDocs do
         "\\1\\2#{@ex_prefix}\\3"
       )
 
-    File.write!(dst_path, bin2)
+    # AtomVM's List implementation has slice/4, unlike the host Elixir one.
+    staged = String.replace(bin2, "&Enumerable.List.slice(", "&#{@ex_prefix}Enumerable.List.slice(")
+    File.write!(dst_path, staged)
   end
 
   @doc false
-  def rewrite_erl_module(src_path, dst_path, mod_name, staged_name, known_behaviours \\ %{}) do
+  def rewrite_erl_module(src_path, dst_path, mod_name, staged_name, known_behaviours \\ %{}, local_modules \\ %{}) do
     bin = File.read!(src_path)
     pattern = ~r/^(-module\()#{Regex.escape(mod_name)}(\)\.)/m
     updated = Regex.replace(pattern, bin, "\\1#{staged_name}\\2")
@@ -973,6 +1003,16 @@ defmodule AtomVM.UnifiedDocs do
     if updated == bin do
       Mix.raise("Could not rewrite -module(#{mod_name}). in #{src_path}")
     end
+
+    # Resolve AtomVM-specific types and module links against staged BEAMs,
+    # not similarly named modules from the host OTP installation.
+    updated =
+      String.replace(updated, ~r/\berlang:(?=atomvm_\w+\(\))/, "#{@erl_prefixes["estdlib"]}erlang:")
+
+    updated =
+      Regex.replace(~r/\{@link ([a-z][a-zA-Z0-9_]*)\}/, updated, fn full, name ->
+        if target = local_modules[name] || known_behaviours[name], do: "{@link #{target}}", else: full
+      end)
 
     updated_with_behaviours =
       Regex.replace(~r/^(-behaviou?r\()([a-z][a-zA-Z0-9_]*)(\)\.)/m, updated, fn full, pre, beh, post ->
@@ -1166,10 +1206,7 @@ defmodule AtomVM.UnifiedDocs do
   end
 
   @doc false
-  # edoc's chunk layout (`edoc_layout_chunks`) only keeps the tags supported by
-  # `shell_docs`, which does not include `<table>`.  Such tables end up as literal
-  # `<table><tr><th>...` text in the generated Markdown, so turn them into GFM
-  # pipe tables.  Fenced code blocks are left untouched.
+  # Convert the delimiters preserved by EdocLayout outside fenced code blocks.
   def convert_html_tables(md) do
     md
     |> String.split("```")
@@ -1207,8 +1244,9 @@ defmodule AtomVM.UnifiedDocs do
       [] ->
         nil
 
-      [header | body_rows] ->
+      [first | rest] ->
         width = rows |> Enum.map(&length/1) |> Enum.max()
+        {header, body_rows} = if Regex.match?(~r/^\s*<tr>\s*<th>/, body), do: {first, rest}, else: {[], rows}
         pad = fn row -> row ++ List.duplicate("", width - length(row)) end
         render = fn row -> "| " <> Enum.join(pad.(row), " | ") <> " |" end
         separator = "|" <> String.duplicate(" --- |", width)
@@ -2124,6 +2162,7 @@ defmodule AtomVM.UnifiedDocs do
   @doc false
   def rewrite_guide_links(content, rel_path, erl_anchor_map) do
     content
+    |> String.replace(~r/`Process\.(send|send_after|cancel_timer)\/(\d+)`/, "[`Process.\\1/\\2`](elixir-Process.html#\\1/\\2)")
     |> String.replace(~r/\]\((?:\.\/)?apidocs\/erlang\/estdlib\/README\.md\)/, "](api-reference.html)")
     |> String.replace(~r/\]\((?:\.\/)?api-reference-documentation\.rst\)/, "](api-reference.html)")
     |> String.replace(
