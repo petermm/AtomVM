@@ -28,6 +28,11 @@ existing C test suite.
 - `tests/intn.rs` checks AtomVM's multi-precision integer arithmetic,
   bitwise and shift operations, byte conversions, decimal/string round trips
   and 64-bit helpers against a small arbitrary-precision reference model.
+- `tests/regressions.rs` pins deterministic regression cases for the bugs
+  found and fixed while adding these properties: signed-shift overflow in
+  UTF-32 decoding and `divmnu16`, out-of-bounds reads in `intn_subu` and
+  zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
+  `intn_bsr` edge cases, and `INT64_MIN` parsing without negation overflow.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
 
