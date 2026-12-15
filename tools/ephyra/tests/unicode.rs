@@ -47,3 +47,21 @@ fn utf8_decode_matches_std(case: Utf8Case) {
         assert_eq!((codepoint, out_size), (expected_codepoint, expected_size));
     }
 }
+
+#[ephyra::test(gen = utf8_cases())]
+fn utf8_buffer_helpers_match_reference(case: Utf8Case) {
+    let bytes = &case.bytes;
+    let expected_utf8_len = bytes.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+    let actual_utf8_len =
+        unsafe { ffi::avm_shim_unicode_buf_utf8_len(bytes.as_ptr(), bytes.len()) };
+    assert_eq!(actual_utf8_len, expected_utf8_len);
+
+    let expected_ascii = bytes.iter().all(|&b| b <= 0x7F);
+    let actual_ascii = unsafe { ffi::avm_shim_unicode_buf_is_ascii(bytes.as_ptr(), bytes.len()) };
+    assert_eq!(actual_ascii, expected_ascii);
+
+    let expected_latin1_size: usize = bytes.iter().map(|&b| if b > 0x7F { 2 } else { 1 }).sum();
+    let actual_latin1_size =
+        unsafe { ffi::avm_shim_unicode_latin1_buf_size_as_utf8(bytes.as_ptr(), bytes.len()) };
+    assert_eq!(actual_latin1_size, expected_latin1_size);
+}

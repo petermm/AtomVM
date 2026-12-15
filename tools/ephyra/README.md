@@ -16,11 +16,18 @@ existing C test suite.
 - `src/lib.rs` holds Ephyra generators/shrinkers and safe types shared by the
   tests. Generators are marked with `#[ephyra::generator]` so `ephyra check`
   verifies their support predicates, shrinkers and mutators.
-- `tests/bitstring.rs` checks `bitstring_copy_bits` and
-  `bitstring_copy_bits_from` against a bit-at-a-time reference with guard
-  bytes.
-- `tests/unicode.rs` checks `unicode_utf8_decode` and
-  `unicode_is_valid_utf8_buf` against Rust's `std::str::from_utf8`.
+- `tests/bitstring.rs` checks `bitstring_copy_bits`,
+  `bitstring_copy_bits_from` and `bitstring_copy_bits_incomplete_bytes`
+  against a bit-at-a-time reference with guard bytes; it also checks
+  `bitstring_insert_any_integer`/`bitstring_extract_any_integer` and the
+  UTF-8/16/32 encode/decode helpers across endianness, signedness and bit
+  offset boundaries.
+- `tests/unicode.rs` checks `unicode_utf8_decode`,
+  `unicode_is_valid_utf8_buf` and the UTF-8 buffer helpers against Rust's
+  `std::str::from_utf8` and simple reference implementations.
+- `tests/intn.rs` checks AtomVM's multi-precision integer arithmetic,
+  bitwise and shift operations, byte conversions, decimal/string round trips
+  and 64-bit helpers against a small arbitrary-precision reference model.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
 
