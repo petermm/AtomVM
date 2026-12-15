@@ -202,6 +202,16 @@ pub mod ffi {
         ) -> usize;
         pub fn avm_shim_intn_count_digits(num: *const u32, num_len: usize) -> usize;
         pub fn avm_shim_intn_to_double(num: *const u32, num_len: usize, sign: i32) -> f64;
+        pub fn avm_shim_intn_from_double(dnum: f64, out: *mut u32, out_sign: *mut i32) -> i32;
+        pub fn avm_shim_intn_from_uint64(value: u64, out: *mut u32);
+        pub fn avm_shim_intn_from_int64(value: i64, out: *mut u32, out_sign: *mut i32);
+        pub fn avm_shim_intn_to_uint64(num: *const u32) -> u64;
+        pub fn avm_shim_intn_to_int64(num: *const u32, len: usize, sign: i32) -> i64;
+        pub fn avm_shim_intn_fits_int64(num: *const u32, len: usize, sign: i32) -> bool;
+        pub fn avm_shim_intn_is_uint64(num: *const u32, len: usize) -> bool;
+        pub fn avm_shim_intn_required_digits_for_unsigned_integer(size_in_bytes: usize) -> usize;
+        pub fn avm_shim_intn_negate_sign(sign: i32) -> i32;
+        pub fn avm_shim_intn_copy(num: *const u32, num_len: usize, out: *mut u32, extend_to: usize);
         pub fn avm_shim_intn_add_int64(a: i64, b: i64, out: *mut u32, out_sign: *mut i32) -> usize;
         pub fn avm_shim_intn_sub_int64(a: i64, b: i64, out: *mut u32, out_sign: *mut i32) -> usize;
         pub fn avm_shim_intn_mul_int64(a: i64, b: i64, out: *mut u32, out_sign: *mut i32);
@@ -282,6 +292,10 @@ pub mod ffi {
         pub fn avm_shim_int64_bsr_safe(n: i64, rshift: usize) -> i64;
         pub fn avm_shim_int32_bsl_overflow(n: i32, lshift: usize, out: *mut i32) -> bool;
         pub fn avm_shim_int64_bsl_overflow(n: i64, lshift: usize, out: *mut i64) -> bool;
+        pub fn avm_shim_int32_neg_unsigned(u32: u32) -> i32;
+        pub fn avm_shim_int64_neg_unsigned(u64: u64) -> i64;
+        pub fn avm_shim_int32_cond_neg_unsigned(u32: u32, negative: bool) -> i32;
+        pub fn avm_shim_int64_cond_neg_unsigned(u64: u64, negative: bool) -> i64;
     }
 }
 
@@ -1836,6 +1850,156 @@ pub fn intn_string_cases() -> impl Gen<Value = IntnStringCase> {
         }
     })
     .with_shrink(shrink_intn_string_case)
+}
+
+// ---------------------------------------------------------------------------
+// intn.c double conversion and inline helpers
+// ---------------------------------------------------------------------------
+
+/// Finite double input for `intn_from_double`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntnDoubleCase {
+    pub bits: u64,
+}
+
+impl IntnDoubleCase {
+    pub fn size(&self) -> u64 {
+        u64::from(self.bits != 0)
+    }
+}
+
+#[ephyra::generator]
+pub fn intn_double_case_support(case: &IntnDoubleCase) -> bool {
+    f64::from_bits(case.bits).is_finite()
+}
+
+pub fn intn_double_case_metrics(case: &IntnDoubleCase, _size: usize) -> Vec<(&'static str, f64)> {
+    let magnitude = f64::from_bits(case.bits).abs();
+    let exponent = if magnitude == 0.0 {
+        0.0
+    } else {
+        magnitude.log2()
+    };
+    vec![
+        ("negative", f64::from(u8::from(case.bits >> 63 != 0))),
+        ("exponent", exponent),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_intn_double_case(case: &IntnDoubleCase) -> Vec<IntnDoubleCase> {
+    let mut out = Vec::new();
+    if case.bits != 0 {
+        out.push(IntnDoubleCase { bits: 0 });
+    }
+    out
+}
+
+#[ephyra::generator(intn_double_case_support, metrics = intn_double_case_metrics)]
+pub fn intn_double_cases() -> impl Gen<Value = IntnDoubleCase> {
+    (|g: &mut Source| {
+        let bits = match g.index(6) {
+            0 => {
+                let edges = float_edge_bits();
+                edges[g.index(edges.len())]
+            }
+            1 => draw_finite_float_bits(g),
+            2 => {
+                let sign = (g.int(0u32..=1) as u64) << 63;
+                let exp = g.int(0u32..=0x7FE);
+                let mant = (g.int(0u32..=u32::MAX) as u64) << 20 | g.int(0u32..=0xFFFFF) as u64;
+                sign | (exp as u64) << 52 | mant
+            }
+            3 => ((g.int(-1_000_000i32..=1_000_000) as f64) / 1000.0f64).to_bits(),
+            4 => {
+                // Values around the 256/320-bit bigint boundary.
+                let sign = (g.int(0u32..=1) as u64) << 63;
+                let exp = (1023i32 + g.int(-64i32..=360)) as u64;
+                let mant = (g.int(0u32..=u32::MAX) as u64) << 20 | g.int(0u32..=0xFFFFF) as u64;
+                sign | exp << 52 | mant
+            }
+            _ => {
+                let edges = float_edge_bits();
+                let value = f64::from_bits(edges[g.index(edges.len())]);
+                if g.bool_with(0.5) {
+                    value.to_bits()
+                } else {
+                    (value * 2.0f64.powi(g.int(-32i32..=32))).to_bits()
+                }
+            }
+        };
+        let bits = if f64::from_bits(bits).is_finite() {
+            bits
+        } else {
+            0
+        };
+        IntnDoubleCase { bits }
+    })
+    .with_shrink(shrink_intn_double_case)
+}
+
+/// Signed 64-bit value for `intn` inline conversion helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntnValueCase {
+    pub value: i64,
+}
+
+impl IntnValueCase {
+    pub fn size(&self) -> u64 {
+        self.value.unsigned_abs().min(1_000_000)
+    }
+}
+
+#[ephyra::generator]
+pub fn intn_value_case_support(_case: &IntnValueCase) -> bool {
+    true
+}
+
+pub fn intn_value_case_metrics(case: &IntnValueCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("value", case.value as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_intn_value_case(case: &IntnValueCase) -> Vec<IntnValueCase> {
+    let mut out = Vec::new();
+    if case.value != 0 {
+        out.push(IntnValueCase { value: 0 });
+        if case.value > 1 || case.value < -1 {
+            out.push(IntnValueCase {
+                value: if case.value > 0 { 1 } else { -1 },
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(intn_value_case_support, metrics = intn_value_case_metrics)]
+pub fn intn_value_cases() -> impl Gen<Value = IntnValueCase> {
+    (|g: &mut Source| {
+        let value = match g.index(7) {
+            0 => 0,
+            1 => 1,
+            2 => -1,
+            3 => i64::MAX,
+            4 => i64::MIN,
+            5 => *g.pick(&[
+                255i64,
+                256,
+                65_535,
+                -65_536,
+                u32::MAX as i64,
+                (u32::MAX as i64) + 1,
+                i32::MAX as i64,
+                i32::MIN as i64,
+                0x1_0000_0000,
+                -0x1_0000_0000,
+            ]),
+            6 => g.int(-10_000i32..=10_000) as i64,
+            _ => draw_u64(g) as i64,
+        };
+        IntnValueCase { value }
+    })
+    .with_shrink(shrink_intn_value_case)
 }
 
 // ---------------------------------------------------------------------------

@@ -270,6 +270,62 @@ double avm_shim_intn_to_double(const uint32_t *num, size_t num_len, int32_t sign
     return intn_to_double(num, num_len, (intn_integer_sign_t) sign);
 }
 
+int avm_shim_intn_from_double(double dnum, uint32_t *out, int32_t *out_sign)
+{
+    intn_integer_sign_t sign;
+    int len = intn_from_double(dnum, out, &sign);
+    *out_sign = (int32_t) sign;
+    return len;
+}
+
+void avm_shim_intn_from_uint64(uint64_t value, uint32_t *out)
+{
+    intn_from_uint64(value, out);
+}
+
+void avm_shim_intn_from_int64(int64_t value, uint32_t *out, int32_t *out_sign)
+{
+    intn_integer_sign_t sign;
+    intn_from_int64(value, out, &sign);
+    *out_sign = (int32_t) sign;
+}
+
+uint64_t avm_shim_intn_to_uint64(const uint32_t *num)
+{
+    return intn_to_uint64(num);
+}
+
+int64_t avm_shim_intn_to_int64(const uint32_t *num, size_t len, int32_t sign)
+{
+    return intn_to_int64(num, len, (intn_integer_sign_t) sign);
+}
+
+bool avm_shim_intn_fits_int64(const uint32_t *num, size_t len, int32_t sign)
+{
+    return intn_fits_int64(num, len, (intn_integer_sign_t) sign);
+}
+
+bool avm_shim_intn_is_uint64(const uint32_t *num, size_t len)
+{
+    return intn_is_uint64(num, len);
+}
+
+size_t avm_shim_intn_required_digits_for_unsigned_integer(size_t size_in_bytes)
+{
+    return intn_required_digits_for_unsigned_integer(size_in_bytes);
+}
+
+int32_t avm_shim_intn_negate_sign(int32_t sign)
+{
+    return (int32_t) intn_negate_sign((intn_integer_sign_t) sign);
+}
+
+void avm_shim_intn_copy(
+    const uint32_t *num, size_t num_len, uint32_t *out, size_t extend_to)
+{
+    intn_copy(num, num_len, out, extend_to);
+}
+
 size_t avm_shim_intn_add_int64(int64_t a, int64_t b, uint32_t *out, int32_t *out_sign)
 {
     intn_integer_sign_t sign;
@@ -452,6 +508,26 @@ bool avm_shim_int32_bsl_overflow(int32_t n, size_t lshift, int32_t *out)
 bool avm_shim_int64_bsl_overflow(int64_t n, size_t lshift, int64_t *out)
 {
     return int64_bsl_overflow(n, lshift, out);
+}
+
+int32_t avm_shim_int32_neg_unsigned(uint32_t u32)
+{
+    return int32_neg_unsigned(u32);
+}
+
+int64_t avm_shim_int64_neg_unsigned(uint64_t u64)
+{
+    return int64_neg_unsigned(u64);
+}
+
+int32_t avm_shim_int32_cond_neg_unsigned(uint32_t u32, bool negative)
+{
+    return int32_cond_neg_unsigned(negative, u32);
+}
+
+int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
+{
+    return int64_cond_neg_unsigned(negative, u64);
 }
 
 int avm_shim_intn_parse(const char *buf, size_t buf_len, int base, uint32_t *out,

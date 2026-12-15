@@ -233,6 +233,37 @@ fn utils_integer_helpers_match_reference(case: IntShiftCase) {
         (value as u64) > i64::MAX as u64
     );
 
+    let u32_value = value as u32;
+    let u64_value = value as u64;
+    assert_eq!(
+        unsafe { ffi::avm_shim_int32_neg_unsigned(u32_value) },
+        u32_value.wrapping_neg() as i32
+    );
+    assert_eq!(
+        unsafe { ffi::avm_shim_int64_neg_unsigned(u64_value) },
+        u64_value.wrapping_neg() as i64
+    );
+    for negative in [false, true] {
+        let expected32 = if negative {
+            u32_value.wrapping_neg() as i32
+        } else {
+            u32_value as i32
+        };
+        let expected64 = if negative {
+            u64_value.wrapping_neg() as i64
+        } else {
+            u64_value as i64
+        };
+        assert_eq!(
+            unsafe { ffi::avm_shim_int32_cond_neg_unsigned(u32_value, negative) },
+            expected32
+        );
+        assert_eq!(
+            unsafe { ffi::avm_shim_int64_cond_neg_unsigned(u64_value, negative) },
+            expected64
+        );
+    }
+
     assert_eq!(
         unsafe { ffi::avm_shim_int64_bsr_safe(value, shift) },
         reference_bsr64(value, shift),
