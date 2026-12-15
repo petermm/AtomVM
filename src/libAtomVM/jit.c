@@ -1845,6 +1845,26 @@ static term jit_put_map_assoc(Context *ctx, JITState *jit_state, term src, size_
     size_t src_size = term_get_map_size(src);
     size_t new_map_size = src_size + new_entries;
     bool is_shared = new_entries == 0;
+    if (is_shared) {
+        // The keys tuple is shared with src: only values may be updated.
+        term map = term_alloc_map_maybe_shared(src_size, term_get_map_keys(src), &ctx->heap);
+        for (size_t j = 0; j < src_size; ++j) {
+            term_set_map_value(map, j, term_get_map_value(src, j));
+        }
+        for (size_t j = 0; j < num_elements; ++j) {
+            term key = kv[2 * j];
+            term value = kv[(2 * j) + 1];
+            int pos = term_find_map_pos(src, key, ctx->global);
+            if (UNLIKELY(pos == TERM_MAP_MEMORY_ALLOC_FAIL)) {
+                set_error(ctx, jit_state, 0, OUT_OF_MEMORY_ATOM);
+                return term_invalid_term();
+            }
+            if (LIKELY(pos >= 0)) {
+                term_set_map_value(map, pos, value);
+            }
+        }
+        return map;
+    }
     //
     //
     //
@@ -1856,7 +1876,7 @@ static term jit_put_map_assoc(Context *ctx, JITState *jit_state, term src, size_
     // Create a new map of the requested size and stitch src
     // and kv together into new map.  Both src and kv are sorted.
     //
-    term map = term_alloc_map_maybe_shared(new_map_size, is_shared ? term_get_map_keys(src) : term_invalid_term(), &ctx->heap);
+    term map = term_alloc_map_maybe_shared(new_map_size, term_invalid_term(), &ctx->heap);
     size_t src_pos = 0;
     uint32_t kv_pos = 0;
     for (size_t j = 0; j < new_map_size; j++) {

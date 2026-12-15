@@ -4960,77 +4960,97 @@ schedule_in:
                     RAISE_ERROR(OUT_OF_MEMORY_ATOM);
                 }
                 src = x_regs[live];
-                //
-                //
-                //
-                struct kv_pair *kv = malloc(num_elements * sizeof(struct kv_pair));
-                if (IS_NULL_PTR(kv)) {
-                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-                }
-                for (uint32_t j = 0; j < num_elements; j++) {
-                    term key, value;
-                    DECODE_COMPACT_TERM(key, list_pc);
-                    DECODE_COMPACT_TERM(value, list_pc);
-                    kv[j].key = key;
-                    kv[j].value = value;
-                }
-                if (UNLIKELY(!sort_kv_pairs(kv, num_elements, ctx->global))) {
-                    free(kv);
-                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-                }
-                //
-                // Create a new map of the requested size and stitch src
-                // and kv together into new map.  Both src and kv are sorted.
-                //
-                term map = term_alloc_map_maybe_shared(new_map_size, is_shared ? term_get_map_keys(src) : term_invalid_term(), &ctx->heap);
-                size_t src_pos = 0;
-                uint32_t kv_pos = 0;
-                for (size_t j = 0; j < new_map_size; j++) {
-                    if (src_pos >= src_size) {
-                        term new_key = kv[kv_pos].key;
-                        term new_value = kv[kv_pos].value;
-                        term_set_map_assoc(map, j, new_key, new_value);
-                        kv_pos++;
-                    } else if (kv_pos >= num_elements) {
-                        term src_key = term_get_map_key(src, src_pos);
-                        term src_value = term_get_map_value(src, src_pos);
-                        term_set_map_assoc(map, j, src_key, src_value);
-                        src_pos++;
-                    } else {
-                        term src_key = term_get_map_key(src, src_pos);
-                        term new_key = kv[kv_pos].key;
-                        // TODO: not sure if exact is the right choice here
-                        switch (term_compare(src_key, new_key, TermCompareExact, ctx->global)) {
-                            case TermLessThan: {
-                                term src_value = term_get_map_value(src, src_pos);
-                                term_set_map_assoc(map, j, src_key, src_value);
-                                src_pos++;
-                                break;
-                            }
+                term map;
+                if (is_shared) {
+                    // The keys tuple is shared with src: only values may be
+                    // updated. Writing key operands (equal but not necessarily
+                    // identical) would mutate src's keys in place.
+                    map = term_alloc_map_maybe_shared(src_size, term_get_map_keys(src), &ctx->heap);
+                    for (size_t j = 0; j < src_size; ++j) {
+                        term_set_map_value(map, j, term_get_map_value(src, j));
+                    }
+                    for (uint32_t j = 0; j < num_elements; ++j) {
+                        term key, value;
+                        DECODE_COMPACT_TERM(key, list_pc);
+                        DECODE_COMPACT_TERM(value, list_pc);
+                        int pos = term_find_map_pos(src, key, ctx->global);
+                        if (UNLIKELY(pos == TERM_MAP_MEMORY_ALLOC_FAIL)) {
+                            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                        }
+                        if (LIKELY(pos >= 0)) {
+                            term_set_map_value(map, pos, value);
+                        }
+                    }
+                } else {
+                    struct kv_pair *kv = malloc(num_elements * sizeof(struct kv_pair));
+                    if (IS_NULL_PTR(kv)) {
+                        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                    }
+                    for (uint32_t j = 0; j < num_elements; j++) {
+                        term key, value;
+                        DECODE_COMPACT_TERM(key, list_pc);
+                        DECODE_COMPACT_TERM(value, list_pc);
+                        kv[j].key = key;
+                        kv[j].value = value;
+                    }
+                    if (UNLIKELY(!sort_kv_pairs(kv, num_elements, ctx->global))) {
+                        free(kv);
+                        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                    }
+                    //
+                    // Create a new map of the requested size and stitch src
+                    // and kv together into new map.  Both src and kv are sorted.
+                    //
+                    map = term_alloc_map_maybe_shared(new_map_size, term_invalid_term(), &ctx->heap);
+                    size_t src_pos = 0;
+                    uint32_t kv_pos = 0;
+                    for (size_t j = 0; j < new_map_size; j++) {
+                        if (src_pos >= src_size) {
+                            term new_key = kv[kv_pos].key;
+                            term new_value = kv[kv_pos].value;
+                            term_set_map_assoc(map, j, new_key, new_value);
+                            kv_pos++;
+                        } else if (kv_pos >= num_elements) {
+                            term src_key = term_get_map_key(src, src_pos);
+                            term src_value = term_get_map_value(src, src_pos);
+                            term_set_map_assoc(map, j, src_key, src_value);
+                            src_pos++;
+                        } else {
+                            term src_key = term_get_map_key(src, src_pos);
+                            term new_key = kv[kv_pos].key;
+                            // TODO: not sure if exact is the right choice here
+                            switch (term_compare(src_key, new_key, TermCompareExact, ctx->global)) {
+                                case TermLessThan: {
+                                    term src_value = term_get_map_value(src, src_pos);
+                                    term_set_map_assoc(map, j, src_key, src_value);
+                                    src_pos++;
+                                    break;
+                                }
 
-                            case TermGreaterThan: {
-                                term new_value = kv[kv_pos].value;
-                                term_set_map_assoc(map, j, new_key, new_value);
-                                kv_pos++;
-                                break;
-                            }
+                                case TermGreaterThan: {
+                                    term new_value = kv[kv_pos].value;
+                                    term_set_map_assoc(map, j, new_key, new_value);
+                                    kv_pos++;
+                                    break;
+                                }
 
-                            case TermEquals: {
-                                term new_value = kv[kv_pos].value;
-                                term_set_map_assoc(map, j, src_key, new_value);
-                                src_pos++;
-                                kv_pos++;
-                                break;
-                            }
+                                case TermEquals: {
+                                    term new_value = kv[kv_pos].value;
+                                    term_set_map_assoc(map, j, src_key, new_value);
+                                    src_pos++;
+                                    kv_pos++;
+                                    break;
+                                }
 
-                            case TermCompareMemoryAllocFail: {
-                                free(kv);
-                                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                                case TermCompareMemoryAllocFail: {
+                                    free(kv);
+                                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                                }
                             }
                         }
                     }
+                    free(kv);
                 }
-                free(kv);
 
                 WRITE_REGISTER_GC_SAFE(dreg, map);
                 break;
