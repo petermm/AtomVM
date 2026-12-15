@@ -28,6 +28,7 @@ start() ->
     ok = test_intn_bitwise(),
     ok = test_intn_shifts(),
     ok = test_intn_parse(),
+    ok = test_float_to_bigint(),
     ok = test_utf32_decode(),
     0.
 
@@ -100,6 +101,27 @@ test_intn_parse() ->
     %% digit goes through intn_parse after the int64 fast path.
     -92233720368547758080 = binary_to_integer(id(<<"-92233720368547758080">>)),
     -16#80000000000000000 = binary_to_integer(id(<<"-80000000000000000">>), id(16)),
+    ok.
+
+test_float_to_bigint() ->
+    Base = id(1.0e20),
+    ExpectedBase = id(100000000000000000000),
+    ExpectedBase = id(trunc(Base)),
+    ExpectedBase = id(floor(Base)),
+    ExpectedBase = id(ceil(Base)),
+    ExpectedBase = id(round(Base)),
+    NegExpectedBase = id(-ExpectedBase),
+    NegExpectedBase = id(floor(id(-Base))),
+    NegExpectedBase = id(ceil(id(-Base))),
+
+    Large = id(id(Base) * id(4294967296.0) * id(4294967296.0)),
+    ExpectedLarge = id(ExpectedBase * id(1 bsl 64)),
+    ExpectedLarge = id(trunc(Large)),
+    ExpectedLarge = id(floor(Large)),
+    ExpectedLarge = id(ceil(Large)),
+    ExpectedLarge = id(round(Large)),
+    NegExpectedLarge = id(-ExpectedLarge),
+    NegExpectedLarge = id(trunc(id(-Large))),
     ok.
 
 test_utf32_decode() ->
