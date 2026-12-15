@@ -238,3 +238,5 @@ X(IS_EXPORTED_ATOM, "\xB", "is_exported")
 
 X(INVALID_AVM_ATOM, "\xB", "invalid_avm")
 X(BADFILE_ATOM, "\x7", "badfile")
+
+X(PERF_COUNTER_ATOM, "\xC", "perf_counter")

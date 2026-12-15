@@ -37,6 +37,7 @@ start() ->
     ok = expect(fun() -> erlang:system_time(not_a_time_unit) end, badarg),
 
     ok = test_system_time_to_universal_time(),
+    ok = test_time_bif_units(),
 
     0.
 
@@ -190,4 +191,18 @@ test_nanosecond_universal_time() ->
 test_native_universal_time() ->
     {{1970, 1, 1}, {0, 0, 0}} = calendar:system_time_to_universal_time(0, native),
     {{1970, 1, 1}, {0, 0, 1}} = calendar:system_time_to_universal_time(1000000000, native),
+    ok.
+
+test_time_bif_units() ->
+    true = is_integer(erlang:monotonic_time(id(perf_counter))),
+    true = is_integer(erlang:system_time(id(perf_counter))),
+    true = abs(erlang:monotonic_time(id(1000)) - erlang:monotonic_time(id(millisecond))) =< 100,
+    true = abs(erlang:system_time(id(1000000)) - erlang:system_time(id(microsecond))) =< 100000,
+    {{1970, 1, 1}, {0, 0, 1}} = calendar:system_time_to_universal_time(
+        id(1000000000), id(perf_counter)
+    ),
+
+    ok = expect(fun() -> erlang:monotonic_time(id(0)) end, badarg),
+    ok = expect(fun() -> erlang:monotonic_time(id(-1000)) end, badarg),
+    ok = expect(fun() -> erlang:system_time(id(0)) end, badarg),
     ok.

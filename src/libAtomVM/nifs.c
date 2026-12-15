@@ -2111,6 +2111,46 @@ term nif_erlang_make_ref_0(Context *ctx, int argc, term argv[])
     return term_from_ref_ticks(ref_ticks, &ctx->heap);
 }
 
+// Converts a non-negative timespec to the requested time unit, as
+// erlang:monotonic_time/1 and erlang:system_time/1 do. Integer units are
+// frequencies (units per second); results outside the int64 range raise
+// badarg (OTP would return a bignum through its trap to Erlang code).
+// The deprecated plural unit names are deliberately not accepted.
+static term time_from_sec_nsec(Context *ctx, int64_t tv_sec, int64_t tv_nsec, term unit)
+{
+    if (unit == SECOND_ATOM) {
+        return make_maybe_boxed_int64(ctx, tv_sec);
+
+    } else if (unit == MILLISECOND_ATOM) {
+        return make_maybe_boxed_int64(ctx, tv_sec * 1000 + tv_nsec / 1000000);
+
+    } else if (unit == MICROSECOND_ATOM) {
+        return make_maybe_boxed_int64(ctx, tv_sec * 1000000 + tv_nsec / 1000);
+
+    } else if (unit == NANOSECOND_ATOM || unit == NATIVE_ATOM || unit == PERF_COUNTER_ATOM) {
+        return make_maybe_boxed_int64(ctx, tv_sec * INT64_C(1000000000) + tv_nsec);
+
+    } else if (term_is_int64(unit)) {
+        int64_t freq = term_to_int64(unit);
+        if (UNLIKELY(freq <= 0)) {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        if (UNLIKELY(tv_sec != 0 && freq > INT64_MAX / tv_sec)) {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        int64_t result = tv_sec * freq;
+        // (tv_nsec * freq) / 1e9, split so intermediates stay in int64.
+        int64_t rem_part = tv_nsec * (freq / 1000000000) + tv_nsec * (freq % 1000000000) / 1000000000;
+        if (UNLIKELY(rem_part > INT64_MAX - result)) {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        return make_maybe_boxed_int64(ctx, result + rem_part);
+
+    } else {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+}
+
 term nif_erlang_monotonic_time_1(Context *ctx, int argc, term argv[])
 {
     UNUSED(ctx);
@@ -2125,21 +2165,7 @@ term nif_erlang_monotonic_time_1(Context *ctx, int argc, term argv[])
     struct timespec ts;
     sys_monotonic_time(&ts);
 
-    if (unit == SECOND_ATOM) {
-        return make_maybe_boxed_int64(ctx, ts.tv_sec);
-
-    } else if (unit == MILLISECOND_ATOM) {
-        return make_maybe_boxed_int64(ctx, ((int64_t) ts.tv_sec) * 1000UL + ts.tv_nsec / 1000000UL);
-
-    } else if (unit == MICROSECOND_ATOM) {
-        return make_maybe_boxed_int64(ctx, ((int64_t) ts.tv_sec) * 1000000UL + ts.tv_nsec / 1000UL);
-
-    } else if (unit == NANOSECOND_ATOM || unit == NATIVE_ATOM) {
-        return make_maybe_boxed_int64(ctx, ((int64_t) ts.tv_sec) * INT64_C(1000000000) + ts.tv_nsec);
-
-    } else {
-        RAISE_ERROR(BADARG_ATOM);
-    }
+    return time_from_sec_nsec(ctx, ts.tv_sec, ts.tv_nsec, unit);
 }
 
 term nif_erlang_system_time_1(Context *ctx, int argc, term argv[])
@@ -2156,21 +2182,7 @@ term nif_erlang_system_time_1(Context *ctx, int argc, term argv[])
     struct timespec ts;
     sys_time(&ts);
 
-    if (unit == SECOND_ATOM) {
-        return make_maybe_boxed_int64(ctx, ts.tv_sec);
-
-    } else if (unit == MILLISECOND_ATOM) {
-        return make_maybe_boxed_int64(ctx, ((int64_t) ts.tv_sec) * 1000UL + ts.tv_nsec / 1000000UL);
-
-    } else if (unit == MICROSECOND_ATOM) {
-        return make_maybe_boxed_int64(ctx, ((int64_t) ts.tv_sec) * 1000000UL + ts.tv_nsec / 1000UL);
-
-    } else if (unit == NANOSECOND_ATOM || unit == NATIVE_ATOM) {
-        return make_maybe_boxed_int64(ctx, ((int64_t) ts.tv_sec) * INT64_C(1000000000) + ts.tv_nsec);
-
-    } else {
-        RAISE_ERROR(BADARG_ATOM);
-    }
+    return time_from_sec_nsec(ctx, ts.tv_sec, ts.tv_nsec, unit);
 }
 
 static term build_datetime_from_tm(Context *ctx, struct tm *broken_down_time)
@@ -2367,7 +2379,8 @@ term nif_calendar_system_time_to_universal_time_2(Context *ctx, int argc, term a
         units_per_second = 1000;
     } else if (argv[1] == MICROSECOND_ATOM) {
         units_per_second = 1000000;
-    } else if (argv[1] == NANOSECOND_ATOM || argv[1] == NATIVE_ATOM) {
+    } else if (
+        argv[1] == NANOSECOND_ATOM || argv[1] == NATIVE_ATOM || argv[1] == PERF_COUNTER_ATOM) {
         units_per_second = INT64_C(1000000000);
     } else {
         RAISE_ERROR(BADARG_ATOM);
