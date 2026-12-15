@@ -69,15 +69,11 @@ static void utoa10(unsigned int int_value, char *integer_string)
 
     // let's avoid divisions
     size_t integer_string_len = 1;
-    if (UNLIKELY(integer_string_len >= 1000)) {
-        integer_string_len = 4;
-    } else if (UNLIKELY(integer_string_len >= 100)) {
-        integer_string_len = 3;
-    } else if (integer_string_len >= 10) {
-        integer_string_len = 2;
+    for (unsigned int v = int_value; v >= 10; v /= 10) {
+        integer_string_len++;
     }
 
-    int ix = 1;
+    size_t ix = 1;
     do {
         unsigned int digit = int_value % 10;
         integer_string[integer_string_len - ix] = '0' + digit;

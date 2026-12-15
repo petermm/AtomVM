@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "atom.h"
 #include "bitstring.h"
 #include "float_utils.h"
 #include "intn.h"
@@ -438,6 +439,34 @@ int avm_shim_int64_parse_ascii_buf(
 {
     return int64_parse_ascii_buf(
         buf, buf_len, (unsigned int) base, (buf_to_int64_options_t) options, out);
+}
+
+void avm_shim_atom_string_to_c(
+    const uint8_t *data, size_t len, char *buf, size_t bufsize)
+{
+    uint8_t atom_string[256];
+    atom_string[0] = (uint8_t) len;
+    memcpy(atom_string + 1, data, len);
+    atom_string_to_c(atom_string, buf, bufsize);
+}
+
+int avm_shim_atom_are_equals(
+    const uint8_t *a, size_t a_len, const uint8_t *b, size_t b_len)
+{
+    uint8_t atom_a[256];
+    uint8_t atom_b[256];
+    atom_a[0] = (uint8_t) a_len;
+    memcpy(atom_a + 1, a, a_len);
+    atom_b[0] = (uint8_t) b_len;
+    memcpy(atom_b + 1, b, b_len);
+    return atom_are_equals(atom_a, atom_b);
+}
+
+void avm_shim_atom_write_mfa(char *buf, size_t buf_size, const uint8_t *module,
+    size_t module_len, const uint8_t *function, size_t function_len, uint32_t arity)
+{
+    atom_write_mfa(
+        buf, buf_size, module_len, module, function_len, function, (unsigned int) arity);
 }
 
 size_t avm_shim_size_align_up_pow2(size_t n, size_t align)
