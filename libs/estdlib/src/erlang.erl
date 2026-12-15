@@ -45,6 +45,7 @@
     map_get/2,
     monotonic_time/0,
     monotonic_time/1,
+    convert_time_unit/3,
     min/2,
     max/2,
     '=='/2,
@@ -250,7 +251,14 @@
     maybe_improper_list(byte() | bitstring() | bitstring_list(), bitstring() | []).
 
 -type mem_type() :: binary.
--type time_unit() :: second | millisecond | microsecond | nanosecond | native.
+-type time_unit() ::
+    pos_integer()
+    | second
+    | millisecond
+    | microsecond
+    | nanosecond
+    | native
+    | perf_counter.
 -type timestamp() :: {
     MegaSecs :: non_neg_integer(), Secs :: non_neg_integer(), MicroSecs :: non_neg_integer
 }.
@@ -911,6 +919,56 @@ monotonic_time() ->
 -spec monotonic_time(Unit :: time_unit()) -> integer().
 monotonic_time(_Unit) ->
     erlang:nif_error(undefined).
+
+%%-----------------------------------------------------------------------------
+%% @param   Time      the time to convert
+%% @param   FromUnit  unit of Time, or a frequency (units per second)
+%% @param   ToUnit    unit to convert to, or a frequency (units per second)
+%% @returns Time converted from FromUnit to ToUnit, rounded toward negative infinity
+%% @doc     Convert a time value between time units, as `erlang:convert_time_unit/3'.
+%%
+%% AtomVM's native time unit is the nanosecond (see `monotonic_time/1'), so
+%% its frequency is 1,000,000,000. Invalid times and units raise `badarg'.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec convert_time_unit(
+    Time :: integer(),
+    FromUnit :: time_unit() | pos_integer(),
+    ToUnit :: time_unit() | pos_integer()
+) -> integer().
+convert_time_unit(Time, FromUnit, ToUnit) ->
+    case erlang:is_integer(Time) of
+        true ->
+            Numerator = Time * time_unit_frequency(ToUnit),
+            floor_div(Numerator, time_unit_frequency(FromUnit));
+        false ->
+            erlang:error(badarg)
+    end.
+
+time_unit_frequency(second) ->
+    1;
+time_unit_frequency(millisecond) ->
+    1000;
+time_unit_frequency(microsecond) ->
+    1000000;
+time_unit_frequency(nanosecond) ->
+    1000000000;
+time_unit_frequency(native) ->
+    1000000000;
+time_unit_frequency(perf_counter) ->
+    1000000000;
+time_unit_frequency(Frequency) ->
+    case erlang:is_integer(Frequency) andalso Frequency > 0 of
+        true ->
+            Frequency;
+        false ->
+            erlang:error(badarg)
+    end.
+
+floor_div(Numerator, Denominator) when Numerator >= 0 ->
+    Numerator div Denominator;
+floor_div(Numerator, Denominator) ->
+    -((-Numerator + Denominator - 1) div Denominator).
 
 %%-----------------------------------------------------------------------------
 %% @returns the process directory

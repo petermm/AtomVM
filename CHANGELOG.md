@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Added an optional Ephyra embedded target replay harness (`AVM_EPHYRA_TARGET_REPLAY`)
   that replays deterministic host-generated C test cases on ESP32 and RP2 firmware
+- Added `erlang:convert_time_unit/3`
 
 ### Changed
 - `Map#{Key := Value}` now raises `{badkey, Key}` instead of `badarg` when the key is missing
