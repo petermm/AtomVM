@@ -1,0 +1,349 @@
+//! Build AtomVM's host runtime (libAtomVM and the generic_unix platform
+//! library) into a dedicated CMake build directory, compiled with
+//! AddressSanitizer and UBSan by default, and compile the C shim that Rust
+//! calls. The AtomVM CMake build itself is left alone.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn command_in_path(name: &str) -> bool {
+    env::var_os("PATH")
+        .map(|paths| {
+            env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join(name);
+                candidate.is_file()
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn cmake_cache_value(cache: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    cache.lines().find_map(|line| {
+        let rest = line.strip_prefix(&prefix)?;
+        let (_, value) = rest.split_once('=')?;
+        Some(value.to_string())
+    })
+}
+
+/// Whether rustc is instrumenting Rust code with LLVM coverage. Combining it
+/// with C instrumentation is not supported: rustc's profile runtime and the
+/// clang 21 profile runtime use incompatible record layouts and both register
+/// at exit, which crashes when writing the profile.
+fn rust_is_instrumented() -> bool {
+    let encoded = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let flags: Vec<&str> = encoded.split('\x1f').collect();
+    let mut enabled = false;
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i];
+        let value = if let Some(rest) = flag.strip_prefix("-Cinstrument-coverage") {
+            Some(rest)
+        } else if flag == "-C"
+            && flags
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("instrument-coverage"))
+        {
+            i += 1;
+            Some(&flags[i]["instrument-coverage".len()..])
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            let value = value.trim_start_matches('=').to_ascii_lowercase();
+            enabled = !matches!(value.as_str(), "no" | "off" | "false" | "n" | "0");
+        }
+        i += 1;
+    }
+    enabled
+}
+
+fn clang_runtime_file(compiler: &str, name: &str) -> PathBuf {
+    let resource_dir = Command::new(compiler)
+        .arg("-print-resource-dir")
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        .filter(|dir| !dir.is_empty())
+        .unwrap_or_else(|| panic!("failed to query clang resource directory"));
+    let path = PathBuf::from(resource_dir).join("lib/darwin").join(name);
+    if !path.is_file() {
+        panic!(
+            "clang runtime not found at {} (is `{compiler}` clang?)",
+            path.display()
+        );
+    }
+    path
+}
+
+fn run(command: &mut Command, what: &str) {
+    let status = command
+        .status()
+        .unwrap_or_else(|err| panic!("failed to start {what}: {err}"));
+    if !status.success() {
+        panic!("{what} failed with {status}");
+    }
+}
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    let atomvm_root = manifest_dir
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("src/libAtomVM/bitstring.c").is_file())
+        .expect("ephyra crate must live inside the AtomVM repository")
+        .to_path_buf();
+
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=csrc/avm_shim.c");
+    println!(
+        "cargo:rerun-if-changed={}",
+        atomvm_root.join("src/libAtomVM").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        atomvm_root.join("src/platforms/generic_unix/lib").display()
+    );
+    for var in [
+        "CC",
+        "EPHYRA_ATOMVM_BUILD_DIR",
+        "EPHYRA_ATOMVM_CMAKE_ARGS",
+        "EPHYRA_ATOMVM_NO_SANITIZE",
+        "CMAKE_GENERATOR",
+        "CMAKE_PREFIX_PATH",
+        "CARGO_FEATURE_COVERAGE",
+        "CARGO_ENCODED_RUSTFLAGS",
+    ] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+
+    let build_dir = env::var_os("EPHYRA_ATOMVM_BUILD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest_dir.join("target/atomvm-build"));
+    let sanitize = env::var_os("EPHYRA_ATOMVM_NO_SANITIZE").is_none();
+    let coverage = env::var_os("CARGO_FEATURE_COVERAGE").is_some();
+    let rust_instrumented = rust_is_instrumented();
+    if coverage && rust_instrumented {
+        panic!(
+            "the `coverage` feature instruments AtomVM's C code with clang and links \
+             clang's profile runtime; building with RUSTFLAGS=\"-C instrument-coverage\" \
+             as well links a second, incompatible LLVM profile runtime. Drop one of them."
+        );
+    }
+
+    let compiler = env::var("CC").unwrap_or_else(|_| {
+        if command_in_path("clang") {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        }
+    });
+
+    let mut cflags = Vec::new();
+    if sanitize {
+        cflags.extend([
+            "-fsanitize=address,undefined".to_string(),
+            "-fno-sanitize-recover=all".to_string(),
+            "-fno-omit-frame-pointer".to_string(),
+        ]);
+    }
+    if coverage {
+        cflags.extend([
+            "-fprofile-instr-generate".to_string(),
+            "-fcoverage-mapping".to_string(),
+        ]);
+    }
+    cflags.push("-g".to_string());
+
+    let mut configure = Command::new("cmake");
+    configure
+        .arg("-S")
+        .arg(&atomvm_root)
+        .arg("-B")
+        .arg(&build_dir)
+        .arg("-DCMAKE_BUILD_TYPE=Debug")
+        .arg("-DAVM_BUILD_RUNTIME_ONLY=ON")
+        .arg("-DAVM_DISABLE_JIT=ON")
+        .arg("-DAVM_DISABLE_JIT_DWARF=ON")
+        .arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+        .arg(format!("-DCMAKE_C_COMPILER={compiler}"))
+        .arg(format!("-DCMAKE_C_FLAGS={}", cflags.join(" ")));
+
+    if env::var_os("CMAKE_GENERATOR").is_none() && command_in_path("ninja") {
+        configure.arg("-G").arg("Ninja");
+    }
+    if env::var_os("CMAKE_PREFIX_PATH").is_none() {
+        // The host build often finds a Homebrew MbedTLS through this prefix;
+        // it is optional, AtomVM builds without MbedTLS too.
+        for prefix in ["/opt/homebrew/opt/mbedtls@3", "/usr/local/opt/mbedtls@3"] {
+            if Path::new(prefix).is_dir() {
+                configure.arg(format!("-DCMAKE_PREFIX_PATH={prefix}"));
+                break;
+            }
+        }
+    }
+    if let Ok(extra) = env::var("EPHYRA_ATOMVM_CMAKE_ARGS") {
+        for arg in extra.split_whitespace() {
+            configure.arg(arg);
+        }
+    }
+    run(&mut configure, "CMake configure");
+
+    let uname = Command::new("uname")
+        .arg("-s")
+        .output()
+        .expect("failed to run uname -s");
+    let os_name = String::from_utf8_lossy(&uname.stdout).trim().to_string();
+    let uname = Command::new("uname")
+        .arg("-m")
+        .output()
+        .expect("failed to run uname -m");
+    let arch = String::from_utf8_lossy(&uname.stdout).trim().to_string();
+    let platform_lib_target = format!("libAtomVM{os_name}-{arch}");
+
+    let mut build = Command::new("cmake");
+    build
+        .arg("--build")
+        .arg(&build_dir)
+        .arg("--target")
+        .arg("libAtomVM")
+        .arg(&platform_lib_target)
+        .arg("--parallel");
+    run(&mut build, "CMake build");
+
+    let core_lib = build_dir.join("src/platforms/generic_unix/libAtomVM/liblibAtomVM.a");
+    let platform_dir = build_dir.join("src/platforms/generic_unix/lib");
+    let platform_lib = fs::read_dir(&platform_dir)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", platform_dir.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension().and_then(|e| e.to_str()) == Some("a")
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| name.starts_with("liblibAtomVM"))
+        })
+        .unwrap_or_else(|| panic!("platform library not found in {}", platform_dir.display()));
+
+    let cache = fs::read_to_string(build_dir.join("CMakeCache.txt")).unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    if target_os == "linux" {
+        println!("cargo:rustc-link-arg=-Wl,--start-group");
+    }
+    println!("cargo:rustc-link-arg={}", core_lib.display());
+    println!("cargo:rustc-link-arg={}", platform_lib.display());
+    if target_os == "linux" {
+        println!("cargo:rustc-link-arg=-Wl,--end-group");
+    }
+
+    println!("cargo:rustc-link-lib=m");
+    println!("cargo:rustc-link-lib=z");
+    if target_os == "linux" {
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=dl");
+    }
+
+    if let Some(mbedtls_dir) = cmake_cache_value(&cache, "MbedTLS_DIR") {
+        let dir = PathBuf::from(mbedtls_dir);
+        if let Some(lib_dir) = dir.parent().and_then(Path::parent) {
+            println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        }
+        println!("cargo:rustc-link-lib=mbedtls");
+        println!("cargo:rustc-link-lib=mbedx509");
+        println!("cargo:rustc-link-lib=mbedcrypto");
+    } else if cache.lines().any(|line| line.starts_with("MBEDTLS:")) {
+        if let Some(mbedtls) = cmake_cache_value(&cache, "MBEDTLS") {
+            if let Some(lib_dir) = Path::new(&mbedtls).parent() {
+                println!("cargo:rustc-link-search=native={}", lib_dir.display());
+            }
+        }
+        println!("cargo:rustc-link-lib=mbedtls");
+        println!("cargo:rustc-link-lib=mbedx509");
+        println!("cargo:rustc-link-lib=mbedcrypto");
+    }
+
+    if sanitize {
+        println!("cargo:rustc-link-arg=-fsanitize=address,undefined");
+        println!("cargo:rustc-link-arg=-fno-sanitize-recover=all");
+        if target_os == "macos" {
+            // rustc links with -nodefaultlibs on macOS, so the clang driver
+            // does not add its sanitizer runtime for the -fsanitize link arg.
+            let runtime = clang_runtime_file(&compiler, "libclang_rt.asan_osx_dynamic.dylib");
+            println!("cargo:rustc-link-arg={}", runtime.display());
+            println!(
+                "cargo:rustc-link-arg=-Wl,-rpath,{}",
+                runtime.parent().unwrap().display()
+            );
+        }
+    }
+    if coverage {
+        println!("cargo:rustc-link-arg=-fprofile-instr-generate");
+        if target_os == "macos" {
+            let runtime = clang_runtime_file(&compiler, "libclang_rt.profile_osx.a");
+            println!("cargo:rustc-link-arg={}", runtime.display());
+        }
+    }
+
+    // Reuse the exact preprocessor definitions AtomVM compiled `bitstring.c`
+    // with, so structures and feature macros have the same layout in the shim.
+    let compile_commands_path = build_dir.join("compile_commands.json");
+    let mut defines: Vec<String> = Vec::new();
+    if let Ok(commands) = fs::read_to_string(&compile_commands_path) {
+        let mut current_command: Option<&str> = None;
+        for line in commands.lines() {
+            if let Some(rest) = line.split_once("\"command\":") {
+                let command = rest.1.trim().trim_end_matches(',');
+                current_command = Some(command);
+            }
+            if let Some(rest) = line.split_once("\"file\":") {
+                let file = rest.1.trim().trim_end_matches(',');
+                if file.contains("src/libAtomVM/bitstring.c") {
+                    if let Some(command) = current_command {
+                        for token in command.split_whitespace() {
+                            if token.starts_with("-D") {
+                                let define = token.trim_matches('"');
+                                if !defines.iter().any(|d| d == define) {
+                                    defines.push(define.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if defines.is_empty() {
+        panic!(
+            "could not read compiler definitions for src/libAtomVM/bitstring.c from {}; \
+             use a CMake generator that exports compile_commands.json (Ninja or Unix Makefiles)",
+            compile_commands_path.display()
+        );
+    }
+
+    let mut shim = cc::Build::new();
+    shim.file(manifest_dir.join("csrc/avm_shim.c"))
+        .compiler(&compiler)
+        .include(atomvm_root.join("src/libAtomVM"))
+        .include(atomvm_root.join("src/platforms/generic_unix/lib"))
+        .include(build_dir.join("src/platforms/generic_unix/libAtomVM"))
+        .include(build_dir.join("src/libAtomVM"))
+        .flag("-std=c11")
+        .warnings(true);
+    for define in &defines {
+        shim.flag(define);
+    }
+    if sanitize {
+        shim.flag("-fsanitize=address,undefined")
+            .flag("-fno-sanitize-recover=all")
+            .flag("-fno-omit-frame-pointer");
+    }
+    if coverage {
+        shim.flag("-fprofile-instr-generate")
+            .flag("-fcoverage-mapping");
+    }
+    shim.flag("-g").compile("avm_shim");
+}
