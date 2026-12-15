@@ -1,0 +1,359 @@
+//! Deterministic regression tests for bugs found by the Ephyra properties.
+//!
+//! Each test pins a minimal input that previously triggered undefined
+//! behaviour, an out-of-bounds access, or an incorrect result in
+//! `src/libAtomVM/bitstring.c` or `src/libAtomVM/intn.c`.
+
+use atomvm_ephyra::{ffi, INTN_NEGATIVE, INTN_POSITIVE};
+
+const SENTINEL: u32 = 0xDEAD_BEEF;
+
+// ---------------------------------------------------------------------------
+// bitstring.c
+// ---------------------------------------------------------------------------
+
+#[test]
+fn utf32_decode_high_bit_bytes_are_not_signed_shift_overflow() {
+    // These words have bit 31 set (so they are invalid Unicode scalar values).
+    // Shifting the high byte in signed `int` used to overflow before the
+    // validity check rejected the value.
+    let invalid: &[([u8; 4], i32)] = &[
+        ([0x80, 0x00, 0x00, 0x00], 0), // big endian
+        ([0x00, 0x00, 0x00, 0x80], 2), // little endian
+        ([0xF4, 0xFF, 0xFF, 0xFF], 0), // big endian
+        ([0xFF, 0xFF, 0xFF, 0xF4], 2), // little endian
+    ];
+    for &(bytes, flags) in invalid {
+        let mut c = -1234i32;
+        let ok = unsafe {
+            ffi::avm_shim_bitstring_utf32_decode(bytes.as_ptr(), bytes.len(), &mut c, flags)
+        };
+        assert!(
+            !ok,
+            "bytes={bytes:?} flags={flags:#x} unexpectedly decoded to {c:#x}"
+        );
+        assert_eq!(c, -1234);
+    }
+
+    let native_invalid = if cfg!(target_endian = "little") {
+        [0x00, 0x00, 0x00, 0x80]
+    } else {
+        [0x80, 0x00, 0x00, 0x00]
+    };
+    let mut c = -1234i32;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_utf32_decode(
+            native_invalid.as_ptr(),
+            native_invalid.len(),
+            &mut c,
+            0x10,
+        )
+    };
+    assert!(!ok);
+    assert_eq!(c, -1234);
+
+    // Valid boundary values still decode correctly through the unsigned path.
+    let valid: &[([u8; 4], i32, u32)] = &[
+        ([0x00, 0x10, 0xFF, 0xFF], 0, 0x10_FFFF),
+        ([0xFF, 0xFF, 0x10, 0x00], 2, 0x10_FFFF),
+        ([0x00, 0x00, 0x00, 0x41], 0, 0x41),
+        ([0x41, 0x00, 0x00, 0x00], 2, 0x41),
+    ];
+    for &(bytes, flags, expected) in valid {
+        let mut c = 0i32;
+        let ok = unsafe {
+            ffi::avm_shim_bitstring_utf32_decode(bytes.as_ptr(), bytes.len(), &mut c, flags)
+        };
+        assert!(ok, "bytes={bytes:?} flags={flags:#x}");
+        assert_eq!(c as u32, expected);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// intn.c
+// ---------------------------------------------------------------------------
+
+#[test]
+fn intn_division_does_not_overflow_signed_shifts() {
+    // Single-limb divisor where a quotient limb multiplied by the divisor
+    // exceeds INT_MAX (old `q[j] * v[0]` in divmnu16).
+    let dividend = [0u32, 0xFFFE_FFFF];
+    let divisor = [0xFFFFu32];
+    let mut q = [SENTINEL; 3];
+    let mut r = [SENTINEL; 2];
+    let mut r_len = usize::MAX;
+    let q_len = unsafe {
+        ffi::avm_shim_intn_divu(
+            dividend.as_ptr(),
+            dividend.len(),
+            divisor.as_ptr(),
+            divisor.len(),
+            q.as_mut_ptr(),
+            r.as_mut_ptr(),
+            &mut r_len,
+        )
+    };
+    assert_eq!(q_len, 2);
+    assert_eq!(&q[..q_len], &[0xFFFE_FFFE, 0x0000_FFFF]);
+    assert_eq!(r_len, 1);
+    assert_eq!(&r[..r_len], &[0xFFFE]);
+
+    // Divisor with its top 16-bit limb already normalized (s == 0) so the
+    // remainder unnormalization used to shift a 16-bit limb left by 16 in a
+    // signed `int`.
+    let dividend = [0x1FFF_FFFFu32, 1];
+    let divisor = [0x9000_0000u32];
+    let mut q = [SENTINEL; 3];
+    let mut r = [SENTINEL; 2];
+    let mut r_len = usize::MAX;
+    let q_len = unsafe {
+        ffi::avm_shim_intn_divu(
+            dividend.as_ptr(),
+            dividend.len(),
+            divisor.as_ptr(),
+            divisor.len(),
+            q.as_mut_ptr(),
+            r.as_mut_ptr(),
+            &mut r_len,
+        )
+    };
+    assert_eq!(q_len, 1);
+    assert_eq!(&q[..q_len], &[1]);
+    assert_eq!(r_len, 1);
+    assert_eq!(&r[..r_len], &[0x8FFF_FFFF]);
+}
+
+#[test]
+fn intn_subu_and_add_handle_longer_non_normalized_subtrahend() {
+    // |a| >= |b|, but b has more (zero-padded) limbs than a. The old loop read
+    // past the end of a.
+    let a = [5u32];
+    let b = [1u32, 0];
+    let mut out = [SENTINEL; 3];
+    let len = unsafe {
+        ffi::avm_shim_intn_subu(a.as_ptr(), a.len(), b.as_ptr(), b.len(), out.as_mut_ptr())
+    };
+    assert_eq!(len, 2);
+    assert_eq!(&out[..len], &[4, 0]);
+
+    let mut out = [SENTINEL; 3];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_add(
+            a.as_ptr(),
+            a.len(),
+            INTN_POSITIVE,
+            b.as_ptr(),
+            b.len(),
+            INTN_NEGATIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 2);
+    assert_eq!(sign, INTN_POSITIVE);
+    assert_eq!(&out[..len], &[4, 0]);
+}
+
+#[test]
+fn intn_bnot_handles_magnitude_that_needs_an_extra_digit() {
+    // ~0xFFFF_FFFF == -0x1_0000_0000
+    let a = [0xFFFF_FFFFu32];
+    let mut out = [SENTINEL; 3];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_bnot(
+            a.as_ptr(),
+            a.len(),
+            INTN_POSITIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 2);
+    assert_eq!(sign, INTN_NEGATIVE);
+    assert_eq!(&out[..len], &[0, 1]);
+    assert_eq!(out[2], SENTINEL);
+
+    // ~0xFFFF_FFFF_FFFF_FFFF == -0x1_0000_0000_0000_0000
+    let a = [0xFFFF_FFFFu32, 0xFFFF_FFFF];
+    let mut out = [SENTINEL; 4];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_bnot(
+            a.as_ptr(),
+            a.len(),
+            INTN_POSITIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 3);
+    assert_eq!(sign, INTN_NEGATIVE);
+    assert_eq!(&out[..len], &[0, 0, 1]);
+    assert_eq!(out[3], SENTINEL);
+
+    // Negative operands: ~(-0xFFFF_FFFF) == 0xFFFF_FFFE.
+    let a = [0xFFFF_FFFFu32];
+    let mut out = [SENTINEL; 2];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_bnot(
+            a.as_ptr(),
+            a.len(),
+            INTN_NEGATIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 1);
+    assert_eq!(sign, INTN_POSITIVE);
+    assert_eq!(&out[..len], &[0xFFFF_FFFE]);
+    assert_eq!(out[1], SENTINEL);
+}
+
+#[test]
+fn intn_bitwise_operations_keep_sign_extension_digit() {
+    // -0xFFFF_FFFF & -2 == -0x1_0000_0000
+    let a = [0xFFFF_FFFFu32];
+    let b = [2u32];
+    let mut out = [SENTINEL; 4];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_band(
+            a.as_ptr(),
+            a.len(),
+            INTN_NEGATIVE,
+            b.as_ptr(),
+            b.len(),
+            INTN_NEGATIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 2);
+    assert_eq!(sign, INTN_NEGATIVE);
+    assert_eq!(&out[..len], &[0, 1]);
+
+    // -2 ^ 0xFFFF_FFFE == -0x1_0000_0000
+    let a = [2u32];
+    let b = [0xFFFF_FFFEu32];
+    let mut out = [SENTINEL; 4];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_bxor(
+            a.as_ptr(),
+            a.len(),
+            INTN_NEGATIVE,
+            b.as_ptr(),
+            b.len(),
+            INTN_POSITIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 2);
+    assert_eq!(sign, INTN_NEGATIVE);
+    assert_eq!(&out[..len], &[0, 1]);
+
+    // -2 | 1 == -1
+    let a = [2u32];
+    let b = [1u32];
+    let mut out = [SENTINEL; 4];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_bor(
+            a.as_ptr(),
+            a.len(),
+            INTN_NEGATIVE,
+            b.as_ptr(),
+            b.len(),
+            INTN_POSITIVE,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    assert_eq!(len, 1);
+    assert_eq!(sign, INTN_NEGATIVE);
+    assert_eq!(&out[..len], &[1]);
+}
+
+#[test]
+fn intn_shift_handles_zero_and_non_normalized_inputs() {
+    // Zero input used to index num[counted_digits - 1] out of bounds.
+    let zero = [0u32, 0];
+    let mut out = [SENTINEL; 3];
+    let len = unsafe { ffi::avm_shim_intn_bsl(zero.as_ptr(), zero.len(), 5, out.as_mut_ptr()) };
+    assert_eq!(len, 1);
+    assert_eq!(out[0], 0);
+    assert_eq!(out[1], SENTINEL);
+
+    let mut out = [SENTINEL; 3];
+    let len = unsafe {
+        ffi::avm_shim_intn_bsr(
+            zero.as_ptr(),
+            zero.len(),
+            INTN_POSITIVE,
+            5,
+            out.as_mut_ptr(),
+        )
+    };
+    assert_eq!(len, 1);
+    assert_eq!(out[0], 0);
+    assert_eq!(out[1], SENTINEL);
+
+    // Shift by a whole digit used to copy the unused trailing zero limb and
+    // return length 3 instead of 2.
+    let input = [1u32, 0];
+    let mut out = [SENTINEL; 4];
+    let len = unsafe { ffi::avm_shim_intn_bsl(input.as_ptr(), input.len(), 32, out.as_mut_ptr()) };
+    assert_eq!(len, 2);
+    assert_eq!(&out[..len], &[0, 1]);
+    assert_eq!(out[2], SENTINEL);
+}
+
+#[test]
+fn intn_bsr_negative_rounds_toward_negative_infinity() {
+    // -(2^64 - 1) >> 32 == -2^32, whose magnitude needs two digits.
+    let input = [0xFFFF_FFFFu32, 0xFFFF_FFFF];
+    let mut out = [SENTINEL; 4];
+    let len = unsafe {
+        ffi::avm_shim_intn_bsr(
+            input.as_ptr(),
+            input.len(),
+            INTN_NEGATIVE,
+            32,
+            out.as_mut_ptr(),
+        )
+    };
+    assert_eq!(len, 2);
+    assert_eq!(&out[..len], &[0, 1]);
+
+    // Larger input from the original property failure.
+    let input = [933_524_798u32, 2_147_483_647, 0xFFFF_FFFF, 0xFFFF_FFFF];
+    let mut out = [SENTINEL; 5];
+    let len = unsafe {
+        ffi::avm_shim_intn_bsr(
+            input.as_ptr(),
+            input.len(),
+            INTN_NEGATIVE,
+            64,
+            out.as_mut_ptr(),
+        )
+    };
+    assert_eq!(len, 3);
+    assert_eq!(&out[..len], &[0, 0, 1]);
+}
+
+#[test]
+fn intn_parse_handles_int64_min_without_negation_overflow() {
+    let input = b"-9223372036854775808";
+    let mut out = [SENTINEL; 11];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_parse(input.as_ptr(), input.len(), 10, out.as_mut_ptr(), &mut sign)
+    };
+    assert_eq!(len, 2);
+    assert_eq!(sign, INTN_NEGATIVE);
+    assert_eq!(&out[..len as usize], &[0, 0x8000_0000]);
+}
