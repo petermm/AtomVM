@@ -119,3 +119,523 @@ fn known_boundaries() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// bitstring_copy_bits_incomplete_bytes
+// ---------------------------------------------------------------------------
+
+#[ephyra::test(gen = copy_bits_cases())]
+fn copy_bits_incomplete_bytes_matches_reference_and_keeps_guards(case: CopyBitsCase) {
+    let mut actual = guarded(&case.dst);
+    let mut expected = actual.clone();
+    reference_copy_bits(
+        &mut expected[PAD..PAD + case.dst.len()],
+        case.bits_offset,
+        &case.src,
+        case.bits_count,
+    );
+    unsafe {
+        ffi::avm_shim_bitstring_copy_bits_incomplete_bytes(
+            actual.as_mut_ptr().add(PAD),
+            case.bits_offset,
+            case.src.as_ptr(),
+            case.bits_count,
+        );
+    }
+    assert_eq!(actual, expected);
+}
+
+// ---------------------------------------------------------------------------
+// bitstring_extract_any_integer / bitstring_insert_any_integer
+// ---------------------------------------------------------------------------
+
+use atomvm_ephyra::{
+    codepoint_cases, encoded_bytes_cases, integer_field_cases, CodepointCase, EncodedBytesCase,
+    IntegerFieldCase,
+};
+
+const BIG_ENDIAN: u32 = 0;
+const LITTLE_ENDIAN: u32 = 2;
+const SIGNED: u32 = 4;
+const NATIVE_ENDIAN: u32 = 0x10;
+
+fn is_little_endian(flags: u32) -> bool {
+    if cfg!(target_endian = "little") {
+        flags & (LITTLE_ENDIAN | NATIVE_ENDIAN) != 0
+    } else {
+        flags & LITTLE_ENDIAN != 0
+    }
+}
+
+fn reference_extract_any_integer(src: &[u8], offset: usize, n: usize, flags: u32) -> u64 {
+    let mut out = 0u64;
+    for i in 0..n {
+        let bit_pos = offset + i;
+        let byte_pos = bit_pos >> 3;
+        let shift = 7 - (bit_pos & 7);
+        if src[byte_pos] & (1u8 << shift) != 0 {
+            out |= 1u64 << (n - i - 1);
+        }
+    }
+    if is_little_endian(flags) {
+        let rem = n & 7;
+        let mask = if rem == 0 { 0 } else { (1u64 << rem) - 1 };
+        let mut raw = out;
+        let mut value = raw & mask;
+        raw >>= rem;
+        for _ in 0..(n >> 3) {
+            value = (value << 8) | (raw & 0xFF);
+            raw >>= 8;
+        }
+        out = value;
+    }
+    if flags & SIGNED != 0 && n > 0 && out & (1u64 << (n - 1)) != 0 && n < 64 {
+        out |= u64::MAX << n;
+    }
+    out
+}
+
+fn reference_field_bits(value: i64, n: usize, flags: u32) -> Vec<bool> {
+    let mut bits = Vec::with_capacity(n);
+    if is_little_endian(flags) {
+        let whole_bytes = n / 8;
+        let rem = n % 8;
+        let uvalue = value as u64;
+        let sign_fill = if value < 0 { 0xFFu8 } else { 0x00u8 };
+        for i in 0..whole_bytes {
+            let byte = if i < 8 {
+                ((uvalue >> (8 * i)) & 0xFF) as u8
+            } else {
+                sign_fill
+            };
+            for bit in (0..8).rev() {
+                bits.push(byte & (1 << bit) != 0);
+            }
+        }
+        if rem != 0 {
+            let byte = if whole_bytes < 8 {
+                ((uvalue >> (8 * whole_bytes)) & 0xFF) as u8
+            } else {
+                sign_fill
+            };
+            for bit in (0..rem).rev() {
+                bits.push(byte & (1 << bit) != 0);
+            }
+        }
+    } else if n <= 64 {
+        let uvalue = value as u64;
+        for bit in (0..n).rev() {
+            bits.push(uvalue & (1u64 << bit) != 0);
+        }
+    } else {
+        let high = n - 64;
+        let neg = value < 0;
+        for _ in 0..high {
+            bits.push(neg);
+        }
+        for bit in (0..64).rev() {
+            bits.push(value as u64 & (1u64 << bit) != 0);
+        }
+    }
+    bits
+}
+
+fn reference_insert_any_integer(
+    offset: usize,
+    value: i64,
+    n: usize,
+    flags: u32,
+    dst_len: usize,
+) -> Vec<u8> {
+    let mut dst = vec![0u8; dst_len];
+    for (i, bit) in reference_field_bits(value, n, flags)
+        .into_iter()
+        .enumerate()
+    {
+        if bit {
+            let bit_pos = offset + i;
+            dst[bit_pos / 8] |= 1u8 << (7 - (bit_pos % 8));
+        }
+    }
+    dst
+}
+
+fn guarded_integer_field_case(case: &IntegerFieldCase) -> (Vec<u8>, Vec<u8>) {
+    (guarded(&case.src), guarded(&case.dst))
+}
+
+#[ephyra::test(gen = integer_field_cases())]
+fn extract_any_integer_matches_reference(case: IntegerFieldCase) {
+    let (src_guarded, _) = guarded_integer_field_case(&case);
+    let mut out = !0u64;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_extract_any_integer(
+            src_guarded.as_ptr().add(PAD),
+            case.offset,
+            case.bit_count,
+            case.flags as i32,
+            &mut out,
+        )
+    };
+    assert!(ok);
+    assert_eq!(
+        out,
+        reference_extract_any_integer(&case.src, case.offset, case.bit_count, case.flags),
+        "offset={} n={} flags={} src={:?}",
+        case.offset,
+        case.bit_count,
+        case.flags,
+        case.src
+    );
+    // Guards around the source must be unchanged.
+    assert!(src_guarded[..PAD].iter().all(|&b| b == GUARD));
+    assert!(src_guarded[src_guarded.len() - PAD..]
+        .iter()
+        .all(|&b| b == GUARD));
+}
+
+#[ephyra::test(gen = integer_field_cases())]
+fn insert_any_integer_matches_reference_and_keeps_guards(case: IntegerFieldCase) {
+    let mut actual = guarded(&case.dst);
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_any_integer(
+            actual.as_mut_ptr().add(PAD),
+            case.offset,
+            case.value,
+            case.bit_count,
+            case.flags as i32,
+        )
+    };
+    assert!(ok);
+    let expected_data = reference_insert_any_integer(
+        case.offset,
+        case.value,
+        case.bit_count,
+        case.flags,
+        case.dst.len(),
+    );
+    let expected = guarded(&expected_data);
+    assert_eq!(
+        actual, expected,
+        "offset={} n={} flags={} value={:#x}",
+        case.offset, case.bit_count, case.flags, case.value
+    );
+}
+
+#[test]
+fn known_integer_field_boundaries() {
+    let flags_list = [
+        BIG_ENDIAN,
+        LITTLE_ENDIAN,
+        SIGNED,
+        SIGNED | LITTLE_ENDIAN,
+        NATIVE_ENDIAN,
+    ];
+    let widths = [
+        0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 72, 127, 128,
+    ];
+    let offsets = [0usize, 1, 7, 8, 9, 31, 63];
+    let values = [0i64, 1, -1, 0x80, -0x80, i64::MIN, i64::MAX];
+    for &flags in &flags_list {
+        for &offset in &offsets {
+            for &n in &widths {
+                for &value in &values {
+                    let total = atomvm_ephyra::bits_to_bytes(offset + n);
+                    let mut actual = vec![0u8; total];
+                    let ok = unsafe {
+                        ffi::avm_shim_bitstring_insert_any_integer(
+                            actual.as_mut_ptr(),
+                            offset,
+                            value,
+                            n,
+                            flags as i32,
+                        )
+                    };
+                    assert!(ok);
+                    let expected = reference_insert_any_integer(offset, value, n, flags, total);
+                    assert_eq!(
+                        actual, expected,
+                        "insert offset={offset} n={n} flags={flags} value={value:#x}"
+                    );
+                    if n <= 64 {
+                        let mut src = vec![0u8; total];
+                        for (i, b) in src.iter_mut().enumerate() {
+                            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+                        }
+                        let mut out = !0u64;
+                        unsafe {
+                            ffi::avm_shim_bitstring_extract_any_integer(
+                                src.as_ptr(),
+                                offset,
+                                n,
+                                flags as i32,
+                                &mut out,
+                            );
+                        }
+                        assert_eq!(
+                            out,
+                            reference_extract_any_integer(&src, offset, n, flags),
+                            "extract offset={offset} n={n} flags={flags}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 / UTF-16 / UTF-32 encode/decode
+// ---------------------------------------------------------------------------
+
+fn is_valid_codepoint(cp: u32) -> bool {
+    cp <= 0x10_FFFF && !(0xD800..=0xDFFF).contains(&cp)
+}
+
+fn reference_utf16_encode(cp: u32, flags: u32) -> Option<Vec<u8>> {
+    let ch = char::from_u32(cp)?;
+    let little = is_little_endian(flags);
+    let mut units = [0u16; 2];
+    let mut bytes = Vec::new();
+    for &unit in ch.encode_utf16(&mut units).iter() {
+        if little {
+            bytes.push(unit as u8);
+            bytes.push((unit >> 8) as u8);
+        } else {
+            bytes.push((unit >> 8) as u8);
+            bytes.push(unit as u8);
+        }
+    }
+    Some(bytes)
+}
+
+fn reference_utf32_encode(cp: u32, flags: u32) -> Option<[u8; 4]> {
+    if !is_valid_codepoint(cp) {
+        return None;
+    }
+    let b = [
+        (cp >> 24) as u8,
+        (cp >> 16) as u8,
+        (cp >> 8) as u8,
+        cp as u8,
+    ];
+    if is_little_endian(flags) {
+        Some([b[3], b[2], b[1], b[0]])
+    } else {
+        Some(b)
+    }
+}
+
+#[ephyra::test(gen = codepoint_cases())]
+fn bitstring_utf8_encode_matches_rust(case: CodepointCase) {
+    let mut buf = [0xA5u8; 8];
+    let mut out_size = usize::MAX;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_utf8_encode(case.codepoint, buf.as_mut_ptr(), &mut out_size)
+    };
+    let size_only_buf = [0x5Au8; 8];
+    let mut size_only = usize::MAX;
+    let ok_size_only = unsafe {
+        ffi::avm_shim_bitstring_utf8_encode(case.codepoint, std::ptr::null_mut(), &mut size_only)
+    };
+    match char::from_u32(case.codepoint) {
+        Some(ch) => {
+            assert!(ok);
+            assert!(ok_size_only);
+            let mut expected = [0u8; 4];
+            let encoded = ch.encode_utf8(&mut expected);
+            assert_eq!(out_size, encoded.len());
+            assert_eq!(size_only, encoded.len());
+            assert_eq!(&buf[..encoded.len()], encoded.as_bytes());
+            assert!(buf[encoded.len()..].iter().all(|&b| b == 0xA5));
+            assert!(size_only_buf.iter().all(|&b| b == 0x5A));
+        }
+        None => {
+            assert!(!ok);
+            assert_eq!(out_size, usize::MAX);
+            assert!(buf.iter().all(|&b| b == 0xA5));
+            assert!(!ok_size_only);
+            assert_eq!(size_only, usize::MAX);
+            assert!(size_only_buf.iter().all(|&b| b == 0x5A));
+        }
+    }
+}
+
+#[ephyra::test(gen = codepoint_cases())]
+fn bitstring_utf16_encode_matches_reference(case: CodepointCase) {
+    let mut buf = [0xA5u8; 8];
+    let mut out_size = usize::MAX;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_utf16_encode(
+            case.codepoint,
+            buf.as_mut_ptr(),
+            case.flags as i32,
+            &mut out_size,
+        )
+    };
+    let mut size_only = usize::MAX;
+    let ok_size_only = unsafe {
+        ffi::avm_shim_bitstring_utf16_encode(
+            case.codepoint,
+            std::ptr::null_mut(),
+            case.flags as i32,
+            &mut size_only,
+        )
+    };
+    match reference_utf16_encode(case.codepoint, case.flags) {
+        Some(expected) => {
+            assert!(ok);
+            assert!(ok_size_only);
+            assert_eq!(out_size, expected.len());
+            assert_eq!(size_only, expected.len());
+            assert_eq!(&buf[..expected.len()], expected.as_slice());
+            assert!(buf[expected.len()..].iter().all(|&b| b == 0xA5));
+        }
+        None => {
+            assert!(!ok);
+            assert!(!ok_size_only);
+            assert_eq!(out_size, usize::MAX);
+            assert_eq!(size_only, usize::MAX);
+            assert!(buf.iter().all(|&b| b == 0xA5));
+        }
+    }
+}
+
+#[ephyra::test(gen = codepoint_cases())]
+fn bitstring_utf32_encode_matches_reference(case: CodepointCase) {
+    let mut buf = [0xA5u8; 8];
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_utf32_encode(case.codepoint, buf.as_mut_ptr(), case.flags as i32)
+    };
+    match reference_utf32_encode(case.codepoint, case.flags) {
+        Some(expected) => {
+            assert!(ok);
+            assert_eq!(&buf[..4], &expected);
+            assert!(buf[4..].iter().all(|&b| b == 0xA5));
+        }
+        None => {
+            assert!(!ok);
+            assert!(buf.iter().all(|&b| b == 0xA5));
+        }
+    }
+}
+
+fn decode_utf16_units(bytes: &[u8], units: usize, little: bool) -> Vec<u16> {
+    (0..units)
+        .map(|i| {
+            let a = bytes[i * 2] as u16;
+            let b = bytes[i * 2 + 1] as u16;
+            if little {
+                a | (b << 8)
+            } else {
+                (a << 8) | b
+            }
+        })
+        .collect()
+}
+
+fn reference_utf16_decode(bytes: &[u8], flags: u32) -> Option<(u32, usize)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let little = is_little_endian(flags);
+    if bytes.len() >= 4 {
+        let units = decode_utf16_units(bytes, 2, little);
+        if (0xD800..=0xDBFF).contains(&units[0]) && (0xDC00..=0xDFFF).contains(&units[1]) {
+            let cp = 0x10000 + (((units[0] - 0xD800) as u32) << 10) + (units[1] - 0xDC00) as u32;
+            return if is_valid_codepoint(cp) {
+                Some((cp, 4))
+            } else {
+                None
+            };
+        }
+    }
+    if bytes.len() >= 2 {
+        let units = decode_utf16_units(bytes, 1, little);
+        let cp = units[0] as u32;
+        if is_valid_codepoint(cp) {
+            return Some((cp, 2));
+        }
+    }
+    None
+}
+
+fn reference_utf32_decode(bytes: &[u8], flags: u32) -> Option<u32> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let little = is_little_endian(flags);
+    let word = if little {
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    } else {
+        u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    };
+    if is_valid_codepoint(word) {
+        Some(word)
+    } else {
+        None
+    }
+}
+
+#[ephyra::test(gen = encoded_bytes_cases())]
+fn bitstring_utf16_decode_matches_reference(case: EncodedBytesCase) {
+    for flags in [
+        0u32,
+        LITTLE_ENDIAN,
+        NATIVE_ENDIAN,
+        LITTLE_ENDIAN | NATIVE_ENDIAN,
+    ] {
+        for len in 0..=case.bytes.len() {
+            let mut c = -12345i32;
+            let mut out_size = usize::MAX;
+            let ok = unsafe {
+                ffi::avm_shim_bitstring_utf16_decode(
+                    case.bytes.as_ptr(),
+                    len,
+                    &mut c,
+                    &mut out_size,
+                    flags as i32,
+                )
+            };
+            match reference_utf16_decode(&case.bytes[..len], flags) {
+                Some((expected_c, expected_size)) => {
+                    assert!(ok, "bytes={:?} len={len} flags={flags}", case.bytes);
+                    assert_eq!(c as u32, expected_c);
+                    assert_eq!(out_size, expected_size);
+                }
+                None => {
+                    assert!(!ok, "bytes={:?} len={len} flags={flags}", case.bytes);
+                    assert_eq!(c, -12345);
+                    assert_eq!(out_size, usize::MAX);
+                }
+            }
+        }
+    }
+}
+
+#[ephyra::test(gen = encoded_bytes_cases())]
+fn bitstring_utf32_decode_matches_reference(case: EncodedBytesCase) {
+    for flags in [
+        0u32,
+        LITTLE_ENDIAN,
+        NATIVE_ENDIAN,
+        LITTLE_ENDIAN | NATIVE_ENDIAN,
+    ] {
+        for len in 0..=case.bytes.len() {
+            let mut c = i32::MIN;
+            let ok = unsafe {
+                ffi::avm_shim_bitstring_utf32_decode(case.bytes.as_ptr(), len, &mut c, flags as i32)
+            };
+            match reference_utf32_decode(&case.bytes[..len], flags) {
+                Some(expected_c) => {
+                    assert!(ok, "bytes={:?} len={len} flags={flags}", case.bytes);
+                    assert_eq!(c as u32, expected_c);
+                }
+                None => {
+                    assert!(!ok, "bytes={:?} len={len} flags={flags}", case.bytes);
+                    assert_eq!(c, i32::MIN);
+                }
+            }
+        }
+    }
+}
