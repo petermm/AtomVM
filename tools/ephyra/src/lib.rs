@@ -239,6 +239,49 @@ pub mod ffi {
             buf: *mut u8,
             buf_len: usize,
         ) -> i32;
+        pub fn avm_shim_double_write_to_ascii_buf(
+            value: f64,
+            format: i32,
+            precision: i32,
+            out: *mut u8,
+            out_len: usize,
+        ) -> i32;
+        pub fn avm_shim_reference_format_double(
+            value: f64,
+            scientific: i32,
+            precision: i32,
+            out: *mut u8,
+            out_len: usize,
+        ) -> i32;
+        pub fn avm_shim_unlocalized_validate_bare_float_format(buf: *const u8, len: usize) -> bool;
+        pub fn avm_shim_unlocalized_strtod(buf: *const u8, len: usize, out: *mut f64) -> i32;
+        pub fn avm_shim_int64_write_to_ascii_buf(
+            value: i64,
+            base: u32,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
+        pub fn avm_shim_int64_parse_ascii_buf(
+            buf: *const u8,
+            buf_len: usize,
+            base: u32,
+            options: i32,
+            out: *mut i64,
+        ) -> i32;
+        pub fn avm_shim_size_align_up_pow2(n: usize, align: usize) -> usize;
+        pub fn avm_shim_size_align_up(n: usize, align: usize) -> usize;
+        pub fn avm_shim_size_align_down(n: usize, align: usize) -> usize;
+        pub fn avm_shim_uint32_does_overflow_int32(u32: u32, is_negative: bool) -> bool;
+        pub fn avm_shim_uint64_does_overflow_int64(u64: u64, is_negative: bool) -> bool;
+        pub fn avm_shim_int32_safe_unsigned_abs(i32: i32) -> u32;
+        pub fn avm_shim_int64_safe_unsigned_abs(i64: i64) -> u64;
+        pub fn avm_shim_int64_is_int32(value: i64) -> bool;
+        pub fn avm_shim_int32_bsr(n: i32, rshift: usize) -> i32;
+        pub fn avm_shim_int64_bsr(n: i64, rshift: usize) -> i64;
+        pub fn avm_shim_int32_bsr_safe(n: i32, rshift: usize) -> i32;
+        pub fn avm_shim_int64_bsr_safe(n: i64, rshift: usize) -> i64;
+        pub fn avm_shim_int32_bsl_overflow(n: i32, lshift: usize, out: *mut i32) -> bool;
+        pub fn avm_shim_int64_bsl_overflow(n: i64, lshift: usize, out: *mut i64) -> bool;
     }
 }
 
@@ -1793,4 +1836,793 @@ pub fn intn_string_cases() -> impl Gen<Value = IntnStringCase> {
         }
     })
     .with_shrink(shrink_intn_string_case)
+}
+
+// ---------------------------------------------------------------------------
+// float_utils.c / unlocalized.c
+// ---------------------------------------------------------------------------
+
+pub const FLOAT_FORMAT_SHORT: u32 = 0;
+pub const FLOAT_FORMAT_SCIENTIFIC: u32 = 1;
+pub const FLOAT_FORMAT_DECIMALS: u32 = 2;
+pub const FLOAT_FORMAT_DECIMALS_COMPACT: u32 = 3;
+
+fn float_edge_bits() -> [u64; 18] {
+    [
+        0.0f64.to_bits(),
+        (-0.0f64).to_bits(),
+        1.0f64.to_bits(),
+        (-1.0f64).to_bits(),
+        0.1f64.to_bits(),
+        0.2f64.to_bits(),
+        0.3f64.to_bits(),
+        3.14f64.to_bits(),
+        1.0e23f64.to_bits(),
+        9.0e-265f64.to_bits(),
+        f64::MAX.to_bits(),
+        f64::MIN.to_bits(),
+        f64::MIN_POSITIVE.to_bits(),
+        f64::from_bits(1).to_bits(),
+        (9_007_199_254_740_992.0f64).to_bits(),
+        (-9_007_199_254_740_992.0f64).to_bits(),
+        1.0e-300f64.to_bits(),
+        1.0e300f64.to_bits(),
+    ]
+}
+
+fn draw_finite_float_bits(g: &mut Source) -> u64 {
+    let mut bits = ((g.int(0u32..=u32::MAX) as u64) << 32) | g.int(0u32..=u32::MAX) as u64;
+    if !f64::from_bits(bits).is_finite() {
+        bits &= 0x7FEF_FFFF_FFFF_FFFF;
+    }
+    bits
+}
+
+/// Finite double and output format/precision for
+/// `double_write_to_ascii_buf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloatFormatCase {
+    pub bits: u64,
+    pub format: u32,
+    pub precision: i32,
+}
+
+impl FloatFormatCase {
+    pub fn size(&self) -> u64 {
+        (self.precision.max(0) as u64) + self.format as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn float_format_case_support(case: &FloatFormatCase) -> bool {
+    f64::from_bits(case.bits).is_finite()
+        && case.format <= FLOAT_FORMAT_DECIMALS_COMPACT
+        && (0..=30).contains(&case.precision)
+}
+
+pub fn float_format_case_metrics(case: &FloatFormatCase, _size: usize) -> Vec<(&'static str, f64)> {
+    let magnitude = f64::from_bits(case.bits).abs();
+    let exponent = if magnitude == 0.0 {
+        0.0
+    } else {
+        magnitude.log10()
+    };
+    vec![
+        ("format", case.format as f64),
+        ("precision", case.precision as f64),
+        ("exponent", exponent),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_float_format_case(case: &FloatFormatCase) -> Vec<FloatFormatCase> {
+    let mut out = Vec::new();
+    if case.precision > 0 {
+        out.push(FloatFormatCase {
+            precision: 0,
+            ..case.clone()
+        });
+    }
+    if case.format != 0 {
+        out.push(FloatFormatCase {
+            format: 0,
+            ..case.clone()
+        });
+    }
+    if case.bits != 0 {
+        out.push(FloatFormatCase {
+            bits: 0,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    float_format_case_support,
+    metrics = float_format_case_metrics
+)]
+pub fn float_format_cases() -> impl Gen<Value = FloatFormatCase> {
+    (|g: &mut Source| {
+        let edges = float_edge_bits();
+        let bits = match g.index(5) {
+            0 => edges[g.index(edges.len())],
+            1 => {
+                let exp = g.int(0u32..=0x7FE);
+                let mant = ((g.int(0u32..=u32::MAX) as u64) << 20) | (g.int(0u32..=0xFFFFF) as u64);
+                (g.int(0u32..=1) as u64) << 63 | ((exp as u64) << 52) | mant
+            }
+            2 => ((g.int(-100_000i32..=100_000) as f64) / 1000.0f64).to_bits(),
+            _ => draw_finite_float_bits(g),
+        };
+        let format = match g.index(6) {
+            0 => FLOAT_FORMAT_SHORT,
+            1 => FLOAT_FORMAT_SCIENTIFIC,
+            2 => FLOAT_FORMAT_DECIMALS,
+            3 => FLOAT_FORMAT_DECIMALS_COMPACT,
+            _ => g.int(0u32..=3),
+        };
+        let precision = match g.index(4) {
+            0 => *g.pick(&[0i32, 1, 2, 6, 15, 17, 20, 30]),
+            1 => g.int(0i32..=17),
+            2 => g.int(0i32..=30),
+            _ => g.int(0i32..=2),
+        };
+        FloatFormatCase {
+            bits,
+            format,
+            precision,
+        }
+    })
+    .with_shrink(shrink_float_format_case)
+}
+
+/// Byte sequence for `unlocalized_validate_bare_float_format` and
+/// `unlocalized_strtod`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BareFloatCase {
+    pub bytes: Vec<u8>,
+}
+
+impl BareFloatCase {
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn bare_float_case_support(case: &BareFloatCase) -> bool {
+    case.bytes.len() <= 300
+}
+
+pub fn bare_float_case_metrics(case: &BareFloatCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("len", case.bytes.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_bare_float_case(case: &BareFloatCase) -> Vec<BareFloatCase> {
+    let mut out = Vec::new();
+    if !case.bytes.is_empty() {
+        out.push(BareFloatCase { bytes: Vec::new() });
+        if case.bytes.len() > 1 {
+            out.push(BareFloatCase {
+                bytes: case.bytes[..case.bytes.len() / 2].to_vec(),
+            });
+            out.push(BareFloatCase {
+                bytes: case.bytes[1..].to_vec(),
+            });
+        }
+    }
+    out
+}
+
+const FLOAT_TOKEN_BYTES: [u8; 20] = [
+    b'0', b'1', b'9', b'.', b'e', b'E', b'+', b'-', b'x', b' ', b',', b'i', b'n', b'f', b'_', 0,
+    b'a', b'F', b'/', b':',
+];
+
+fn push_float_digits(g: &mut Source, bytes: &mut Vec<u8>, count: usize) {
+    for _ in 0..count {
+        if g.bool_with(0.25) {
+            bytes.push(*g.pick(&[b'0', b'9', b'5']));
+        } else {
+            bytes.push(b'0' + g.int(0u8..=9));
+        }
+    }
+}
+
+fn draw_bare_float_bytes(g: &mut Source) -> Vec<u8> {
+    match g.index(8) {
+        0 => {
+            let mut bytes = Vec::new();
+            match g.index(3) {
+                0 => {}
+                1 => bytes.push(b'-'),
+                _ => bytes.push(b'+'),
+            }
+            let whole = g.int(1usize..=8);
+            push_float_digits(g, &mut bytes, whole);
+            bytes.push(b'.');
+            let frac = g.int(1usize..=8);
+            push_float_digits(g, &mut bytes, frac);
+            if g.bool_with(0.5) {
+                bytes.push(*g.pick(&[b'e', b'E']));
+                match g.index(3) {
+                    0 => {}
+                    1 => bytes.push(b'-'),
+                    _ => bytes.push(b'+'),
+                }
+                let exp_len = g.int(1usize..=3);
+                for _ in 0..exp_len {
+                    bytes.push(b'0' + g.int(0u8..=9));
+                }
+            }
+            bytes
+        }
+        1 => {
+            let target = *g.pick(&[254usize, 255, 256, 257, 300]);
+            let mut bytes = vec![b'0', b'.'];
+            bytes.resize(target, b'0');
+            bytes
+        }
+        2 => {
+            let mut bytes = draw_bare_float_bytes_simple(g);
+            match g.index(5) {
+                0 => {
+                    if !bytes.is_empty() {
+                        let idx = g.int(0usize..bytes.len());
+                        bytes[idx] = FLOAT_TOKEN_BYTES[g.index(FLOAT_TOKEN_BYTES.len())];
+                    }
+                }
+                1 => {
+                    let cut = g.int(0usize..=bytes.len());
+                    bytes.truncate(cut);
+                }
+                2 => {
+                    bytes.push(FLOAT_TOKEN_BYTES[g.index(FLOAT_TOKEN_BYTES.len())]);
+                }
+                3 => {
+                    if !bytes.is_empty() {
+                        bytes.remove(g.int(0usize..bytes.len()));
+                    }
+                }
+                _ => {
+                    bytes.reverse();
+                }
+            }
+            bytes
+        }
+        3 => {
+            let len = g.int(0usize..=24);
+            (0..len)
+                .map(|_| FLOAT_TOKEN_BYTES[g.index(FLOAT_TOKEN_BYTES.len())])
+                .collect()
+        }
+        4 => {
+            let candidates: &[&[u8]] = &[
+                b"",
+                b"-",
+                b"+",
+                b".",
+                b"1.",
+                b".1",
+                b"1.0",
+                b"-1.0",
+                b"+1.0",
+                b"1e1",
+                b"1.0e",
+                b"1.0e+",
+                b"1.0e-",
+                b"1.0E+1",
+                b"1.0e01",
+                b"1.0e999",
+                b"1.0e-999",
+                b"0.0",
+                b"-0.0",
+                b"00.00",
+                b"1.0x",
+                b" 1.0",
+                b"1.0 ",
+                b"1,0",
+                b"inf",
+                b"nan",
+                b"0x1.0p0",
+                b"1.0e+12x",
+            ];
+            g.pick(candidates).to_vec()
+        }
+        5 => {
+            let mut bytes = Vec::new();
+            if g.bool_with(0.5) {
+                bytes.push(b'-');
+            }
+            bytes.extend_from_slice(&[b'0', b'.']);
+            let frac = g.int(1usize..=4);
+            push_float_digits(g, &mut bytes, frac);
+            bytes.push(b'e');
+            bytes.push(b'0' + g.int(0u8..=9));
+            if g.bool_with(0.3) {
+                bytes.push(b'0' + g.int(0u8..=9));
+            }
+            bytes
+        }
+        _ => {
+            let mut bytes = Vec::new();
+            let len = g.int(1usize..=12);
+            for _ in 0..len {
+                bytes.push(FLOAT_TOKEN_BYTES[g.index(FLOAT_TOKEN_BYTES.len())]);
+            }
+            bytes
+        }
+    }
+}
+
+fn draw_bare_float_bytes_simple(g: &mut Source) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    if g.bool_with(0.5) {
+        bytes.push(b'-');
+    }
+    let whole = g.int(1usize..=4);
+    push_float_digits(g, &mut bytes, whole);
+    bytes.push(b'.');
+    let frac = g.int(1usize..=4);
+    push_float_digits(g, &mut bytes, frac);
+    if g.bool_with(0.4) {
+        bytes.push(b'e');
+        bytes.push(b'0' + g.int(0u8..=9));
+    }
+    bytes
+}
+
+#[ephyra::generator(
+    bare_float_case_support,
+    metrics = bare_float_case_metrics
+)]
+pub fn bare_float_cases() -> impl Gen<Value = BareFloatCase> {
+    (|g: &mut Source| BareFloatCase {
+        bytes: draw_bare_float_bytes(g),
+    })
+    .with_shrink(shrink_bare_float_case)
+}
+
+// ---------------------------------------------------------------------------
+// utils.c / utils.h integer helpers
+// ---------------------------------------------------------------------------
+
+pub const BUF_TO_INT64_REJECT_SIGN: u32 = 1;
+
+/// Integer and base for `int64_write_to_ascii_buf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntWriteCase {
+    pub value: i64,
+    pub base: u32,
+}
+
+impl IntWriteCase {
+    pub fn size(&self) -> u64 {
+        self.base as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn int_write_case_support(case: &IntWriteCase) -> bool {
+    (2..=36).contains(&case.base)
+}
+
+pub fn int_write_case_metrics(case: &IntWriteCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("base", case.base as f64), ("value", case.value as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_int_write_case(case: &IntWriteCase) -> Vec<IntWriteCase> {
+    let mut out = Vec::new();
+    if case.value != 0 {
+        out.push(IntWriteCase {
+            value: 0,
+            ..case.clone()
+        });
+        if case.value > 1 || case.value < -1 {
+            out.push(IntWriteCase {
+                value: if case.value > 0 { 1 } else { -1 },
+                ..case.clone()
+            });
+        }
+    }
+    if case.base > 10 {
+        out.push(IntWriteCase {
+            base: 10,
+            ..case.clone()
+        });
+    }
+    if case.base > 2 {
+        out.push(IntWriteCase {
+            base: 2,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(int_write_case_support, metrics = int_write_case_metrics)]
+pub fn int_write_cases() -> impl Gen<Value = IntWriteCase> {
+    (|g: &mut Source| {
+        let value = match g.index(7) {
+            0 => 0,
+            1 => 1,
+            2 => -1,
+            3 => i64::MAX,
+            4 => i64::MIN,
+            5 => *g.pick(&[255i64, 256, 65_535, -65_536, 0x1_0000_0000, -0x1_0000_0000]),
+            _ => draw_u64(g) as i64,
+        };
+        let base = match g.index(4) {
+            0 => *g.pick(&[2u32, 8, 10, 16, 36]),
+            1 => g.int(2u32..=10),
+            2 => g.int(10u32..=36),
+            _ => g.int(2u32..=36),
+        };
+        IntWriteCase { value, base }
+    })
+    .with_shrink(shrink_int_write_case)
+}
+
+/// Byte string, base and options for `int64_parse_ascii_buf`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntParseCase {
+    pub bytes: Vec<u8>,
+    pub base: u32,
+    pub options: u32,
+}
+
+impl IntParseCase {
+    pub fn size(&self) -> u64 {
+        (self.bytes.len() + self.base as usize) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn int_parse_case_support(case: &IntParseCase) -> bool {
+    case.bytes.len() <= 80
+        && (2..=36).contains(&case.base)
+        && (case.options == 0 || case.options == BUF_TO_INT64_REJECT_SIGN)
+}
+
+pub fn int_parse_case_metrics(case: &IntParseCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.bytes.len() as f64),
+        ("base", case.base as f64),
+        ("options", case.options as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_int_parse_case(case: &IntParseCase) -> Vec<IntParseCase> {
+    let mut out = Vec::new();
+    if !case.bytes.is_empty() {
+        out.push(IntParseCase {
+            bytes: Vec::new(),
+            ..case.clone()
+        });
+        if case.bytes.len() > 1 {
+            out.push(IntParseCase {
+                bytes: case.bytes[..case.bytes.len() / 2].to_vec(),
+                ..case.clone()
+            });
+            out.push(IntParseCase {
+                bytes: case.bytes[1..].to_vec(),
+                ..case.clone()
+            });
+        }
+    }
+    if case.options != 0 {
+        out.push(IntParseCase {
+            options: 0,
+            ..case.clone()
+        });
+    }
+    if case.base > 10 {
+        out.push(IntParseCase {
+            base: 10,
+            ..case.clone()
+        });
+    }
+    if case.base > 2 {
+        out.push(IntParseCase {
+            base: 2,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+fn digit_for_base(g: &mut Source, base: u32) -> u8 {
+    const DIGITS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let d = g.int(0u32..base);
+    let c = DIGITS[d as usize];
+    if d >= 10 && g.bool_with(0.5) {
+        c.to_ascii_lowercase()
+    } else {
+        c
+    }
+}
+
+#[ephyra::generator(int_parse_case_support, metrics = int_parse_case_metrics)]
+pub fn int_parse_cases() -> impl Gen<Value = IntParseCase> {
+    (|g: &mut Source| {
+        let base = match g.index(4) {
+            0 => *g.pick(&[2u32, 8, 10, 16, 36]),
+            1 => g.int(2u32..=10),
+            2 => g.int(10u32..=36),
+            _ => g.int(2u32..=36),
+        };
+        let options = if g.bool_with(0.2) {
+            BUF_TO_INT64_REJECT_SIGN
+        } else {
+            0
+        };
+        let bytes = match g.index(7) {
+            0 => {
+                let mut bytes = Vec::new();
+                if options == 0 {
+                    match g.index(3) {
+                        0 => {}
+                        1 => bytes.push(b'-'),
+                        _ => bytes.push(b'+'),
+                    }
+                }
+                let zeros = if g.bool_with(0.2) {
+                    g.int(1usize..=4)
+                } else {
+                    0
+                };
+                bytes.extend(std::iter::repeat(b'0').take(zeros));
+                let digits = g.int(1usize..=24);
+                for _ in 0..digits {
+                    bytes.push(digit_for_base(g, base));
+                }
+                bytes
+            }
+            1 => {
+                let mut bytes = Vec::new();
+                if options == 0 && g.bool_with(0.5) {
+                    bytes.push(b'-');
+                }
+                let digits = match g.index(4) {
+                    0 => g.int(1usize..=70),
+                    1 => 19,
+                    2 => 16,
+                    _ => 20,
+                };
+                let max_digit = (base - 1) as u8;
+                for _ in 0..digits {
+                    bytes.push(if max_digit < 10 {
+                        b'0' + max_digit
+                    } else {
+                        b'A' + max_digit - 10
+                    });
+                }
+                bytes
+            }
+            2 => {
+                let candidates: &[&[u8]] = &[
+                    b"",
+                    b"-",
+                    b"+",
+                    b"0",
+                    b"-0",
+                    b"+0",
+                    b"000",
+                    b"-000",
+                    b"--1",
+                    b"+-1",
+                    b"123x",
+                    b" 123",
+                    b"123 ",
+                    b"12,3",
+                    b"0x10",
+                    b"0b10",
+                    b"-x",
+                    b"+",
+                    b"9999999999999999999",
+                    b"1000000000000000000x",
+                    b"1000000000000000000",
+                    b"9223372036854775807",
+                    b"9223372036854775808",
+                    b"-9223372036854775808",
+                    b"-9223372036854775809",
+                    b"FFFFFFFFFFFFFFFF",
+                    b"7FFFFFFFFFFFFFFF",
+                    b"8000000000000000",
+                ];
+                g.pick(candidates).to_vec()
+            }
+            3 => {
+                let len = g.int(0usize..=20);
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let c = FLOAT_TOKEN_BYTES[g.index(FLOAT_TOKEN_BYTES.len())];
+                    bytes.push(c);
+                }
+                bytes
+            }
+            4 => {
+                let mut bytes = if g.bool_with(0.5) {
+                    vec![b'-']
+                } else {
+                    Vec::new()
+                };
+                let digits = g.int(15usize..=20);
+                for _ in 0..digits {
+                    bytes.push(digit_for_base(g, base));
+                }
+                bytes
+            }
+            _ => {
+                let mut bytes = Vec::new();
+                if options == 0 && g.bool_with(0.5) {
+                    bytes.push(b'-');
+                }
+                let len = g.int(1usize..=30);
+                for _ in 0..len {
+                    bytes.push(digit_for_base(g, base));
+                }
+                bytes
+            }
+        };
+        IntParseCase {
+            bytes,
+            base,
+            options,
+        }
+    })
+    .with_shrink(shrink_int_parse_case)
+}
+
+/// Alignment arguments for `size_align_up_pow2`, `size_align_up` and
+/// `size_align_down`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlignCase {
+    pub n: usize,
+    pub align: usize,
+}
+
+impl AlignCase {
+    pub fn size(&self) -> u64 {
+        (self.n + self.align) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn align_case_support(case: &AlignCase) -> bool {
+    case.n <= 1_000_000 && case.align <= 1024
+}
+
+pub fn align_case_metrics(case: &AlignCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("n", case.n as f64), ("align", case.align as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_align_case(case: &AlignCase) -> Vec<AlignCase> {
+    let mut out = Vec::new();
+    if case.n != 0 {
+        out.push(AlignCase {
+            n: 0,
+            ..case.clone()
+        });
+        if case.n > 1 {
+            out.push(AlignCase {
+                n: case.n / 2,
+                ..case.clone()
+            });
+        }
+    }
+    if case.align != 0 {
+        out.push(AlignCase {
+            align: 0,
+            ..case.clone()
+        });
+        if case.align > 1 {
+            out.push(AlignCase {
+                align: case.align / 2,
+                ..case.clone()
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(align_case_support, metrics = align_case_metrics)]
+pub fn align_cases() -> impl Gen<Value = AlignCase> {
+    (|g: &mut Source| {
+        let n = match g.index(4) {
+            0 => *g.pick(&[0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 100, 1000, 65_535]),
+            1 => draw_edge_usize(g, 1024),
+            2 => g.int(0usize..=100_000),
+            _ => g.int(0usize..=1_000_000),
+        };
+        let align = match g.index(4) {
+            0 => *g.pick(&[0usize, 1, 2, 3, 4, 7, 8, 10, 16, 32, 64, 100, 512, 1024]),
+            1 => 1usize << g.int(0u32..=10),
+            2 => g.int(0usize..=1024),
+            _ => g.int(0usize..=64),
+        };
+        AlignCase { n, align }
+    })
+    .with_shrink(shrink_align_case)
+}
+
+/// Signed integer and shift amount for `utils.h` shift/overflow helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntShiftCase {
+    pub value: i64,
+    pub shift: usize,
+}
+
+impl IntShiftCase {
+    pub fn size(&self) -> u64 {
+        self.shift as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn int_shift_case_support(case: &IntShiftCase) -> bool {
+    case.shift <= 128
+}
+
+pub fn int_shift_case_metrics(case: &IntShiftCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("value", case.value as f64), ("shift", case.shift as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_int_shift_case(case: &IntShiftCase) -> Vec<IntShiftCase> {
+    let mut out = Vec::new();
+    if case.value != 0 {
+        out.push(IntShiftCase {
+            value: 0,
+            ..case.clone()
+        });
+        if case.value > 1 || case.value < -1 {
+            out.push(IntShiftCase {
+                value: if case.value > 0 { 1 } else { -1 },
+                ..case.clone()
+            });
+        }
+    }
+    if case.shift != 0 {
+        out.push(IntShiftCase {
+            shift: 0,
+            ..case.clone()
+        });
+        if case.shift > 1 {
+            out.push(IntShiftCase {
+                shift: case.shift / 2,
+                ..case.clone()
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(int_shift_case_support, metrics = int_shift_case_metrics)]
+pub fn int_shift_cases() -> impl Gen<Value = IntShiftCase> {
+    (|g: &mut Source| {
+        let value = match g.index(8) {
+            0 => 0,
+            1 => 1,
+            2 => -1,
+            3 => i64::MAX,
+            4 => i64::MIN,
+            5 => *g.pick(&[i32::MAX as i64, i32::MIN as i64, 255, -256, 0x1_0000_0000]),
+            6 => g.int(-10_000i32..=10_000) as i64,
+            _ => draw_u64(g) as i64,
+        };
+        let shift = match g.index(4) {
+            0 => *g.pick(&[0usize, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128]),
+            1 => g.int(0usize..=32),
+            2 => g.int(0usize..=64),
+            _ => g.int(0usize..=128),
+        };
+        IntShiftCase { value, shift }
+    })
+    .with_shrink(shrink_int_shift_case)
 }
