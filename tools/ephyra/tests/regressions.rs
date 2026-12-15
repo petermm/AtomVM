@@ -388,6 +388,29 @@ fn int64_parse_ascii_buf_rejects_invalid_edges() {
 }
 
 #[test]
+fn atom_write_mfa_handles_multi_digit_arities() {
+    for arity in [0u32, 9, 10, 99, 100, 9999, 10_000, u32::MAX] {
+        let mut out = [0xAAu8; 64];
+        let mut expected = b"mod:fun/".to_vec();
+        expected.extend_from_slice(arity.to_string().as_bytes());
+        expected.push(0);
+        unsafe {
+            ffi::avm_shim_atom_write_mfa(
+                out.as_mut_ptr(),
+                out.len(),
+                b"mod".as_ptr(),
+                3,
+                b"fun".as_ptr(),
+                3,
+                arity,
+            );
+        }
+        assert_eq!(&out[..expected.len()], expected.as_slice(), "arity={arity}");
+        assert!(out[expected.len()..].iter().all(|&b| b == 0xAA));
+    }
+}
+
+#[test]
 fn intn_is_uint64_accepts_short_magnitudes() {
     let zero = [0u32, 0];
     assert!(unsafe { ffi::avm_shim_intn_is_uint64(zero.as_ptr(), 2) });

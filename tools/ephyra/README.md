@@ -25,6 +25,8 @@ existing C test suite.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf` and the UTF-8 buffer helpers against Rust's
   `std::str::from_utf8` and simple reference implementations.
+- `tests/atom.rs` checks `atom_string_to_c`, `atom_are_equals` and
+  `atom_write_mfa` formatting against raw-byte reference behavior.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
