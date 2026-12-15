@@ -41,10 +41,9 @@ existing C test suite.
   UTF-32 decoding and `divmnu16`, out-of-bounds reads in `intn_subu` and
   zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
   `intn_bsr` edge cases, and `INT64_MIN` parsing without negation overflow.
-  The same cases also live in AtomVM's native C test harness
-  (`tests/test-bitstring.c` and `tests/test-intn.c`) so CI runs them without
-  the Ephyra toolchain. The `utils.c` parser regressions are covered in
-  `tests/test-intn.c`.
+  The same user-visible cases are covered in AtomVM's pure Erlang test
+  harness by `tests/erlang_tests/test_intn_regressions.erl`, so `test-erlang`
+  runs them in CI without the Ephyra toolchain.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
 
