@@ -5,3 +5,7 @@ Source: https://github.com/atomvm/AtomVM
 Files: CHANGELOG.md
 Copyright: AtomVM Contributors
 License: CC0-1.0
+
+Files: tools/ephyra/*
+Copyright: 2026 Peter Madsen-Mygdal <petermm@gmail.com>
+License: Apache-2.0 OR LGPL-2.1-or-later

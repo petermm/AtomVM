@@ -1,0 +1,4 @@
+[env]
+# Keep clang's profile files out of the crate directory when running with
+# `--features coverage`. The runtime ignores this in non-coverage builds.
+LLVM_PROFILE_FILE = { value = "target/profraw/%m_%p.profraw", relative = true }
