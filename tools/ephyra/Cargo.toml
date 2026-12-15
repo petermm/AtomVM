@@ -1,0 +1,20 @@
+[package]
+name = "atomvm-ephyra"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Ephyra property tests for AtomVM's C implementation"
+
+[dependencies]
+ephyra = "0.0.1"
+
+[build-dependencies]
+cc = "1"
+
+[features]
+default = []
+# Build the C code with clang's profile instrumentation and enable ephyra's
+# coverage support. See README.md for the runtime environment.
+coverage = ["ephyra/coverage", "ephyra/coverage-force"]
+
+[workspace]

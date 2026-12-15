@@ -1,0 +1,93 @@
+# AtomVM Ephyra tests
+
+Property tests for AtomVM's C implementation using
+[Ephyra](https://github.com/datadog-labs/ephyra). This is a separate Cargo
+workspace under `tools/ephyra`, isolated from AtomVM's CMake build and
+existing C test suite.
+
+## What is here
+
+- `build.rs` configures and builds AtomVM's host libraries (`libAtomVM` and
+  the `generic_unix` platform library) into `target/atomvm-build` with
+  AddressSanitizer and UBSan by default, then compiles `csrc/avm_shim.c`.
+- `csrc/avm_shim.c` is the plain-data FFI layer. AtomVM headers expose many
+  `static inline` functions, macros and internal structs; Rust calls these
+  wrappers instead of binding them directly.
+- `src/lib.rs` holds Ephyra generators/shrinkers and safe types shared by the
+  tests. Generators are marked with `#[ephyra::generator]` so `ephyra check`
+  verifies their support predicates, shrinkers and mutators.
+- `tests/bitstring.rs` checks `bitstring_copy_bits` and
+  `bitstring_copy_bits_from` against a bit-at-a-time reference with guard
+  bytes.
+- `tests/unicode.rs` checks `unicode_utf8_decode` and
+  `unicode_is_valid_utf8_buf` against Rust's `std::str::from_utf8`.
+- `tests/coverage.rs` is an optional smoke test (under the `coverage`
+  feature) showing Ephyra reading AtomVM's C counters in-process.
+
+## Requirements
+
+- CMake 3.13+, a C compiler (clang recommended; required for coverage), and
+  Ninja or Unix Makefiles so CMake exports `compile_commands.json` (Ninja is
+  used automatically when available).
+- `build.rs` tries `/opt/homebrew/opt/mbedtls@3` and
+  `/usr/local/opt/mbedtls@3` when `CMAKE_PREFIX_PATH` is unset; MbedTLS is
+  optional for AtomVM, as in its normal build.
+
+## Running
+
+```sh
+cd tools/ephyra
+cargo test -- --nocapture
+```
+
+Useful Ephyra controls:
+
+```sh
+EPHYRA_TESTS=100000 EPHYRA_SEED=7 cargo test
+EPHYRA_FAILURES=10 EPHYRA_BUDGET_MS=60000 cargo test
+cargo test -- --ignored # run the generated generator checks directly
+```
+
+With `ephyra-cli` installed:
+
+```sh
+cargo install ephyra-cli
+ephyra check            # verifies all #[ephyra::generator] definitions
+ephyra test             # runs the suite and writes artifacts to .ephyra/
+```
+
+## Build options
+
+- `EPHYRA_ATOMVM_NO_SANITIZE=1` builds without ASan/UBSan.
+- `EPHYRA_ATOMVM_BUILD_DIR=/path` selects the CMake build directory.
+- `EPHYRA_ATOMVM_CMAKE_ARGS="..."` adds extra CMake configure arguments.
+- `CC=...` selects the C compiler (default `clang` when available).
+
+The `coverage` feature compiles AtomVM's C code and the shim with clang's
+`-fprofile-instr-generate -fcoverage-mapping`, links clang's profile runtime,
+and enables Ephyra's coverage support (`ephyra/coverage-force`). Rust code is
+not instrumented, so Ephyra's per-property coverage, `coverage::snapshot()`
+and `coverage::Functions::get()` report AtomVM's C functions and their
+counters. Run coverage tests with a single test thread for exact attribution:
+
+```sh
+cargo test --features coverage -- --test-threads=1
+```
+
+The optional `LLVM_PROFILE_FILE=target/profraw/%m_%p.profraw` environment
+variable also writes profraw files for `llvm-profdata` / `llvm-cov`.
+
+Do not combine `--features coverage` with
+`RUSTFLAGS="-C instrument-coverage"`: rustc's LLVM profile runtime and the
+clang 21 runtime use incompatible record layouts and cannot share one binary.
+`build.rs` rejects that combination.
+
+## Adding a target
+
+1. Add a plain-data wrapper to `csrc/avm_shim.c` (and a matching declaration
+   in the `ffi` module) for the C functions you want to reach. Avoid exposing
+   `term`, `Heap` or other internal struct layouts to Rust.
+2. Add a valid-by-construction generator and shrinker to `src/lib.rs`.
+3. Add properties in `tests/` with an oracle (reference model, round trip,
+   invariant, metamorphic relation).
+4. Run `cargo test` and `ephyra check`.
