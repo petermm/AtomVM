@@ -4,7 +4,7 @@
 //! behaviour, an out-of-bounds access, or an incorrect result in
 //! `src/libAtomVM/bitstring.c` or `src/libAtomVM/intn.c`.
 
-use atomvm_ephyra::{ffi, INTN_NEGATIVE, INTN_POSITIVE};
+use atomvm_ephyra::{ffi, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE};
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
 
@@ -343,6 +343,48 @@ fn intn_bsr_negative_rounds_toward_negative_infinity() {
     };
     assert_eq!(len, 3);
     assert_eq!(&out[..len], &[0, 0, 1]);
+}
+
+#[test]
+fn int64_parse_ascii_buf_rejects_invalid_edges() {
+    fn parse(bytes: &[u8], base: u32, options: u32) -> (i32, i64) {
+        let mut value = 0i64;
+        let pos = unsafe {
+            ffi::avm_shim_int64_parse_ascii_buf(
+                bytes.as_ptr(),
+                bytes.len(),
+                base,
+                options as i32,
+                &mut value,
+            )
+        };
+        (pos, value)
+    }
+
+    // Sign-only inputs used to read past the end of the buffer in base 10.
+    assert_eq!(parse(b"-", 10, 0).0, -1);
+    assert_eq!(parse(b"+", 10, 0).0, -1);
+    assert_eq!(parse(b"-", 16, 0).0, -1);
+    assert_eq!(parse(b"-", 8, 0).0, -1);
+    assert_eq!(parse(b"-123", 10, BUF_TO_INT64_REJECT_SIGN).0, -1);
+    assert_eq!(parse(b"123", 10, BUF_TO_INT64_REJECT_SIGN), (3, 123));
+
+    // Invalid characters after the optimized 19-digit / 16-digit cap must
+    // still report a format error.
+    assert_eq!(parse(b"1000000000000000000x", 10, 0).0, -1);
+    assert_eq!(parse(b"1000000000000000G", 16, 0).0, -1);
+
+    // Fitting maximum values and overflow prefixes stay unchanged.
+    assert_eq!(parse(b"9223372036854775807", 10, 0), (19, i64::MAX));
+    assert_eq!(parse(b"-9223372036854775808", 10, 0), (20, i64::MIN));
+    assert_eq!(
+        parse(b"9223372036854775808", 10, 0),
+        (18, 922_337_203_685_477_580)
+    );
+    assert_eq!(
+        parse(b"10000000000000000000", 10, 0),
+        (19, 1_000_000_000_000_000_000)
+    );
 }
 
 #[test]

@@ -28,12 +28,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "bitstring.h"
+#include "float_utils.h"
 #include "intn.h"
 #include "unicode.h"
+#include "unlocalized.h"
+#include "utils.h"
 
 void avm_shim_bitstring_copy_bits(
     uint8_t *dst, size_t bits_offset, const uint8_t *src, size_t bits_count)
@@ -310,6 +314,144 @@ int avm_shim_intn_to_integer_bytes(const uint32_t *in, size_t in_len, int32_t in
 size_t avm_shim_intn_required_unsigned_integer_bytes(const uint32_t *in, size_t in_len)
 {
     return intn_required_unsigned_integer_bytes(in, in_len);
+}
+
+int avm_shim_double_write_to_ascii_buf(
+    double value, int32_t format, int32_t precision, char *out, size_t out_len)
+{
+    char buf[DOUBLE_WRITE_TO_ASCII_BUF_LEN];
+    int len = double_write_to_ascii_buf(value, (float_format_t) format, precision, buf);
+    if (len < 0) {
+        return len;
+    }
+    if ((size_t) len + 1 > out_len) {
+        return -1;
+    }
+    memcpy(out, buf, len);
+    out[len] = '\0';
+    return len;
+}
+
+int avm_shim_reference_format_double(
+    double value, int32_t scientific, int32_t precision, char *out, size_t out_len)
+{
+    char buf[512];
+    int len;
+    if (scientific) {
+        len = snprintf(buf, sizeof(buf), "%.*e", precision, value);
+    } else {
+        len = snprintf(buf, sizeof(buf), "%.*f", precision, value);
+    }
+    if (len < 0 || (size_t) len >= sizeof(buf)) {
+        return -1;
+    }
+    if ((size_t) len + 1 > out_len) {
+        return -1;
+    }
+    memcpy(out, buf, len);
+    out[len] = '\0';
+    return len;
+}
+
+bool avm_shim_unlocalized_validate_bare_float_format(const char *buf, size_t len)
+{
+    return unlocalized_validate_bare_float_format(buf, len);
+}
+
+int avm_shim_unlocalized_strtod(const char *buf, size_t len, double *out)
+{
+    return unlocalized_strtod(buf, len, out);
+}
+
+size_t avm_shim_int64_write_to_ascii_buf(
+    int64_t value, uint32_t base, char *out, size_t out_len)
+{
+    char buf[INT64_WRITE_TO_ASCII_BUF_LEN];
+    char *end = buf + sizeof(buf);
+    size_t len = int64_write_to_ascii_buf(value, (unsigned int) base, end);
+    if (len + 1 > out_len) {
+        return SIZE_MAX;
+    }
+    memcpy(out, end - len, len);
+    out[len] = '\0';
+    return len;
+}
+
+int avm_shim_int64_parse_ascii_buf(
+    const char *buf, size_t buf_len, uint32_t base, int32_t options, int64_t *out)
+{
+    return int64_parse_ascii_buf(
+        buf, buf_len, (unsigned int) base, (buf_to_int64_options_t) options, out);
+}
+
+size_t avm_shim_size_align_up_pow2(size_t n, size_t align)
+{
+    return size_align_up_pow2(n, align);
+}
+
+size_t avm_shim_size_align_up(size_t n, size_t align)
+{
+    return size_align_up(n, align);
+}
+
+size_t avm_shim_size_align_down(size_t n, size_t align)
+{
+    return size_align_down(n, align);
+}
+
+bool avm_shim_uint32_does_overflow_int32(uint32_t u32, bool is_negative)
+{
+    return uint32_does_overflow_int32(u32, is_negative);
+}
+
+bool avm_shim_uint64_does_overflow_int64(uint64_t u64, bool is_negative)
+{
+    return uint64_does_overflow_int64(u64, is_negative);
+}
+
+uint32_t avm_shim_int32_safe_unsigned_abs(int32_t i32)
+{
+    return int32_safe_unsigned_abs(i32);
+}
+
+uint64_t avm_shim_int64_safe_unsigned_abs(int64_t i64)
+{
+    return int64_safe_unsigned_abs(i64);
+}
+
+bool avm_shim_int64_is_int32(int64_t value)
+{
+    return int64_is_int32(value);
+}
+
+int32_t avm_shim_int32_bsr(int32_t n, size_t rshift)
+{
+    return int32_bsr(n, rshift);
+}
+
+int64_t avm_shim_int64_bsr(int64_t n, size_t rshift)
+{
+    return int64_bsr(n, rshift);
+}
+
+int32_t avm_shim_int32_bsr_safe(int32_t n, size_t rshift)
+{
+    return int32_bsr_safe(n, rshift);
+}
+
+int64_t avm_shim_int64_bsr_safe(int64_t n, size_t rshift)
+{
+    return int64_bsr_safe(n, rshift);
+}
+
+bool avm_shim_int32_bsl_overflow(int32_t n, size_t lshift, int32_t *out)
+{
+    return int32_bsl_overflow(n, lshift, out);
+}
+
+bool avm_shim_int64_bsl_overflow(int64_t n, size_t lshift, int64_t *out)
+{
+    return int64_bsl_overflow(n, lshift, out);
 }
 
 int avm_shim_intn_parse(const char *buf, size_t buf_len, int base, uint32_t *out,
