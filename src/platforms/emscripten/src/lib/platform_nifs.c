@@ -877,20 +877,21 @@ static EM_BOOL html5api_key_callback(int eventType, const EmscriptenKeyboardEven
     term_put_tuple_element(event_term, 0, event_type_term);
     term_put_tuple_element(event_term, 1, event_map);
 
-    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x9", "timestamp")), term_from_float(event->timestamp, &heap));
-    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x8", "location")), term_make_maybe_boxed_int64(event->location, &heap));
-    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x8", "ctrl_key")), event->ctrlKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\x9", "shift_key")), event->shiftKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\x7", "alt_key")), event->altKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 5, globalcontext_make_atom(global, ATOM_STR("\x8", "meta_key")), event->metaKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 6, globalcontext_make_atom(global, ATOM_STR("\x6", "repeat")), event->repeat ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 7, globalcontext_make_atom(global, ATOM_STR("\x9", "char_code")), term_make_maybe_boxed_int64(event->charCode, &heap));
-    term_set_map_assoc(event_map, 8, globalcontext_make_atom(global, ATOM_STR("\x8", "key_code")), term_make_maybe_boxed_int64(event->keyCode, &heap));
-    term_set_map_assoc(event_map, 9, globalcontext_make_atom(global, ATOM_STR("\x5", "which")), term_make_maybe_boxed_int64(event->which, &heap));
-    term_set_map_assoc(event_map, 10, globalcontext_make_atom(global, ATOM_STR("\x3", "key")), term_from_literal_binary(event->key, key_len, &heap, global));
-    term_set_map_assoc(event_map, 11, globalcontext_make_atom(global, ATOM_STR("\x4", "code")), term_from_literal_binary(event->code, code_len, &heap, global));
-    term_set_map_assoc(event_map, 12, globalcontext_make_atom(global, ATOM_STR("\xA", "char_value")), term_from_literal_binary(event->charValue, char_value_len, &heap, global));
-    term_set_map_assoc(event_map, 13, globalcontext_make_atom(global, ATOM_STR("\x6", "locale")), term_from_literal_binary(event->locale, locale_len, &heap, global));
+    // Keys must be inserted in sorted order.
+    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x7", "alt_key")), event->altKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x9", "char_code")), term_make_maybe_boxed_int64(event->charCode, &heap));
+    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\xA", "char_value")), term_from_literal_binary(event->charValue, char_value_len, &heap, global));
+    term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\x4", "code")), term_from_literal_binary(event->code, code_len, &heap, global));
+    term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\x8", "ctrl_key")), event->ctrlKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 5, globalcontext_make_atom(global, ATOM_STR("\x3", "key")), term_from_literal_binary(event->key, key_len, &heap, global));
+    term_set_map_assoc(event_map, 6, globalcontext_make_atom(global, ATOM_STR("\x8", "key_code")), term_make_maybe_boxed_int64(event->keyCode, &heap));
+    term_set_map_assoc(event_map, 7, globalcontext_make_atom(global, ATOM_STR("\x6", "locale")), term_from_literal_binary(event->locale, locale_len, &heap, global));
+    term_set_map_assoc(event_map, 8, globalcontext_make_atom(global, ATOM_STR("\x8", "location")), term_make_maybe_boxed_int64(event->location, &heap));
+    term_set_map_assoc(event_map, 9, globalcontext_make_atom(global, ATOM_STR("\x8", "meta_key")), event->metaKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 10, globalcontext_make_atom(global, ATOM_STR("\x6", "repeat")), event->repeat ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 11, globalcontext_make_atom(global, ATOM_STR("\x9", "shift_key")), event->shiftKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 12, globalcontext_make_atom(global, ATOM_STR("\x9", "timestamp")), term_from_float(event->timestamp, &heap));
+    term_set_map_assoc(event_map, 13, globalcontext_make_atom(global, ATOM_STR("\x5", "which")), term_make_maybe_boxed_int64(event->which, &heap));
 
     sys_enqueue_emscripten_htmlevent_message(global, resource->target_pid, event_term, resource->user_data, heap.root);
     return resource->prevent_default;
@@ -911,24 +912,26 @@ static size_t mouse_event_map_elements_size(const EmscriptenMouseEvent *event)
     return event_size;
 }
 
-static void enter_mouse_event_to_map(term event_map, const EmscriptenMouseEvent *event, GlobalContext *global, Heap *heap)
+static void enter_mouse_event_to_map(term event_map, const EmscriptenMouseEvent *event, GlobalContext *global, Heap *heap, avm_uint_t delta_offset)
 {
-    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x9", "timestamp")), term_from_float(event->timestamp, heap));
-    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_x")), term_make_maybe_boxed_int64(event->screenX, heap));
-    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_y")), term_make_maybe_boxed_int64(event->screenY, heap));
+    // Keys must be inserted in sorted order. Wheel events insert 4 delta_*
+    // keys between ctrl_key (5) and meta_key (6 + delta_offset).
+    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x7", "alt_key")), event->altKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x6", "button")), term_from_int(event->button));
+    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x7", "buttons")), term_from_int(event->buttons));
     term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\x8", "client_x")), term_make_maybe_boxed_int64(event->clientX, heap));
     term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\x8", "client_y")), term_make_maybe_boxed_int64(event->clientY, heap));
     term_set_map_assoc(event_map, 5, globalcontext_make_atom(global, ATOM_STR("\x8", "ctrl_key")), event->ctrlKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 6, globalcontext_make_atom(global, ATOM_STR("\x9", "shift_key")), event->shiftKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 7, globalcontext_make_atom(global, ATOM_STR("\x7", "alt_key")), event->altKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 8, globalcontext_make_atom(global, ATOM_STR("\x8", "meta_key")), event->metaKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 9, globalcontext_make_atom(global, ATOM_STR("\x6", "button")), term_from_int(event->button));
-    term_set_map_assoc(event_map, 10, globalcontext_make_atom(global, ATOM_STR("\x7", "buttons")), term_from_int(event->buttons));
-    term_set_map_assoc(event_map, 11, globalcontext_make_atom(global, ATOM_STR("\xA", "movement_x")), term_make_maybe_boxed_int64(event->movementX, heap));
-    term_set_map_assoc(event_map, 12, globalcontext_make_atom(global, ATOM_STR("\xA", "movement_y")), term_make_maybe_boxed_int64(event->movementY, heap));
-    term_set_map_assoc(event_map, 13, globalcontext_make_atom(global, ATOM_STR("\x8", "target_x")), term_make_maybe_boxed_int64(event->targetX, heap));
-    term_set_map_assoc(event_map, 14, globalcontext_make_atom(global, ATOM_STR("\x8", "target_y")), term_make_maybe_boxed_int64(event->targetY, heap));
-    term_set_map_assoc(event_map, 15, globalcontext_make_atom(global, ATOM_STR("\x7", "padding")), term_make_maybe_boxed_int64(event->padding, heap));
+    term_set_map_assoc(event_map, 6 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x8", "meta_key")), event->metaKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 7 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\xA", "movement_x")), term_make_maybe_boxed_int64(event->movementX, heap));
+    term_set_map_assoc(event_map, 8 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\xA", "movement_y")), term_make_maybe_boxed_int64(event->movementY, heap));
+    term_set_map_assoc(event_map, 9 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x7", "padding")), term_make_maybe_boxed_int64(event->padding, heap));
+    term_set_map_assoc(event_map, 10 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_x")), term_make_maybe_boxed_int64(event->screenX, heap));
+    term_set_map_assoc(event_map, 11 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_y")), term_make_maybe_boxed_int64(event->screenY, heap));
+    term_set_map_assoc(event_map, 12 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x9", "shift_key")), event->shiftKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 13 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x8", "target_x")), term_make_maybe_boxed_int64(event->targetX, heap));
+    term_set_map_assoc(event_map, 14 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x8", "target_y")), term_make_maybe_boxed_int64(event->targetY, heap));
+    term_set_map_assoc(event_map, 15 + delta_offset, globalcontext_make_atom(global, ATOM_STR("\x9", "timestamp")), term_from_float(event->timestamp, heap));
 }
 
 static EM_BOOL html5api_mouse_callback(int eventType, const EmscriptenMouseEvent *event, void *user_data)
@@ -982,7 +985,7 @@ static EM_BOOL html5api_mouse_callback(int eventType, const EmscriptenMouseEvent
     term_put_tuple_element(event_term, 0, event_type_term);
     term_put_tuple_element(event_term, 1, event_map);
 
-    enter_mouse_event_to_map(event_map, event, global, &heap);
+    enter_mouse_event_to_map(event_map, event, global, &heap, 0);
 
     sys_enqueue_emscripten_htmlevent_message(global, resource->target_pid, event_term, resource->user_data, heap.root);
     return resource->prevent_default;
@@ -1017,12 +1020,12 @@ static EM_BOOL html5api_wheel_callback(int eventType, const EmscriptenWheelEvent
     term_put_tuple_element(event_term, 0, event_type_term);
     term_put_tuple_element(event_term, 1, event_map);
 
-    enter_mouse_event_to_map(event_map, &event->mouse, global, &heap);
+    enter_mouse_event_to_map(event_map, &event->mouse, global, &heap, 4);
 
-    term_set_map_assoc(event_map, 16, globalcontext_make_atom(global, ATOM_STR("\x7", "delta_x")), term_from_float(event->deltaX, &heap));
-    term_set_map_assoc(event_map, 17, globalcontext_make_atom(global, ATOM_STR("\x7", "delta_y")), term_from_float(event->deltaY, &heap));
-    term_set_map_assoc(event_map, 18, globalcontext_make_atom(global, ATOM_STR("\x7", "delta_z")), term_from_float(event->deltaZ, &heap));
-    term_set_map_assoc(event_map, 19, globalcontext_make_atom(global, ATOM_STR("\xA", "delta_mode")), term_make_maybe_boxed_int64(event->deltaMode, &heap));
+    term_set_map_assoc(event_map, 6, globalcontext_make_atom(global, ATOM_STR("\xA", "delta_mode")), term_make_maybe_boxed_int64(event->deltaMode, &heap));
+    term_set_map_assoc(event_map, 7, globalcontext_make_atom(global, ATOM_STR("\x7", "delta_x")), term_from_float(event->deltaX, &heap));
+    term_set_map_assoc(event_map, 8, globalcontext_make_atom(global, ATOM_STR("\x7", "delta_y")), term_from_float(event->deltaY, &heap));
+    term_set_map_assoc(event_map, 9, globalcontext_make_atom(global, ATOM_STR("\x7", "delta_z")), term_from_float(event->deltaZ, &heap));
 
     sys_enqueue_emscripten_htmlevent_message(global, resource->target_pid, event_term, resource->user_data, heap.root);
     return resource->prevent_default;
@@ -1058,15 +1061,16 @@ static EM_BOOL html5api_ui_callback(int eventType, const EmscriptenUiEvent *even
     term_put_tuple_element(event_term, 0, event_type_term);
     term_put_tuple_element(event_term, 1, event_map);
 
+    // Keys must be inserted in sorted order.
     term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x6", "detail")), term_make_maybe_boxed_int64(event->detail, &heap));
-    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x1A", "document_body_client_width")), term_from_int(event->documentBodyClientWidth));
-    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x1B", "document_body_client_height")), term_from_int(event->documentBodyClientHeight));
-    term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\x12", "window_inner_width")), term_from_int(event->windowInnerWidth));
-    term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\x13", "window_inner_height")), term_from_int(event->windowInnerHeight));
-    term_set_map_assoc(event_map, 5, globalcontext_make_atom(global, ATOM_STR("\x12", "window_outer_width")), term_from_int(event->windowOuterWidth));
-    term_set_map_assoc(event_map, 6, globalcontext_make_atom(global, ATOM_STR("\x13", "window_outer_height")), term_from_int(event->windowOuterHeight));
-    term_set_map_assoc(event_map, 7, globalcontext_make_atom(global, ATOM_STR("\xA", "scroll_top")), term_from_int(event->scrollTop));
-    term_set_map_assoc(event_map, 8, globalcontext_make_atom(global, ATOM_STR("\xB", "scroll_left")), term_from_int(event->scrollLeft));
+    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x1B", "document_body_client_height")), term_from_int(event->documentBodyClientHeight));
+    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x1A", "document_body_client_width")), term_from_int(event->documentBodyClientWidth));
+    term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\xB", "scroll_left")), term_from_int(event->scrollLeft));
+    term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\xA", "scroll_top")), term_from_int(event->scrollTop));
+    term_set_map_assoc(event_map, 5, globalcontext_make_atom(global, ATOM_STR("\x13", "window_inner_height")), term_from_int(event->windowInnerHeight));
+    term_set_map_assoc(event_map, 6, globalcontext_make_atom(global, ATOM_STR("\x12", "window_inner_width")), term_from_int(event->windowInnerWidth));
+    term_set_map_assoc(event_map, 7, globalcontext_make_atom(global, ATOM_STR("\x13", "window_outer_height")), term_from_int(event->windowOuterHeight));
+    term_set_map_assoc(event_map, 8, globalcontext_make_atom(global, ATOM_STR("\x12", "window_outer_width")), term_from_int(event->windowOuterWidth));
 
     sys_enqueue_emscripten_htmlevent_message(global, resource->target_pid, event_term, resource->user_data, heap.root);
     return resource->prevent_default;
@@ -1111,8 +1115,9 @@ static EM_BOOL html5api_focus_callback(int eventType, const EmscriptenFocusEvent
     term_put_tuple_element(event_term, 0, event_type_term);
     term_put_tuple_element(event_term, 1, event_map);
 
-    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x9", "node_name")), term_from_literal_binary(event->nodeName, node_name_len, &heap, global));
-    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x2", "id")), term_from_literal_binary(event->id, id_len, &heap, global));
+    // Keys must be inserted in sorted order.
+    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x2", "id")), term_from_literal_binary(event->id, id_len, &heap, global));
+    term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x9", "node_name")), term_from_literal_binary(event->nodeName, node_name_len, &heap, global));
 
     sys_enqueue_emscripten_htmlevent_message(global, resource->target_pid, event_term, resource->user_data, heap.root);
     return resource->prevent_default;
@@ -1134,15 +1139,16 @@ static size_t touch_point_map_elements_size(const EmscriptenTouchPoint *touch)
 
 static void enter_touch_point_to_map(term touch_map, const EmscriptenTouchPoint *touch, GlobalContext *global, Heap *heap)
 {
-    term_set_map_assoc(touch_map, 0, globalcontext_make_atom(global, ATOM_STR("\xA", "identifier")), term_make_maybe_boxed_int64(touch->identifier, heap));
-    term_set_map_assoc(touch_map, 1, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_x")), term_make_maybe_boxed_int64(touch->screenX, heap));
-    term_set_map_assoc(touch_map, 2, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_y")), term_make_maybe_boxed_int64(touch->screenY, heap));
-    term_set_map_assoc(touch_map, 3, globalcontext_make_atom(global, ATOM_STR("\x8", "client_x")), term_make_maybe_boxed_int64(touch->clientX, heap));
-    term_set_map_assoc(touch_map, 4, globalcontext_make_atom(global, ATOM_STR("\x8", "client_y")), term_make_maybe_boxed_int64(touch->clientY, heap));
+    // Keys must be inserted in sorted order.
+    term_set_map_assoc(touch_map, 0, globalcontext_make_atom(global, ATOM_STR("\x8", "client_x")), term_make_maybe_boxed_int64(touch->clientX, heap));
+    term_set_map_assoc(touch_map, 1, globalcontext_make_atom(global, ATOM_STR("\x8", "client_y")), term_make_maybe_boxed_int64(touch->clientY, heap));
+    term_set_map_assoc(touch_map, 2, globalcontext_make_atom(global, ATOM_STR("\xA", "identifier")), term_make_maybe_boxed_int64(touch->identifier, heap));
+    term_set_map_assoc(touch_map, 3, globalcontext_make_atom(global, ATOM_STR("\xA", "is_changed")), touch->isChanged ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(touch_map, 4, globalcontext_make_atom(global, ATOM_STR("\x9", "on_target")), touch->onTarget ? TRUE_ATOM : FALSE_ATOM);
     term_set_map_assoc(touch_map, 5, globalcontext_make_atom(global, ATOM_STR("\x6", "page_x")), term_make_maybe_boxed_int64(touch->pageX, heap));
     term_set_map_assoc(touch_map, 6, globalcontext_make_atom(global, ATOM_STR("\x6", "page_y")), term_make_maybe_boxed_int64(touch->pageY, heap));
-    term_set_map_assoc(touch_map, 7, globalcontext_make_atom(global, ATOM_STR("\xA", "is_changed")), touch->isChanged ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(touch_map, 8, globalcontext_make_atom(global, ATOM_STR("\x9", "on_target")), touch->onTarget ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(touch_map, 7, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_x")), term_make_maybe_boxed_int64(touch->screenX, heap));
+    term_set_map_assoc(touch_map, 8, globalcontext_make_atom(global, ATOM_STR("\x8", "screen_y")), term_make_maybe_boxed_int64(touch->screenY, heap));
     term_set_map_assoc(touch_map, 9, globalcontext_make_atom(global, ATOM_STR("\x8", "target_x")), term_make_maybe_boxed_int64(touch->targetX, heap));
     term_set_map_assoc(touch_map, 10, globalcontext_make_atom(global, ATOM_STR("\x8", "target_y")), term_make_maybe_boxed_int64(touch->targetY, heap));
 }
@@ -1195,11 +1201,12 @@ static EM_BOOL html5api_touch_callback(int eventType, const EmscriptenTouchEvent
         touches_list = term_list_prepend(touch_map, touches_list, &heap);
     }
 
-    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x9", "timestamp")), term_from_float(event->timestamp, &heap));
+    // Keys must be inserted in sorted order.
+    term_set_map_assoc(event_map, 0, globalcontext_make_atom(global, ATOM_STR("\x7", "alt_key")), event->altKey ? TRUE_ATOM : FALSE_ATOM);
     term_set_map_assoc(event_map, 1, globalcontext_make_atom(global, ATOM_STR("\x8", "ctrl_key")), event->ctrlKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x9", "shift_key")), event->shiftKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\x7", "alt_key")), event->altKey ? TRUE_ATOM : FALSE_ATOM);
-    term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\x8", "meta_key")), event->metaKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 2, globalcontext_make_atom(global, ATOM_STR("\x8", "meta_key")), event->metaKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 3, globalcontext_make_atom(global, ATOM_STR("\x9", "shift_key")), event->shiftKey ? TRUE_ATOM : FALSE_ATOM);
+    term_set_map_assoc(event_map, 4, globalcontext_make_atom(global, ATOM_STR("\x9", "timestamp")), term_from_float(event->timestamp, &heap));
     term_set_map_assoc(event_map, 5, globalcontext_make_atom(global, ATOM_STR("\x7", "touches")), touches_list);
 
     sys_enqueue_emscripten_htmlevent_message(global, resource->target_pid, event_term, resource->user_data, heap.root);

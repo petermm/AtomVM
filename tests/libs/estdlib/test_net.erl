@@ -25,6 +25,7 @@
 test() ->
     ok = test_getaddrinfo(),
     ok = test_getaddrinfo2(),
+    ok = test_getaddrinfo_map_update(),
     ok = test_gethostname(),
     ok.
 
@@ -153,6 +154,43 @@ get_addr(AddrInfo) ->
         _ ->
             maps:get(addr, maps:get(address, AddrInfo))
     end.
+
+test_getaddrinfo_map_update() ->
+    {ok, AddrInfos} = net:getaddrinfo("127.0.0.1"),
+    Filtered = maybe_filter_addrinfos(AddrInfos),
+    true = length(Filtered) > 0,
+    lists:foreach(
+        fun(AddrInfo) ->
+            inet = maps:get(family, AddrInfo),
+            Inner = maps:get(addr, AddrInfo),
+            true = is_map(Inner),
+            inet = maps:get(family, Inner),
+            OrigPort = maps:get(port, Inner),
+
+            %% Updating an existing key on the outer map must not mutate keys or AddrInfo
+            Updated = AddrInfo#{addr => custom_val},
+            inet = maps:get(family, AddrInfo),
+            Inner = maps:get(addr, AddrInfo),
+            inet = maps:get(family, Updated),
+            custom_val = maps:get(addr, Updated),
+
+            %% Updating an existing key on the inner map must preserve keys and Inner
+            UpdatedInner = Inner#{addr => {127, 0, 0, 2}},
+            inet = maps:get(family, Inner),
+            {127, 0, 0, 1} = maps:get(addr, Inner),
+            inet = maps:get(family, UpdatedInner),
+            {127, 0, 0, 2} = maps:get(addr, UpdatedInner),
+            OrigPort = maps:get(port, UpdatedInner),
+
+            %% Inserting a new key on the outer map must preserve existing entries
+            Extended = AddrInfo#{extra_key => 42},
+            inet = maps:get(family, Extended),
+            Inner = maps:get(addr, Extended),
+            42 = maps:get(extra_key, Extended)
+        end,
+        Filtered
+    ),
+    ok.
 
 test_gethostname() ->
     {ok, [_ | _]} = net:gethostname(),

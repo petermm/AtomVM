@@ -48,39 +48,36 @@ static term make_getaddrinfo_result(uint32_t addr, GlobalContext *global, Heap *
 
     term family_atom = globalcontext_make_atom(global, ATOM_STR("\x6", "family"));
     term inet_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "inet"));
-    term_set_map_assoc(addr_map, 0, family_atom, inet_atom);
-
     term addr_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "addr"));
-    term_set_map_assoc(addr_map, 1, addr_atom, addr_term);
-
     term port_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "port"));
+    // Keys must be inserted in sorted order: addr < family < port.
+    term_set_map_assoc(addr_map, 0, addr_atom, addr_term);
+    term_set_map_assoc(addr_map, 1, family_atom, inet_atom);
     term_set_map_assoc(addr_map, 2, port_atom, term_from_int(0));
 
-    term udp_info_map = term_alloc_map(5, heap);
-    term_set_map_assoc(udp_info_map, 0, family_atom, inet_atom);
-
-    // Compatibility with OTP
-    term_set_map_assoc(udp_info_map, 1, addr_atom, addr_map);
-
     term address_atom = globalcontext_make_atom(global, ATOM_STR("\x7", "address"));
-    term_set_map_assoc(udp_info_map, 2, address_atom, addr_map);
-
-    term type_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "type"));
-    term dgram_atom = globalcontext_make_atom(global, ATOM_STR("\x5", "dgram"));
-    term stream_atom = globalcontext_make_atom(global, ATOM_STR("\x6", "stream"));
-    term_set_map_assoc(udp_info_map, 3, type_atom, dgram_atom);
-
     term protocol_atom = globalcontext_make_atom(global, ATOM_STR("\x8", "protocol"));
     term udp_atom = globalcontext_make_atom(global, ATOM_STR("\x3", "udp"));
     term tcp_atom = globalcontext_make_atom(global, ATOM_STR("\x3", "tcp"));
-    term_set_map_assoc(udp_info_map, 4, protocol_atom, udp_atom);
+    term type_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "type"));
+    term dgram_atom = globalcontext_make_atom(global, ATOM_STR("\x5", "dgram"));
+    term stream_atom = globalcontext_make_atom(global, ATOM_STR("\x6", "stream"));
+
+    // Keys must be inserted in sorted order: addr < address < family < protocol < type.
+    // Compatibility with OTP: reference addr_map from both addr and address.
+    term udp_info_map = term_alloc_map(5, heap);
+    term_set_map_assoc(udp_info_map, 0, addr_atom, addr_map);
+    term_set_map_assoc(udp_info_map, 1, address_atom, addr_map);
+    term_set_map_assoc(udp_info_map, 2, family_atom, inet_atom);
+    term_set_map_assoc(udp_info_map, 3, protocol_atom, udp_atom);
+    term_set_map_assoc(udp_info_map, 4, type_atom, dgram_atom);
 
     term tcp_info_map = term_alloc_map_maybe_shared(5, term_get_map_keys(udp_info_map), heap);
-    term_set_map_assoc(tcp_info_map, 0, family_atom, inet_atom);
-    term_set_map_assoc(tcp_info_map, 1, addr_atom, addr_map);
-    term_set_map_assoc(tcp_info_map, 2, address_atom, addr_map);
-    term_set_map_assoc(tcp_info_map, 3, type_atom, stream_atom);
-    term_set_map_assoc(tcp_info_map, 4, protocol_atom, tcp_atom);
+    term_set_map_value(tcp_info_map, 0, addr_map);
+    term_set_map_value(tcp_info_map, 1, addr_map);
+    term_set_map_value(tcp_info_map, 2, inet_atom);
+    term_set_map_value(tcp_info_map, 3, tcp_atom);
+    term_set_map_value(tcp_info_map, 4, stream_atom);
 
     term info_list = term_nil();
     info_list = term_list_prepend(tcp_info_map, info_list, heap);

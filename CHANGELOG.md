@@ -210,6 +210,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `out_of_memory`, and only the calling process crashes
 - Fixed `=>` map updates (`put_map_assoc`) mutating the shared keys tuple of the source map
   when all updated keys already exist
+- Fixed `net:getaddrinfo/1,2` (BSD sockets and Raspberry Pi Pico W) and Emscripten HTML5 event
+  callbacks building maps with unsorted keys, which broke map equality (`==`/`=:=`) and map
+  updates
 
 ## [0.7.0-beta.0] - 2026-09-28
 

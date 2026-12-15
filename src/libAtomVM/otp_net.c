@@ -123,26 +123,27 @@ static term make_getaddrinfo_result(term *keys, int ai_protocol, int ai_socktype
         result_map = term_alloc_map_maybe_shared(5, *keys, heap);
     }
 
+    // Keys must be inserted in AtomVM's term comparison order:
+    // addr < address < family < protocol < type.
+    // Embed inner_addr under both addr and address for OTP compatibility.
+    term addr_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "addr"));
+    term_set_map_assoc(result_map, 0, addr_atom, inner_addr);
+
+    term address_atom = globalcontext_make_atom(global, ATOM_STR("\x7", "address"));
+    term_set_map_assoc(result_map, 1, address_atom, inner_addr);
+
     // in the current implementation, this will always be `inet`
     term family_atom = globalcontext_make_atom(global, ATOM_STR("\x6", "family"));
     term family = globalcontext_make_atom(global, ATOM_STR("\x4", "inet"));
-    term_set_map_assoc(result_map, 0, family_atom, family);
+    term_set_map_assoc(result_map, 2, family_atom, family);
 
     term protocol_atom = globalcontext_make_atom(global, ATOM_STR("\x8", "protocol"));
     term protocol = interop_atom_term_select_atom(protocol_table, ai_protocol, global);
-    term_set_map_assoc(result_map, 1, protocol_atom, term_is_invalid_term(protocol) ? UNDEFINED_ATOM : protocol);
+    term_set_map_assoc(result_map, 3, protocol_atom, term_is_invalid_term(protocol) ? UNDEFINED_ATOM : protocol);
 
     term type_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "type"));
     term type = interop_atom_term_select_atom(type_table, ai_socktype, global);
-    term_set_map_assoc(result_map, 2, type_atom, term_is_invalid_term(type) ? UNDEFINED_ATOM : type);
-
-    // embed the inner_addr, but reference it from both address and addr
-    // for compatibility with OTP
-    term address_atom = globalcontext_make_atom(global, ATOM_STR("\x7", "address"));
-    term_set_map_assoc(result_map, 3, address_atom, inner_addr);
-
-    term addr_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "addr"));
-    term_set_map_assoc(result_map, 4, addr_atom, inner_addr);
+    term_set_map_assoc(result_map, 4, type_atom, term_is_invalid_term(type) ? UNDEFINED_ATOM : type);
 
     if (term_is_invalid_term(*keys)) {
         *keys = term_get_map_keys(result_map);
@@ -292,12 +293,12 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
         } else {
             addrinfo_map = term_alloc_map_maybe_shared(3, addrinfo_keys, &ctx->heap);
         }
-        // The inner addr contains a family, port, and addr
+        // The inner addr contains addr, family, and port (sorted order)
         term addr_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "addr"));
-        term_set_map_assoc(addrinfo_map, 0, family_atom, inet_atom);
-        term_set_map_assoc(addrinfo_map, 1, PORT_ATOM, term_from_int(port));
         term address = inet_make_addr4(ntohl(((struct sockaddr_in *) p->ai_addr)->sin_addr.s_addr), &ctx->heap);
-        term_set_map_assoc(addrinfo_map, 2, addr_atom, address);
+        term_set_map_assoc(addrinfo_map, 0, addr_atom, address);
+        term_set_map_assoc(addrinfo_map, 1, family_atom, inet_atom);
+        term_set_map_assoc(addrinfo_map, 2, PORT_ATOM, term_from_int(port));
 
         if (term_is_invalid_term(addrinfo_keys)) {
             addrinfo_keys = term_get_map_keys(addrinfo_map);
