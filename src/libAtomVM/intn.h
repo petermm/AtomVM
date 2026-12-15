@@ -954,7 +954,7 @@ static inline void intn_from_int64(int64_t i64, intn_digit_t out[], intn_integer
  */
 static inline bool intn_is_uint64(const intn_digit_t num[], size_t len)
 {
-    return intn_count_digits(num, len) == 2;
+    return intn_count_digits(num, len) <= INTN_UINT64_LEN;
 }
 
 /**

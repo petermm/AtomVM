@@ -34,13 +34,15 @@ existing C test suite.
   `int64_parse_ascii_buf`, alignment helpers and the inline integer
   shift/overflow helpers against Rust reference implementations.
 - `tests/intn.rs` checks AtomVM's multi-precision integer arithmetic,
-  bitwise and shift operations, byte conversions, decimal/string round trips
-  and 64-bit helpers against a small arbitrary-precision reference model.
+  bitwise and shift operations, byte conversions, decimal/string round trips,
+  double conversion and inline width/range helpers against a small
+  arbitrary-precision reference model.
 - `tests/regressions.rs` pins deterministic regression cases for the bugs
   found and fixed while adding these properties: signed-shift overflow in
   UTF-32 decoding and `divmnu16`, out-of-bounds reads in `intn_subu` and
   zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
-  `intn_bsr` edge cases, and `INT64_MIN` parsing without negation overflow.
+  `intn_bsr` edge cases, `INT64_MIN` parsing without negation overflow, and
+  `intn_is_uint64` accepting short magnitudes.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`, so `test-erlang`
   runs them in CI without the Ephyra toolchain.

@@ -388,6 +388,19 @@ fn int64_parse_ascii_buf_rejects_invalid_edges() {
 }
 
 #[test]
+fn intn_is_uint64_accepts_short_magnitudes() {
+    let zero = [0u32, 0];
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(zero.as_ptr(), 2) });
+    let short = [42u32, 0];
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(short.as_ptr(), 1) });
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(short.as_ptr(), 2) });
+    let full = [0xFFFF_FFFFu32, 0xFFFF_FFFF];
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(full.as_ptr(), 2) });
+    let wide = [0u32, 0, 1];
+    assert!(!unsafe { ffi::avm_shim_intn_is_uint64(wide.as_ptr(), 3) });
+}
+
+#[test]
 fn intn_parse_handles_int64_min_without_negation_overflow() {
     let input = b"-9223372036854775808";
     let mut out = [SENTINEL; 11];

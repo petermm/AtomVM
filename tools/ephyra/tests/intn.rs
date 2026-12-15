@@ -5,9 +5,10 @@
 
 use atomvm_ephyra::{
     compare_magnitudes, ffi, intn_binary_cases, intn_byte_input_cases, intn_byte_output_cases,
-    intn_division_cases, intn_string_cases, intn_unary_cases, IntnBinaryCase, IntnByteInputCase,
-    IntnByteOutputCase, IntnDivisionCase, IntnStringCase, IntnUnaryCase, INTN_MAX_IN_LEN,
-    INTN_MAX_RES_LEN, INTN_NEGATIVE, INTN_POSITIVE,
+    intn_division_cases, intn_double_cases, intn_string_cases, intn_unary_cases, intn_value_cases,
+    IntnBinaryCase, IntnByteInputCase, IntnByteOutputCase, IntnDivisionCase, IntnDoubleCase,
+    IntnStringCase, IntnUnaryCase, IntnValueCase, INTN_MAX_IN_LEN, INTN_MAX_RES_LEN, INTN_NEGATIVE,
+    INTN_POSITIVE,
 };
 
 fn normalize(mut digits: Vec<u32>) -> Vec<u32> {
@@ -277,6 +278,54 @@ impl Big {
         Self {
             neg: neg && mag != 0,
             mag: normalize(digits),
+        }
+    }
+
+    fn shl_bits(&mut self, shift: usize) {
+        if self.mag.is_empty() || shift == 0 {
+            return;
+        }
+        let word_shift = shift / 32;
+        let bit_shift = shift % 32;
+        let mut out = vec![0u32; word_shift + self.mag.len() + 1];
+        for (i, &limb) in self.mag.iter().enumerate() {
+            out[i + word_shift] |= limb << bit_shift;
+            if bit_shift != 0 {
+                out[i + word_shift + 1] |= limb >> (32 - bit_shift);
+            }
+        }
+        self.mag = normalize(out);
+    }
+
+    fn from_f64_trunc(value: f64) -> Self {
+        let bits = value.to_bits();
+        let negative = bits >> 63 != 0;
+        let exp_bits = ((bits >> 52) & 0x7FF) as i32;
+        let fraction = bits & ((1u64 << 52) - 1);
+        let mut mag = Vec::new();
+        if exp_bits != 0 {
+            let mantissa = fraction | (1u64 << 52);
+            let exp = exp_bits - 1023 - 52;
+            if exp >= 0 {
+                let mut shifted = Big {
+                    neg: false,
+                    mag: normalize(vec![mantissa as u32, (mantissa >> 32) as u32]),
+                };
+                shifted.shl_bits(exp as usize);
+                mag = shifted.mag;
+            } else {
+                let shift = (-exp) as u32;
+                if shift < 64 {
+                    let truncated = mantissa >> shift;
+                    if truncated != 0 {
+                        mag = normalize(vec![truncated as u32, (truncated >> 32) as u32]);
+                    }
+                }
+            }
+        }
+        Self {
+            neg: negative && !mag.is_empty(),
+            mag,
         }
     }
 
@@ -1001,6 +1050,141 @@ fn intn_to_string_and_parse_roundtrip(case: IntnStringCase) {
         "string={actual} base={} sign={}",
         case.base, out_sign
     );
+}
+
+#[ephyra::test(gen = intn_double_cases())]
+fn intn_from_double_matches_reference(case: IntnDoubleCase) {
+    let value = f64::from_bits(case.bits);
+    let expected = Big::from_f64_trunc(value);
+    let mut out = [0xDEAD_BEEFu32; INTN_MAX_RES_LEN + 2];
+    let mut sign = 123;
+    let len = unsafe { ffi::avm_shim_intn_from_double(value, out.as_mut_ptr(), &mut sign) };
+    if expected.mag.len() >= INTN_MAX_RES_LEN {
+        assert_eq!(
+            len,
+            -1,
+            "value={value:?} bits={:#018x} expected too many digits ({})",
+            case.bits,
+            expected.mag.len()
+        );
+        return;
+    }
+    assert_eq!(
+        len,
+        expected.mag.len() as i32,
+        "value={value:?} bits={:#018x}",
+        case.bits
+    );
+    if expected.is_zero() {
+        let expected_sign = if value >= 0.0 {
+            INTN_POSITIVE
+        } else {
+            INTN_NEGATIVE
+        };
+        assert_eq!(sign, expected_sign, "value={value:?}");
+    } else {
+        let expected_sign = if expected.neg {
+            INTN_NEGATIVE
+        } else {
+            INTN_POSITIVE
+        };
+        assert_eq!(sign, expected_sign, "value={value:?}");
+        assert_eq!(
+            &out[..len as usize],
+            expected.mag.as_slice(),
+            "value={value:?} bits={:#018x}",
+            case.bits
+        );
+    }
+}
+
+fn normalized_u64_digits(value: u64) -> Vec<u32> {
+    normalize(vec![value as u32, (value >> 32) as u32])
+}
+
+#[ephyra::test(gen = intn_value_cases())]
+fn intn_inline_conversion_helpers_match_reference(case: IntnValueCase) {
+    let value = case.value;
+    let magnitude = value.unsigned_abs();
+
+    let mut out = [0xDEAD_BEEFu32; 4];
+    let mut sign = 123;
+    unsafe { ffi::avm_shim_intn_from_int64(value, out.as_mut_ptr(), &mut sign) };
+    assert_eq!(
+        sign,
+        if value < 0 {
+            INTN_NEGATIVE
+        } else {
+            INTN_POSITIVE
+        }
+    );
+    assert_eq!(out[0], magnitude as u32);
+    assert_eq!(out[1], (magnitude >> 32) as u32);
+    assert_eq!(out[2], 0xDEAD_BEEF);
+    let normalized = normalized_u64_digits(magnitude);
+    let len = normalized.len();
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_to_int64(out.as_ptr(), len, sign) },
+        value,
+        "value={value}"
+    );
+    assert!(unsafe { ffi::avm_shim_intn_fits_int64(out.as_ptr(), len, sign) });
+
+    let unsigned_value = value as u64;
+    let mut out = [0xDEAD_BEEFu32; 4];
+    unsafe { ffi::avm_shim_intn_from_uint64(unsigned_value, out.as_mut_ptr()) };
+    assert_eq!(out[0], unsigned_value as u32);
+    assert_eq!(out[1], (unsigned_value >> 32) as u32);
+    assert_eq!(out[2], 0xDEAD_BEEF);
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_to_uint64(out.as_ptr()) },
+        unsigned_value
+    );
+    let normalized = normalized_u64_digits(unsigned_value);
+    let len = normalized.len();
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_is_uint64(out.as_ptr(), 2) },
+        true,
+        "value={unsigned_value}"
+    );
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_is_uint64(out.as_ptr(), 3) },
+        false
+    );
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(normalized.as_ptr(), len) });
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_fits_int64(normalized.as_ptr(), len, INTN_POSITIVE) },
+        unsigned_value <= i64::MAX as u64
+    );
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_fits_int64(normalized.as_ptr(), len, INTN_NEGATIVE) },
+        unsigned_value <= (i64::MAX as u64) + 1
+    );
+
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_negate_sign(INTN_POSITIVE) },
+        INTN_NEGATIVE
+    );
+    assert_eq!(
+        unsafe { ffi::avm_shim_intn_negate_sign(INTN_NEGATIVE) },
+        INTN_POSITIVE
+    );
+
+    let src = [0x1111_2222u32, 0x3333_4444, 0x5555_6666];
+    let mut copied = [0xDEAD_BEEFu32; 6];
+    unsafe { ffi::avm_shim_intn_copy(src.as_ptr(), 2, copied.as_mut_ptr(), 5) };
+    assert_eq!(&copied[..2], &src[..2]);
+    assert!(copied[2..5].iter().all(|&d| d == 0));
+    assert_eq!(copied[5], 0xDEAD_BEEF);
+}
+
+#[test]
+fn intn_required_digits_for_bytes() {
+    for size in [0usize, 1, 2, 3, 4, 5, 7, 8, 9, 31, 32, 33, 255, 256, 257] {
+        let expected = size.div_ceil(4);
+        let actual = unsafe { ffi::avm_shim_intn_required_digits_for_unsigned_integer(size) };
+        assert_eq!(actual, expected, "size={size}");
+    }
 }
 
 #[test]
