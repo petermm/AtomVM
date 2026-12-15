@@ -25,6 +25,14 @@ existing C test suite.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf` and the UTF-8 buffer helpers against Rust's
   `std::str::from_utf8` and simple reference implementations.
+- `tests/float.rs` checks `double_write_to_ascii_buf` and the
+  locale-independent float validation/parsing helpers. Short formatting is
+  checked for round-trip correctness; known Grisu3 fallback outputs that
+  differ from the shortest representation are pinned as expected differences
+  in `known_grisu3_fallback_expected_failures` so changes to them are caught.
+- `tests/utils.rs` checks `int64_write_to_ascii_buf`,
+  `int64_parse_ascii_buf`, alignment helpers and the inline integer
+  shift/overflow helpers against Rust reference implementations.
 - `tests/intn.rs` checks AtomVM's multi-precision integer arithmetic,
   bitwise and shift operations, byte conversions, decimal/string round trips
   and 64-bit helpers against a small arbitrary-precision reference model.
@@ -35,7 +43,8 @@ existing C test suite.
   `intn_bsr` edge cases, and `INT64_MIN` parsing without negation overflow.
   The same cases also live in AtomVM's native C test harness
   (`tests/test-bitstring.c` and `tests/test-intn.c`) so CI runs them without
-  the Ephyra toolchain.
+  the Ephyra toolchain. The `utils.c` parser regressions are covered in
+  `tests/test-intn.c`.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
 

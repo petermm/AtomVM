@@ -206,6 +206,48 @@ static void test_intn_parse_int64_min(void)
     assert(out[1] == UINT32_C(0x80000000));
 }
 
+static void test_int64_parse_ascii_buf_edges(void)
+{
+    int64_t value = 0;
+
+    // Sign-only input used to read one byte past the buffer in base 10.
+    assert(int64_parse_ascii_buf("-", 1, 10, BufToInt64NoOptions, &value) == -1);
+    assert(int64_parse_ascii_buf("+", 1, 10, BufToInt64NoOptions, &value) == -1);
+    assert(int64_parse_ascii_buf("-", 1, 16, BufToInt64NoOptions, &value) == -1);
+    assert(int64_parse_ascii_buf("-", 1, 8, BufToInt64NoOptions, &value) == -1);
+
+    // A single invalid character after the maximum optimized digit count
+    // must still be reported as a format error.
+    static const char dec_invalid[] = "1000000000000000000x";
+    assert(int64_parse_ascii_buf(dec_invalid, strlen(dec_invalid), 10, BufToInt64NoOptions, &value)
+        == -1);
+    static const char hex_invalid[] = "1000000000000000G";
+    assert(int64_parse_ascii_buf(hex_invalid, strlen(hex_invalid), 16, BufToInt64NoOptions, &value)
+        == -1);
+
+    static const char max_dec[] = "9223372036854775807";
+    assert(int64_parse_ascii_buf(max_dec, strlen(max_dec), 10, BufToInt64NoOptions, &value)
+        == (int) strlen(max_dec));
+    assert(value == INT64_MAX);
+
+    static const char min_dec[] = "-9223372036854775808";
+    assert(int64_parse_ascii_buf(min_dec, strlen(min_dec), 10, BufToInt64NoOptions, &value)
+        == (int) strlen(min_dec));
+    assert(value == INT64_MIN);
+
+    static const char overflow_dec[] = "9223372036854775808";
+    assert(int64_parse_ascii_buf(
+               overflow_dec, strlen(overflow_dec), 10, BufToInt64NoOptions, &value)
+        == 18);
+    assert(value == INT64_C(922337203685477580));
+
+    static const char dec_extra_digit[] = "10000000000000000000";
+    assert(int64_parse_ascii_buf(
+               dec_extra_digit, strlen(dec_extra_digit), 10, BufToInt64NoOptions, &value)
+        == 19);
+    assert(value == INT64_C(1000000000000000000));
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -217,6 +259,7 @@ int main(int argc, char **argv)
     test_intn_bitwise_operations_keep_sign_extension_digit();
     test_intn_shift_edges();
     test_intn_parse_int64_min();
+    test_int64_parse_ascii_buf_edges();
 
     return EXIT_SUCCESS;
 }
