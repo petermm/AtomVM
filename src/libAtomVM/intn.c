@@ -289,7 +289,7 @@ static int divmnu16(
         k = 0; // the case of a
         for (j = m - 1; j >= 0; j--) { // single-digit
             q[j] = (k * b + u[j]) / v[0]; // divisor here.
-            k = (k * b + u[j]) - q[j] * v[0];
+            k = (k * b + u[j]) - (unsigned) q[j] * v[0];
         }
         if (r != NULL) {
             r[0] = k;
@@ -305,16 +305,16 @@ static int divmnu16(
     s = uint32_nlz(v[n - 1]) - 16; // 0 <= s <= 15.
     uint16_t vn[INTN_DIVMNU_MAX_IN_LEN * UINT16_IN_A_DIGIT];
     for (i = n - 1; i > 0; i--) {
-        vn[i] = (v[i] << s) | (v[i - 1] >> (16 - s));
+        vn[i] = (uint16_t) (((uint32_t) v[i] << s) | ((uint32_t) v[i - 1] >> (16 - s)));
     }
-    vn[0] = v[0] << s;
+    vn[0] = (uint16_t) ((uint32_t) v[0] << s);
 
     uint16_t un[(INTN_DIVMNU_MAX_IN_LEN * UINT16_IN_A_DIGIT) + 1];
-    un[m] = u[m - 1] >> (16 - s);
+    un[m] = (uint16_t) ((uint32_t) u[m - 1] >> (16 - s));
     for (i = m - 1; i > 0; i--) {
-        un[i] = (u[i] << s) | (u[i - 1] >> (16 - s));
+        un[i] = (uint16_t) (((uint32_t) u[i] << s) | ((uint32_t) u[i - 1] >> (16 - s)));
     }
-    un[0] = u[0] << s;
+    un[0] = (uint16_t) ((uint32_t) u[0] << s);
 
     for (j = m - n; j >= 0; j--) { // Main loop.
         // Compute estimate qhat of q[j].
@@ -356,7 +356,8 @@ static int divmnu16(
     // it and pass it back.
     if (r != NULL) {
         for (i = 0; i < n; i++) {
-            r[i] = (un[i] >> s) | (un[i + 1] << (16 - s));
+            r[i] = (uint16_t) (((uint32_t) un[i] >> s)
+                | ((uint32_t) un[i + 1] << (16 - s)));
         }
     }
     return 0;
@@ -565,18 +566,15 @@ size_t intn_subu(
     const intn_digit_t a[], size_t a_len, const intn_digit_t b[], size_t b_len, intn_digit_t out[])
 {
     uint32_t borrow = 0;
+    size_t max_len = MAX_LEN(a_len, b_len);
     size_t i;
 
-    for (i = 0; i < b_len; i++) {
-        uint64_t temp = (uint64_t) a[i] - (uint64_t) b[i] - (uint64_t) borrow;
+    for (i = 0; i < max_len; i++) {
+        uint64_t a_i = (i < a_len) ? a[i] : 0;
+        uint64_t b_i = (i < b_len) ? b[i] : 0;
+        uint64_t temp = a_i - b_i - (uint64_t) borrow;
         out[i] = (uint32_t) temp; // Lower 32 bits
         borrow = (temp >> 63) & 1; // Check if result was negative (borrow needed)
-    }
-
-    for (; i < a_len; i++) {
-        uint64_t temp = (uint64_t) a[i] - (uint64_t) borrow;
-        out[i] = (uint32_t) temp;
-        borrow = (temp >> 63) & 1;
     }
 
     return i;
@@ -648,7 +646,10 @@ static size_t prepare_working_buf(const intn_digit_t m[], size_t m_len, intn_int
     }
 
     cond_neg(longest_sign, longest, longest_len, out);
-    return longest_len;
+    // Keep one extra sign-extension digit so full-width negative magnitudes
+    // still have a valid two's complement representation.
+    out[longest_len] = (longest_sign == IntNNegativeInteger) ? UINT32_MAX : 0;
+    return longest_len + 1;
 }
 
 typedef intn_digit_t (*bit_op_t)(intn_digit_t a, intn_digit_t b);
@@ -708,7 +709,7 @@ size_t intn_bor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign
     const intn_digit_t n[], size_t n_len, intn_integer_sign_t n_sign, intn_digit_t out[],
     intn_integer_sign_t *out_sign)
 {
-    intn_digit_t working_buf[INTN_MAX_IN_LEN];
+    intn_digit_t working_buf[INTN_MAX_IN_LEN + 1];
 
     const intn_digit_t *b;
     size_t b_len;
@@ -721,9 +722,7 @@ size_t intn_bor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_bor);
 
     cond_neg(res_sign, working_buf, count, out);
-    *out_sign = res_sign;
-
-    return count;
+    return count_and_normalize_sign(out, count, res_sign, out_sign);
 }
 
 static inline intn_digit_t digit_band(intn_digit_t a, intn_digit_t b)
@@ -735,7 +734,7 @@ size_t intn_band(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     const intn_digit_t n[], size_t n_len, intn_integer_sign_t n_sign, intn_digit_t out[],
     intn_integer_sign_t *out_sign)
 {
-    intn_digit_t working_buf[INTN_MAX_IN_LEN];
+    intn_digit_t working_buf[INTN_MAX_IN_LEN + 1];
 
     const intn_digit_t *b;
     size_t b_len;
@@ -748,9 +747,7 @@ size_t intn_band(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_band);
 
     cond_neg(res_sign, working_buf, count, out);
-    size_t res_count = count_and_normalize_sign(out, count, res_sign, out_sign);
-
-    return res_count;
+    return count_and_normalize_sign(out, count, res_sign, out_sign);
 }
 
 static inline intn_digit_t digit_bxor(intn_digit_t a, intn_digit_t b)
@@ -762,7 +759,7 @@ size_t intn_bxor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     const intn_digit_t n[], size_t n_len, intn_integer_sign_t n_sign, intn_digit_t out[],
     intn_integer_sign_t *out_sign)
 {
-    intn_digit_t working_buf[INTN_MAX_IN_LEN];
+    intn_digit_t working_buf[INTN_MAX_IN_LEN + 1];
 
     const intn_digit_t *b;
     size_t b_len;
@@ -775,26 +772,38 @@ size_t intn_bxor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_bxor);
 
     cond_neg(res_sign, working_buf, count, out);
-    size_t res_count = count_and_normalize_sign(out, count, res_sign, out_sign);
-
-    return res_count;
+    return count_and_normalize_sign(out, count, res_sign, out_sign);
 }
 
 size_t intn_bnot(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign,
     intn_digit_t out[], intn_integer_sign_t *out_sign)
 {
-    cond_neg(m_sign, m, m_len, out);
-    for (size_t i = 0; i < m_len; i++) {
-        out[i] = ~out[i];
+    size_t i;
+    if (m_sign == IntNPositiveInteger) {
+        // ~m = -(m + 1); the addition may need one extra digit.
+        uint64_t carry = 1;
+        for (i = 0; i < m_len; i++) {
+            uint64_t temp = (uint64_t) m[i] + carry;
+            out[i] = (uint32_t) temp;
+            carry = temp >> 32;
+        }
+        size_t len = m_len;
+        if (carry) {
+            out[len++] = (intn_digit_t) carry;
+        }
+        *out_sign = IntNNegativeInteger;
+        return intn_count_digits(out, len);
     }
-    intn_integer_sign_t res_sign = intn_negate_sign(m_sign);
 
-    if (res_sign == IntNNegativeInteger) {
-        neg_and_count_in_place(out, m_len);
+    // ~(-m) = m - 1, which is non-negative.
+    uint64_t borrow = 1;
+    for (i = 0; i < m_len; i++) {
+        uint64_t temp = (uint64_t) m[i] - borrow;
+        out[i] = (uint32_t) temp;
+        borrow = (temp >> 63) & 1;
     }
-    size_t res_count = count_and_normalize_sign(out, m_len, res_sign, out_sign);
-
-    return res_count;
+    *out_sign = IntNPositiveInteger;
+    return intn_count_digits(out, m_len);
 }
 
 size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *out)
@@ -803,6 +812,10 @@ size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *ou
     size_t right_shift_n = (32 - digit_left_bit_shift);
 
     size_t counted_digits = intn_count_digits(num, len);
+    if (counted_digits == 0) {
+        out[0] = 0;
+        return 1;
+    }
     size_t ms_digit_bits = 32 - uint32_nlz(num[counted_digits - 1]);
     size_t effective_bits_len = (counted_digits - 1) * INTN_DIGIT_BITS + ms_digit_bits;
     size_t new_bits_len = size_align_up_pow2(effective_bits_len + n, INTN_DIGIT_BITS);
@@ -817,8 +830,8 @@ size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *ou
     memset(out, 0, initial_zeros * sizeof(uint32_t));
 
     if (right_shift_n == 32) {
-        memcpy(out + initial_zeros, num, len * sizeof(uint32_t));
-        return initial_zeros + len;
+        memcpy(out + initial_zeros, num, counted_digits * sizeof(uint32_t));
+        return initial_zeros + counted_digits;
     }
 
     uint32_t last_digit = 0;
@@ -840,40 +853,14 @@ size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *ou
     return initial_zeros + i;
 }
 
-void bsru(
-    const uint32_t num[], size_t effective_bits_len, size_t n, uint32_t last_digit, uint32_t *out)
-{
-    size_t digit_right_bit_shift = n % INTN_DIGIT_BITS;
-    size_t left_shift_n = (INTN_DIGIT_BITS - digit_right_bit_shift);
-
-    size_t len_in_digits
-        = size_align_up_pow2(effective_bits_len, INTN_DIGIT_BITS) / INTN_DIGIT_BITS;
-
-    // caller makes sure that discarded < len_in_digits
-    size_t discarded = n / INTN_DIGIT_BITS;
-
-    if (left_shift_n == 32) {
-        memcpy(out, num + discarded, (len_in_digits - discarded) * sizeof(uint32_t));
-        return;
-    }
-
-    size_t i;
-    for (i = discarded; i < len_in_digits - 1; i++) {
-        uint32_t next_digit = num[i + 1];
-        uint32_t digit = num[i];
-        out[i - discarded] = (digit >> digit_right_bit_shift) | (next_digit << left_shift_n);
-    }
-    uint32_t maybe_last_out = (num[i] >> digit_right_bit_shift) | (last_digit << left_shift_n);
-
-    if (maybe_last_out) {
-        out[i - discarded] = maybe_last_out;
-    }
-}
-
 size_t intn_bsr(
     const intn_digit_t num[], size_t len, intn_integer_sign_t num_sign, size_t n, intn_digit_t *out)
 {
     size_t counted_digits = intn_count_digits(num, len);
+    if (counted_digits == 0) {
+        out[0] = 0;
+        return 1;
+    }
     size_t ms_digit_bits = 32 - uint32_nlz(num[counted_digits - 1]);
     size_t effective_bits_len = (counted_digits - 1) * INTN_DIGIT_BITS + ms_digit_bits;
 
@@ -882,20 +869,44 @@ size_t intn_bsr(
         return 1;
     }
 
-    size_t shifted_len
-        = size_align_up_pow2(effective_bits_len - n, INTN_DIGIT_BITS) / INTN_DIGIT_BITS;
+    size_t discarded_digits = n / INTN_DIGIT_BITS;
+    size_t bits_shifted = n % INTN_DIGIT_BITS;
+    size_t result_len = counted_digits - discarded_digits;
 
-    if (num_sign == IntNPositiveInteger) {
-        bsru(num, effective_bits_len, n, 0, out);
-
-    } else {
-        uint32_t tmp_buf[INTN_MAX_RES_LEN];
-        neg(num, counted_digits, tmp_buf);
-        bsru(tmp_buf, effective_bits_len, n, (uint32_t) -1, out);
-        neg_and_count_in_place(out, shifted_len);
+    for (size_t i = 0; i < result_len; i++) {
+        size_t src = i + discarded_digits;
+        uint32_t digit = num[src] >> bits_shifted;
+        if (bits_shifted != 0 && src + 1 < counted_digits) {
+            digit |= num[src + 1] << (INTN_DIGIT_BITS - bits_shifted);
+        }
+        out[i] = digit;
     }
 
-    return shifted_len;
+    if (num_sign == IntNNegativeInteger) {
+        // Arithmetic shift rounds toward negative infinity. Add one when any
+        // shifted-out magnitude bit was non-zero.
+        bool dropped_bits = false;
+        for (size_t i = 0; i < discarded_digits && !dropped_bits; i++) {
+            dropped_bits = num[i] != 0;
+        }
+        if (!dropped_bits && bits_shifted != 0) {
+            uint32_t mask = ((uint32_t) 1 << bits_shifted) - 1;
+            dropped_bits = (num[discarded_digits] & mask) != 0;
+        }
+        if (dropped_bits) {
+            uint64_t carry = 1;
+            for (size_t i = 0; i < result_len && carry != 0; i++) {
+                uint64_t sum = (uint64_t) out[i] + carry;
+                out[i] = (uint32_t) sum;
+                carry = sum >> 32;
+            }
+            if (carry != 0) {
+                out[result_len++] = (intn_digit_t) carry;
+            }
+        }
+    }
+
+    return intn_count_digits(out, result_len);
 }
 
 size_t intn_count_digits(const intn_digit_t *num, size_t num_len)
@@ -1107,9 +1118,13 @@ int intn_parse(
         // or sign, but on first iteration we are not going use it
         int parsed_digits = int64_parse_ascii_buf(
             buf + pos, MIN(buf_len - pos, max_digits), base, buf_to_int64_opts, &parsed_chunk);
-        if (parsed_chunk < 0) {
-            parsed_chunk = -parsed_chunk;
+        bool parsed_negative = parsed_chunk < 0;
+        uint64_t parsed_magnitude;
+        if (parsed_negative) {
+            parsed_magnitude = (uint64_t) (-(parsed_chunk + 1)) + 1;
             *out_sign = IntNNegativeInteger;
+        } else {
+            parsed_magnitude = (uint64_t) parsed_chunk;
         }
 
         if (UNLIKELY(parsed_digits <= 0)) {
@@ -1137,9 +1152,8 @@ int intn_parse(
             }
         }
 
-        intn_integer_sign_t ignored_sign;
         intn_digit_t parsed_as_intn[2];
-        intn_from_int64(parsed_chunk, parsed_as_intn, &ignored_sign);
+        intn_from_uint64(parsed_magnitude, parsed_as_intn);
 
         out_len = intn_addu(new_out, new_out_len, parsed_as_intn, 2, out);
         if (UNLIKELY(out_len > INTN_MAX_IN_LEN)) {

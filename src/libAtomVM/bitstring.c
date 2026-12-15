@@ -408,26 +408,26 @@ bool bitstring_utf32_decode(const uint8_t *buf, size_t len, int32_t *c, enum Bit
     if (len < 4) {
         return false;
     } else if (bs_flags & LittleEndianIntegerMask) {
-        int32_t v = 0;
-        v |= (buf[3] & 0xFF) << 24;
-        v |= (buf[2] & 0xFF) << 16;
-        v |= (buf[1] & 0xFF) << 8;
-        v |= buf[0] & 0xFF;
-        if (is_invalid_codepoint(v)) {
+        uint32_t v = 0;
+        v |= (uint32_t) (buf[3] & 0xFF) << 24;
+        v |= (uint32_t) (buf[2] & 0xFF) << 16;
+        v |= (uint32_t) (buf[1] & 0xFF) << 8;
+        v |= (uint32_t) (buf[0] & 0xFF);
+        if (is_invalid_codepoint((int32_t) v)) {
             return false;
         }
-        *c = v;
+        *c = (int32_t) v;
         return true;
     } else {
-        int32_t v = 0;
-        v |= (buf[0] & 0xFF) << 24;
-        v |= (buf[1] & 0xFF) << 16;
-        v |= (buf[2] & 0xFF) << 8;
-        v |= buf[3] & 0xFF;
-        if (is_invalid_codepoint(v)) {
+        uint32_t v = 0;
+        v |= (uint32_t) (buf[0] & 0xFF) << 24;
+        v |= (uint32_t) (buf[1] & 0xFF) << 16;
+        v |= (uint32_t) (buf[2] & 0xFF) << 8;
+        v |= (uint32_t) (buf[3] & 0xFF);
+        if (is_invalid_codepoint((int32_t) v)) {
             return false;
         }
-        *c = v;
+        *c = (int32_t) v;
         return true;
     }
 }
