@@ -233,6 +233,7 @@ jobs:
         VERBOSE=1 make AtomVM &&
         make test-erlang &&
         make test-bitstring &&
+        make test-intn &&
         make test-enif &&
         make test-heap &&
         make test-mailbox &&
@@ -243,6 +244,8 @@ jobs:
         ./tests/test-erlang -s prime_smp &&
         file ./tests/test-bitstring &&
         ./tests/test-bitstring &&
+        file ./tests/test-intn &&
+        ./tests/test-intn &&
         file ./tests/test-enif &&
         ./tests/test-enif &&
         file ./tests/test-heap &&

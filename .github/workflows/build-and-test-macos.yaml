@@ -265,6 +265,12 @@ jobs:
       run: |
         ./tests/test-bitstring
 
+    - name: "Test: test-intn"
+      timeout-minutes: 10
+      working-directory: build
+      run: |
+        ./tests/test-intn
+
     - name: "Test: test_etest.avm"
       timeout-minutes: 5
       working-directory: build
