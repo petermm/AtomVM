@@ -95,6 +95,11 @@ test_intn_parse() ->
     9223372036854775807 = binary_to_integer(id(<<"9223372036854775807">>)),
     -9223372036854775808 = binary_to_integer(id(<<"-9223372036854775808">>)),
     10000000000000000000 = binary_to_integer(id(<<"10000000000000000000">>)),
+
+    %% A value whose int64 prefix is INT64_MIN but continues with another
+    %% digit goes through intn_parse after the int64 fast path.
+    -92233720368547758080 = binary_to_integer(id(<<"-92233720368547758080">>)),
+    -16#80000000000000000 = binary_to_integer(id(<<"-80000000000000000">>), id(16)),
     ok.
 
 test_utf32_decode() ->
