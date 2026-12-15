@@ -6,8 +6,8 @@
 use atomvm_ephyra::{
     compare_magnitudes, ffi, intn_binary_cases, intn_byte_input_cases, intn_byte_output_cases,
     intn_division_cases, intn_string_cases, intn_unary_cases, IntnBinaryCase, IntnByteInputCase,
-    IntnByteOutputCase, IntnDivisionCase, IntnStringCase, IntnUnaryCase, INTN_MAX_RES_LEN,
-    INTN_NEGATIVE, INTN_POSITIVE,
+    IntnByteOutputCase, IntnDivisionCase, IntnStringCase, IntnUnaryCase, INTN_MAX_IN_LEN,
+    INTN_MAX_RES_LEN, INTN_NEGATIVE, INTN_POSITIVE,
 };
 
 fn normalize(mut digits: Vec<u32>) -> Vec<u32> {
@@ -319,6 +319,19 @@ fn parse_big_input(digits: &[u32], sign: i32) -> Big {
     Big::from_parts(digits, sign)
 }
 
+/// Signed bitwise operations truncate results to AtomVM's maximum 8-limb
+/// magnitude; an overflow such as -2^256 therefore normalizes back to zero.
+fn truncate_bitwise_result(mut value: Big) -> Big {
+    if value.mag.len() > INTN_MAX_IN_LEN {
+        value.mag.truncate(INTN_MAX_IN_LEN);
+        value.mag = normalize(value.mag);
+        if value.mag.is_empty() {
+            value.neg = false;
+        }
+    }
+    value
+}
+
 #[ephyra::test(gen = intn_binary_cases())]
 fn intn_cmp_matches_reference(case: IntnBinaryCase) {
     let a = parse_big_input(&case.a, case.a_sign);
@@ -583,7 +596,12 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         )
     };
     assert!(len <= out_cap);
-    assert_big_result(&out[..len], sign, &a.bitwise(&b, '|'), "intn_bor");
+    assert_big_result(
+        &out[..len],
+        sign,
+        &truncate_bitwise_result(a.bitwise(&b, '|')),
+        "intn_bor",
+    );
 
     let mut out = vec![0xDEAD_BEEFu32; out_cap];
     let mut sign = 123;
@@ -600,7 +618,12 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         )
     };
     assert!(len <= out_cap);
-    assert_big_result(&out[..len], sign, &a.bitwise(&b, '&'), "intn_band");
+    assert_big_result(
+        &out[..len],
+        sign,
+        &truncate_bitwise_result(a.bitwise(&b, '&')),
+        "intn_band",
+    );
 
     let mut out = vec![0xDEAD_BEEFu32; out_cap];
     let mut sign = 123;
@@ -617,7 +640,12 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         )
     };
     assert!(len <= out_cap);
-    assert_big_result(&out[..len], sign, &a.bitwise(&b, '^'), "intn_bxor");
+    assert_big_result(
+        &out[..len],
+        sign,
+        &truncate_bitwise_result(a.bitwise(&b, '^')),
+        "intn_bxor",
+    );
 }
 
 #[ephyra::test(gen = intn_unary_cases())]
@@ -636,7 +664,12 @@ fn intn_bnot_and_shifts_match_reference(case: IntnUnaryCase) {
         )
     };
     assert!(len <= out_cap);
-    assert_big_result(&out[..len], sign, &a.bnot(), "intn_bnot");
+    assert_big_result(
+        &out[..len],
+        sign,
+        &truncate_bitwise_result(a.bnot()),
+        "intn_bnot",
+    );
 
     let max_len: usize = 8;
     let mut bsl = vec![0xDEAD_BEEFu32; 16];

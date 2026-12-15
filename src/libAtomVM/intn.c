@@ -700,6 +700,20 @@ static inline size_t count_and_normalize_sign(
     return count;
 }
 
+// Signed bitwise results are truncated to INTN_MAX_IN_LEN digits, matching the
+// maximum representable bigint magnitude. In particular, an unrepresentable
+// result of magnitude 2^(INTN_MAX_IN_LEN * 32) has all zero low digits and
+// normalizes to zero (the sign bit is discarded, as for the BEAM difference
+// documented in tests/erlang_tests/bigint.erl).
+static inline size_t count_and_normalize_bitwise(
+    const intn_digit_t num[], size_t len, intn_integer_sign_t sign, intn_integer_sign_t *out_sign)
+{
+    if (len > INTN_MAX_IN_LEN) {
+        len = INTN_MAX_IN_LEN;
+    }
+    return count_and_normalize_sign(num, len, sign, out_sign);
+}
+
 static inline intn_digit_t digit_bor(intn_digit_t a, intn_digit_t b)
 {
     return a | b;
@@ -722,7 +736,7 @@ size_t intn_bor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_bor);
 
     cond_neg(res_sign, working_buf, count, out);
-    return count_and_normalize_sign(out, count, res_sign, out_sign);
+    return count_and_normalize_bitwise(out, count, res_sign, out_sign);
 }
 
 static inline intn_digit_t digit_band(intn_digit_t a, intn_digit_t b)
@@ -747,7 +761,7 @@ size_t intn_band(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_band);
 
     cond_neg(res_sign, working_buf, count, out);
-    return count_and_normalize_sign(out, count, res_sign, out_sign);
+    return count_and_normalize_bitwise(out, count, res_sign, out_sign);
 }
 
 static inline intn_digit_t digit_bxor(intn_digit_t a, intn_digit_t b)
@@ -772,7 +786,7 @@ size_t intn_bxor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_bxor);
 
     cond_neg(res_sign, working_buf, count, out);
-    return count_and_normalize_sign(out, count, res_sign, out_sign);
+    return count_and_normalize_bitwise(out, count, res_sign, out_sign);
 }
 
 size_t intn_bnot(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign,
@@ -791,8 +805,7 @@ size_t intn_bnot(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
         if (carry) {
             out[len++] = (intn_digit_t) carry;
         }
-        *out_sign = IntNNegativeInteger;
-        return intn_count_digits(out, len);
+        return count_and_normalize_bitwise(out, len, IntNNegativeInteger, out_sign);
     }
 
     // ~(-m) = m - 1, which is non-negative.
@@ -802,8 +815,7 @@ size_t intn_bnot(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
         out[i] = (uint32_t) temp;
         borrow = (temp >> 63) & 1;
     }
-    *out_sign = IntNPositiveInteger;
-    return intn_count_digits(out, m_len);
+    return count_and_normalize_bitwise(out, m_len, IntNPositiveInteger, out_sign);
 }
 
 size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *out)

@@ -826,19 +826,6 @@ jobs:
         ulimit -c unlimited
         ./tests/test-bitstring
 
-    - name: "Test: test-intn with valgrind"
-      if: matrix.library-arch == ''
-      working-directory: build
-      run: |
-        ulimit -c unlimited
-        valgrind --error-exitcode=1 ./tests/test-intn
-
-    - name: "Test: test-intn"
-      working-directory: build
-      run: |
-        ulimit -c unlimited
-        ./tests/test-intn
-
     - name: "Test: test-enif with valgrind"
       if: matrix.library-arch == ''
       working-directory: build

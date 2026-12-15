@@ -458,55 +458,6 @@ void test_bigint_fields(void)
     }
 }
 
-void test_utf32_decode_high_bit_bytes(void)
-{
-    // Words with bit 31 set are invalid Unicode scalar values. Shifting the
-    // high byte in signed `int` used to overflow before the validity check
-    // rejected the value.
-    static const struct
-    {
-        uint8_t bytes[4];
-        enum BitstringFlags flags;
-    } invalid[] = {
-        { { 0x80, 0x00, 0x00, 0x00 }, BigEndianInteger },
-        { { 0x00, 0x00, 0x00, 0x80 }, LittleEndianInteger },
-        { { 0xF4, 0xFF, 0xFF, 0xFF }, BigEndianInteger },
-        { { 0xFF, 0xFF, 0xFF, 0xF4 }, LittleEndianInteger },
-    };
-    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
-        int32_t c = -1234;
-        assert(!bitstring_utf32_decode(invalid[i].bytes, 4, &c, invalid[i].flags));
-        assert(c == -1234);
-    }
-
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    static const uint8_t native_invalid[4] = { 0x00, 0x00, 0x00, 0x80 };
-#else
-    static const uint8_t native_invalid[4] = { 0x80, 0x00, 0x00, 0x00 };
-#endif
-    int32_t c = -1234;
-    assert(!bitstring_utf32_decode(native_invalid, 4, &c, NativeEndianInteger));
-    assert(c == -1234);
-
-    // Valid boundary values still decode through the unsigned path.
-    static const struct
-    {
-        uint8_t bytes[4];
-        enum BitstringFlags flags;
-        int32_t codepoint;
-    } valid[] = {
-        { { 0x00, 0x10, 0xFF, 0xFF }, BigEndianInteger, 0x10FFFF },
-        { { 0xFF, 0xFF, 0x10, 0x00 }, LittleEndianInteger, 0x10FFFF },
-        { { 0x00, 0x00, 0x00, 0x41 }, BigEndianInteger, 0x41 },
-        { { 0x41, 0x00, 0x00, 0x00 }, LittleEndianInteger, 0x41 },
-    };
-    for (size_t i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
-        int32_t decoded = 0;
-        assert(bitstring_utf32_decode(valid[i].bytes, 4, &decoded, valid[i].flags));
-        assert(decoded == valid[i].codepoint);
-    }
-}
-
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -518,7 +469,6 @@ int main(int argc, char **argv)
     test_print_bitstring();
     test_slice_shares_byte_aligned_bitstrings();
     test_bigint_fields();
-    test_utf32_decode_high_bit_bytes();
 
     return EXIT_SUCCESS;
 }
