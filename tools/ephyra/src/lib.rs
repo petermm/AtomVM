@@ -278,6 +278,22 @@ pub mod ffi {
             options: i32,
             out: *mut i64,
         ) -> i32;
+        pub fn avm_shim_atom_string_to_c(data: *const u8, len: usize, buf: *mut u8, bufsize: usize);
+        pub fn avm_shim_atom_are_equals(
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+        ) -> i32;
+        pub fn avm_shim_atom_write_mfa(
+            buf: *mut u8,
+            buf_size: usize,
+            module: *const u8,
+            module_len: usize,
+            function: *const u8,
+            function_len: usize,
+            arity: u32,
+        );
         pub fn avm_shim_size_align_up_pow2(n: usize, align: usize) -> usize;
         pub fn avm_shim_size_align_up(n: usize, align: usize) -> usize;
         pub fn avm_shim_size_align_down(n: usize, align: usize) -> usize;
@@ -2000,6 +2016,291 @@ pub fn intn_value_cases() -> impl Gen<Value = IntnValueCase> {
         IntnValueCase { value }
     })
     .with_shrink(shrink_intn_value_case)
+}
+
+// ---------------------------------------------------------------------------
+// atom.c
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomCStringCase {
+    pub data: Vec<u8>,
+    pub bufsize: usize,
+}
+
+impl AtomCStringCase {
+    pub fn size(&self) -> u64 {
+        (self.data.len() + self.bufsize) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn atom_cstring_case_support(case: &AtomCStringCase) -> bool {
+    case.data.len() <= 32 && (1..=64).contains(&case.bufsize)
+}
+
+pub fn atom_cstring_case_metrics(case: &AtomCStringCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.data.len() as f64),
+        ("bufsize", case.bufsize as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_atom_cstring_case(case: &AtomCStringCase) -> Vec<AtomCStringCase> {
+    let mut out = Vec::new();
+    if !case.data.is_empty() {
+        out.push(AtomCStringCase {
+            data: Vec::new(),
+            ..case.clone()
+        });
+        if case.data.len() > 1 {
+            out.push(AtomCStringCase {
+                data: case.data[..case.data.len() / 2].to_vec(),
+                ..case.clone()
+            });
+        }
+    }
+    if case.bufsize > 1 {
+        out.push(AtomCStringCase {
+            bufsize: 1,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+fn draw_atom_bytes(g: &mut Source) -> Vec<u8> {
+    const ATOM_BYTES: [u8; 16] = [
+        b'a', b'b', b'z', b'A', b'0', b'_', b'-', b'@', 0x00, 0x7F, 0x80, 0xC3, 0xA9, 0xFF, 0x01,
+        b' ',
+    ];
+    let len = match g.index(4) {
+        0 => *g.pick(&[0usize, 1, 2, 3, 4, 8, 16, 32]),
+        1 => g.int(0usize..=4),
+        2 => g.int(0usize..=16),
+        _ => g.int(0usize..=32),
+    };
+    (0..len)
+        .map(|_| {
+            if g.bool_with(0.5) {
+                ATOM_BYTES[g.index(ATOM_BYTES.len())]
+            } else {
+                g.int(0u8..=255)
+            }
+        })
+        .collect()
+}
+
+#[ephyra::generator(
+    atom_cstring_case_support,
+    metrics = atom_cstring_case_metrics
+)]
+pub fn atom_cstring_cases() -> impl Gen<Value = AtomCStringCase> {
+    (|g: &mut Source| {
+        let data = draw_atom_bytes(g);
+        let bufsize = match g.index(6) {
+            0 => 1,
+            1 => 2,
+            2 => data.len().max(1),
+            3 => data.len() + 1,
+            4 => *g.pick(&[3usize, 5, 8, 16, 32, 64]),
+            _ => g.int(1usize..=64),
+        };
+        let bufsize = bufsize.min(64).max(1);
+        AtomCStringCase { data, bufsize }
+    })
+    .with_shrink(shrink_atom_cstring_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomPairCase {
+    pub a: Vec<u8>,
+    pub b: Vec<u8>,
+}
+
+impl AtomPairCase {
+    pub fn size(&self) -> u64 {
+        (self.a.len() + self.b.len()) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn atom_pair_case_support(case: &AtomPairCase) -> bool {
+    case.a.len() <= 32 && case.b.len() <= 32
+}
+
+pub fn atom_pair_case_metrics(case: &AtomPairCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("a_len", case.a.len() as f64),
+        ("b_len", case.b.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_atom_pair_case(case: &AtomPairCase) -> Vec<AtomPairCase> {
+    let mut out = Vec::new();
+    if !case.a.is_empty() {
+        out.push(AtomPairCase {
+            a: Vec::new(),
+            ..case.clone()
+        });
+        if case.a.len() > 1 {
+            out.push(AtomPairCase {
+                a: case.a[..case.a.len() / 2].to_vec(),
+                ..case.clone()
+            });
+        }
+    }
+    if !case.b.is_empty() {
+        out.push(AtomPairCase {
+            b: Vec::new(),
+            ..case.clone()
+        });
+        if case.b.len() > 1 {
+            out.push(AtomPairCase {
+                b: case.b[..case.b.len() / 2].to_vec(),
+                ..case.clone()
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(atom_pair_case_support, metrics = atom_pair_case_metrics)]
+pub fn atom_pair_cases() -> impl Gen<Value = AtomPairCase> {
+    (|g: &mut Source| {
+        let a = draw_atom_bytes(g);
+        let b = match g.index(5) {
+            0 => a.clone(),
+            1 => {
+                let mut b = a.clone();
+                if g.bool_with(0.5) && !b.is_empty() {
+                    let idx = g.int(0usize..b.len());
+                    b[idx] ^= 1 << g.int(0u32..=7);
+                } else if g.bool_with(0.5) && b.len() < 32 {
+                    b.push(g.int(0u8..=255));
+                } else {
+                    b.truncate(b.len().saturating_sub(1));
+                }
+                b
+            }
+            2 => {
+                let mut b = a.clone();
+                if !b.is_empty() {
+                    b.remove(g.int(0usize..b.len()));
+                }
+                b
+            }
+            3 => {
+                let mut b = a.clone();
+                b.reverse();
+                b
+            }
+            _ => draw_atom_bytes(g),
+        };
+        AtomPairCase { a, b }
+    })
+    .with_shrink(shrink_atom_pair_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomMfaCase {
+    pub module: Vec<u8>,
+    pub function: Vec<u8>,
+    pub arity: u32,
+}
+
+impl AtomMfaCase {
+    pub fn size(&self) -> u64 {
+        (self.module.len() + self.function.len() + self.arity as usize) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn atom_mfa_case_support(case: &AtomMfaCase) -> bool {
+    case.module.len() <= 32 && case.function.len() <= 32
+}
+
+pub fn atom_mfa_case_metrics(case: &AtomMfaCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("module_len", case.module.len() as f64),
+        ("function_len", case.function.len() as f64),
+        ("arity", case.arity as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_atom_mfa_case(case: &AtomMfaCase) -> Vec<AtomMfaCase> {
+    let mut out = Vec::new();
+    if !case.module.is_empty() {
+        out.push(AtomMfaCase {
+            module: Vec::new(),
+            ..case.clone()
+        });
+        if case.module.len() > 1 {
+            out.push(AtomMfaCase {
+                module: case.module[..case.module.len() / 2].to_vec(),
+                ..case.clone()
+            });
+        }
+    }
+    if !case.function.is_empty() {
+        out.push(AtomMfaCase {
+            function: Vec::new(),
+            ..case.clone()
+        });
+        if case.function.len() > 1 {
+            out.push(AtomMfaCase {
+                function: case.function[..case.function.len() / 2].to_vec(),
+                ..case.clone()
+            });
+        }
+    }
+    if case.arity != 0 {
+        out.push(AtomMfaCase {
+            arity: 0,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(atom_mfa_case_support, metrics = atom_mfa_case_metrics)]
+pub fn atom_mfa_cases() -> impl Gen<Value = AtomMfaCase> {
+    (|g: &mut Source| {
+        let module = draw_atom_bytes(g);
+        let function = draw_atom_bytes(g);
+        let arity = match g.index(5) {
+            0 => 0,
+            1 => *g.pick(&[
+                1u32,
+                9,
+                10,
+                11,
+                99,
+                100,
+                101,
+                999,
+                1000,
+                1001,
+                9999,
+                10000,
+                10001,
+                123_456_789,
+                u32::MAX,
+            ]),
+            2 => g.int(0u32..=20),
+            3 => g.int(0u32..=100_000),
+            _ => g.int(0u32..=u32::MAX),
+        };
+        AtomMfaCase {
+            module,
+            function,
+            arity,
+        }
+    })
+    .with_shrink(shrink_atom_mfa_case)
 }
 
 // ---------------------------------------------------------------------------
