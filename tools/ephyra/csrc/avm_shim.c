@@ -31,6 +31,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zlib.h>
 
 #include "atom.h"
 #include "atom_table.h"
@@ -52,6 +53,7 @@
 #include "mailbox.h"
 #include "memory.h"
 #include "module.h"
+#include "nifs.h"
 #include "otp_crypto.h"
 #include "refc_binary.h"
 #include "tempstack.h"
@@ -5277,6 +5279,107 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 }
             }
         }
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// zlib:compress/1 operations over descriptor terms. Each operation is one
+// data descriptor. Results per operation: a status byte (1 = ok, 0 =
+// exception descriptor follows); on success the compressed bytes and the
+// bytes obtained by inflating them again with libz (each u64le length +
+// bytes), so callers can verify the round trip.
+bool avm_shim_zlib_compress_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *nif = nifs_get("zlib:compress/1");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(data))) {
+            ok = false;
+            break;
+        }
+        term argv[1] = { data };
+        ctx->exception_reason = term_invalid_term();
+        term ret = nif->nif_ptr(ctx, 1, argv);
+        if (term_is_invalid_term(ret)) {
+            term reason = ctx->exception_reason;
+            ctx->exception_reason = term_invalid_term();
+            ok = avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            continue;
+        }
+        ctx->exception_reason = term_invalid_term();
+        size_t compressed_len = term_binary_size(ret);
+        const uint8_t *compressed = (const uint8_t *) term_binary_data(ret);
+
+        // Inflate the result back with libz to prove the round trip. The
+        // input size is at most the flattened iolist size, bounded by the
+        // descriptor heap bound in words times the term size.
+        size_t inflated_cap = heap_bound * sizeof(term) + 4096;
+        uint8_t *inflated = malloc(inflated_cap);
+        if (IS_NULL_PTR(inflated)) {
+            ok = false;
+            break;
+        }
+        uLongf inflated_len = inflated_cap;
+        int zret = uncompress(inflated, &inflated_len, compressed, compressed_len);
+        if (zret != Z_OK) {
+            free(inflated);
+            ok = false;
+            break;
+        }
+        ok = avm_shim_desc_write_u8(&writer, 1)
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) compressed_len)
+            && avm_shim_desc_write(&writer, compressed, compressed_len)
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) inflated_len)
+            && avm_shim_desc_write(&writer, inflated, inflated_len);
+        free(inflated);
     }
     free(heap.root);
     context_destroy(ctx);

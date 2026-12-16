@@ -135,6 +135,11 @@ existing C test suite.
   generate/sign/verify round trip across shim runs. The descriptor
   builder now accepts binaries of 64+ bytes (refc-backed) so public keys
   can travel as descriptor terms.
+- `tests/zlib_compress.rs` drives `zlib:compress/1` through its
+  registered NIF over generated iodata, verifying the inflate round trip
+  (via libz in the shim), the zlib header check bits and Adler-32
+  trailer, and exact compressed bytes for fixed inputs (matching
+  Python's `zlib.compress` at the default level).
 - `tests/crypto_compute_key.rs` drives ECDH `compute_key/4` over keys
   generated in-run, checking shared-secret symmetry
   ((A priv, B pub) == (B priv, A pub)), field-size lengths, and failures
