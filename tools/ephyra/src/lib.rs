@@ -616,6 +616,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_resource_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -4898,6 +4905,177 @@ pub fn beam_cases() -> impl Gen<Value = BeamCase> {
         }
     })
     .with_shrink(shrink_beam_case)
+}
+
+// ---------------------------------------------------------------------------
+// NIF resource lifecycle
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourceOp {
+    Alloc { size: u32 },
+    Keep(u8),
+    Release(u8),
+    Serialize(u8),
+    Unserialize(u64),
+    Unmark(u8),
+    RefCount(u8),
+    DtorCount(u8),
+    Roundtrip(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourceCase {
+    pub ops: Vec<ResourceOp>,
+}
+
+pub fn encode_resource_ops(case: &ResourceCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            ResourceOp::Alloc { size } => {
+                out.push(0);
+                out.extend_from_slice(&size.to_le_bytes());
+            }
+            ResourceOp::Keep(slot) => {
+                out.push(1);
+                out.push(*slot);
+            }
+            ResourceOp::Release(slot) => {
+                out.push(2);
+                out.push(*slot);
+            }
+            ResourceOp::Serialize(slot) => {
+                out.push(3);
+                out.push(*slot);
+            }
+            ResourceOp::Unserialize(reference) => {
+                out.push(4);
+                out.extend_from_slice(&reference.to_le_bytes());
+            }
+            ResourceOp::Unmark(slot) => {
+                out.push(5);
+                out.push(*slot);
+            }
+            ResourceOp::RefCount(slot) => {
+                out.push(6);
+                out.push(*slot);
+            }
+            ResourceOp::DtorCount(slot) => {
+                out.push(7);
+                out.push(*slot);
+            }
+            ResourceOp::Roundtrip(slot) => {
+                out.push(8);
+                out.push(*slot);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn resource_case_support(case: &ResourceCase) -> bool {
+    case.ops.len() <= 256
+}
+
+pub fn resource_case_metrics(case: &ResourceCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_resource_case(case: &ResourceCase) -> Vec<ResourceCase> {
+    let mut candidates = Vec::new();
+    let empty = ResourceCase { ops: Vec::new() };
+    if encode_resource_ops(&empty).len() < encode_resource_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(resource_case_support, metrics = resource_case_metrics)]
+pub fn resource_cases() -> impl Gen<Value = ResourceCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=6),
+            _ => g.int(0usize..=48),
+        };
+        // Simulate slots (refcount, alive, marked) so operations target
+        // live objects and unserialize queries use refs seen so far.
+        let mut slots: Vec<(u64, bool, bool)> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let live: Vec<u8> = slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.1)
+                .map(|(i, _)| i as u8)
+                .collect();
+            match g.index(8) {
+                0..=1 => {
+                    let size = match g.index(5) {
+                        0 => 16,
+                        1 => g.int(16u32..=64),
+                        _ => g.int(16u32..=4096),
+                    };
+                    slots.push((1, true, false));
+                    ops.push(ResourceOp::Alloc { size });
+                }
+                2 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    slots[slot as usize].0 += 1;
+                    ops.push(ResourceOp::Keep(slot));
+                }
+                3 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    let entry = &mut slots[slot as usize];
+                    entry.0 -= 1;
+                    if entry.0 == 0 {
+                        entry.1 = false;
+                        entry.2 = false;
+                    }
+                    ops.push(ResourceOp::Release(slot));
+                }
+                4 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    ops.push(ResourceOp::Serialize(slot));
+                    slots[slot as usize].2 = true;
+                }
+                5 => {
+                    if !live.is_empty() && g.bool_with(0.6) {
+                        let slot = live[g.int(0usize..live.len())];
+                        slots[slot as usize].2 = true;
+                        ops.push(ResourceOp::Roundtrip(slot));
+                    } else {
+                        // Serialize refs are small sequential ticks; a
+                        // high-bit pattern can never collide with one.
+                        let reference = draw_u64(g) | (1u64 << 63);
+                        ops.push(ResourceOp::Unserialize(reference));
+                    }
+                }
+                6 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    slots[slot as usize].2 = false;
+                    ops.push(ResourceOp::Unmark(slot));
+                }
+                _ => {
+                    if slots.is_empty() {
+                        ops.push(ResourceOp::Alloc { size: 16 });
+                        slots.push((1, true, false));
+                    } else {
+                        let slot = g.int(0usize..slots.len()) as u8;
+                        ops.push(match g.index(2) {
+                            0 => ResourceOp::RefCount(slot),
+                            _ => ResourceOp::DtorCount(slot),
+                        });
+                    }
+                }
+            }
+        }
+        ResourceCase { ops }
+    })
+    .with_shrink(shrink_resource_case)
 }
 
 // ---------------------------------------------------------------------------

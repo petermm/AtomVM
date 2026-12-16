@@ -108,6 +108,11 @@ existing C test suite.
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
   firing callback.
+- `tests/resource.rs` replays generated alloc/keep/release/serialize/
+  unserialize/unmark sequences against the NIF resource lifecycle
+  (`enif_alloc_resource` and friends) with a counting destructor, checking
+  refcounts, idempotent serialize refs while marked, round-trip lookup,
+  and exactly-once destruction.
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
