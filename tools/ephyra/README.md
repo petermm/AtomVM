@@ -81,6 +81,10 @@ existing C test suite.
   (copied and borrowed), by-bytes lookup of existing atoms (seeded with the
   pre-registered default atoms), stable/distinct indices, and atom-string
   equality by index.
+- `tests/refc_binary.rs` replays generated add/sub/or/CAS/increment/
+  decrement operations against a plain refc binary's count word and a
+  wrapping model, stopping at the decrement that frees it, plus the packed
+  resource layout where the getter masks out monitor/dying bits.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
