@@ -1849,6 +1849,48 @@ static bool suite_external_const_literal(Reader *r, Writer *w)
     return wok;
 }
 
+static bool suite_gc(Reader *r, Writer *w)
+{
+    const uint8_t *input;
+    size_t input_len;
+    if (!rd_bytes(r, &input, &input_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(16384);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_memory_gc_run(input, input_len, out, 16384, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 16384) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_term_reuse(Reader *r, Writer *w)
+{
+    const uint8_t *input;
+    size_t input_len;
+    if (!rd_bytes(r, &input, &input_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(16384);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_term_reuse_binary_run(input, input_len, out, 16384, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 16384) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
 static bool suite_bif_registry(Reader *r, Writer *w)
 {
     const uint8_t *name;
@@ -1925,6 +1967,8 @@ static const Suite SUITES[] = {
     { "external_binary_roots", suite_external_binary_roots },
     { "external_to_binary", suite_external_to_binary },
     { "external_const_literal", suite_external_const_literal },
+    { "gc", suite_gc },
+    { "term_reuse", suite_term_reuse },
     { "bif_registry", suite_bif_registry },
 };
 

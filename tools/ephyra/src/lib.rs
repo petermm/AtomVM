@@ -619,6 +619,20 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_memory_gc_run(
+            input: *const u8,
+            input_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_term_reuse_binary_run(
+            input: *const u8,
+            input_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_term_query_run(
             ops: *const u8,
             ops_len: usize,
@@ -3523,6 +3537,513 @@ fn shrink_generated_term(term: &CompareTerm) -> Vec<CompareTerm> {
 #[ephyra::generator(generated_term_support)]
 pub fn generated_terms() -> impl Gen<Value = CompareTerm> {
     (|g: &mut Source| gen_compare_term(g, 0)).with_shrink(shrink_generated_term)
+}
+
+/// Heap word accounting model for a descriptor term on targets with the given
+/// term width (4 or 8 bytes).
+pub fn compare_term_heap_words(term: &CompareTerm, term_bytes: usize) -> u64 {
+    fn binary_words(len: usize, term_bytes: usize) -> u64 {
+        let refc_min = if term_bytes == 8 { 64 } else { 32 };
+        if len >= refc_min {
+            6
+        } else {
+            ((len + term_bytes - 1) / term_bytes + 2) as u64
+        }
+    }
+    match term {
+        CompareTerm::Nil
+        | CompareTerm::Atom(_)
+        | CompareTerm::Pid(_)
+        | CompareTerm::Port(_) => 0,
+        CompareTerm::Int(value) => {
+            if term_bytes == 8 {
+                if (-(1i64 << 59)..(1i64 << 59)).contains(value) {
+                    0
+                } else {
+                    2
+                }
+            } else if (-(1i64 << 27)..(1i64 << 27)).contains(value) {
+                0
+            } else if (i32::MIN as i64..=i32::MAX as i64).contains(value) {
+                2
+            } else {
+                3
+            }
+        }
+        CompareTerm::Float(_) => {
+            if term_bytes == 8 {
+                2
+            } else {
+                3
+            }
+        }
+        CompareTerm::Ref(_) => {
+            if term_bytes == 8 {
+                2
+            } else {
+                3
+            }
+        }
+        CompareTerm::Binary(bytes) => binary_words(bytes.len(), term_bytes),
+        CompareTerm::Bitstring { bytes, .. } => 4 + binary_words(bytes.len(), term_bytes),
+        CompareTerm::Tuple(items) => {
+            items.len() as u64
+                + 1
+                + items
+                    .iter()
+                    .map(|item| compare_term_heap_words(item, term_bytes))
+                    .sum::<u64>()
+        }
+        CompareTerm::List(heads, tail) => {
+            2 * heads.len() as u64
+                + heads
+                    .iter()
+                    .map(|head| compare_term_heap_words(head, term_bytes))
+                    .sum::<u64>()
+                + compare_term_heap_words(tail, term_bytes)
+        }
+        CompareTerm::Map(entries) => {
+            3 + 2 * entries.len() as u64
+                + entries
+                    .iter()
+                    .map(|(key, value)| {
+                        compare_term_heap_words(key, term_bytes)
+                            + compare_term_heap_words(value, term_bytes)
+                    })
+                    .sum::<u64>()
+        }
+    }
+}
+
+/// Number of non-const refc binary boxed terms a descriptor term creates on a
+/// target with the given term width.
+pub fn compare_term_refc_count(term: &CompareTerm, term_bytes: usize) -> u64 {
+    fn binary_refc(len: usize, term_bytes: usize) -> u64 {
+        let refc_min = if term_bytes == 8 { 64 } else { 32 };
+        if len >= refc_min {
+            1
+        } else {
+            0
+        }
+    }
+    match term {
+        CompareTerm::Binary(bytes) => binary_refc(bytes.len(), term_bytes),
+        CompareTerm::Bitstring { bytes, .. } => binary_refc(bytes.len(), term_bytes),
+        CompareTerm::Tuple(items) => items
+            .iter()
+            .map(|item| compare_term_refc_count(item, term_bytes))
+            .sum(),
+        CompareTerm::List(heads, tail) => {
+            heads
+                .iter()
+                .map(|head| compare_term_refc_count(head, term_bytes))
+                .sum::<u64>()
+                + compare_term_refc_count(tail, term_bytes)
+        }
+        CompareTerm::Map(entries) => entries
+            .iter()
+            .map(|(key, value)| {
+                compare_term_refc_count(key, term_bytes)
+                    + compare_term_refc_count(value, term_bytes)
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+fn compare_term_platform_independent(term: &CompareTerm) -> bool {
+    match term {
+        CompareTerm::Nil | CompareTerm::Atom(_) | CompareTerm::Pid(_) | CompareTerm::Port(_) => {
+            true
+        }
+        CompareTerm::Int(_) => {
+            compare_term_heap_words(term, 4) == compare_term_heap_words(term, 8)
+        }
+        CompareTerm::Float(_) | CompareTerm::Ref(_) => false,
+        CompareTerm::Binary(_) | CompareTerm::Bitstring { .. } => {
+            compare_term_heap_words(term, 4) == compare_term_heap_words(term, 8)
+                && compare_term_refc_count(term, 4) == compare_term_refc_count(term, 8)
+        }
+        CompareTerm::Tuple(items) => items.iter().all(compare_term_platform_independent),
+        CompareTerm::List(heads, tail) => {
+            heads.iter().all(compare_term_platform_independent)
+                && compare_term_platform_independent(tail)
+        }
+        CompareTerm::Map(entries) => entries.iter().all(|(key, value)| {
+            compare_term_platform_independent(key) && compare_term_platform_independent(value)
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GC / heap growth-shrink / term_reuse_binary
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GcOpSpec {
+    pub mode: u8,
+    pub size: u64,
+}
+
+/// Generated operation sequence for memory_ensure_free_with_roots with a
+/// root set and unrooted garbage terms.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcCase {
+    pub strategy: u8,
+    pub has_min_heap_size: bool,
+    pub min_heap_size: u64,
+    pub has_max_heap_size: bool,
+    pub max_heap_size: u64,
+    pub roots: Vec<Vec<u8>>,
+    pub garbage: Vec<Vec<u8>>,
+    pub ops: Vec<GcOpSpec>,
+}
+
+impl GcCase {
+    pub fn size(&self) -> u64 {
+        (self.roots.iter().map(Vec::len).sum::<usize>()
+            + self.garbage.iter().map(Vec::len).sum::<usize>()
+            + self.ops.len() * 9) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn gc_case_support(case: &GcCase) -> bool {
+    case.strategy <= 2
+        && case.min_heap_size <= 4096
+        && case.max_heap_size <= 4096
+        && !case.roots.is_empty()
+        && case.roots.len() <= 8
+        && case.roots.iter().all(|desc| {
+            desc.len() <= 512 && parse_compare_desc(desc).is_some()
+        })
+        && case.garbage.len() <= 8
+        && case.garbage.iter().all(|desc| {
+            desc.len() <= 512 && parse_compare_desc(desc).is_some()
+        })
+        && !case.ops.is_empty()
+        && case.ops.len() <= 8
+        && case
+            .ops
+            .iter()
+            .all(|op| op.mode <= 3 && op.size <= 4096)
+}
+
+pub fn gc_case_metrics(case: &GcCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("roots", case.roots.len() as f64),
+        ("garbage", case.garbage.len() as f64),
+        ("ops", case.ops.len() as f64),
+        ("strategy", case.strategy as f64),
+    ]
+}
+
+fn gc_case_trivial() -> GcCase {
+    let root = encode_compare_desc(&CompareTerm::Tuple(vec![CompareTerm::Nil]));
+    GcCase {
+        strategy: 1,
+        has_min_heap_size: false,
+        min_heap_size: 0,
+        has_max_heap_size: false,
+        max_heap_size: 0,
+        roots: vec![root],
+        garbage: Vec::new(),
+        ops: vec![GcOpSpec { mode: 2, size: 0 }],
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_gc_case(case: &GcCase) -> Vec<GcCase> {
+    let mut out = Vec::new();
+    let minimal = gc_case_trivial();
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    if case.ops.len() > 1 {
+        let mut shorter = case.clone();
+        shorter.ops.truncate(case.ops.len() / 2);
+        if !shorter.ops.is_empty() && shorter.size() < case.size() {
+            out.push(shorter);
+        }
+    }
+    out
+}
+
+fn encode_gc_op(out: &mut Vec<u8>, op: GcOpSpec) {
+    out.push(op.mode);
+    out.extend_from_slice(&op.size.to_le_bytes());
+}
+
+pub fn encode_gc_case(case: &GcCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(case.strategy);
+    out.push(
+        (u8::from(case.has_min_heap_size))
+            | (u8::from(case.has_max_heap_size) << 1),
+    );
+    out.extend_from_slice(&case.min_heap_size.to_le_bytes());
+    out.extend_from_slice(&case.max_heap_size.to_le_bytes());
+    out.extend_from_slice(&(case.roots.len() as u32).to_le_bytes());
+    for root in &case.roots {
+        out.extend_from_slice(&(root.len() as u32).to_le_bytes());
+        out.extend_from_slice(root);
+    }
+    out.extend_from_slice(&(case.garbage.len() as u32).to_le_bytes());
+    for garbage in &case.garbage {
+        out.extend_from_slice(&(garbage.len() as u32).to_le_bytes());
+        out.extend_from_slice(garbage);
+    }
+    out.extend_from_slice(&(case.ops.len() as u32).to_le_bytes());
+    for &op in &case.ops {
+        encode_gc_op(&mut out, op);
+    }
+    out
+}
+
+pub fn gc_case_target_safe(case: &GcCase) -> bool {
+    let root_safe = case.roots.iter().all(|desc| {
+        parse_compare_desc(desc)
+            .map(|term| compare_term_platform_independent(&term))
+            .unwrap_or(false)
+    });
+    let garbage_safe = case.garbage.iter().all(|desc| {
+        parse_compare_desc(desc)
+            .map(|term| compare_term_platform_independent(&term))
+            .unwrap_or(false)
+    });
+    root_safe && garbage_safe
+}
+
+fn gc_descriptor_for(term: CompareTerm, wrap: bool) -> Vec<u8> {
+    let term = if wrap {
+        CompareTerm::Tuple(vec![term])
+    } else {
+        term
+    };
+    let desc = encode_compare_desc(&term);
+    if desc.len() <= 512 {
+        desc
+    } else {
+        encode_compare_desc(&if wrap {
+            CompareTerm::Tuple(vec![CompareTerm::Nil])
+        } else {
+            CompareTerm::Nil
+        })
+    }
+}
+
+fn gen_gc_term(g: &mut Source) -> CompareTerm {
+    if g.index(4) == 0 {
+        let len = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            2 => *g.pick(&[16usize, 31, 32, 33, 64]),
+            3 => *g.pick(&[64usize, 65, 80, 128]),
+            _ => g.int(0usize..=128),
+        };
+        CompareTerm::Binary(draw_bytes(g, len))
+    } else {
+        gen_compare_term(g, 0)
+    }
+}
+
+#[ephyra::generator(gc_case_support, metrics = gc_case_metrics)]
+pub fn gc_cases() -> impl Gen<Value = GcCase> {
+    (|g: &mut Source| {
+        let strategy = g.index(3) as u8;
+        let has_min_heap_size = g.bool_with(0.25);
+        let min_heap_size = if has_min_heap_size {
+            g.int(0u64..=512)
+        } else {
+            0
+        };
+        let has_max_heap_size = g.bool_with(0.15);
+        let max_heap_size = if has_max_heap_size {
+            match g.index(3) {
+                0 => g.int(0u64..=64),
+                1 => g.int(64u64..=512),
+                _ => g.int(512u64..=4096),
+            }
+        } else {
+            0
+        };
+        let root_count = 1 + g.int(0usize..=2);
+        let roots = (0..root_count)
+            .map(|_| {
+                let term = gen_gc_term(g);
+                gc_descriptor_for(term, true)
+            })
+            .collect();
+        let garbage_count = g.int(0usize..=3);
+        let garbage = (0..garbage_count)
+            .map(|_| {
+                let term = if g.bool_with(0.5) {
+                    let len = *g.pick(&[64usize, 80, 128]);
+                    CompareTerm::Binary(draw_bytes(g, len))
+                } else {
+                    gen_gc_term(g)
+                };
+                gc_descriptor_for(term, false)
+            })
+            .collect();
+        let op_count = 1 + g.int(0usize..=3);
+        let ops = (0..op_count)
+            .map(|_| {
+                let mode = match g.index(4) {
+                    0 => 1,
+                    1 => 0,
+                    2 => 2,
+                    _ => 3,
+                };
+                let size = match g.index(6) {
+                    0 => 0,
+                    1 => g.int(1u64..=32),
+                    2 => g.int(0u64..=256),
+                    3 => *g.pick(&[16u64, 32, 64, 128, 256, 512]),
+                    4 => g.int(0u64..=64),
+                    _ => g.int(0u64..=1024),
+                };
+                GcOpSpec { mode, size }
+            })
+            .collect();
+        GcCase {
+            strategy,
+            has_min_heap_size,
+            min_heap_size,
+            has_max_heap_size,
+            max_heap_size,
+            roots,
+            garbage,
+            ops,
+        }
+    })
+    .with_shrink(shrink_gc_case)
+}
+
+/// Input case for term_reuse_binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermReuseCase {
+    pub kind: u8,
+    pub alias_refcount_gt1: bool,
+    pub trailing_bits: u8,
+    pub data: Vec<u8>,
+    pub new_size: u64,
+}
+
+impl TermReuseCase {
+    pub fn size(&self) -> u64 {
+        (self.data.len() + 12) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn term_reuse_case_support(case: &TermReuseCase) -> bool {
+    case.kind <= 5
+        && case.trailing_bits <= 7
+        && case.data.len() <= 1024
+        && (case.kind < 3 || case.trailing_bits == 0 || !case.data.is_empty())
+        && (case.kind >= 3 || case.trailing_bits == 0)
+}
+
+pub fn term_reuse_case_metrics(case: &TermReuseCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("kind", case.kind as f64),
+        ("src_len", case.data.len() as f64),
+        ("new_size", case.new_size as f64),
+    ]
+}
+
+fn term_reuse_trivial_case() -> TermReuseCase {
+    TermReuseCase {
+        kind: 1,
+        alias_refcount_gt1: false,
+        trailing_bits: 0,
+        data: vec![1, 2, 3, 4],
+        new_size: 8,
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_term_reuse_case(case: &TermReuseCase) -> Vec<TermReuseCase> {
+    let mut out = Vec::new();
+    let minimal = term_reuse_trivial_case();
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    if case.new_size > 0 {
+        let mut smaller = case.clone();
+        smaller.new_size /= 2;
+        if smaller.size() < case.size() {
+            out.push(smaller);
+        }
+    }
+    out
+}
+
+pub fn encode_term_reuse_case(case: &TermReuseCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(case.kind);
+    out.push(u8::from(case.alias_refcount_gt1));
+    out.push(case.trailing_bits);
+    out.extend_from_slice(&(case.data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&case.data);
+    out.extend_from_slice(&case.new_size.to_le_bytes());
+    out
+}
+
+pub fn term_reuse_case_target_safe(case: &TermReuseCase) -> bool {
+    fn portable_len(len: usize) -> bool {
+        !(32..64).contains(&len)
+    }
+    case.new_size <= 65536
+        && portable_len(case.data.len())
+        && portable_len(case.new_size as usize)
+}
+
+#[ephyra::generator(term_reuse_case_support, metrics = term_reuse_case_metrics)]
+pub fn term_reuse_cases() -> impl Gen<Value = TermReuseCase> {
+    (|g: &mut Source| {
+        let kind = g.int(0u8..=5);
+        let is_sub = kind >= 3;
+        let alias_refcount_gt1 = g.bool_with(0.3);
+        let mut data_len = match g.index(5) {
+            0 => g.int(0usize..=8),
+            1 => g.int(0usize..=40),
+            2 => g.int(0usize..=128),
+            3 => *g.pick(&[0usize, 1, 2, 4, 8, 16, 31, 32, 33, 63, 64, 65, 128, 256]),
+            _ => g.int(0usize..=96),
+        };
+        if is_sub && data_len == 0 {
+            data_len = 1;
+        }
+        let trailing_bits = if is_sub && g.bool_with(0.4) {
+            *g.pick(&[1u8, 2, 3, 5, 7])
+        } else {
+            0
+        };
+        let mut data = draw_bytes(g, data_len);
+        if trailing_bits != 0 {
+            let mask = (1u8 << (8 - trailing_bits)) - 1;
+            data[data_len - 1] &= !mask;
+        }
+        let new_size = match g.index(7) {
+            0 => 0,
+            1 => g.int(0u64..=data_len.max(1) as u64),
+            2 => g.int(0u64..=(data_len + 32) as u64),
+            3 => *g.pick(&[0u64, 1, 2, 4, 8, 31, 32, 33, 63, 64, 65, 128]),
+            4 => (data_len as u64).saturating_add(g.int(0u64..=64)),
+            5 => *g.pick(&[u64::MAX, (u64::MAX >> 3).wrapping_add(1), u64::MAX - 16]),
+            _ => g.int(0u64..=256),
+        };
+        TermReuseCase {
+            kind,
+            alias_refcount_gt1,
+            trailing_bits,
+            data,
+            new_size,
+        }
+    })
+    .with_shrink(shrink_term_reuse_case)
 }
 
 // ---------------------------------------------------------------------------
