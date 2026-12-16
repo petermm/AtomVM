@@ -36,6 +36,7 @@
 #include "atom_table.h"
 #include "avmpack.h"
 #include "bitstring.h"
+#include "dictionary.h"
 #include "external_term.h"
 #include "float_utils.h"
 #include "globalcontext.h"
@@ -945,28 +946,6 @@ void avm_shim_scan_iff(const uint8_t *buf, int32_t size, uintptr_t *offsets, uin
     scan_iff(buf, (int) size, (unsigned long *) offsets, (unsigned long *) sizes);
 }
 
-size_t avm_shim_atom_table_count(struct AtomTable *table)
-{
-    return atom_table_count(table);
-}
-
-int avm_shim_atom_table_ensure_atom(struct AtomTable *table, const uint8_t *data,
-    size_t len, int opts, uint32_t *result)
-{
-    atom_index_t index = 0;
-    enum AtomTableEnsureAtomResult ensure_result = atom_table_ensure_atom(
-        table, data, len, (enum AtomTableCopyOpt) opts, &index);
-    *result = (uint32_t) index;
-    return (int) ensure_result;
-}
-
-int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *atoms,
-    size_t count, uint32_t *translate, int opts)
-{
-    return (int) atom_table_ensure_atoms(
-        table, atoms, count, (atom_index_t *) translate, (enum EnsureAtomsOpt) opts);
-}
-
 bool avm_shim_atom_table_get_atom_string(struct AtomTable *table, uint32_t index,
     uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -1771,6 +1750,306 @@ bool avm_shim_avmpack_fold(const uint8_t *buf, uint32_t size, uint32_t capacity,
     avmpack_fold(&state, buf, size, avm_shim_avmpack_fold_callback);
     *count_out = state.count;
     return !state.overflow;
+}
+
+// Dictionary operations, encoded as a descriptor stream. Each operation is
+// an opcode byte (0 = put, 1 = get, 2 = erase) followed by a key descriptor
+// and, for put, a value descriptor. For every operation the shim appends a
+// status byte (1 when the key was present, with the old value descriptor
+// following, 0 when it was absent) to the output buffer.
+#define AVM_SHIM_DICT_OP_PUT 0
+#define AVM_SHIM_DICT_OP_GET 1
+#define AVM_SHIM_DICT_OP_ERASE 2
+
+struct AvmShimDescWriter
+{
+    uint8_t *out;
+    size_t cap;
+    size_t pos;
+};
+
+static bool avm_shim_desc_write(
+    struct AvmShimDescWriter *writer, const void *data, size_t len)
+{
+    if (len > writer->cap - writer->pos) {
+        return false;
+    }
+    memcpy(writer->out + writer->pos, data, len);
+    writer->pos += len;
+    return true;
+}
+
+static bool avm_shim_desc_write_u8(struct AvmShimDescWriter *writer, uint8_t value)
+{
+    return avm_shim_desc_write(writer, &value, 1);
+}
+
+static bool avm_shim_desc_write_u16le(struct AvmShimDescWriter *writer, uint16_t value)
+{
+    uint8_t bytes[2] = { (uint8_t) value, (uint8_t) (value >> 8) };
+    return avm_shim_desc_write(writer, bytes, 2);
+}
+
+static bool avm_shim_desc_write_u64le(struct AvmShimDescWriter *writer, uint64_t value)
+{
+    uint8_t bytes[8];
+    for (int i = 0; i < 8; i++) {
+        bytes[i] = (uint8_t) (value >> (i * 8));
+    }
+    return avm_shim_desc_write(writer, bytes, 8);
+}
+
+static bool avm_shim_write_term_desc(
+    struct AvmShimDescWriter *writer, term t, GlobalContext *glb, int depth)
+{
+    if (depth > 8) {
+        return false;
+    }
+    if (term_is_nil(t)) {
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_NIL);
+    } else if (term_is_any_integer(t)) {
+        if (!avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_INT)) {
+            return false;
+        }
+        return avm_shim_desc_write_u64le(writer, (uint64_t) term_to_int64(t));
+    } else if (term_is_float(t)) {
+        avm_float_t f = term_to_float(t);
+        uint64_t bits;
+        memcpy(&bits, &f, 8);
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_FLOAT)
+            && avm_shim_desc_write_u64le(writer, bits);
+    } else if (term_is_atom(t)) {
+        size_t len;
+        const uint8_t *data = atom_table_get_atom_string(
+            glb->atom_table, term_to_atom_index(t), &len);
+        if (IS_NULL_PTR(data) || len > AVM_SHIM_DESC_MAX_ATOM_LEN) {
+            return false;
+        }
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_ATOM)
+            && avm_shim_desc_write_u16le(writer, (uint16_t) len)
+            && avm_shim_desc_write(writer, data, len);
+    } else if (term_is_local_reference(t)) {
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_REF)
+            && avm_shim_desc_write_u64le(writer, term_to_ref_ticks(t));
+    } else if (term_is_local_pid(t)) {
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_PID)
+            && avm_shim_desc_write_u64le(
+                writer, (uint64_t) (uint32_t) term_to_local_process_id(t));
+    } else if (term_is_local_port(t)) {
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_PORT)
+            && avm_shim_desc_write_u64le(
+                writer, (uint64_t) (uint32_t) term_to_local_process_id(t));
+    } else if (term_is_bitstring(t)) {
+        size_t bits = term_bit_size(t);
+        const char *data = term_binary_data(t);
+        if (bits % 8 == 0) {
+            size_t len = bits / 8;
+            if (len > 65535) {
+                return false;
+            }
+            return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_BINARY)
+                && avm_shim_desc_write_u16le(writer, (uint16_t) len)
+                && avm_shim_desc_write(writer, data, len);
+        }
+        size_t len = (bits + 7) / 8;
+        if (len > 65535) {
+            return false;
+        }
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_BITSTRING)
+            && avm_shim_desc_write_u8(writer, (uint8_t) (bits % 8))
+            && avm_shim_desc_write_u16le(writer, (uint16_t) len)
+            && avm_shim_desc_write(writer, data, len);
+    } else if (term_is_tuple(t)) {
+        int arity = term_get_tuple_arity(t);
+        if (arity < 0 || arity > 1024) {
+            return false;
+        }
+        if (!avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_TUPLE)
+            || !avm_shim_desc_write_u16le(writer, (uint16_t) arity)) {
+            return false;
+        }
+        for (int i = 0; i < arity; i++) {
+            if (!avm_shim_write_term_desc(
+                    writer, term_get_tuple_element(t, i), glb, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    } else if (term_is_nonempty_list(t)) {
+        size_t count = 0;
+        term tail = t;
+        for (term cell = t; term_is_nonempty_list(cell); cell = term_get_list_tail(cell)) {
+            count++;
+            tail = term_get_list_tail(cell);
+            if (count > 256) {
+                return false;
+            }
+        }
+        if (!avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_LIST)
+            || !avm_shim_desc_write_u16le(writer, (uint16_t) count)) {
+            return false;
+        }
+        for (term cell = t; term_is_nonempty_list(cell); cell = term_get_list_tail(cell)) {
+            if (!avm_shim_write_term_desc(
+                    writer, term_get_list_head(cell), glb, depth + 1)) {
+                return false;
+            }
+        }
+        return avm_shim_write_term_desc(writer, tail, glb, depth + 1);
+    } else if (term_is_map(t)) {
+        int size = term_get_map_size(t);
+        if (size < 0 || size > 32) {
+            return false;
+        }
+        if (!avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_MAP)
+            || !avm_shim_desc_write_u8(writer, (uint8_t) size)) {
+            return false;
+        }
+        for (int i = 0; i < size; i++) {
+            if (!avm_shim_write_term_desc(writer, term_get_map_key(t, i), glb, depth + 1)
+                || !avm_shim_write_term_desc(writer, term_get_map_value(t, i), glb, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static bool avm_shim_dictionary_contains(
+    struct ListHead *dict, term key, GlobalContext *glb)
+{
+    struct ListHead *item;
+    LIST_FOR_EACH (item, dict) {
+        struct DictEntry *entry = GET_LIST_ENTRY(item, struct DictEntry, head);
+        if (term_compare(entry->key, key, TermCompareExact, glb) == TermEquals) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool avm_shim_dictionary_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+
+    // First pass: validate the operation stream and bound the heap.
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        if (opcode > AVM_SHIM_DICT_OP_ERASE
+            || !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        if (opcode == AVM_SHIM_DICT_OP_PUT
+            && !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        op_count++;
+        if (op_count > 1024) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    struct ListHead dict;
+    list_init(&dict);
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(key))) {
+            ok = false;
+            break;
+        }
+        term value = term_invalid_term();
+        if (opcode == AVM_SHIM_DICT_OP_PUT) {
+            value = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(value))) {
+                ok = false;
+                break;
+            }
+        }
+        // Presence cannot be derived from the returned old value, because
+        // the undefined atom is itself a storable value.
+        bool present = avm_shim_dictionary_contains(&dict, key, glb);
+        term old = term_invalid_term();
+        DictionaryFunctionResult result;
+        switch (opcode) {
+            case AVM_SHIM_DICT_OP_PUT:
+                result = dictionary_put(&dict, key, value, &old, glb);
+                break;
+            case AVM_SHIM_DICT_OP_GET:
+                result = dictionary_get(&dict, key, &old, glb);
+                break;
+            default:
+                result = dictionary_erase(&dict, key, &old, glb);
+                break;
+        }
+        if (result != DictionaryOk) {
+            ok = false;
+            break;
+        }
+        if (!avm_shim_desc_write_u8(&writer, present ? 1 : 0)) {
+            ok = false;
+            break;
+        }
+        if (present
+            && !avm_shim_write_term_desc(&writer, old, glb, 0)) {
+            ok = false;
+            break;
+        }
+    }
+    dictionary_destroy(&dict);
+    free(heap.root);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+size_t avm_shim_atom_table_count(struct AtomTable *table)
+{
+    return atom_table_count(table);
+}
+
+int avm_shim_atom_table_ensure_atom(struct AtomTable *table, const uint8_t *data,
+    size_t len, int opts, uint32_t *result)
+{
+    atom_index_t index = 0;
+    enum AtomTableEnsureAtomResult ensure_result = atom_table_ensure_atom(
+        table, data, len, (enum AtomTableCopyOpt) opts, &index);
+    *result = (uint32_t) index;
+    return (int) ensure_result;
+}
+
+int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *atoms,
+    size_t count, uint32_t *translate, int opts)
+{
+    return (int) atom_table_ensure_atoms(
+        table, atoms, count, (atom_index_t *) translate, (enum EnsureAtomsOpt) opts);
 }
 
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
