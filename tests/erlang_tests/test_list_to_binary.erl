@@ -28,6 +28,7 @@ start() ->
     ok = test_list_to_binary(),
     ok = test_iolist_to_binary(),
     ok = test_improper_tail(),
+    ok = test_gc_in_list_to_binary(),
     0.
 test_list_to_binary() ->
     <<"Hello world">> = erlang:list_to_binary(?ID([<<"Hello ">>, [<<"wor">>, [$l, $d]]])),
@@ -39,6 +40,16 @@ test_list_to_binary() ->
     0 = byte_size(Empty),
     true = is_binary_equal(Hello, <<"Hello world">>),
     false = is_binary_equal(Hello, <<"HelloXworld">>),
+
+    % Refc binary (> 64 bytes) direct-write path
+    BinA = <<"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef">>,
+    BinB = <<"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210">>,
+    Large = erlang:list_to_binary(?ID([BinA, [$-, $_], BinB])),
+    162 = byte_size(Large),
+    true = is_binary_equal(Large, <<BinA/binary, "-_", BinB/binary>>),
+    LargeIO = erlang:iolist_to_binary(?ID([BinB, [10, 13], BinA])),
+    162 = byte_size(LargeIO),
+    true = is_binary_equal(LargeIO, <<BinB/binary, 10, 13, BinA/binary>>),
 
     % Errors
     ok = raises_badarg(fun() -> erlang:list_to_binary(?ID(<<>>)) end),
@@ -77,6 +88,42 @@ test_improper_tail() ->
     ok = raises_badarg(fun() -> erlang:iolist_to_binary(?ID([1 | 2])) end),
     ok = raises_badarg(fun() -> erlang:iolist_size(?ID([1 | 2])) end),
     ok = raises_badarg(fun() -> erlang:iolist_size(?ID([[1 | 2], <<3>>])) end),
+    ok.
+
+% Exercise GC inside nif_erlang_list_to_binary_1 by attaching a mailbox heap
+% fragment before calling list_to_binary/1 and iolist_to_binary/1.
+test_gc_in_list_to_binary() ->
+    RefcSrc =
+        <<"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef">>,
+    RefcDyn = erlang:list_to_binary([RefcSrc, <<"!">>]),
+    <<_:5/binary, Sub:70/binary, _/binary>> = RefcDyn,
+    HeapBin = erlang:list_to_binary([104, 101, 97, 112, 98, 105, 110]),
+    TailBin = erlang:list_to_binary([116, 97, 105, 108]),
+    Nested = [HeapBin, [65, 66, Sub], RefcDyn | TailBin],
+
+    Parent = self(),
+    spawn_opt(fun() -> Parent ! {frag, [1, 2, 3, <<"msg_frag_payload">>]} end, []),
+    {frag, _Frag} =
+        receive
+            M -> M
+        end,
+    Out1 = erlang:list_to_binary(Nested),
+    164 = byte_size(Out1),
+    true = is_binary_equal(
+        Out1, <<HeapBin/binary, 65, 66, Sub/binary, RefcDyn/binary, TailBin/binary>>
+    ),
+
+    Nested2 = [HeapBin, [0, 255], Sub, RefcDyn | TailBin],
+    spawn_opt(fun() -> Parent ! {frag2, <<"more_fragment_data_here_to_force_gc">>} end, []),
+    {frag2, _Frag2} =
+        receive
+            M2 -> M2
+        end,
+    Out2 = erlang:iolist_to_binary(Nested2),
+    164 = byte_size(Out2),
+    true = is_binary_equal(
+        Out2, <<HeapBin/binary, 0, 255, Sub/binary, RefcDyn/binary, TailBin/binary>>
+    ),
     ok.
 
 concat_space(A, B) ->

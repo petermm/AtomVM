@@ -3051,33 +3051,33 @@ static term nif_erlang_list_to_binary_1(Context *ctx, int argc, term argv[])
     term t = argv[0];
     VALIDATE_VALUE(t, term_is_list);
 
-    char *bin_buf = NULL;
-    char *alloc_ptr = NULL;
     size_t bin_size = 0;
-
-    term status = iolist_to_buffer(t, &bin_buf, &bin_size);
-    if (UNLIKELY(status != OK_ATOM)) {
-        RAISE_ERROR(status);
-    }
-    bool allocated = bin_size > 0;
-    if (allocated) {
-        alloc_ptr = bin_buf;
-    } else {
-        bin_buf = "";
-        bin_size = 0;
+    switch (interop_iolist_size(t, &bin_size)) {
+        case InteropOk:
+            break;
+        case InteropMemoryAllocFail:
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        case InteropBadArg:
+            RAISE_ERROR(BADARG_ATOM);
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx, term_binary_heap_size(bin_size)) != MEMORY_GC_OK)) {
-        free(alloc_ptr);
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(bin_size), 1, &t, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     term bin_res = term_create_uninitialized_binary(bin_size, &ctx->heap, ctx->global);
     if (UNLIKELY(term_is_invalid_term(bin_res))) {
-        free(alloc_ptr);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    memcpy((void *) term_binary_data(bin_res), bin_buf, bin_size);
-    free(alloc_ptr);
+    if (bin_size > 0) {
+        switch (interop_write_iolist(t, (char *) term_binary_data(bin_res))) {
+            case InteropOk:
+                break;
+            case InteropMemoryAllocFail:
+                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            case InteropBadArg:
+                RAISE_ERROR(BADARG_ATOM);
+        }
+    }
     return bin_res;
 }
 
