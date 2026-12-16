@@ -51,6 +51,7 @@
 #include "mailbox.h"
 #include "memory.h"
 #include "module.h"
+#include "otp_crypto.h"
 #include "refc_binary.h"
 #include "tempstack.h"
 #include "term.h"
@@ -3847,6 +3848,106 @@ bool avm_shim_resource_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     globalcontext_destroy(glb);
     free(session.objects);
     free(session.dtor_counts);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// crypto:hash/2 operations. Each operation is an algorithm atom
+// (u16le length + bytes) followed by a data descriptor (an iolist term).
+// Results: a status byte (1 = digest follows as u64le length + bytes,
+// 0 = exception atom follows as u64le length + bytes).
+bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint16_t algo_len;
+        if (!avm_shim_take_u16le(&scan, end, &algo_len) || algo_len > 254
+            || (size_t) (end - scan) < algo_len) {
+            return false;
+        }
+        scan += algo_len;
+        if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *nif = otp_crypto_nif_get_nif("crypto:hash/2");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint16_t algo_len;
+        if (!avm_shim_take_u16le(&p, end, &algo_len) || algo_len > 254
+            || (size_t) (end - p) < algo_len) {
+            ok = false;
+            break;
+        }
+        term algo = globalcontext_insert_atom_maybe_copy(glb, p, algo_len, true);
+        p += algo_len;
+        term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(algo) || term_is_invalid_term(data))) {
+            ok = false;
+            break;
+        }
+        term argv[2] = { algo, data };
+        ctx->exception_reason = term_invalid_term();
+        term ret = nif->nif_ptr(ctx, 2, argv);
+        if (term_is_invalid_term(ret)) {
+            term reason = ctx->exception_reason;
+            const uint8_t *reason_data = NULL;
+            size_t reason_len = 0;
+            if (term_is_atom(reason)) {
+                reason_data = atom_table_get_atom_string(
+                    glb->atom_table, term_to_atom_index(reason), &reason_len);
+            }
+            ok = avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) reason_len)
+                && (reason_len == 0
+                    || avm_shim_desc_write(&writer, reason_data, reason_len));
+        } else {
+            size_t digest_len = term_binary_size(ret);
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) digest_len)
+                && avm_shim_desc_write(&writer, term_binary_data(ret), digest_len);
+        }
+        ctx->exception_reason = term_invalid_term();
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
     }
