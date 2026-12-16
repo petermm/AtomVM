@@ -931,15 +931,24 @@ static enum ModuleLoadResult module_build_imported_functions_table(Module *this_
         atom_index_t function_atom = this_module->local_atoms_to_global_table[local_function_atom_index];
         uint32_t arity = READ_32_UNALIGNED(table_data + i * 12 + 8 + 12);
         char mfa[MAX_MFA_NAME_LEN];
-        atom_table_write_mfa(glb->atom_table, mfa, sizeof(mfa), module_atom, function_atom, arity);
-
-        const struct ExportedFunction *bif = bif_registry_get_handler(mfa);
-
-        if (bif) {
-            this_module->imported_funcs[i] = bif;
-        } else {
-            this_module->imported_funcs[i] = &nifs_get(mfa)->base;
+        const struct ExportedFunction *handler = NULL;
+        size_t module_len;
+        size_t function_len;
+        atom_table_get_atom_string(glb->atom_table, module_atom, &module_len);
+        atom_table_get_atom_string(glb->atom_table, function_atom, &function_len);
+        // Names too long for the MFA buffer cannot match a registered
+        // handler; leave the import unresolved instead of aborting the load.
+        if (module_len + function_len + 16 <= sizeof(mfa)) {
+            atom_table_write_mfa(glb->atom_table, mfa, sizeof(mfa), module_atom, function_atom, arity);
+            handler = bif_registry_get_handler(mfa);
+            if (handler == NULL) {
+                const struct Nif *nif = nifs_get(mfa);
+                if (nif != NULL) {
+                    handler = &nif->base;
+                }
+            }
         }
+        this_module->imported_funcs[i] = handler;
 
         if (!this_module->imported_funcs[i]) {
             struct UnresolvedFunctionCall *unresolved = malloc(sizeof(struct UnresolvedFunctionCall));

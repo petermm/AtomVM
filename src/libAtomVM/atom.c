@@ -85,16 +85,19 @@ static void utoa10(unsigned int int_value, char *integer_string)
 
 void atom_write_mfa(char *buf, size_t buf_size, size_t module_name_len, const void *module_data, size_t function_name_len, const void *function_data, unsigned int arity)
 {
+    char arity_string[11];
+    utoa10(arity, arity_string);
+    size_t arity_len = strlen(arity_string);
+    if (UNLIKELY(module_name_len + 1 + function_name_len + 1 + arity_len + 1 > buf_size)) {
+        fprintf(stderr, "Insufficient room to write mfa.\n");
+        AVM_ABORT();
+    }
     memcpy(buf, module_data, module_name_len);
 
     buf[module_name_len] = ':';
 
-    if (UNLIKELY((module_name_len + 1 + function_name_len + 1 + 4 + 1 > buf_size))) {
-        fprintf(stderr, "Insufficient room to write mfa.\n");
-        AVM_ABORT();
-    }
     memcpy(buf + module_name_len + 1, function_data, function_name_len);
 
     buf[module_name_len + function_name_len + 1] = '/';
-    utoa10(arity, buf + module_name_len + 1 + function_name_len + 1);
+    memcpy(buf + module_name_len + 1 + function_name_len + 1, arity_string, arity_len + 1);
 }

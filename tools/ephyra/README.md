@@ -108,6 +108,10 @@ existing C test suite.
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
   firing callback.
+- `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
+  table in short or long encoding, import/export tables, and a code chunk
+  ending in int_call_end) and checks `module_new_from_iff_binary` reports
+  the module name, local atoms, imports, and export label searches.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -135,7 +139,9 @@ existing C test suite.
   duplicate atoms in a bulk insert, copied atoms being leaked at table
   destruction and empty copied atoms staying distinguishable from an invalid
   index. IFF regressions cover a header-only BEAM being read past the buffer
-  and a wrapping chunk size looping forever. The term comparison regression
+  and a wrapping chunk size looping forever. Module-load regressions cover a
+  null dereference on unresolved imports and long MFA names overflowing or
+  aborting the load. The term comparison regression
   covers improper list tails comparing against nil by term order rather than
   a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test

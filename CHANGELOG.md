@@ -78,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Fixed the ordering of improper lists: a scalar tail now compares against nil by term order,
   so `[1,2|3] < [1,2]` like BEAM (the previous scheme inverted it)
+- Fixed a null dereference when loading a module whose imports are neither BIFs nor NIFs
+- Fixed `atom_write_mfa` copying the module name before its bounds check, which could
+  overflow the caller's buffer for long module atoms; module imports whose MFA string
+  does not fit now stay unresolved instead of aborting the load
 - Fixed the BEAM/IFF scanner reading past the end of header-only or truncated files, and
   looping forever on chunk sizes that wrap the scan advance
 - Fixed `socket:connect/2` (and so `ssl:connect` and `gen_tcp:connect` with
