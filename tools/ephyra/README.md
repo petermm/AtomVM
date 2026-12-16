@@ -140,6 +140,10 @@ existing C test suite.
   (via libz in the shim), the zlib header check bits and Adler-32
   trailer, and exact compressed bytes for fixed inputs (matching
   Python's `zlib.compress` at the default level).
+- `tests/bif_registry.rs` checks `bif_registry_get_handler` lookups
+  against the name list parsed at compile time from the same
+  `bifs.gperf` source the word set is generated from (registered names,
+  arity/case mutations, truncations, and random names).
 - `tests/crypto_compute_key.rs` drives ECDH `compute_key/4` over keys
   generated in-run, checking shared-secret symmetry
   ((A priv, B pub) == (B priv, A pub)), field-size lengths, and failures

@@ -36,6 +36,7 @@
 #include "atom.h"
 #include "atom_table.h"
 #include "avmpack.h"
+#include "bif.h"
 #include "bitstring.h"
 #include "context.h"
 #include "defaultatoms.h"
@@ -5388,6 +5389,17 @@ bool avm_shim_zlib_compress_run(const uint8_t *ops, size_t ops_len, uint8_t *out
         *out_len = writer.pos;
     }
     return ok;
+}
+
+bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
+{
+    if (IS_NULL_PTR(mfa) || len >= 512) {
+        return false;
+    }
+    char buf[512];
+    memcpy(buf, mfa, len);
+    buf[len] = '\0';
+    return bif_registry_get_handler(buf) != NULL;
 }
 
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
