@@ -57,6 +57,7 @@
 #include "nifs.h"
 #include "otp_crypto.h"
 #include "refc_binary.h"
+#include "scheduler.h"
 #include "tempstack.h"
 #include "term.h"
 #include "timer_list.h"
@@ -5488,6 +5489,131 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
     memcpy(buf, mfa, len);
     buf[len] = '\0';
     return bif_registry_get_handler(buf) != NULL;
+}
+
+// Scheduler lifecycle operations over fresh process contexts. The stream
+// is a sequence of:
+//   0 create:     no operands        -> ok byte (slot assigned in order)
+//   1 make_ready: slot u8            -> ok byte (1 when the slot is alive)
+//   2 terminate:  slot u8            -> ok byte (1 when the slot was alive)
+//   3 flags:      slot u8            -> u64le flags word (UINT64_MAX when dead)
+// Terminating a non-leader context frees it (scheduler_terminate calls
+// context_destroy), so terminated slots must not be touched again.
+#define AVM_SHIM_SCHED_CREATE 0
+#define AVM_SHIM_SCHED_MAKE_READY 1
+#define AVM_SHIM_SCHED_TERMINATE 2
+#define AVM_SHIM_SCHED_FLAGS 3
+
+bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        if (opcode != AVM_SHIM_SCHED_CREATE) {
+            if (opcode > AVM_SHIM_SCHED_FLAGS || end - scan < 1) {
+                return false;
+            }
+            scan += 1;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *contexts[64];
+    bool alive[64];
+    size_t slot_count = 0;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_SCHED_CREATE: {
+                if (slot_count >= sizeof(contexts) / sizeof(contexts[0])) {
+                    ok = false;
+                    break;
+                }
+                Context *ctx = context_new(glb);
+                if (IS_NULL_PTR(ctx)) {
+                    ok = avm_shim_desc_write_u8(&writer, 0);
+                    break;
+                }
+                contexts[slot_count] = ctx;
+                alive[slot_count] = true;
+                slot_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case AVM_SHIM_SCHED_MAKE_READY: {
+                uint8_t slot = *p++;
+                if (slot >= slot_count) {
+                    ok = false;
+                    break;
+                }
+                if (alive[slot]) {
+                    scheduler_signal_message(contexts[slot]);
+                }
+                ok = avm_shim_desc_write_u8(&writer, alive[slot] ? 1 : 0);
+                break;
+            }
+            case AVM_SHIM_SCHED_TERMINATE: {
+                uint8_t slot = *p++;
+                if (slot >= slot_count) {
+                    ok = false;
+                    break;
+                }
+                bool was_alive = alive[slot];
+                if (was_alive) {
+                    // Non-leader contexts are freed by scheduler_terminate.
+                    scheduler_terminate(contexts[slot]);
+                    alive[slot] = false;
+                    contexts[slot] = NULL;
+                }
+                ok = avm_shim_desc_write_u8(&writer, was_alive ? 1 : 0);
+                break;
+            }
+            case AVM_SHIM_SCHED_FLAGS: {
+                uint8_t slot = *p++;
+                if (slot >= slot_count) {
+                    ok = false;
+                    break;
+                }
+                uint64_t flags = UINT64_MAX;
+                if (alive[slot]) {
+                    flags = (uint64_t) contexts[slot]->flags;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, flags);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    // Terminate anything still alive; context_destroy is not called here
+    // because scheduler_terminate already destroyed non-leader contexts.
+    for (size_t i = 0; i < slot_count; i++) {
+        if (alive[i]) {
+            scheduler_terminate(contexts[i]);
+        }
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
 }
 
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,

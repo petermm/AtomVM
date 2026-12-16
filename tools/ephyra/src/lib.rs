@@ -666,6 +666,13 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_bif_registry_has(mfa: *const u8, len: usize) -> bool;
+        pub fn avm_shim_scheduler_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_crypto_pbkdf2_run(
             ops: *const u8,
             ops_len: usize,
@@ -7276,6 +7283,113 @@ pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
         BifLookupCase { names }
     })
     .with_shrink(shrink_bif_lookup_case)
+}
+
+// ---------------------------------------------------------------------------
+// scheduler lifecycle
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerOp {
+    Create,
+    MakeReady(u8),
+    Terminate(u8),
+    Flags(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerCase {
+    pub ops: Vec<SchedulerOp>,
+}
+
+pub fn encode_scheduler_ops(case: &SchedulerCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            SchedulerOp::Create => out.push(0),
+            SchedulerOp::MakeReady(slot) => {
+                out.push(1);
+                out.push(*slot);
+            }
+            SchedulerOp::Terminate(slot) => {
+                out.push(2);
+                out.push(*slot);
+            }
+            SchedulerOp::Flags(slot) => {
+                out.push(3);
+                out.push(*slot);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn scheduler_case_support(case: &SchedulerCase) -> bool {
+    case.ops.len() <= 128
+}
+
+pub fn scheduler_case_metrics(case: &SchedulerCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_scheduler_case(case: &SchedulerCase) -> Vec<SchedulerCase> {
+    let mut candidates = Vec::new();
+    let empty = SchedulerCase { ops: Vec::new() };
+    if !case.ops.is_empty() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(scheduler_case_support, metrics = scheduler_case_metrics)]
+pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=6),
+            _ => g.int(0usize..=48),
+        };
+        // Track terminated slots: terminating frees non-leader contexts, so
+        // later operations may only target live slots (flags reads on dead
+        // slots are also avoided).
+        let mut alive: Vec<bool> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let live: Vec<u8> = alive
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| **a)
+                .map(|(i, _)| i as u8)
+                .collect();
+            match g.index(6) {
+                0..=1 if alive.len() < 16 => {
+                    alive.push(true);
+                    ops.push(SchedulerOp::Create);
+                }
+                2 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    ops.push(SchedulerOp::MakeReady(slot));
+                }
+                3 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    alive[slot as usize] = false;
+                    ops.push(SchedulerOp::Terminate(slot));
+                }
+                4 if !live.is_empty() => {
+                    let slot = live[g.int(0usize..live.len())];
+                    ops.push(SchedulerOp::Flags(slot));
+                }
+                _ => {
+                    alive.push(true);
+                    ops.push(SchedulerOp::Create);
+                }
+            }
+        }
+        SchedulerCase { ops }
+    })
+    .with_shrink(shrink_scheduler_case)
 }
 
 // ---------------------------------------------------------------------------
