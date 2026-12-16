@@ -38,6 +38,7 @@
 #include "bitstring.h"
 #include "dictionary.h"
 #include "external_term.h"
+#include "interop.h"
 #include "float_utils.h"
 #include "globalcontext.h"
 #include "iff.h"
@@ -2050,6 +2051,235 @@ int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *ato
 {
     return (int) atom_table_ensure_atoms(
         table, atoms, count, (atom_index_t *) translate, (enum EnsureAtomsOpt) opts);
+}
+
+// Interop queries over descriptor-built terms. Operation stream:
+//   0 proplist_get:  kv, key, default descriptors
+//   1 map_get:       kv, key, default descriptors
+//   2 kv_get:        kv descriptor, u16le atom length + atom bytes, default descriptor
+//   3 iolist_size:   term descriptor
+//   4 iolist_write:  term descriptor
+//   5 list_to_string: term descriptor
+//   6 list_to_utf8_string: term descriptor
+//   7 term_to_string: term descriptor
+// Results are appended to the output buffer in operation order.
+#define AVM_SHIM_INTEROP_PROPLIST_GET 0
+#define AVM_SHIM_INTEROP_MAP_GET 1
+#define AVM_SHIM_INTEROP_KV_GET 2
+#define AVM_SHIM_INTEROP_IOLIST_SIZE 3
+#define AVM_SHIM_INTEROP_IOLIST_WRITE 4
+#define AVM_SHIM_INTEROP_LIST_TO_STRING 5
+#define AVM_SHIM_INTEROP_LIST_TO_UTF8_STRING 6
+#define AVM_SHIM_INTEROP_TERM_TO_STRING 7
+
+static bool avm_shim_interop_write_bytes_result(
+    struct AvmShimDescWriter *writer, const char *data, size_t len)
+{
+    return avm_shim_desc_write_u64le(writer, (uint64_t) len)
+        && avm_shim_desc_write(writer, data, len);
+}
+
+bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        size_t descriptors;
+        switch (opcode) {
+            case AVM_SHIM_INTEROP_PROPLIST_GET:
+            case AVM_SHIM_INTEROP_MAP_GET:
+                descriptors = 3;
+                break;
+            case AVM_SHIM_INTEROP_KV_GET: {
+                descriptors = 1;
+                uint16_t atom_len;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || !avm_shim_take_u16le(&scan, end, &atom_len)
+                    || atom_len > 254 || (size_t) (end - scan) < atom_len) {
+                    return false;
+                }
+                scan += atom_len;
+                break;
+            }
+            case AVM_SHIM_INTEROP_IOLIST_SIZE:
+            case AVM_SHIM_INTEROP_IOLIST_WRITE:
+            case AVM_SHIM_INTEROP_LIST_TO_STRING:
+            case AVM_SHIM_INTEROP_LIST_TO_UTF8_STRING:
+            case AVM_SHIM_INTEROP_TERM_TO_STRING:
+                descriptors = 1;
+                break;
+            default:
+                return false;
+        }
+        for (size_t i = 0; i < descriptors; i++) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        }
+        op_count++;
+        if (op_count > 1024) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_INTEROP_PROPLIST_GET:
+            case AVM_SHIM_INTEROP_MAP_GET: {
+                term kv = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                term default_value = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(kv) || term_is_invalid_term(key)
+                        || term_is_invalid_term(default_value))) {
+                    ok = false;
+                    break;
+                }
+                term result = opcode == AVM_SHIM_INTEROP_PROPLIST_GET
+                    ? interop_proplist_get_value_default(kv, key, default_value)
+                    : interop_map_get_value_default(glb, kv, key, default_value);
+                ok = avm_shim_write_term_desc(&writer, result, glb, 0);
+                break;
+            }
+            case AVM_SHIM_INTEROP_KV_GET: {
+                term kv = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                uint16_t atom_len;
+                if (UNLIKELY(term_is_invalid_term(kv)
+                        || !avm_shim_take_u16le(&p, end, &atom_len) || atom_len > 254
+                        || (size_t) (end - p) < atom_len)) {
+                    ok = false;
+                    break;
+                }
+                uint8_t atom_string[256];
+                atom_string[0] = (uint8_t) atom_len;
+                memcpy(atom_string + 1, p, atom_len);
+                p += atom_len;
+                term default_value = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(default_value))) {
+                    ok = false;
+                    break;
+                }
+                term result = interop_kv_get_value_default(
+                    kv, (AtomString) atom_string, default_value, glb);
+                ok = avm_shim_write_term_desc(&writer, result, glb, 0);
+                break;
+            }
+            case AVM_SHIM_INTEROP_IOLIST_SIZE: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                size_t size = 0;
+                InteropFunctionResult result = interop_iolist_size(t, &size);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) size);
+                break;
+            }
+            case AVM_SHIM_INTEROP_IOLIST_WRITE: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                size_t size = 0;
+                InteropFunctionResult result = interop_iolist_size(t, &size);
+                const char *bytes = "";
+                char *buffer = NULL;
+                if (result == InteropOk) {
+                    buffer = malloc(size == 0 ? 1 : size);
+                    if (IS_NULL_PTR(buffer)) {
+                        result = InteropMemoryAllocFail;
+                    } else {
+                        result = interop_write_iolist(t, buffer);
+                        if (result == InteropOk) {
+                            bytes = buffer;
+                        }
+                    }
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_interop_write_bytes_result(
+                        &writer, bytes, result == InteropOk ? size : 0);
+                free(buffer);
+                break;
+            }
+            case AVM_SHIM_INTEROP_LIST_TO_STRING:
+            case AVM_SHIM_INTEROP_TERM_TO_STRING: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                int success = 0;
+                char *str = opcode == AVM_SHIM_INTEROP_LIST_TO_STRING
+                    ? interop_list_to_string(t, &success)
+                    : interop_term_to_string(t, &success);
+                const char *bytes = "";
+                size_t len = 0;
+                if (success != 0 && !IS_NULL_PTR(str)) {
+                    bytes = str;
+                    len = strlen(str);
+                }
+                ok = avm_shim_desc_write_u8(&writer, success != 0 ? 1 : 0)
+                    && avm_shim_interop_write_bytes_result(&writer, bytes, len);
+                free(str);
+                break;
+            }
+            case AVM_SHIM_INTEROP_LIST_TO_UTF8_STRING: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                size_t out_size = 0;
+                interop_utf8_string_result_t result;
+                char *str = interop_list_to_utf8_string(t, &out_size, &result);
+                const char *bytes = "";
+                size_t len = 0;
+                if (!IS_NULL_PTR(str)) {
+                    bytes = str;
+                    len = out_size;
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_interop_write_bytes_result(&writer, bytes, len);
+                free(str);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    free(heap.root);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
 }
 
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
