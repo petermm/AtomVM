@@ -33,7 +33,14 @@ existing C test suite.
   binaries, bitstrings, atoms, references, pids, ports, tuples, lists, maps
   and strings, including deep nesting, larger refc-backed binaries and
   bitstrings around both 32-bit and 64-bit `REFC_BINARY_MIN` thresholds, and
-  malformed or truncated buffer rejection.
+  malformed or truncated buffer rejection. It also covers
+  `ExternalTermReadSafe` against a known atom pool (fresh atoms, latin1 atom
+  re-encoding, embedded atoms in pids/ports/refs/exported and local funs,
+  resolvable BIF/NIF exports and unresolved exports),
+  `external_term_from_binary_with_roots` with prefixes, suffixes, offsets,
+  truncated terms and forced GC/root relocation, `external_term_to_binary`
+  against the raw serializer, and `external_term_from_const_literal`
+  copy-free binary/bitstring lifetimes and malformed literals.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf`, `unicode_is_valid_codepoint` and the UTF-8
   buffer helpers against Rust's `std::str::from_utf8` and simple reference
@@ -220,8 +227,10 @@ existing C test suite.
   where `calloc(0)` returns `NULL`, a truncated `Line` line-ref table
   reading past its chunk, truncated or oversized `Type` and `LitU`/`LitT`
   chunks, negative or out-of-range type and literal indices, zero-sized
-  literal entries and chunk sizes extending past the end of the BEAM. The
-  term comparison regression covers improper list tails comparing against nil
+  literal entries and chunk sizes extending past the end of the BEAM.
+  External-term regressions cover `[safe]` decoding of an `EXPORT_EXT` with
+  255-byte existing module and function atoms aborting in MFA formatting.
+  The term comparison regression covers improper list tails comparing against nil
   by term order rather than a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`,

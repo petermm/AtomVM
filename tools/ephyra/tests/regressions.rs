@@ -1179,6 +1179,43 @@ fn module_lit_t_compressed_literal_loads() {
 }
 
 #[test]
+fn external_term_safe_long_export_atoms_do_not_abort() {
+    // EXPORT_EXT whose module and function are existing 255-byte atoms: the
+    // MFA formatter's fixed buffer was too small, aborting the VM instead of
+    // rejecting the unresolved export under [safe].
+    let mut body = vec![113u8];
+    body.push(119);
+    body.push(255);
+    body.extend_from_slice(&[b'm'; 255]);
+    body.push(119);
+    body.push(255);
+    body.extend_from_slice(&[b'f'; 255]);
+    body.extend_from_slice(&[97, 1]);
+    let mut out = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_external_safe_run(
+            body.as_ptr(),
+            body.len(),
+            true,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "external safe shim failed");
+    out.truncate(out_len);
+    assert_eq!(out[0], 1, "atoms exist, so validation succeeds");
+    // bytes_read, required_stack_ok, descriptor_ok
+    let mut pos = 1 + 8 + 1;
+    assert_eq!(out[pos], 0, "unresolved export must fail deserialization");
+    pos += 1;
+    assert_eq!(out[pos], 0, "no atoms may be created");
+    pos += 1;
+    assert_eq!(pos, out.len());
+}
+
+#[test]
 fn module_rejects_chunk_size_past_end_of_binary() {
     let mut beam = encode_module_beam_with_chunks(vec![IffChunk {
         name: *b"LitU",

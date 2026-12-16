@@ -2185,6 +2185,31 @@ static bool avm_shim_desc_write_u64le(struct AvmShimDescWriter *writer, uint64_t
     return avm_shim_desc_write(writer, bytes, 8);
 }
 
+static bool avm_shim_write_desc_atom_bytes(
+    struct AvmShimDescWriter *writer, const uint8_t *data, size_t len)
+{
+    if (len > AVM_SHIM_DESC_MAX_ATOM_LEN) {
+        return false;
+    }
+    return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_ATOM)
+        && avm_shim_desc_write_u16le(writer, (uint16_t) len)
+        && avm_shim_desc_write(writer, data, len);
+}
+
+static bool avm_shim_write_desc_int_bits(struct AvmShimDescWriter *writer, uint64_t bits)
+{
+    return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_INT)
+        && avm_shim_desc_write_u64le(writer, bits);
+}
+
+static bool avm_shim_write_ext_tuple_prefix(
+    struct AvmShimDescWriter *writer, const char *label, size_t label_len, uint16_t arity)
+{
+    return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_TUPLE)
+        && avm_shim_desc_write_u16le(writer, arity)
+        && avm_shim_write_desc_atom_bytes(writer, (const uint8_t *) label, label_len);
+}
+
 static bool avm_shim_write_term_desc(
     struct AvmShimDescWriter *writer, term t, GlobalContext *glb, int depth)
 {
@@ -2225,6 +2250,50 @@ static bool avm_shim_write_term_desc(
         return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_PORT)
             && avm_shim_desc_write_u64le(
                 writer, (uint64_t) (uint32_t) term_to_local_process_id(t));
+    } else if (term_is_external_pid(t)) {
+        return avm_shim_write_ext_tuple_prefix(writer, "ext_pid", 7, 5)
+            && avm_shim_write_term_desc(writer, term_get_external_node(t), glb, depth + 1)
+            && avm_shim_write_desc_int_bits(writer, term_get_external_pid_process_id(t))
+            && avm_shim_write_desc_int_bits(writer, term_get_external_pid_serial(t))
+            && avm_shim_write_desc_int_bits(writer, term_get_external_node_creation(t));
+    } else if (term_is_external_port(t)) {
+        return avm_shim_write_ext_tuple_prefix(writer, "ext_port", 8, 4)
+            && avm_shim_write_term_desc(writer, term_get_external_node(t), glb, depth + 1)
+            && avm_shim_write_desc_int_bits(writer, term_get_external_port_number(t))
+            && avm_shim_write_desc_int_bits(writer, term_get_external_node_creation(t));
+    } else if (term_is_external_reference(t)) {
+        uint32_t len = term_get_external_reference_len(t);
+        if (len > 5 || !avm_shim_write_ext_tuple_prefix(writer, "ext_ref", 7, (uint16_t) (4 + len))
+            || !avm_shim_write_term_desc(writer, term_get_external_node(t), glb, depth + 1)
+            || !avm_shim_write_desc_int_bits(writer, term_get_external_node_creation(t))
+            || !avm_shim_write_desc_int_bits(writer, len)) {
+            return false;
+        }
+        const uint32_t *words = term_get_external_reference_words(t);
+        for (uint32_t i = 0; i < len; i++) {
+            if (!avm_shim_write_desc_int_bits(writer, words[i])) {
+                return false;
+            }
+        }
+        return true;
+    } else if (term_is_external_fun(t)) {
+        term m;
+        term f;
+        term a;
+        term_get_function_mfa(t, &m, &f, &a);
+        return avm_shim_write_ext_tuple_prefix(writer, "ext_fun", 7, 4)
+            && avm_shim_write_term_desc(writer, m, glb, depth + 1)
+            && avm_shim_write_term_desc(writer, f, glb, depth + 1)
+            && avm_shim_write_term_desc(writer, a, glb, depth + 1);
+    } else if (term_is_fun(t)) {
+        const term *boxed = term_to_const_term_ptr(t);
+        if (!term_is_atom(boxed[1]) || !avm_shim_write_ext_tuple_prefix(writer, "fun", 3, 4)
+            || !avm_shim_write_term_desc(writer, boxed[1], glb, depth + 1)
+            || !avm_shim_write_term_desc(writer, boxed[2], glb, depth + 1)
+            || !avm_shim_write_term_desc(writer, boxed[3], glb, depth + 1)) {
+            return false;
+        }
+        return true;
     } else if (term_is_bitstring(t)) {
         size_t bits = term_bit_size(t);
         const char *data = term_binary_data(t);
@@ -2300,6 +2369,318 @@ static bool avm_shim_write_term_desc(
         return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// external term safe mode and full entrypoints
+// ---------------------------------------------------------------------------
+
+static bool avm_shim_external_seed_safe_atoms(GlobalContext *glb)
+{
+    static const char *const known_atoms[] = {
+        "foo", "bar", "erlang", "+", "-", "lists", "reverse", "no_such",
+        "true", "false", "nonode@nohost", "ok", "id", "caf\xc3\xa9"
+    };
+    for (size_t i = 0; i < sizeof(known_atoms) / sizeof(known_atoms[0]); i++) {
+        term atom = globalcontext_insert_atom_maybe_copy(
+            glb, (const uint8_t *) known_atoms[i], strlen(known_atoms[i]), true);
+        if (UNLIKELY(term_is_invalid_term(atom))) {
+            return false;
+        }
+    }
+    uint8_t long_m[255];
+    uint8_t long_f[255];
+    memset(long_m, 'm', sizeof(long_m));
+    memset(long_f, 'f', sizeof(long_f));
+    if (UNLIKELY(term_is_invalid_term(globalcontext_insert_atom_maybe_copy(
+            glb, long_m, sizeof(long_m), true)))
+        || UNLIKELY(term_is_invalid_term(globalcontext_insert_atom_maybe_copy(
+            glb, long_f, sizeof(long_f), true)))) {
+        return false;
+    }
+    return true;
+}
+
+// Validates and deserializes a tag-excluded raw external term with a fresh
+// global context seeded with the fixed safe-mode atom pool. Output:
+//   validate_ok u8
+//   if validate_ok:
+//     bytes_read u64le, required_stack_ok u8
+//     descriptor_ok u8, [term descriptor]
+//   atoms_changed u8 (whether the atom table grew)
+bool avm_shim_external_safe_run(const uint8_t *body, size_t body_len, bool safe,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || (body_len > 0 && IS_NULL_PTR(body)) || body_len > 65536) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    if (!avm_shim_external_seed_safe_atoms(glb)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    size_t atoms_before = atom_table_count(glb->atom_table);
+    external_term_read_opts_t opts = safe ? ExternalTermReadSafe : ExternalTermReadNoOpts;
+    size_t required_heap = 0;
+    size_t required_stack = 0;
+    size_t bytes_read = 0;
+    external_term_read_result_t res = external_term_validate_buf_raw(
+        body, body_len, opts, &required_heap, &required_stack, &bytes_read, glb);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, res == ExternalTermReadOk ? 1 : 0);
+    if (ok && res == ExternalTermReadOk) {
+        ok = avm_shim_desc_write_u64le(&writer, (uint64_t) bytes_read)
+            && avm_shim_desc_write_u8(&writer, required_stack >= 1 ? 1 : 0);
+        if (ok) {
+            Heap decode_heap;
+            size_t heap_words = required_heap == 0 ? 1 : required_heap;
+            if (UNLIKELY(memory_init_heap(&decode_heap, heap_words) != MEMORY_GC_OK)) {
+                globalcontext_destroy(glb);
+                return false;
+            }
+            term decoded = term_invalid_term();
+            external_term_read_result_t res2 = external_term_deserialize_buf_raw(
+                body, body_len, opts, required_stack, &decode_heap, &decoded, glb);
+            if (res2 == ExternalTermReadOk && !term_is_invalid_term(decoded)) {
+                if (!avm_shim_desc_write_u8(&writer, 1)) {
+                    ok = false;
+                } else {
+                    size_t desc_pos = writer.pos;
+                    if (!avm_shim_write_term_desc(&writer, decoded, glb, 0)) {
+                        writer.pos = desc_pos - 1;
+                        out[desc_pos - 1] = 0;
+                    }
+                }
+            } else {
+                ok = avm_shim_desc_write_u8(&writer, 0);
+            }
+            memory_destroy_heap(&decode_heap, glb);
+        }
+    }
+    if (ok) {
+        size_t atoms_after = atom_table_count(glb->atom_table);
+        ok = avm_shim_desc_write_u8(&writer, atoms_after != atoms_before ? 1 : 0);
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+static bool avm_shim_write_canonical_size(struct AvmShimDescWriter *writer, size_t value)
+{
+    return avm_shim_desc_write_u64le(
+        writer, value == SIZE_MAX ? UINT64_MAX : (uint64_t) value);
+}
+
+// Calls external_term_from_binary_with_roots on a generated binary root with
+// one extra heap-allocated root. GC is forced by switching the context to
+// MinimumHeapGrowth and avoiding an exact free/required match. Output:
+//   result_valid u8
+//   bytes_read u64le (SIZE_MAX canonicalized to UINT64_MAX if untouched)
+//   if result_valid: result term descriptor
+//   root0 term descriptor, root1 term descriptor
+//   root0_changed u8, root1_changed u8
+bool avm_shim_external_binary_roots_run(
+    const uint8_t *data, size_t data_len, uint32_t offset,
+    const uint8_t *extra_desc, size_t extra_desc_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len) || data_len > 65536
+        || (data_len > 0 && IS_NULL_PTR(data))
+        || extra_desc_len == 0 || extra_desc_len > 4096 || IS_NULL_PTR(extra_desc)) {
+        return false;
+    }
+    const uint8_t *extra_end = extra_desc + extra_desc_len;
+    const uint8_t *extra_scan = extra_desc;
+    size_t extra_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(
+            &extra_scan, extra_end, 0, &extra_bound, true)
+        || extra_scan != extra_end) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    size_t root_words = term_binary_heap_size(data_len) + extra_bound + 8;
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, root_words, 0, NULL, MEMORY_CAN_SHRINK)
+            != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term roots[2];
+    roots[0] = term_from_literal_binary(data, data_len, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(roots[0]))) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const uint8_t *p = extra_desc;
+    roots[1] = avm_shim_build_external_desc(&p, extra_end, &ctx->heap, glb, 0);
+    if (UNLIKELY(term_is_invalid_term(roots[1]) || p != extra_end)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    size_t req_heap = 0;
+    size_t req_stack = 0;
+    size_t req_bytes = 0;
+    bool target_valid = false;
+    if (offset <= data_len) {
+        target_valid = external_term_validate_buf(data + offset, data_len - offset,
+                           ExternalTermReadNoOpts, &req_heap, &req_stack, &req_bytes, glb)
+            == ExternalTermReadOk;
+    }
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    if (target_valid && context_avail_free_memory(ctx) == req_heap
+        && context_avail_free_memory(ctx) > 0) {
+        term *dummy = memory_heap_alloc(&ctx->heap, 1);
+        *dummy = term_nil();
+    }
+
+    term before_root0 = roots[0];
+    term before_root1 = roots[1];
+    size_t bytes_read = SIZE_MAX;
+    term result = external_term_from_binary_with_roots(ctx, 0, offset, &bytes_read, 2, roots);
+    bool result_valid = !term_is_invalid_term(result);
+    bool root0_changed = roots[0] != before_root0;
+    bool root1_changed = roots[1] != before_root1;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, result_valid ? 1 : 0)
+        && avm_shim_write_canonical_size(&writer, bytes_read);
+    if (ok && result_valid) {
+        ok = avm_shim_write_term_desc(&writer, result, glb, 0);
+    }
+    if (ok) {
+        ok = avm_shim_write_term_desc(&writer, roots[0], glb, 0)
+            && avm_shim_write_term_desc(&writer, roots[1], glb, 0)
+            && avm_shim_desc_write_u8(&writer, root0_changed ? 1 : 0)
+            && avm_shim_desc_write_u8(&writer, root1_changed ? 1 : 0);
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Calls external_term_to_binary on a descriptor-built term and writes:
+//   valid u8, and if valid: length u64le + raw external term bytes (with tag).
+bool avm_shim_external_to_binary_run(const uint8_t *desc, size_t desc_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096
+        || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = desc + desc_len;
+    const uint8_t *scan = desc;
+    size_t heap_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+        || scan != end) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    if (UNLIKELY(memory_ensure_free(ctx, heap_bound + 4) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const uint8_t *p = desc;
+    term t = avm_shim_build_external_desc(&p, end, &ctx->heap, glb, 0);
+    if (UNLIKELY(term_is_invalid_term(t) || p != end)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    term bin = external_term_to_binary(ctx, t);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, term_is_invalid_term(bin) ? 0 : 1);
+    if (ok && !term_is_invalid_term(bin)) {
+        if (!term_is_binary(bin)) {
+            ok = false;
+        } else {
+            size_t size = term_binary_size(bin);
+            const uint8_t *bytes = (const uint8_t *) term_binary_data(bin);
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) size)
+                && avm_shim_desc_write(&writer, bytes, size);
+        }
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Calls external_term_from_const_literal on a tag-included literal buffer.
+// Output:
+//   valid u8
+//   if valid: term descriptor, points_into_input u8
+bool avm_shim_external_const_literal_run(const uint8_t *literal, size_t len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len) || len > 65536
+        || (len > 0 && IS_NULL_PTR(literal))) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    // The input buffer is borrowed by const atoms/binaries; it remains alive
+    // for the whole FFI call, including globalcontext_destroy below.
+    term result = external_term_from_const_literal(literal, len, ctx);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, term_is_invalid_term(result) ? 0 : 1);
+    if (ok && !term_is_invalid_term(result)) {
+        if (!avm_shim_write_term_desc(&writer, result, glb, 0)) {
+            ok = false;
+        } else {
+            bool points_into_input = false;
+            if (term_is_bitstring(result)) {
+                const uint8_t *data = (const uint8_t *) term_binary_data(result);
+                points_into_input = data >= literal && data <= literal + len;
+            }
+            ok = avm_shim_desc_write_u8(&writer, points_into_input ? 1 : 0);
+        }
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
 }
 
 static bool avm_shim_dictionary_contains(

@@ -1758,6 +1758,97 @@ static bool suite_module_line(Reader *r, Writer *w)
     return wok;
 }
 
+static bool suite_external_safe(Reader *r, Writer *w)
+{
+    const uint8_t *body;
+    size_t body_len;
+    uint8_t safe;
+    if (!rd_bytes(r, &body, &body_len) || !rd_u8(r, &safe)) {
+        return false;
+    }
+    uint8_t *out = malloc(16384);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_external_safe_run(body, body_len, safe != 0, out, 16384, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 16384) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_external_binary_roots(Reader *r, Writer *w)
+{
+    const uint8_t *data;
+    size_t data_len;
+    const uint8_t *extra;
+    size_t extra_len;
+    uint32_t offset;
+    if (!rd_bytes(r, &data, &data_len) || !rd_u32(r, &offset)
+        || !rd_bytes(r, &extra, &extra_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(16384);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_external_binary_roots_run(
+        data, data_len, offset, extra, extra_len, out, 16384, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 16384) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_external_to_binary(Reader *r, Writer *w)
+{
+    const uint8_t *desc;
+    size_t desc_len;
+    if (!rd_bytes(r, &desc, &desc_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(16384);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_external_to_binary_run(desc, desc_len, out, 16384, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 16384) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_external_const_literal(Reader *r, Writer *w)
+{
+    const uint8_t *literal;
+    size_t literal_len;
+    if (!rd_bytes(r, &literal, &literal_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(16384);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_external_const_literal_run(
+        literal, literal_len, out, 16384, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 16384) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
 static bool suite_bif_registry(Reader *r, Writer *w)
 {
     const uint8_t *name;
@@ -1830,6 +1921,10 @@ static const Suite SUITES[] = {
     { "module_type", suite_module_type },
     { "module_literal", suite_module_literal },
     { "module_line", suite_module_line },
+    { "external_safe", suite_external_safe },
+    { "external_binary_roots", suite_external_binary_roots },
+    { "external_to_binary", suite_external_to_binary },
+    { "external_const_literal", suite_external_const_literal },
     { "bif_registry", suite_bif_registry },
 };
 
