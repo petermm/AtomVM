@@ -594,6 +594,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_ets_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -4038,6 +4045,371 @@ pub fn term_query_cases() -> impl Gen<Value = TermQueryCase> {
         TermQueryCase { ops }
     })
     .with_shrink(shrink_term_query_case)
+}
+
+// ---------------------------------------------------------------------------
+// ETS tables
+// ---------------------------------------------------------------------------
+
+pub const ETS_OP_CREATE: u8 = 0;
+pub const ETS_OP_INSERT: u8 = 1;
+pub const ETS_OP_LOOKUP: u8 = 2;
+pub const ETS_OP_MEMBER: u8 = 3;
+pub const ETS_OP_TAKE: u8 = 4;
+pub const ETS_OP_DELETE: u8 = 5;
+pub const ETS_OP_DELETE_OBJECT: u8 = 6;
+pub const ETS_OP_DELETE_TABLE: u8 = 7;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EtsOp {
+    Create {
+        name: CompareTerm,
+        named: bool,
+        table_type: u8,
+        access: u8,
+        key_index: u32,
+    },
+    Insert {
+        slot: u8,
+        entry: CompareTerm,
+        as_new: bool,
+    },
+    Lookup {
+        slot: u8,
+        key: CompareTerm,
+    },
+    Member {
+        slot: u8,
+        key: CompareTerm,
+    },
+    Take {
+        slot: u8,
+        key: CompareTerm,
+    },
+    Delete {
+        slot: u8,
+        key: CompareTerm,
+    },
+    DeleteObject {
+        slot: u8,
+        tuple: CompareTerm,
+    },
+    DeleteTable {
+        slot: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EtsCase {
+    pub ops: Vec<EtsOp>,
+}
+
+pub fn encode_ets_ops(case: &EtsCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            EtsOp::Create {
+                name,
+                named,
+                table_type,
+                access,
+                key_index,
+            } => {
+                out.push(ETS_OP_CREATE);
+                encode_compare_term(name, &mut out);
+                out.push(u8::from(*named));
+                out.push(*table_type);
+                out.push(*access);
+                out.extend_from_slice(&key_index.to_le_bytes());
+            }
+            EtsOp::Insert {
+                slot,
+                entry,
+                as_new,
+            } => {
+                out.push(ETS_OP_INSERT);
+                out.push(*slot);
+                encode_compare_term(entry, &mut out);
+                out.push(u8::from(*as_new));
+            }
+            EtsOp::Lookup { slot, key } => {
+                out.push(ETS_OP_LOOKUP);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+            }
+            EtsOp::Member { slot, key } => {
+                out.push(ETS_OP_MEMBER);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+            }
+            EtsOp::Take { slot, key } => {
+                out.push(ETS_OP_TAKE);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+            }
+            EtsOp::Delete { slot, key } => {
+                out.push(ETS_OP_DELETE);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+            }
+            EtsOp::DeleteObject { slot, tuple } => {
+                out.push(ETS_OP_DELETE_OBJECT);
+                out.push(*slot);
+                encode_compare_term(tuple, &mut out);
+            }
+            EtsOp::DeleteTable { slot } => {
+                out.push(ETS_OP_DELETE_TABLE);
+                out.push(*slot);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn ets_case_support(case: &EtsCase) -> bool {
+    case.ops.len() <= 256
+}
+
+pub fn ets_case_metrics(case: &EtsCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_ets_case(case: &EtsCase) -> Vec<EtsCase> {
+    let mut candidates = Vec::new();
+    let empty = EtsCase { ops: Vec::new() };
+    if encode_ets_ops(&empty).len() < encode_ets_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+fn gen_ets_key(g: &mut Source) -> CompareTerm {
+    match g.index(7) {
+        0 => CompareTerm::Int(*g.pick(&[-1i64, 0, 1, 2, 3])),
+        1 => CompareTerm::Int(g.int(0i64..=4)),
+        2 => CompareTerm::Float(1.0f64.to_bits()),
+        3 => CompareTerm::Atom(g.pick(&[&b"a"[..], &b"b"[..]]).to_vec()),
+        4 => CompareTerm::Binary(vec![g.int(0u8..=3)]),
+        5 => CompareTerm::Tuple(vec![CompareTerm::Int(1)]),
+        _ => gen_compare_leaf(g),
+    }
+}
+
+fn gen_ets_entry(g: &mut Source, key_index: u32) -> CompareTerm {
+    let arity = match g.index(6) {
+        0 => key_index as usize,
+        1 => (key_index + 1) as usize,
+        2 => (key_index + 1) as usize + g.int(0usize..=2),
+        _ => g.int(1usize..=4),
+    };
+    let items: Vec<CompareTerm> = (0..arity)
+        .map(|i| {
+            if i as u32 == key_index {
+                gen_ets_key(g)
+            } else {
+                gen_compare_leaf(g)
+            }
+        })
+        .collect();
+    CompareTerm::Tuple(items)
+}
+
+struct EtsSimTable {
+    table_type: u8,
+    key_index: u32,
+    named: bool,
+    name: Vec<u8>,
+    alive: bool,
+    entries: Vec<CompareTerm>,
+}
+
+fn ets_sim_key(entry: &CompareTerm, key_index: u32) -> Option<&CompareTerm> {
+    match entry {
+        CompareTerm::Tuple(items) => items.get(key_index as usize),
+        _ => None,
+    }
+}
+
+fn ets_sim_insert(table: &mut EtsSimTable, entry: &CompareTerm, as_new: bool) -> bool {
+    if !table.alive {
+        return false;
+    }
+    let Some(key) = ets_sim_key(entry, table.key_index).cloned() else {
+        return false;
+    };
+    if as_new
+        && table.entries.iter().any(|e| {
+            ets_sim_key(e, table.key_index)
+                .is_some_and(|k| compare_term_values(k, &key, true) == std::cmp::Ordering::Equal)
+        })
+    {
+        return false;
+    }
+    match table.table_type {
+        2 => {
+            // bag: an exact duplicate tuple is ignored
+            if table
+                .entries
+                .iter()
+                .any(|e| compare_term_values(e, entry, true) == std::cmp::Ordering::Equal)
+            {
+                return true;
+            }
+            table.entries.push(entry.clone());
+        }
+        3 => table.entries.push(entry.clone()),
+        _ => {
+            table.entries.retain(|e| {
+                ets_sim_key(e, table.key_index)
+                    .is_none_or(|k| compare_term_values(k, &key, true) != std::cmp::Ordering::Equal)
+            });
+            table.entries.push(entry.clone());
+        }
+    }
+    true
+}
+
+#[ephyra::generator(ets_case_support, metrics = ets_case_metrics)]
+pub fn ets_cases() -> impl Gen<Value = EtsCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=6),
+            _ => g.int(0usize..=48),
+        };
+        let mut tables: Vec<EtsSimTable> = Vec::new();
+        let mut creates = 0u32;
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let create = tables.is_empty() || (tables.len() < 8 && g.index(10) == 0);
+            if create {
+                // Names are never reused for named tables: a named slot
+                // resolves by name, so recreating a deleted name would make
+                // old slots alias the new table.
+                creates += 1;
+                let name = format!("t{creates}").into_bytes();
+                let named = g.bool_with(0.6);
+                let table_type = g.index(4) as u8;
+                let access = g.index(3) as u8;
+                let key_index = match g.index(4) {
+                    0 => 0,
+                    1 => 0,
+                    2 => 1,
+                    _ => 2,
+                };
+                let duplicate =
+                    named && tables.iter().any(|t| t.alive && t.named && t.name == name);
+                ops.push(EtsOp::Create {
+                    name: CompareTerm::Atom(name.clone()),
+                    named,
+                    table_type,
+                    access,
+                    key_index,
+                });
+                if !duplicate {
+                    tables.push(EtsSimTable {
+                        table_type,
+                        key_index,
+                        named,
+                        name,
+                        alive: true,
+                        entries: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            let slot = g.int(0usize..tables.len()) as u8;
+            let key_of = |g: &mut Source, table: &EtsSimTable| -> CompareTerm {
+                if !table.entries.is_empty() && g.bool_with(0.5) {
+                    let i = g.int(0usize..table.entries.len());
+                    ets_sim_key(&table.entries[i], table.key_index)
+                        .cloned()
+                        .unwrap_or_else(|| gen_ets_key(g))
+                } else {
+                    gen_ets_key(g)
+                }
+            };
+            match g.index(10) {
+                0..=2 => {
+                    let entry = gen_ets_entry(g, tables[slot as usize].key_index);
+                    ets_sim_insert(&mut tables[slot as usize], &entry, false);
+                    ops.push(EtsOp::Insert {
+                        slot,
+                        entry,
+                        as_new: false,
+                    });
+                }
+                3 => {
+                    let entry = gen_ets_entry(g, tables[slot as usize].key_index);
+                    ets_sim_insert(&mut tables[slot as usize], &entry, true);
+                    ops.push(EtsOp::Insert {
+                        slot,
+                        entry,
+                        as_new: true,
+                    });
+                }
+                4..=5 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    ops.push(EtsOp::Lookup { slot, key });
+                }
+                6 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    ops.push(EtsOp::Member { slot, key });
+                }
+                7 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    let table = &mut tables[slot as usize];
+                    if table.alive {
+                        let key_index = table.key_index;
+                        table.entries.retain(|e| {
+                            ets_sim_key(e, key_index).is_none_or(|k| {
+                                compare_term_values(k, &key, true) != std::cmp::Ordering::Equal
+                            })
+                        });
+                    }
+                    ops.push(EtsOp::Take { slot, key });
+                }
+                8 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    let table = &mut tables[slot as usize];
+                    if table.alive {
+                        let key_index = table.key_index;
+                        table.entries.retain(|e| {
+                            ets_sim_key(e, key_index).is_none_or(|k| {
+                                compare_term_values(k, &key, true) != std::cmp::Ordering::Equal
+                            })
+                        });
+                    }
+                    ops.push(EtsOp::Delete { slot, key });
+                }
+                _ => {
+                    if g.bool_with(0.3) {
+                        tables[slot as usize].alive = false;
+                        ops.push(EtsOp::DeleteTable { slot });
+                    } else {
+                        let table = &tables[slot as usize];
+                        let tuple = if !table.entries.is_empty() && g.bool_with(0.6) {
+                            let i = g.int(0usize..table.entries.len());
+                            table.entries[i].clone()
+                        } else {
+                            gen_ets_entry(g, table.key_index)
+                        };
+                        let table = &mut tables[slot as usize];
+                        if table.alive {
+                            table.entries.retain(|e| {
+                                compare_term_values(e, &tuple, true) != std::cmp::Ordering::Equal
+                            });
+                        }
+                        ops.push(EtsOp::DeleteObject { slot, tuple });
+                    }
+                }
+            }
+        }
+        EtsCase { ops }
+    })
+    .with_shrink(shrink_ets_case)
 }
 
 // ---------------------------------------------------------------------------
