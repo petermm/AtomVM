@@ -21,6 +21,10 @@ enum Result {
     Bytes(u8, Vec<u8>),
     /// (success, bytes)
     FlagBytes(bool, Vec<u8>),
+    /// (code, size, rest_size); code 0 = Ok, 2 = BadArg, 3 = Error, 4 = Incomplete
+    ChardataSize(u8, u64, u64),
+    /// (code, bytes, rest)
+    ChardataBytes(u8, Vec<u8>, CompareTerm),
 }
 
 fn run_ops(case: &InteropCase) -> Vec<Result> {
@@ -77,6 +81,22 @@ fn run_ops(case: &InteropCase) -> Vec<Result> {
                 let bytes = out[pos..pos + len].to_vec();
                 pos += len;
                 Result::FlagBytes(flag != 0, bytes)
+            }
+            InteropOp::ChardataSize { .. } => {
+                let code = read_u8(&mut pos);
+                let size = read_u64le(&mut pos);
+                let rest_size = read_u64le(&mut pos);
+                Result::ChardataSize(code, size, rest_size)
+            }
+            InteropOp::ChardataBytes { .. } => {
+                let code = read_u8(&mut pos);
+                let len = read_u64le(&mut pos) as usize;
+                let bytes = out[pos..pos + len].to_vec();
+                pos += len;
+                let (rest, consumed) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("rest term must parse");
+                pos += consumed;
+                Result::ChardataBytes(code, bytes, rest)
             }
         };
         results.push(result);
@@ -198,6 +218,48 @@ fn proper_int_heads(term: &CompareTerm) -> Option<Vec<i64>> {
     }
 }
 
+fn decode_scalars(term: &CompareTerm, in_encoding: u8) -> Option<Vec<u32>> {
+    match term {
+        CompareTerm::Binary(bytes) => {
+            if in_encoding == 0 {
+                Some(bytes.iter().map(|&b| b as u32).collect())
+            } else {
+                let text = std::str::from_utf8(bytes).ok()?;
+                Some(text.chars().map(|c| c as u32).collect())
+            }
+        }
+        CompareTerm::Int(value) => {
+            let scalar = u32::try_from(*value).ok()?;
+            char::from_u32(scalar)?;
+            Some(vec![scalar])
+        }
+        CompareTerm::List(heads, tail) if matches!(**tail, CompareTerm::Nil) => {
+            let mut out = Vec::new();
+            for head in heads {
+                out.extend(decode_scalars(head, in_encoding)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn encode_scalars(scalars: &[u32], out_encoding: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &scalar in scalars {
+        match out_encoding {
+            0 => out.push(scalar as u8),
+            1 => {
+                let c = char::from_u32(scalar).expect("valid scalar");
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+            _ => out.extend_from_slice(&scalar.to_ne_bytes()),
+        }
+    }
+    out
+}
+
 fn expected(op: &InteropOp) -> Result {
     match op {
         InteropOp::ProplistGet { list, key, default } => {
@@ -266,6 +328,26 @@ fn expected(op: &InteropOp) -> Result {
             } else {
                 Result::FlagBytes(false, Vec::new())
             }
+        }
+        InteropOp::ChardataSize {
+            term,
+            in_encoding,
+            out_encoding,
+        } => {
+            let scalars = decode_scalars(term, *in_encoding)
+                .unwrap_or_else(|| panic!("generated chardata must decode: {op:?}"));
+            let bytes = encode_scalars(&scalars, *out_encoding);
+            Result::ChardataSize(0, bytes.len() as u64, 0)
+        }
+        InteropOp::ChardataBytes {
+            term,
+            in_encoding,
+            out_encoding,
+        } => {
+            let scalars = decode_scalars(term, *in_encoding)
+                .unwrap_or_else(|| panic!("generated chardata must decode: {op:?}"));
+            let bytes = encode_scalars(&scalars, *out_encoding);
+            Result::ChardataBytes(0, bytes, CompareTerm::Nil)
         }
     }
 }
@@ -504,4 +586,98 @@ fn term_to_string_semantics() {
     assert_eq!(results[1], Result::FlagBytes(true, vec![104, 105]));
     assert_eq!(results[2], Result::FlagBytes(false, Vec::new()));
     assert_eq!(results[3], Result::FlagBytes(false, Vec::new()));
+}
+
+#[test]
+fn chardata_conversion_semantics() {
+    // Latin1 byte 0xE9 expands to the two-byte UTF-8 form of U+00E9.
+    let latin1_e9 = CompareTerm::Binary(vec![0xE9]);
+    // A three-byte UTF-8 euro sign cannot be represented in Latin1.
+    let euro_utf8 = CompareTerm::Binary("€".as_bytes().to_vec());
+    // Truncated UTF-8 sequence (lead byte only).
+    let incomplete = CompareTerm::Binary(vec![0xC3]);
+    let bad_codepoint = proper_list(vec![
+        CompareTerm::Int(97),
+        CompareTerm::Int(300),
+        CompareTerm::Int(98),
+    ]);
+    let mixed = proper_list(vec![
+        CompareTerm::Int(0x20AC),
+        CompareTerm::Binary(b"a".to_vec()),
+    ]);
+    let results = run_single(vec![
+        InteropOp::ChardataBytes {
+            term: latin1_e9.clone(),
+            in_encoding: 0,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataSize {
+            term: latin1_e9,
+            in_encoding: 0,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataSize {
+            term: euro_utf8,
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+        InteropOp::ChardataSize {
+            term: incomplete,
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataSize {
+            term: bad_codepoint.clone(),
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+        InteropOp::ChardataBytes {
+            term: bad_codepoint,
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+        InteropOp::ChardataBytes {
+            term: mixed,
+            in_encoding: 1,
+            out_encoding: 2,
+        },
+    ]);
+    assert_eq!(
+        results[0],
+        Result::ChardataBytes(0, vec![0xC3, 0xA9], CompareTerm::Nil)
+    );
+    assert_eq!(results[1], Result::ChardataSize(0, 2, 0));
+    // Error results report the converted prefix size (0 here); rest_size
+    // counts heap terms of the remainder and is not pinned.
+    match &results[2] {
+        Result::ChardataSize(code, size, _) => {
+            assert_eq!(*code, 3, "euro sign does not fit Latin1 (UnicodeError)");
+            assert_eq!(*size, 0);
+        }
+        other => panic!("expected ChardataSize, got {other:?}"),
+    }
+    match &results[3] {
+        Result::ChardataSize(code, size, _) => {
+            assert_eq!(*code, 4, "truncated UTF-8 (UnicodeIncompleteTransform)");
+            assert_eq!(*size, 0);
+        }
+        other => panic!("expected ChardataSize, got {other:?}"),
+    }
+    match &results[4] {
+        Result::ChardataSize(code, _, _) => {
+            assert_eq!(*code, 3, "codepoint 300 does not fit Latin1 (UnicodeError)");
+        }
+        other => panic!("expected ChardataSize, got {other:?}"),
+    }
+    match &results[5] {
+        Result::ChardataBytes(code, _, _) => assert_eq!(*code, 3),
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    let mut expected_ucs4 = Vec::new();
+    expected_ucs4.extend_from_slice(&0x20ACu32.to_ne_bytes());
+    expected_ucs4.extend_from_slice(&0x61u32.to_ne_bytes());
+    assert_eq!(
+        results[6],
+        Result::ChardataBytes(0, expected_ucs4, CompareTerm::Nil)
+    );
 }
