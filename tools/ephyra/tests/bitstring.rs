@@ -906,6 +906,42 @@ fn bitstring_slice_matches_reference_case(case: SliceCase) {
     );
 }
 
+#[test]
+fn bitstring_slice_materializes_refc_backed_result() {
+    // Unaligned offset prevents sharing; a result above REFC_BINARY_MIN must
+    // be materialized into a refc binary instead of a shared sub-binary.
+    let src: Vec<u8> = (0..80u8).collect();
+    let offset = 1usize;
+    let len_bits = 65 * 8;
+    let mut expected = vec![0u8; 65];
+    for i in 0..len_bits {
+        let src_bit = offset + i;
+        if src[src_bit / 8] & (1u8 << (7 - (src_bit % 8))) != 0 {
+            expected[i / 8] |= 1u8 << (7 - (i % 8));
+        }
+    }
+    let mut out = vec![0xAAu8; 65];
+    let mut out_size = usize::MAX;
+    let mut out_bit_size = usize::MAX;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_slice(
+            src.as_ptr(),
+            src.len(),
+            src.len() * 8,
+            offset,
+            len_bits,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_size,
+            &mut out_bit_size,
+        )
+    };
+    assert!(ok);
+    assert_eq!(out_bit_size, len_bits);
+    assert_eq!(out_size, expected.len());
+    assert_eq!(out, expected);
+}
+
 fn reference_write_integer(
     initial: &[u8],
     offset: usize,

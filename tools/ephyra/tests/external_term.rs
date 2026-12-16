@@ -180,6 +180,23 @@ fn external_term_known_encodings() {
 }
 
 #[test]
+fn external_term_roundtrip_handles_refc_backed_binaries() {
+    // Binaries at or above REFC_BINARY_MIN live behind a refc in heap by
+    // default; exercise sizes around both 32-bit (32) and 64-bit (64) limits.
+    for len in [0usize, 31, 32, 63, 64, 65, 127, 255, 1024] {
+        let data: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37) ^ 0x5A).collect();
+        let mut desc = vec![4];
+        desc.extend_from_slice(&(len as u16).to_le_bytes());
+        desc.extend_from_slice(&data);
+        let serialized = roundtrip_desc(&desc);
+        let mut expected = vec![109];
+        expected.extend_from_slice(&(len as u32).to_be_bytes());
+        expected.extend_from_slice(&data);
+        assert_eq!(serialized, expected, "len={len}");
+    }
+}
+
+#[test]
 fn external_term_validation_rejects_malformed_buffers() {
     let mut too_large_big = vec![110, 33, 0];
     too_large_big.extend_from_slice(&[1; 33]);
