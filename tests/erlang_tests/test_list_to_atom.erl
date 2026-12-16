@@ -24,6 +24,7 @@
 
 start() ->
     ok = test_more_than_255_bytes(),
+    ok = test_empty_atom(),
     f(i(h(g(2)))) + f(i(h(g(10)))) + i(10).
 
 f(hello) ->
@@ -80,6 +81,13 @@ test_more_than_255_bytes() ->
 
 id(X) ->
     X.
+
+test_empty_atom() ->
+    Empty = list_to_atom(id([])),
+    true = is_atom(Empty),
+    <<>> = atom_to_binary(Empty, utf8),
+    Empty = list_to_existing_atom([]),
+    ok.
 
 duplicate(_List, 0, Acc) -> Acc;
 duplicate(List, N, Acc) -> duplicate(List, N - 1, List ++ Acc).

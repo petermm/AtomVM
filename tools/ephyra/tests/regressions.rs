@@ -2,9 +2,9 @@
 //!
 //! Each test pins a minimal input that previously triggered undefined
 //! behaviour, an out-of-bounds access, or an incorrect result in
-//! `src/libAtomVM/bitstring.c`, `src/libAtomVM/external_term.c`,
-//! `src/libAtomVM/intn.c`, `src/libAtomVM/term.h` or
-//! `src/libAtomVM/unicode.h`.
+//! `src/libAtomVM/atom_table.c`, `src/libAtomVM/bitstring.c`,
+//! `src/libAtomVM/external_term.c`, `src/libAtomVM/intn.c`,
+//! `src/libAtomVM/term.h` or `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{ffi, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE};
 
@@ -563,4 +563,192 @@ fn intn_parse_handles_int64_min_without_negation_overflow() {
     assert_eq!(len, 2);
     assert_eq!(sign, INTN_NEGATIVE);
     assert_eq!(&out[..len as usize], &[0, 0x8000_0000]);
+}
+
+// ---------------------------------------------------------------------------
+// atom_table.c
+// ---------------------------------------------------------------------------
+
+struct AtomTableGuard(*mut core::ffi::c_void);
+
+impl AtomTableGuard {
+    fn new() -> Self {
+        let ptr = unsafe { ffi::avm_shim_atom_table_new() };
+        assert!(!ptr.is_null());
+        AtomTableGuard(ptr)
+    }
+
+    fn count(&self) -> usize {
+        unsafe { ffi::avm_shim_atom_table_count(self.0) }
+    }
+
+    fn ensure_atom(&self, data: &[u8], opts: i32) -> (i32, u32) {
+        let mut index = u32::MAX;
+        let result = unsafe {
+            ffi::avm_shim_atom_table_ensure_atom(
+                self.0,
+                data.as_ptr(),
+                data.len(),
+                opts,
+                &mut index,
+            )
+        };
+        (result, index)
+    }
+
+    fn ensure_atoms(&self, encoded: &[u8], count: usize, opts: i32) -> (i32, Vec<u32>) {
+        let mut translate = vec![u32::MAX; count];
+        let result = unsafe {
+            ffi::avm_shim_atom_table_ensure_atoms(
+                self.0,
+                encoded.as_ptr(),
+                count,
+                translate.as_mut_ptr(),
+                opts,
+            )
+        };
+        (result, translate)
+    }
+
+    fn get(&self, index: u32) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; 4096];
+        let mut len = usize::MAX;
+        let ok = unsafe {
+            ffi::avm_shim_atom_table_get_atom_string(
+                self.0,
+                index,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut len,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        assert!(len <= out.len());
+        out.truncate(len);
+        Some(out)
+    }
+
+    fn get_ptr_len(&self, index: u32) -> Option<Vec<u8>> {
+        let mut out = vec![0u8; 4096];
+        let mut len = usize::MAX;
+        let ok = unsafe {
+            ffi::avm_shim_atom_table_get_ptr_and_len(
+                self.0,
+                index,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut len,
+            )
+        };
+        if !ok {
+            return None;
+        }
+        assert!(len <= out.len());
+        out.truncate(len);
+        Some(out)
+    }
+}
+
+impl Drop for AtomTableGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::avm_shim_atom_table_destroy(self.0) }
+    }
+}
+
+#[test]
+fn atom_table_preserves_long_atom_lengths() {
+    let table = AtomTableGuard::new();
+    for len in [1023usize, 1024, 1025, 2047, 4095] {
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let (result, index) = table.ensure_atom(&data, 1);
+        assert_eq!(result, 0, "len={len}");
+        assert_eq!(
+            table.get(index).as_deref(),
+            Some(data.as_slice()),
+            "len={len}"
+        );
+    }
+}
+
+#[test]
+fn atom_table_get_atom_ptr_and_len_uses_stored_length() {
+    let table = AtomTableGuard::new();
+    let (result, index) = table.ensure_atom(b"abc", 1);
+    assert_eq!(result, 0);
+    assert_eq!(table.get_ptr_len(index).as_deref(), Some(&b"abc"[..]));
+
+    // An invalid index used to take a second read lock and leak the first one,
+    // and the returned length used to be taken from the first atom byte.
+    assert_eq!(table.get_ptr_len(index + 1), None);
+    let (result, next) = table.ensure_atom(b"def", 1);
+    assert_eq!(result, 0);
+    assert_eq!(next, index + 1);
+    assert_eq!(table.get(next).as_deref(), Some(&b"def"[..]));
+}
+
+#[test]
+fn atom_table_bulk_insert_preserves_indices() {
+    // Larger than the single-batch node group length used to be representable
+    // by its uint16_t len field.
+    const COUNT: usize = 70_000;
+
+    let mut encoded = Vec::with_capacity(COUNT * 5);
+    for i in 0..COUNT {
+        encoded.push(4);
+        encoded.extend_from_slice(&(i as u32).to_le_bytes());
+    }
+
+    let table = AtomTableGuard::new();
+    let (result, translate) = table.ensure_atoms(&encoded, COUNT, 0);
+    assert_eq!(result, 0);
+    assert_eq!(table.count(), COUNT);
+    for (i, &index) in translate.iter().enumerate() {
+        assert_eq!(index, i as u32, "i={i}");
+    }
+
+    for &i in &[0usize, 1, 4463, 4464, 65_535, 69_999] {
+        let expected = (i as u32).to_le_bytes();
+        assert_eq!(table.get(i as u32).as_deref(), Some(&expected[..]), "i={i}");
+    }
+
+    let last = ((COUNT - 1) as u32).to_le_bytes();
+    let (result, index) = table.ensure_atom(&last, 2);
+    assert_eq!(result, 0);
+    assert_eq!(index, (COUNT - 1) as u32);
+}
+
+#[test]
+fn atom_table_bulk_insert_deduplicates_atoms_within_batch() {
+    let mut encoded = Vec::new();
+    for atom in [&b"dup"[..], &b"dup"[..], &b"other"[..]] {
+        encoded.push(atom.len() as u8);
+        encoded.extend_from_slice(atom);
+    }
+
+    let table = AtomTableGuard::new();
+    let (result, translate) = table.ensure_atoms(&encoded, 3, 0);
+    assert_eq!(result, 0);
+    // Both occurrences of "dup" used to get a fresh index, leaving two
+    // identical atoms in the table.
+    assert_eq!(translate, vec![0, 0, 1]);
+    assert_eq!(table.count(), 2);
+    assert_eq!(table.get(0).as_deref(), Some(&b"dup"[..]));
+    assert_eq!(table.get(1).as_deref(), Some(&b"other"[..]));
+}
+
+#[test]
+fn atom_table_round_trips_empty_copied_atom() {
+    let table = AtomTableGuard::new();
+    let (result, index) = table.ensure_atom(b"", 1);
+    assert_eq!(result, 0);
+    // A copied zero length atom must remain distinguishable from an invalid
+    // index, where malloc(0) may return NULL.
+    assert_eq!(table.get(index).as_deref(), Some(&b""[..]));
+
+    let (result, existing) = table.ensure_atom(b"", 2);
+    assert_eq!(result, 0);
+    assert_eq!(existing, index);
+    assert_eq!(table.count(), 1);
 }
