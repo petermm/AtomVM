@@ -47,6 +47,32 @@ fn int64_write_to_ascii_buf_matches_reference(case: IntWriteCase) {
     assert_eq!(actual, expected, "value={} base={}", case.value, case.base);
 }
 
+#[ephyra::test(gen = int_write_cases())]
+fn intptr_write_to_ascii_buf_matches_reference(case: IntWriteCase) {
+    // intptr_t is the native pointer-sized integer; the generated i64 values
+    // are truncated to that width before formatting.
+    let truncated = case.value as isize as i64;
+    let mut out = [0xAAu8; 80];
+    let len = unsafe {
+        ffi::avm_shim_intptr_write_to_ascii_buf(truncated, case.base, out.as_mut_ptr(), out.len())
+    };
+    let expected = reference_write(truncated, case.base);
+    assert_ne!(len, usize::MAX);
+    assert_eq!(
+        len,
+        expected.len(),
+        "value={} base={}",
+        truncated,
+        case.base
+    );
+    assert_eq!(out[len], 0);
+    if len + 1 < out.len() {
+        assert_eq!(out[len + 1], 0xAA);
+    }
+    let actual = std::str::from_utf8(&out[..len]).unwrap();
+    assert_eq!(actual, expected, "value={} base={}", truncated, case.base);
+}
+
 fn char_to_base_n_digit(c: u8) -> u32 {
     if c.is_ascii_digit() {
         (c - b'0') as u32
