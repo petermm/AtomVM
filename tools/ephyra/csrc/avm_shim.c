@@ -31,7 +31,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef AVM_SHIM_NO_ZLIB
 #include <zlib.h>
+#endif
 
 #include "atom.h"
 #include "atom_table.h"
@@ -837,9 +839,9 @@ int avm_shim_reference_format_double(
     char buf[512];
     int len;
     if (scientific) {
-        len = snprintf(buf, sizeof(buf), "%.*e", precision, value);
+        len = snprintf(buf, sizeof(buf), "%.*e", (int) precision, value);
     } else {
-        len = snprintf(buf, sizeof(buf), "%.*f", precision, value);
+        len = snprintf(buf, sizeof(buf), "%.*f", (int) precision, value);
     }
     if (len < 0 || (size_t) len >= sizeof(buf)) {
         return -1;
@@ -1561,7 +1563,7 @@ static bool avm_shim_external_desc_heap_bound(
             uint8_t trailing;
             uint16_t len;
             if (!avm_shim_take_u8(p, end, &trailing) || !avm_shim_take_u16le(p, end, &len)
-                || trailing < 1 || trailing > 7 || len == 0 || len >= REFC_BINARY_MIN
+                || trailing < 1 || trailing > 7 || len == 0
                 || *p > end || (size_t) (end - *p) < len) {
                 return false;
             }
@@ -1718,13 +1720,13 @@ static term avm_shim_build_external_desc(
             uint8_t trailing;
             uint16_t len;
             if (!avm_shim_take_u8(p, end, &trailing) || !avm_shim_take_u16le(p, end, &len)
-                || trailing < 1 || trailing > 7 || len == 0 || len >= REFC_BINARY_MIN
+                || trailing < 1 || trailing > 7 || len == 0
                 || *p > end || (size_t) (end - *p) < len) {
                 return term_invalid_term();
             }
             const uint8_t *data = *p;
             *p += len;
-            term bin = term_from_literal_binary(data, len, heap, NULL);
+            term bin = term_from_literal_binary(data, len, heap, glb);
             if (UNLIKELY(term_is_invalid_term(bin))) {
                 return bin;
             }
@@ -2723,9 +2725,14 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     t, &size, &rest_size, in_encoding, out_encoding);
                 (void) size_result;
                 // The size call reports no size on BadArg, but the conversion
-                // still writes the converted prefix; give it generous slack
-                // (the term is bounded by the descriptor size limits).
-                uint8_t *buffer = malloc(262144 + (size == 0 ? 1 : size));
+                // still writes the converted prefix. Each descriptor byte can
+                // yield at most four output bytes (UCS-4), so size ops_len bound
+                // without a huge fixed allocation that fails on small targets.
+                size_t buffer_cap = 4 * ops_len + 4;
+                if (size > buffer_cap) {
+                    buffer_cap = size;
+                }
+                uint8_t *buffer = malloc(buffer_cap);
                 if (IS_NULL_PTR(buffer)) {
                     ok = false;
                     break;
@@ -5387,6 +5394,14 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
 bool avm_shim_zlib_compress_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t out_cap, size_t *out_len)
 {
+#ifdef AVM_SHIM_NO_ZLIB
+    (void) ops;
+    (void) ops_len;
+    (void) out;
+    (void) out_cap;
+    (void) out_len;
+    return false;
+#else
     if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
         return false;
     }
@@ -5478,6 +5493,7 @@ bool avm_shim_zlib_compress_run(const uint8_t *ops, size_t ops_len, uint8_t *out
         *out_len = writer.pos;
     }
     return ok;
+#endif
 }
 
 bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
