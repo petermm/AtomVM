@@ -523,6 +523,22 @@ pub mod ffi {
         pub fn avm_shim_temp_stack_push(handle: *mut core::ffi::c_void, value: u64) -> bool;
         pub fn avm_shim_temp_stack_pop(handle: *mut core::ffi::c_void) -> u64;
         pub fn avm_shim_temp_stack_is_empty(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_refc_new(size: usize, resource: bool) -> *mut core::ffi::c_void;
+        pub fn avm_shim_refc_destroy(handle: *mut core::ffi::c_void);
+        pub fn avm_shim_refc_is_freed(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_refc_get_refcount(handle: *mut core::ffi::c_void) -> u64;
+        pub fn avm_shim_refc_raw_word(handle: *mut core::ffi::c_void) -> u64;
+        pub fn avm_shim_refc_add_refcount(handle: *mut core::ffi::c_void, delta: u64);
+        pub fn avm_shim_refc_sub_refcount(handle: *mut core::ffi::c_void, delta: u64) -> u64;
+        pub fn avm_shim_refc_or_refcount(handle: *mut core::ffi::c_void, mask: u64);
+        pub fn avm_shim_refc_cas_refcount(
+            handle: *mut core::ffi::c_void,
+            expected: *mut u64,
+            desired: u64,
+        ) -> bool;
+        pub fn avm_shim_refc_increment(handle: *mut core::ffi::c_void);
+        pub fn avm_shim_refc_decrement(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_refc_data_roundtrip(handle: *mut core::ffi::c_void) -> bool;
         pub fn avm_shim_list_new(node_count: u32) -> *mut core::ffi::c_void;
         pub fn avm_shim_list_destroy(handle: *mut core::ffi::c_void);
         pub fn avm_shim_list_prepend(handle: *mut core::ffi::c_void, index: u32) -> bool;
@@ -3699,6 +3715,132 @@ pub fn global_atom_cases() -> impl Gen<Value = GlobalAtomCase> {
         GlobalAtomCase { inserts, queries }
     })
     .with_shrink(shrink_global_atom_case)
+}
+
+// ---------------------------------------------------------------------------
+// refc binary refcounts
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefcOp {
+    Add(u64),
+    Sub(u64),
+    Or(u64),
+    Cas { expected: u64, desired: u64 },
+    Increment,
+    Decrement,
+    GetCount,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefcCase {
+    pub size: usize,
+    pub ops: Vec<RefcOp>,
+}
+
+impl RefcCase {
+    pub fn size(&self) -> u64 {
+        self.ops.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn refc_case_support(case: &RefcCase) -> bool {
+    case.size <= 1024 && case.ops.len() <= 256
+}
+
+pub fn refc_case_metrics(case: &RefcCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_refc_case(case: &RefcCase) -> Vec<RefcCase> {
+    let mut candidates = Vec::new();
+    let empty = RefcCase {
+        size: case.size,
+        ops: Vec::new(),
+    };
+    if empty.size() < case.size() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+fn gen_refc_delta(g: &mut Source) -> u64 {
+    match g.index(5) {
+        0 => *g.pick(&[0u64, 1, 2, 3]),
+        1 => g.int(0u64..=100),
+        2 => g.int(0u64..=100000),
+        3 => *g.pick(&[1u64 << 48, (1u64 << 63) - 1, u64::MAX - 1]),
+        _ => draw_u64(g),
+    }
+}
+
+#[ephyra::generator(refc_case_support, metrics = refc_case_metrics)]
+pub fn refc_cases() -> impl Gen<Value = RefcCase> {
+    (|g: &mut Source| {
+        let size = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=16),
+            _ => g.int(0usize..=256),
+        };
+        let count = g.int(0usize..=64);
+        // Simulate the packed word (plain binary: the word is the count) so
+        // decrements only happen above zero and generation stops at the
+        // decrement that frees the binary.
+        let mut word: u64 = 0;
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            match g.index(7) {
+                0 => {
+                    let delta = gen_refc_delta(g);
+                    word = word.wrapping_add(delta);
+                    ops.push(RefcOp::Add(delta));
+                }
+                1 => {
+                    let delta = gen_refc_delta(g);
+                    word = word.wrapping_sub(delta);
+                    ops.push(RefcOp::Sub(delta));
+                }
+                2 => {
+                    let mask = match g.index(4) {
+                        0 => 1u64 << 48,
+                        1 => 1u64 << 63,
+                        2 => g.int(0u64..=0xFFFF),
+                        _ => draw_u64(g),
+                    };
+                    word |= mask;
+                    ops.push(RefcOp::Or(mask));
+                }
+                3 => {
+                    let expected = if g.bool_with(0.5) {
+                        word
+                    } else {
+                        gen_refc_delta(g)
+                    };
+                    let desired = gen_refc_delta(g);
+                    if word == expected {
+                        word = desired;
+                    }
+                    ops.push(RefcOp::Cas { expected, desired });
+                }
+                4 => {
+                    word = word.wrapping_add(1);
+                    ops.push(RefcOp::Increment);
+                }
+                5 if word >= 1 && word <= 1_000_000 => {
+                    word -= 1;
+                    ops.push(RefcOp::Decrement);
+                    if word == 0 {
+                        break;
+                    }
+                }
+                _ => ops.push(RefcOp::GetCount),
+            }
+        }
+        RefcCase { size, ops }
+    })
+    .with_shrink(shrink_refc_case)
 }
 
 // ---------------------------------------------------------------------------

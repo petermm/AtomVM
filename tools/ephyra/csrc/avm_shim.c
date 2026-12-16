@@ -45,6 +45,7 @@
 #include "intn.h"
 #include "list.h"
 #include "memory.h"
+#include "refc_binary.h"
 #include "tempstack.h"
 #include "term.h"
 #include "unicode.h"
@@ -1173,6 +1174,129 @@ bool avm_shim_list_snapshot(void *handle, uint64_t *forward, uint32_t forward_ca
     } else {
         *first = UINT64_MAX;
         *last = UINT64_MAX;
+    }
+    return true;
+}
+
+struct AvmShimRefc
+{
+    struct RefcBinary *refc;
+    GlobalContext *glb;
+    bool freed;
+};
+
+static struct ResourceType avm_shim_fake_resource_type;
+
+void *avm_shim_refc_new(size_t size, bool resource)
+{
+    struct AvmShimRefc *handle = malloc(sizeof(struct AvmShimRefc));
+    if (IS_NULL_PTR(handle)) {
+        return NULL;
+    }
+    handle->glb = globalcontext_new();
+    if (IS_NULL_PTR(handle->glb)) {
+        free(handle);
+        return NULL;
+    }
+    handle->refc = refc_binary_create_resource(
+        size, resource ? &avm_shim_fake_resource_type : NULL);
+    if (IS_NULL_PTR(handle->refc)) {
+        globalcontext_destroy(handle->glb);
+        free(handle);
+        return NULL;
+    }
+    handle->freed = false;
+    return handle;
+}
+
+void avm_shim_refc_destroy(void *handle)
+{
+    if (!IS_NULL_PTR(handle)) {
+        struct AvmShimRefc *typed = (struct AvmShimRefc *) handle;
+        if (!typed->freed) {
+            refc_binary_destroy(typed->refc, typed->glb);
+        }
+        globalcontext_destroy(typed->glb);
+        free(typed);
+    }
+}
+
+bool avm_shim_refc_is_freed(void *handle)
+{
+    return ((struct AvmShimRefc *) handle)->freed;
+}
+
+uint64_t avm_shim_refc_get_refcount(void *handle)
+{
+    struct AvmShimRefc *typed = (struct AvmShimRefc *) handle;
+    return (uint64_t) refc_binary_get_refcount(typed->refc);
+}
+
+uint64_t avm_shim_refc_raw_word(void *handle)
+{
+    struct AvmShimRefc *typed = (struct AvmShimRefc *) handle;
+    return (uint64_t) typed->refc->ref_count;
+}
+
+void avm_shim_refc_add_refcount(void *handle, uint64_t delta)
+{
+    refc_binary_add_refcount(((struct AvmShimRefc *) handle)->refc, (size_t) delta);
+}
+
+uint64_t avm_shim_refc_sub_refcount(void *handle, uint64_t delta)
+{
+    return (uint64_t) refc_binary_sub_refcount(
+        ((struct AvmShimRefc *) handle)->refc, (size_t) delta);
+}
+
+void avm_shim_refc_or_refcount(void *handle, uint64_t mask)
+{
+    refc_binary_or_refcount(((struct AvmShimRefc *) handle)->refc, (size_t) mask);
+}
+
+bool avm_shim_refc_cas_refcount(void *handle, uint64_t *expected, uint64_t desired)
+{
+    size_t exp = (size_t) *expected;
+    bool ok = refc_binary_cas_refcount(
+        ((struct AvmShimRefc *) handle)->refc, &exp, (size_t) desired);
+    *expected = (uint64_t) exp;
+    return ok;
+}
+
+void avm_shim_refc_increment(void *handle)
+{
+    refc_binary_increment_refcount(((struct AvmShimRefc *) handle)->refc);
+}
+
+bool avm_shim_refc_decrement(void *handle)
+{
+    struct AvmShimRefc *typed = (struct AvmShimRefc *) handle;
+    bool freed = refc_binary_decrement_refcount(typed->refc, typed->glb);
+    if (freed) {
+        typed->freed = true;
+        typed->refc = NULL;
+    }
+    return freed;
+}
+
+bool avm_shim_refc_data_roundtrip(void *handle)
+{
+    struct AvmShimRefc *typed = (struct AvmShimRefc *) handle;
+    if (typed->freed) {
+        return false;
+    }
+    char *data = (char *) refc_binary_get_data(typed->refc);
+    if (refc_binary_from_data(data) != typed->refc) {
+        return false;
+    }
+    size_t size = typed->refc->size;
+    for (size_t i = 0; i < size; i++) {
+        data[i] = (char) (i * 31 + 7);
+    }
+    for (size_t i = 0; i < size; i++) {
+        if ((uint8_t) data[i] != (uint8_t) (i * 31 + 7)) {
+            return false;
+        }
     }
     return true;
 }
