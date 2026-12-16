@@ -388,6 +388,25 @@ fn int64_parse_ascii_buf_rejects_invalid_edges() {
 }
 
 #[test]
+fn bitstring_unaligned_insert_overwrites_existing_bits() {
+    let initial = [0xFFu8; 4];
+    let mut out = [0u8; 4];
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_integer(
+            initial.as_ptr(),
+            initial.len(),
+            1,
+            0,
+            24,
+            0,
+            out.as_mut_ptr(),
+        )
+    };
+    assert!(ok);
+    assert_eq!(out, [0x80, 0x00, 0x00, 0x7F]);
+}
+
+#[test]
 fn bitstring_unaligned_reads_and_writes_are_safe() {
     let mut c = 0i32;
     let mut out_size = 0usize;

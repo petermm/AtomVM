@@ -287,6 +287,88 @@ bool avm_shim_bitstring_match_utf32(const uint8_t *src, size_t src_size, size_t 
     return bitstring_match_utf32(bin, offset, c, (enum BitstringFlags) bs_flags);
 }
 
+bool avm_shim_bitstring_extract_float(int32_t width, const uint8_t *src, size_t src_size,
+    size_t offset, int32_t n, int32_t bs_flags, double *out)
+{
+    if (src_size >= REFC_BINARY_MIN || offset > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(src, src_size, &heap, (HeapFragment *) &root);
+    avm_float_t value = 0;
+    bool ok;
+    switch (width) {
+        case 16:
+            ok = bitstring_extract_f16(bin, offset, n, (enum BitstringFlags) bs_flags, &value);
+            break;
+        case 32:
+            ok = bitstring_extract_f32(bin, offset, n, (enum BitstringFlags) bs_flags, &value);
+            break;
+        case 64:
+            ok = bitstring_extract_f64(bin, offset, n, (enum BitstringFlags) bs_flags, &value);
+            break;
+        default:
+            return false;
+    }
+    if (ok) {
+        *out = (double) value;
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_insert_float(int32_t width, const uint8_t *initial, size_t binary_size,
+    size_t offset, double value, int32_t bs_flags, uint8_t *out)
+{
+    if (binary_size >= REFC_BINARY_MIN) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(initial, binary_size, &heap, (HeapFragment *) &root);
+    bool ok;
+    switch (width) {
+        case 16:
+            ok = bitstring_insert_f16(bin, offset, (avm_float_t) value, (enum BitstringFlags) bs_flags);
+            break;
+        case 32:
+            ok = bitstring_insert_f32(bin, offset, (avm_float_t) value, (enum BitstringFlags) bs_flags);
+            break;
+        case 64:
+            ok = bitstring_insert_f64(bin, offset, (avm_float_t) value, (enum BitstringFlags) bs_flags);
+            break;
+        default:
+            return false;
+    }
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    return ok;
+}
+
+int32_t avm_shim_bitstring_flags_to_intn_opts(int32_t bs_flags)
+{
+    return (int32_t) bitstring_flags_to_intn_opts((enum BitstringFlags) bs_flags);
+}
+
 bool avm_shim_bitstring_utf8_encode(uint32_t c, uint8_t *buf, size_t *out_size)
 {
     return bitstring_utf8_encode(c, buf, out_size);

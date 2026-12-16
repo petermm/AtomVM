@@ -107,6 +107,25 @@ pub mod ffi {
             c: *mut i32,
             bs_flags: i32,
         ) -> bool;
+        pub fn avm_shim_bitstring_extract_float(
+            width: i32,
+            src: *const u8,
+            src_size: usize,
+            offset: usize,
+            n: i32,
+            bs_flags: i32,
+            out: *mut f64,
+        ) -> bool;
+        pub fn avm_shim_bitstring_insert_float(
+            width: i32,
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            value: f64,
+            bs_flags: i32,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_flags_to_intn_opts(bs_flags: i32) -> i32;
         pub fn avm_shim_bitstring_utf8_encode(c: u32, buf: *mut u8, out_size: *mut usize) -> bool;
         pub fn avm_shim_bitstring_utf16_encode(
             c: u32,
@@ -602,6 +621,354 @@ pub fn copy_bits_from_cases() -> impl Gen<Value = CopyBitsFromCase> {
         }
     })
     .with_shrink(shrink_copy_bits_from_case)
+}
+
+// ---------------------------------------------------------------------------
+// bitstring float helpers
+// ---------------------------------------------------------------------------
+
+const BITSTRING_FLOAT_FLAGS: [u32; 4] = [0, 2, 0x10, 0x12];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloatFieldExtractCase {
+    pub bytes: Vec<u8>,
+    pub offset: usize,
+    pub width: u32,
+    pub flags: u32,
+}
+
+impl FloatFieldExtractCase {
+    pub fn size(&self) -> u64 {
+        (self.bytes.len() + self.offset + self.width as usize) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn float_field_extract_case_support(case: &FloatFieldExtractCase) -> bool {
+    case.bytes.len() <= 32
+        && matches!(case.width, 16 | 32 | 64)
+        && BITSTRING_FLOAT_FLAGS.contains(&case.flags)
+        && case.offset + case.width as usize <= case.bytes.len() * 8
+}
+
+pub fn float_field_extract_case_metrics(
+    case: &FloatFieldExtractCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.bytes.len() as f64),
+        ("offset", case.offset as f64),
+        ("width", case.width as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_float_field_extract_case(case: &FloatFieldExtractCase) -> Vec<FloatFieldExtractCase> {
+    let mut out = Vec::new();
+    if case.offset != 0 {
+        out.push(FloatFieldExtractCase {
+            offset: 0,
+            ..case.clone()
+        });
+    }
+    if case.width != 16 {
+        out.push(FloatFieldExtractCase {
+            width: 16,
+            ..case.clone()
+        });
+    }
+    let min_len = bits_to_bytes(case.offset + case.width as usize);
+    if case.bytes.len() > min_len {
+        out.push(FloatFieldExtractCase {
+            bytes: case.bytes[..min_len].to_vec(),
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    float_field_extract_case_support,
+    metrics = float_field_extract_case_metrics
+)]
+pub fn float_field_extract_cases() -> impl Gen<Value = FloatFieldExtractCase> {
+    (|g: &mut Source| {
+        let width = *g.pick(&[16u32, 32, 64]);
+        let flags = *g.pick(&BITSTRING_FLOAT_FLAGS);
+        let min_len = (width as usize) / 8;
+        let len = match g.index(4) {
+            0 => min_len,
+            1 => {
+                let picked = *g.pick(&[4usize, 8, 16, 32]);
+                picked.max(min_len).min(32)
+            }
+            2 => g.int(min_len..=32),
+            _ => g.int(min_len..=min_len + 8).min(32),
+        };
+        let max_offset = len * 8 - width as usize;
+        let offset = if max_offset == 0 {
+            0
+        } else {
+            match g.index(3) {
+                0 => {
+                    let picked = *g.pick(&[0usize, 1, 7, 8, 9, 15, 16, 24, 31]);
+                    picked.min(max_offset)
+                }
+                1 => g.int(0..=max_offset),
+                _ => draw_edge_usize(g, max_offset),
+            }
+        };
+        let bytes = if g.bool_with(0.5) {
+            (0..len)
+                .map(|_| match g.index(4) {
+                    0 => 0,
+                    1 => 0xFF,
+                    2 => *g.pick(&[0x7F, 0x80, 0x3F, 0xC0, 0x00, 0x01]),
+                    _ => g.int(0u8..=255),
+                })
+                .collect()
+        } else {
+            (0..len).map(|_| g.int(0u8..=255)).collect()
+        };
+        FloatFieldExtractCase {
+            bytes,
+            offset,
+            width,
+            flags,
+        }
+    })
+    .with_shrink(shrink_float_field_extract_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloatFieldInsertCase {
+    pub bits: u64,
+    pub width: u32,
+    pub flags: u32,
+    pub offset: usize,
+    pub initial: Vec<u8>,
+}
+
+impl FloatFieldInsertCase {
+    pub fn size(&self) -> u64 {
+        (self.initial.len() + self.offset + self.width as usize) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn float_field_insert_case_support(case: &FloatFieldInsertCase) -> bool {
+    f64::from_bits(case.bits).is_finite()
+        && matches!(case.width, 32 | 64)
+        && BITSTRING_FLOAT_FLAGS.contains(&case.flags)
+        && case.initial.len() <= 32
+        && case.offset + case.width as usize <= case.initial.len() * 8
+}
+
+pub fn float_field_insert_case_metrics(
+    case: &FloatFieldInsertCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.initial.len() as f64),
+        ("offset", case.offset as f64),
+        ("width", case.width as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_float_field_insert_case(case: &FloatFieldInsertCase) -> Vec<FloatFieldInsertCase> {
+    let mut out = Vec::new();
+    if case.bits != 0 {
+        out.push(FloatFieldInsertCase {
+            bits: 0,
+            ..case.clone()
+        });
+    }
+    if case.offset != 0 {
+        out.push(FloatFieldInsertCase {
+            offset: 0,
+            ..case.clone()
+        });
+    }
+    if case.width != 32 {
+        out.push(FloatFieldInsertCase {
+            width: 32,
+            ..case.clone()
+        });
+    }
+    let min_len = bits_to_bytes(case.offset + case.width as usize);
+    if case.initial.len() > min_len {
+        out.push(FloatFieldInsertCase {
+            initial: case.initial[..min_len].to_vec(),
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    float_field_insert_case_support,
+    metrics = float_field_insert_case_metrics
+)]
+pub fn float_field_insert_cases() -> impl Gen<Value = FloatFieldInsertCase> {
+    (|g: &mut Source| {
+        let width = if g.bool_with(0.5) { 32 } else { 64 };
+        let flags = *g.pick(&BITSTRING_FLOAT_FLAGS);
+        let bits = match g.index(6) {
+            0 => *g.pick(&[
+                0.0f64.to_bits(),
+                (-0.0f64).to_bits(),
+                1.0f64.to_bits(),
+                (-1.5f64).to_bits(),
+                3.14159f64.to_bits(),
+                f64::MAX.to_bits(),
+                f64::MIN_POSITIVE.to_bits(),
+                f64::from_bits(1).to_bits(),
+            ]),
+            1 => draw_finite_float_bits(g),
+            2 => ((g.int(-100_000i32..=100_000) as f64) / 100.0).to_bits(),
+            3 => ((g.int(-1_000_000i32..=1_000_000) as f64) * 1.0e20).to_bits(),
+            _ => draw_finite_float_bits(g),
+        };
+        let bits = if f64::from_bits(bits).is_finite() {
+            bits
+        } else {
+            0
+        };
+        let min_len = (width as usize) / 8;
+        let len = match g.index(3) {
+            0 => min_len,
+            1 => g.int(min_len..=min_len + 8).min(32),
+            _ => g.int(min_len..=32),
+        };
+        let max_offset = len * 8 - width as usize;
+        let offset = if max_offset == 0 {
+            0
+        } else {
+            match g.index(3) {
+                0 => {
+                    let picked = *g.pick(&[0usize, 1, 7, 8, 9, 15, 16, 24, 31]);
+                    picked.min(max_offset)
+                }
+                1 => g.int(0..=max_offset),
+                _ => draw_edge_usize(g, max_offset),
+            }
+        };
+        let initial: Vec<u8> = (0..len)
+            .map(|_| *g.pick(&[0x00u8, 0xFF, 0x5A, 0xA5, 0x01, 0x80]))
+            .collect();
+        FloatFieldInsertCase {
+            bits,
+            width,
+            flags,
+            offset,
+            initial,
+        }
+    })
+    .with_shrink(shrink_float_field_insert_case)
+}
+
+/// Finite half-precision bit pattern for insert_f16 round-trip coverage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HalfInsertCase {
+    pub raw: u16,
+    pub offset: usize,
+    pub flags: u32,
+    pub initial: Vec<u8>,
+}
+
+impl HalfInsertCase {
+    pub fn size(&self) -> u64 {
+        (self.initial.len() + self.offset) as u64
+    }
+}
+
+fn half_is_finite(raw: u16) -> bool {
+    ((raw >> 10) & 0x1F) != 0x1F
+}
+
+#[ephyra::generator]
+pub fn half_insert_case_support(case: &HalfInsertCase) -> bool {
+    half_is_finite(case.raw)
+        && BITSTRING_FLOAT_FLAGS.contains(&case.flags)
+        && case.initial.len() <= 32
+        && case.offset + 16 <= case.initial.len() * 8
+}
+
+pub fn half_insert_case_metrics(case: &HalfInsertCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.initial.len() as f64),
+        ("offset", case.offset as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_half_insert_case(case: &HalfInsertCase) -> Vec<HalfInsertCase> {
+    let mut out = Vec::new();
+    if case.raw != 0 {
+        out.push(HalfInsertCase {
+            raw: 0,
+            ..case.clone()
+        });
+    }
+    if case.offset != 0 {
+        out.push(HalfInsertCase {
+            offset: 0,
+            ..case.clone()
+        });
+    }
+    let min_len = bits_to_bytes(case.offset + 16);
+    if case.initial.len() > min_len {
+        out.push(HalfInsertCase {
+            initial: case.initial[..min_len].to_vec(),
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    half_insert_case_support,
+    metrics = half_insert_case_metrics
+)]
+pub fn half_insert_cases() -> impl Gen<Value = HalfInsertCase> {
+    (|g: &mut Source| {
+        let raw = loop {
+            let candidate = match g.index(5) {
+                0 => *g.pick(&[0x0000u16, 0x8000, 0x3C00, 0xBC00, 0x0400, 0x7BFF]),
+                1 => g.int(0x0400u16..=0x7BFF),
+                2 => g.int(0x8400u16..=0xFBFF),
+                3 => g.int(0u16..=0xFFFF),
+                _ => ((g.int(0u32..=0x00FF) << 8) | g.int(0u32..=0x00FF)) as u16,
+            };
+            if half_is_finite(candidate) {
+                break candidate;
+            }
+        };
+        let flags = *g.pick(&BITSTRING_FLOAT_FLAGS);
+        let len = match g.index(3) {
+            0 => 2,
+            1 => g.int(2usize..=10).min(32),
+            _ => g.int(2usize..=32),
+        };
+        let max_offset = len * 8 - 16;
+        let offset = if max_offset == 0 {
+            0
+        } else {
+            let picked = *g.pick(&[0usize, 1, 7, 8, 9, 15, 16, 24]);
+            picked.min(max_offset)
+        };
+        let initial: Vec<u8> = (0..len)
+            .map(|_| *g.pick(&[0x00u8, 0xFF, 0x5A, 0xA5]))
+            .collect();
+        HalfInsertCase {
+            raw,
+            offset,
+            flags,
+            initial,
+        }
+    })
+    .with_shrink(shrink_half_insert_case)
 }
 
 // ---------------------------------------------------------------------------
