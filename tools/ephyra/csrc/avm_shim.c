@@ -38,6 +38,8 @@
 #include "bitstring.h"
 #include "context.h"
 #include "dictionary.h"
+#include "erl_nif.h"
+#include "erl_nif_priv.h"
 #include "ets.h"
 #include "external_term.h"
 #include "float_utils.h"
@@ -3570,6 +3572,281 @@ bool avm_shim_module_load(void *glb_ptr, const uint8_t *beam, size_t len,
     }
 
     module_destroy(mod);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// NIF resource lifecycle operations. The stream is a sequence of:
+//   0 alloc:       size u32le          -> ok byte (slot assigned in order)
+//   1 keep:        slot u8             -> u64le result (1)
+//   2 release:     slot u8             -> u64le result (1)
+//   3 serialize:   slot u8             -> u64le serialize ref
+//   4 unserialize: ref u64le           -> i64le slot or -1
+//   5 unmark:      slot u8
+//   6 refcount:    slot u8             -> u64le count (UINT64_MAX if destroyed)
+//   7 dtor_count:  slot u8             -> u64le destructor invocations
+// Each allocation carries a 16-byte shim header (magic + session pointer)
+// before the user pointer handed to the resource APIs; the destructor
+// finds its session through that header, so no global state is involved.
+#define AVM_SHIM_RESOURCE_ALLOC 0
+#define AVM_SHIM_RESOURCE_KEEP 1
+#define AVM_SHIM_RESOURCE_RELEASE 2
+#define AVM_SHIM_RESOURCE_SERIALIZE 3
+#define AVM_SHIM_RESOURCE_UNSERIALIZE 4
+#define AVM_SHIM_RESOURCE_UNMARK 5
+#define AVM_SHIM_RESOURCE_REFCOUNT 6
+#define AVM_SHIM_RESOURCE_DTOR_COUNT 7
+#define AVM_SHIM_RESOURCE_ROUNDTRIP 8
+
+struct AvmShimResourceHeader
+{
+    uint64_t magic;
+    struct AvmShimResourceSession *session;
+};
+
+struct AvmShimResourceSession
+{
+    ErlNifResourceType *type;
+    void **objects;
+    uint64_t *dtor_counts;
+    uint32_t slot_count;
+    uint32_t slot_cap;
+};
+
+static void avm_shim_resource_dtor(ErlNifEnv *env, void *obj)
+{
+    UNUSED(env);
+    // The header lives at the start of the user allocation itself; the
+    // pointer handed to enif_* APIs is that same pointer.
+    struct AvmShimResourceHeader *header = (struct AvmShimResourceHeader *) obj;
+    struct AvmShimResourceSession *session = header->session;
+    if (!IS_NULL_PTR(session) && header->magic < session->slot_count) {
+        session->dtor_counts[header->magic]++;
+    }
+}
+
+bool avm_shim_resource_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        size_t need;
+        switch (opcode) {
+            case AVM_SHIM_RESOURCE_UNSERIALIZE:
+                need = 8;
+                break;
+            case AVM_SHIM_RESOURCE_ALLOC:
+                need = 4;
+                break;
+            case AVM_SHIM_RESOURCE_KEEP:
+            case AVM_SHIM_RESOURCE_RELEASE:
+            case AVM_SHIM_RESOURCE_SERIALIZE:
+            case AVM_SHIM_RESOURCE_UNMARK:
+            case AVM_SHIM_RESOURCE_REFCOUNT:
+            case AVM_SHIM_RESOURCE_DTOR_COUNT:
+            case AVM_SHIM_RESOURCE_ROUNDTRIP:
+                need = 1;
+                break;
+            default:
+                return false;
+        }
+        if ((size_t) (end - scan) < need) {
+            return false;
+        }
+        scan += need;
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+    ErlNifResourceTypeInit init = {
+        .members = 1,
+        .dtor = avm_shim_resource_dtor,
+        .stop = NULL,
+        .down = NULL,
+    };
+    ErlNifResourceType *type = enif_init_resource_type(
+        &env, "ephyra_test", &init, ERL_NIF_RT_CREATE, NULL);
+    if (IS_NULL_PTR(type)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimResourceSession session = {
+        .type = type,
+        .objects = NULL,
+        .dtor_counts = NULL,
+        .slot_count = 0,
+        .slot_cap = 256,
+    };
+    session.objects = calloc(session.slot_cap, sizeof(void *));
+    session.dtor_counts = calloc(session.slot_cap, sizeof(uint64_t));
+    if (IS_NULL_PTR(session.objects) || IS_NULL_PTR(session.dtor_counts)) {
+        free(session.objects);
+        free(session.dtor_counts);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_RESOURCE_ALLOC: {
+                uint32_t size;
+                memcpy(&size, p, 4);
+                p += 4;
+                void *base = NULL;
+                if (session.slot_count < session.slot_cap) {
+                    base = enif_alloc_resource(type, size + sizeof(struct AvmShimResourceHeader));
+                }
+                if (IS_NULL_PTR(base)) {
+                    ok = avm_shim_desc_write_u8(&writer, 0);
+                    break;
+                }
+                struct AvmShimResourceHeader *header = (struct AvmShimResourceHeader *) base;
+                header->magic = session.slot_count;
+                header->session = &session;
+                session.objects[session.slot_count++] = base;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_KEEP: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count || IS_NULL_PTR(session.objects[slot])) {
+                    ok = false;
+                    break;
+                }
+                int result = enif_keep_resource(session.objects[slot]);
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) result);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_RELEASE: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count || IS_NULL_PTR(session.objects[slot])) {
+                    ok = false;
+                    break;
+                }
+                void *obj = session.objects[slot];
+                int result = enif_release_resource(obj);
+                if (session.dtor_counts[slot] > 0) {
+                    session.objects[slot] = NULL;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) result);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_SERIALIZE: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count || IS_NULL_PTR(session.objects[slot])) {
+                    ok = false;
+                    break;
+                }
+                uint64_t ref = resource_serialize(session.objects[slot], type);
+                ok = avm_shim_desc_write_u64le(&writer, ref);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_UNSERIALIZE: {
+                uint64_t ref;
+                memcpy(&ref, p, 8);
+                p += 8;
+                void *obj = resource_unserialize(type, ref);
+                int64_t found = -1;
+                if (!IS_NULL_PTR(obj)) {
+                    for (uint32_t i = 0; i < session.slot_count; i++) {
+                        if (session.objects[i] == obj) {
+                            found = (int64_t) i;
+                            break;
+                        }
+                    }
+                    if (found < 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) found);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_UNMARK: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count || IS_NULL_PTR(session.objects[slot])) {
+                    ok = false;
+                    break;
+                }
+                resource_unmark_serialized(session.objects[slot], type);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_REFCOUNT: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count) {
+                    ok = false;
+                    break;
+                }
+                uint64_t count = UINT64_MAX;
+                if (!IS_NULL_PTR(session.objects[slot])) {
+                    count = refc_binary_get_refcount(
+                        refc_binary_from_data(session.objects[slot]));
+                }
+                ok = avm_shim_desc_write_u64le(&writer, count);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_ROUNDTRIP: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count || IS_NULL_PTR(session.objects[slot])) {
+                    ok = false;
+                    break;
+                }
+                uint64_t ref = resource_serialize(session.objects[slot], type);
+                void *obj = resource_unserialize(type, ref);
+                int64_t found = -1;
+                if (obj == session.objects[slot]) {
+                    found = slot;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) found);
+                break;
+            }
+            case AVM_SHIM_RESOURCE_DTOR_COUNT: {
+                uint8_t slot = *p++;
+                if (slot >= session.slot_count) {
+                    ok = false;
+                    break;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, session.dtor_counts[slot]);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+
+    // Release everything still alive so destructors run exactly once each.
+    for (uint32_t i = 0; i < session.slot_count; i++) {
+        while (!IS_NULL_PTR(session.objects[i]) && session.dtor_counts[i] == 0) {
+            enif_release_resource(session.objects[i]);
+        }
+        session.objects[i] = NULL;
+    }
+    // globalcontext_destroy destroys the registered resource type; keep the
+    // session arrays alive until after it in case a destructor still runs.
+    globalcontext_destroy(glb);
+    free(session.objects);
+    free(session.dtor_counts);
     if (ok) {
         *out_len = writer.pos;
     }
