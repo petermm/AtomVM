@@ -25,6 +25,23 @@ include(FetchUnity)
 
 add_executable(rp2_tests test_main.c)
 
+option(AVM_EPHYRA_TARGET_REPLAY "Replay the generated Ephyra target corpus instead of Unity tests" OFF)
+if(AVM_EPHYRA_TARGET_REPLAY)
+    set(AVM_EPHYRA_SIM_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/ephyra/sim")
+    set(AVM_EPHYRA_TARGET_CORPUS "${AVM_EPHYRA_SIM_DIR}/out/ephyra_corpus.c" CACHE FILEPATH "Generated Ephyra target corpus")
+    if(NOT EXISTS "${AVM_EPHYRA_TARGET_CORPUS}")
+        message(FATAL_ERROR "Ephyra target corpus not found at ${AVM_EPHYRA_TARGET_CORPUS}. Run `python3 tools/ephyra/sim/generate_corpus.py` from the repository root first.")
+    endif()
+    target_sources(rp2_tests PRIVATE
+        "${AVM_EPHYRA_SIM_DIR}/ephyra_target_runner.c"
+        "${AVM_EPHYRA_SIM_DIR}/ephyra_replay.c"
+        "${AVM_EPHYRA_TARGET_CORPUS}"
+    )
+    target_include_directories(rp2_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../tools/ephyra/csrc")
+    set_source_files_properties("${AVM_EPHYRA_SIM_DIR}/ephyra_target_runner.c" PROPERTIES COMPILE_DEFINITIONS "AVM_SHIM_NO_ZLIB")
+    target_compile_definitions(rp2_tests PRIVATE AVM_EPHYRA_TARGET_REPLAY)
+endif()
+
 target_compile_features(rp2_tests PUBLIC c_std_11)
 if(CMAKE_COMPILER_IS_GNUCC)
     target_compile_options(rp2_tests PUBLIC -ggdb)

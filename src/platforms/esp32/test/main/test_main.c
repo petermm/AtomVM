@@ -823,8 +823,14 @@ TEST_CASE("test_twdt", "[test_run]")
 }
 #endif
 
+void ephyra_run_target_corpus(void);
+
 void app_main(void)
 {
+#ifdef AVM_EPHYRA_TARGET_REPLAY
+    ephyra_run_target_corpus();
+    return;
+#endif
     UNITY_BEGIN();
     unity_run_all_tests();
     UNITY_END();
