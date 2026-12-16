@@ -651,6 +651,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_aead_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -5883,6 +5890,311 @@ pub fn crypto_one_time_cases() -> impl Gen<Value = CryptoOneTimeCase> {
         CryptoOneTimeCase { ops }
     })
     .with_shrink(shrink_crypto_one_time_case)
+}
+
+// ---------------------------------------------------------------------------
+// crypto AEAD (AES-GCM)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AeadMode {
+    EncryptDefaultTag,
+    EncryptTagLength(u32),
+    Decrypt { tag: CompareTerm },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoAeadOp {
+    pub cipher: Vec<u8>,
+    pub key: CompareTerm,
+    pub iv: CompareTerm,
+    pub intext: CompareTerm,
+    pub aad: CompareTerm,
+    pub mode: AeadMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoAeadCase {
+    pub ops: Vec<CryptoAeadOp>,
+}
+
+pub fn encode_crypto_aead_ops(case: &CryptoAeadCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        out.extend_from_slice(&(op.cipher.len() as u16).to_le_bytes());
+        out.extend_from_slice(&op.cipher);
+        encode_compare_term(&op.key, &mut out);
+        encode_compare_term(&op.iv, &mut out);
+        encode_compare_term(&op.intext, &mut out);
+        encode_compare_term(&op.aad, &mut out);
+        match &op.mode {
+            AeadMode::EncryptDefaultTag => out.push(0),
+            AeadMode::EncryptTagLength(tag_len) => {
+                out.push(1);
+                out.extend_from_slice(&tag_len.to_le_bytes());
+            }
+            AeadMode::Decrypt { tag } => {
+                out.push(2);
+                encode_compare_term(tag, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_aead_case_support(case: &CryptoAeadCase) -> bool {
+    case.ops.len() <= 64 && case.ops.iter().all(|op| op.cipher.len() <= 254)
+}
+
+pub fn crypto_aead_case_metrics(case: &CryptoAeadCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_aead_case(case: &CryptoAeadCase) -> Vec<CryptoAeadCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoAeadCase { ops: Vec::new() };
+    if encode_crypto_aead_ops(&empty).len() < encode_crypto_aead_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_aead_case_support, metrics = crypto_aead_case_metrics)]
+pub fn crypto_aead_cases() -> impl Gen<Value = CryptoAeadCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=3),
+            _ => g.int(0usize..=12),
+        };
+        let ops = (0..count)
+            .map(|_| {
+                let (cipher, key_bytes): (Vec<u8>, usize) = match g.index(6) {
+                    0 => (b"aes_128_gcm".to_vec(), 16),
+                    1 => (b"aes_192_gcm".to_vec(), 24),
+                    2 => (b"aes_256_gcm".to_vec(), 32),
+                    3 => (b"aes_128_gcm".to_vec(), 16),
+                    _ => (b"bogus".to_vec(), 16),
+                };
+                let key = match g.index(5) {
+                    0 => CompareTerm::Binary(draw_bytes(g, key_bytes)),
+                    1 => {
+                        let len = g.int(0usize..=32);
+                        CompareTerm::Binary(draw_bytes(g, len))
+                    }
+                    _ => gen_iolist(g, 0),
+                };
+                let iv = match g.index(5) {
+                    0 => CompareTerm::Binary(draw_bytes(g, 12)),
+                    1 => {
+                        let len = *g.pick(&[0usize, 8, 16, 20]);
+                        CompareTerm::Binary(draw_bytes(g, len))
+                    }
+                    _ => gen_iolist(g, 0),
+                };
+                let mode = match g.index(6) {
+                    0..=2 => AeadMode::EncryptDefaultTag,
+                    3..=4 => AeadMode::EncryptTagLength(*g.pick(&[4u32, 8, 12, 16, 0, 3, 20])),
+                    _ => AeadMode::Decrypt {
+                        tag: CompareTerm::Binary(draw_bytes(g, 16)),
+                    },
+                };
+                CryptoAeadOp {
+                    cipher,
+                    key,
+                    iv,
+                    intext: gen_iolist(g, 0),
+                    aad: gen_iolist(g, 0),
+                    mode,
+                }
+            })
+            .collect();
+        CryptoAeadCase { ops }
+    })
+    .with_shrink(shrink_crypto_aead_case)
+}
+
+// ---------------------------------------------------------------------------
+// AES oracle (S-box derived by GF(2^8) inversion)
+// ---------------------------------------------------------------------------
+
+pub fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut result = 0u8;
+    while b != 0 {
+        if b & 1 != 0 {
+            result ^= a;
+        }
+        let hi = a & 0x80;
+        a <<= 1;
+        if hi != 0 {
+            a ^= 0x1b;
+        }
+        b >>= 1;
+    }
+    result
+}
+
+pub fn gf_pow(a: u8, mut e: u16) -> u8 {
+    let mut result = 1u8;
+    let mut base = a;
+    while e != 0 {
+        if e & 1 != 0 {
+            result = gf_mul(result, base);
+        }
+        base = gf_mul(base, base);
+        e >>= 1;
+    }
+    result
+}
+
+pub fn sbox_tables() -> ([u8; 256], [u8; 256]) {
+    use std::sync::OnceLock;
+    static TABLES: OnceLock<([u8; 256], [u8; 256])> = OnceLock::new();
+    *TABLES.get_or_init(|| {
+        let mut sbox = [0u8; 256];
+        let mut inv_sbox = [0u8; 256];
+        for i in 0..256 {
+            let inv = if i == 0 { 0 } else { gf_pow(i as u8, 254) };
+            let s = inv
+                ^ inv.rotate_left(1)
+                ^ inv.rotate_left(2)
+                ^ inv.rotate_left(3)
+                ^ inv.rotate_left(4)
+                ^ 0x63;
+            sbox[i] = s;
+            inv_sbox[s as usize] = i as u8;
+        }
+        (sbox, inv_sbox)
+    })
+}
+
+pub fn key_expansion(key: &[u8]) -> Vec<[u8; 4]> {
+    let (sbox, _) = sbox_tables();
+    let nk = key.len() / 4;
+    let nr = nk + 6;
+    let mut w: Vec<[u8; 4]> = Vec::with_capacity(4 * (nr + 1));
+    for i in 0..nk {
+        w.push(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let mut rcon = 1u8;
+    for i in nk..4 * (nr + 1) {
+        let mut temp = w[i - 1];
+        if i % nk == 0 {
+            temp = [
+                sbox[temp[1] as usize] ^ rcon,
+                sbox[temp[2] as usize],
+                sbox[temp[3] as usize],
+                sbox[temp[0] as usize],
+            ];
+            rcon = gf_mul(rcon, 2);
+        } else if nk > 6 && i % nk == 4 {
+            temp = [
+                sbox[temp[0] as usize],
+                sbox[temp[1] as usize],
+                sbox[temp[2] as usize],
+                sbox[temp[3] as usize],
+            ];
+        }
+        let prev = w[i - nk];
+        w.push([
+            prev[0] ^ temp[0],
+            prev[1] ^ temp[1],
+            prev[2] ^ temp[2],
+            prev[3] ^ temp[3],
+        ]);
+    }
+    w
+}
+
+pub fn add_round_key(state: &mut [u8; 16], words: &[[u8; 4]], round: usize) {
+    for col in 0..4 {
+        for row in 0..4 {
+            state[col * 4 + row] ^= words[round * 4 + col][row];
+        }
+    }
+}
+
+pub fn shift_rows(state: &mut [u8; 16], inverse: bool) {
+    let old = *state;
+    for row in 0..4 {
+        for col in 0..4 {
+            let src_col = if inverse {
+                (col + 4 - row) % 4
+            } else {
+                (col + row) % 4
+            };
+            state[col * 4 + row] = old[src_col * 4 + row];
+        }
+    }
+}
+
+pub fn mix_columns(state: &mut [u8; 16], inverse: bool) {
+    for col in 0..4 {
+        let a = &state[col * 4..col * 4 + 4];
+        let (a0, a1, a2, a3) = (a[0], a[1], a[2], a[3]);
+        let out = if inverse {
+            [
+                gf_mul(a0, 14) ^ gf_mul(a1, 11) ^ gf_mul(a2, 13) ^ gf_mul(a3, 9),
+                gf_mul(a0, 9) ^ gf_mul(a1, 14) ^ gf_mul(a2, 11) ^ gf_mul(a3, 13),
+                gf_mul(a0, 13) ^ gf_mul(a1, 9) ^ gf_mul(a2, 14) ^ gf_mul(a3, 11),
+                gf_mul(a0, 11) ^ gf_mul(a1, 13) ^ gf_mul(a2, 9) ^ gf_mul(a3, 14),
+            ]
+        } else {
+            [
+                gf_mul(a0, 2) ^ gf_mul(a1, 3) ^ a2 ^ a3,
+                a0 ^ gf_mul(a1, 2) ^ gf_mul(a2, 3) ^ a3,
+                a0 ^ a1 ^ gf_mul(a2, 2) ^ gf_mul(a3, 3),
+                gf_mul(a0, 3) ^ a1 ^ a2 ^ gf_mul(a3, 2),
+            ]
+        };
+        state[col * 4..col * 4 + 4].copy_from_slice(&out);
+    }
+}
+
+pub fn aes_encrypt_block(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    let (sbox, _) = sbox_tables();
+    let words = key_expansion(key);
+    let nr = words.len() / 4 - 1;
+    let mut state = *block;
+    add_round_key(&mut state, &words, 0);
+    for round in 1..nr {
+        for b in state.iter_mut() {
+            *b = sbox[*b as usize];
+        }
+        shift_rows(&mut state, false);
+        mix_columns(&mut state, false);
+        add_round_key(&mut state, &words, round);
+    }
+    for b in state.iter_mut() {
+        *b = sbox[*b as usize];
+    }
+    shift_rows(&mut state, false);
+    add_round_key(&mut state, &words, nr);
+    state
+}
+
+pub fn aes_decrypt_block(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
+    let (_, inv_sbox) = sbox_tables();
+    let words = key_expansion(key);
+    let nr = words.len() / 4 - 1;
+    let mut state = *block;
+    add_round_key(&mut state, &words, nr);
+    for round in (1..nr).rev() {
+        shift_rows(&mut state, true);
+        for b in state.iter_mut() {
+            *b = inv_sbox[*b as usize];
+        }
+        add_round_key(&mut state, &words, round);
+        mix_columns(&mut state, true);
+    }
+    shift_rows(&mut state, true);
+    for b in state.iter_mut() {
+        *b = inv_sbox[*b as usize];
+    }
+    add_round_key(&mut state, &words, 0);
+    state
 }
 
 // ---------------------------------------------------------------------------

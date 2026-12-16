@@ -4418,6 +4418,152 @@ bool avm_shim_crypto_one_time_run(const uint8_t *ops, size_t ops_len, uint8_t *o
     return ok;
 }
 
+// crypto:crypto_one_time_aead operations. Each operation is a cipher atom
+// (u16le length + bytes), key, IV, in-text and AAD descriptors, a mode byte
+// (0 = encrypt with default tag length, 1 = encrypt with u32le tag length,
+// 2 = decrypt with a tag descriptor). Results: a status byte (1 = result
+// term descriptor follows, 0 = exception term descriptor follows).
+bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint16_t len;
+        if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+            || (size_t) (end - scan) < len) {
+            return false;
+        }
+        scan += len;
+        for (int i = 0; i < 4; i++) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        }
+        if (end - scan < 1) {
+            return false;
+        }
+        uint8_t mode = *scan++;
+        if (mode == 1) {
+            if (end - scan < 4) {
+                return false;
+            }
+            scan += 4;
+        } else if (mode == 2) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        } else if (mode != 0) {
+            return false;
+        }
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *nif = otp_crypto_nif_get_nif("crypto:crypto_one_time_aead/7");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 4096) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint16_t cipher_len;
+        if (!avm_shim_take_u16le(&p, end, &cipher_len) || cipher_len > 254
+            || (size_t) (end - p) < cipher_len) {
+            ok = false;
+            break;
+        }
+        term cipher = globalcontext_insert_atom_maybe_copy(glb, p, cipher_len, true);
+        p += cipher_len;
+        term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term iv = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term intext = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term aad = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(cipher) || term_is_invalid_term(key)
+                || term_is_invalid_term(iv) || term_is_invalid_term(intext)
+                || term_is_invalid_term(aad) || end - p < 1)) {
+            ok = false;
+            break;
+        }
+        uint8_t mode = *p++;
+        term argv[7];
+        int argc;
+        argv[0] = cipher;
+        argv[1] = key;
+        argv[2] = iv;
+        argv[3] = intext;
+        argv[4] = aad;
+        if (mode == 0) {
+            argv[5] = TRUE_ATOM;
+            argc = 6;
+        } else if (mode == 1) {
+            if (end - p < 4) {
+                ok = false;
+                break;
+            }
+            uint32_t tag_len;
+            memcpy(&tag_len, p, 4);
+            p += 4;
+            argv[5] = term_from_int((int) tag_len);
+            argv[6] = TRUE_ATOM;
+            argc = 7;
+        } else {
+            term tag = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(tag))) {
+                ok = false;
+                break;
+            }
+            argv[5] = tag;
+            argv[6] = FALSE_ATOM;
+            argc = 7;
+        }
+        ctx->exception_reason = term_invalid_term();
+        term ret = nif->nif_ptr(ctx, argc, argv);
+        if (term_is_invalid_term(ret)) {
+            term reason = ctx->exception_reason;
+            ctx->exception_reason = term_invalid_term();
+            ok = avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+        } else {
+            ctx->exception_reason = term_invalid_term();
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_write_term_desc(&writer, ret, glb, 0);
+        }
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
     size_t *required_heap, size_t *required_stack, size_t *bytes_read)
 {
