@@ -493,6 +493,11 @@ pub mod ffi {
         pub fn avm_shim_valueshashtable_has_key(table: *mut core::ffi::c_void, key: usize) -> i32;
         pub fn avm_shim_iff_is_valid_beam(buf: *const u8, len: usize) -> bool;
         pub fn avm_shim_scan_iff(buf: *const u8, size: i32, offsets: *mut usize, sizes: *mut usize);
+        pub fn avm_shim_temp_stack_new(capacity: i64) -> *mut core::ffi::c_void;
+        pub fn avm_shim_temp_stack_destroy(handle: *mut core::ffi::c_void);
+        pub fn avm_shim_temp_stack_push(handle: *mut core::ffi::c_void, value: u64) -> bool;
+        pub fn avm_shim_temp_stack_pop(handle: *mut core::ffi::c_void) -> u64;
+        pub fn avm_shim_temp_stack_is_empty(handle: *mut core::ffi::c_void) -> bool;
         pub fn avm_shim_dictionary_run(
             ops: *const u8,
             ops_len: usize,
@@ -3324,6 +3329,92 @@ pub fn interop_cases() -> impl Gen<Value = InteropCase> {
         InteropCase { ops }
     })
     .with_shrink(shrink_interop_case)
+}
+
+// ---------------------------------------------------------------------------
+// temp stack
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempStackOp {
+    Push(u64),
+    Pop,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TempStackCase {
+    /// -1 selects `temp_stack_init`; otherwise the requested capacity.
+    pub capacity: i64,
+    pub ops: Vec<TempStackOp>,
+}
+
+impl TempStackCase {
+    pub fn size(&self) -> u64 {
+        self.ops.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn temp_stack_case_support(case: &TempStackCase) -> bool {
+    case.ops.len() <= 512 && case.capacity <= 4096
+}
+
+pub fn temp_stack_case_metrics(case: &TempStackCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_temp_stack_case(case: &TempStackCase) -> Vec<TempStackCase> {
+    let mut candidates = Vec::new();
+    let empty = TempStackCase {
+        capacity: case.capacity,
+        ops: Vec::new(),
+    };
+    if empty.size() < case.size() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(temp_stack_case_support, metrics = temp_stack_case_metrics)]
+pub fn temp_stack_cases() -> impl Gen<Value = TempStackCase> {
+    (|g: &mut Source| {
+        let capacity = match g.index(6) {
+            0 => -1,
+            1 => g.int(0i64..=8),
+            2 => g.int(0i64..=20),
+            3 => *g.pick(&[8i64, 9, 16, 17]),
+            4 => g.int(0i64..=256),
+            _ => g.int(0i64..=4096),
+        };
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=8),
+            2 => g.int(0usize..=32),
+            _ => g.int(0usize..=256),
+        };
+        // Simulate the stack depth so pops only occur when non-empty
+        // (popping an empty TempStack is undefined).
+        let mut depth = 0usize;
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            if depth > 0 && g.bool_with(0.45) {
+                ops.push(TempStackOp::Pop);
+                depth -= 1;
+            } else {
+                let value = match g.index(5) {
+                    0 => 0,
+                    1 => u64::MAX,
+                    2 => *g.pick(&[1u64, 42, 0xDEADBEEF]),
+                    _ => draw_u64(g),
+                };
+                ops.push(TempStackOp::Push(value));
+                depth += 1;
+            }
+        }
+        TempStackCase { capacity, ops }
+    })
+    .with_shrink(shrink_temp_stack_case)
 }
 
 // ---------------------------------------------------------------------------

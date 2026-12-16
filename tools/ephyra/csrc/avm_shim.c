@@ -44,6 +44,7 @@
 #include "interop.h"
 #include "intn.h"
 #include "memory.h"
+#include "tempstack.h"
 #include "term.h"
 #include "unicode.h"
 #include "unlocalized.h"
@@ -945,6 +946,54 @@ bool avm_shim_iff_is_valid_beam(const uint8_t *buf, size_t len)
 void avm_shim_scan_iff(const uint8_t *buf, int32_t size, uintptr_t *offsets, uintptr_t *sizes)
 {
     scan_iff(buf, (int) size, (unsigned long *) offsets, (unsigned long *) sizes);
+}
+
+struct AvmShimTempStack
+{
+    struct TempStack stack;
+};
+
+void *avm_shim_temp_stack_new(int64_t capacity)
+{
+    struct AvmShimTempStack *handle = malloc(sizeof(struct AvmShimTempStack));
+    if (IS_NULL_PTR(handle)) {
+        return NULL;
+    }
+    TempStackResult result = capacity < 0
+        ? temp_stack_init(&handle->stack)
+        : temp_stack_init_with_capacity(&handle->stack, (size_t) capacity);
+    if (result != TempStackOk) {
+        free(handle);
+        return NULL;
+    }
+    return handle;
+}
+
+void avm_shim_temp_stack_destroy(void *handle)
+{
+    if (!IS_NULL_PTR(handle)) {
+        struct AvmShimTempStack *typed = (struct AvmShimTempStack *) handle;
+        temp_stack_destroy(&typed->stack);
+        free(typed);
+    }
+}
+
+bool avm_shim_temp_stack_push(void *handle, uint64_t value)
+{
+    struct AvmShimTempStack *typed = (struct AvmShimTempStack *) handle;
+    return temp_stack_push(&typed->stack, (term) value) == TempStackOk;
+}
+
+uint64_t avm_shim_temp_stack_pop(void *handle)
+{
+    struct AvmShimTempStack *typed = (struct AvmShimTempStack *) handle;
+    return (uint64_t) temp_stack_pop(&typed->stack);
+}
+
+bool avm_shim_temp_stack_is_empty(void *handle)
+{
+    struct AvmShimTempStack *typed = (struct AvmShimTempStack *) handle;
+    return temp_stack_is_empty(&typed->stack);
 }
 
 bool avm_shim_atom_table_get_atom_string(struct AtomTable *table, uint32_t index,

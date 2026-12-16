@@ -69,6 +69,10 @@ existing C test suite.
   elements, improper tails and embedded-NUL truncation of C strings), and
   chardata size/bytes conversion between Latin1, UTF-8 and UCS4 encodings
   for generated valid inputs plus pinned error codes.
+- `tests/tempstack.rs` replays generated push/pop sequences against
+  `TempStack` and a vector model, checking LIFO order and emptiness after
+  every operation, with capacities clustered around the inline-buffer
+  boundary where the stack splices between its inline and heap buffers.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
