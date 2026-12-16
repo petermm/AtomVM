@@ -4215,6 +4215,11 @@ pub enum EtsOp {
         op: CompareTerm,
         default: Option<CompareTerm>,
     },
+    LookupElement {
+        slot: u8,
+        key: CompareTerm,
+        index: CompareTerm,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4293,6 +4298,12 @@ pub fn encode_ets_ops(case: &EtsCase) -> Vec<u8> {
                 if let Some(default) = default {
                     encode_compare_term(default, &mut out);
                 }
+            }
+            EtsOp::LookupElement { slot, key, index } => {
+                out.push(10);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(index, &mut out);
             }
             EtsOp::UpdateCounter {
                 slot,
@@ -4479,7 +4490,7 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
                     gen_ets_key(g)
                 }
             };
-            match g.index(12) {
+            match g.index(13) {
                 0..=2 => {
                     let entry = gen_ets_entry(g, tables[slot as usize].key_index);
                     ets_sim_insert(&mut tables[slot as usize], &entry, false);
@@ -4622,6 +4633,18 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
                         op: op_term,
                         default,
                     });
+                }
+                11 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    let index = match g.index(6) {
+                        0 => CompareTerm::Int(0),
+                        1 => CompareTerm::Int(1),
+                        2 => CompareTerm::Int(g.int(1i64..=5)),
+                        3 => CompareTerm::Int(-1),
+                        4 => CompareTerm::Int(1i64 << 62),
+                        _ => gen_compare_leaf(g),
+                    };
+                    ops.push(EtsOp::LookupElement { slot, key, index });
                 }
                 _ => {
                     if g.bool_with(0.3) {
