@@ -94,6 +94,12 @@ existing C test suite.
   the sign/uint8/int32 predicates) plus `term_list_length`,
   `term_conv_to_float`, `term_to_int64` and `term_get_tuple_arity` against
   a model over descriptor terms.
+- `tests/ets.rs` replays generated create/insert/insert_new/lookup/member/
+  take/delete/delete_object/delete_table sequences against ETS tables of
+  all four types under a real `GlobalContext`/`Context`, with a model for
+  set replacement, bag duplicate suppression, duplicate bags, exact-key
+  matching, lookup ordering, and BadAccess on deleted tables. Named slots
+  resolve by name, so the generator never reuses a named table's name.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that

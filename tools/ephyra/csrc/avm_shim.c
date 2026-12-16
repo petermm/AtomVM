@@ -36,7 +36,9 @@
 #include "atom_table.h"
 #include "avmpack.h"
 #include "bitstring.h"
+#include "context.h"
 #include "dictionary.h"
+#include "ets.h"
 #include "external_term.h"
 #include "float_utils.h"
 #include "globalcontext.h"
@@ -2988,6 +2990,245 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
         }
     }
     free(heap.root);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// ETS operations over descriptor-built terms, executed against a fresh
+// global context and process context. The stream is a sequence of:
+//   0 create:        name descriptor, named u8, type u8, access u8, key_index u32le
+//   1 insert:        slot u8, entry descriptor, as_new u8
+//   2 lookup:        slot u8, key descriptor
+//   3 member:        slot u8, key descriptor
+//   4 take:          slot u8, key descriptor
+//   5 delete:        slot u8, key descriptor
+//   6 delete_object: slot u8, tuple descriptor
+//   7 delete_table:  slot u8
+// Slots index tables in creation order (successful creates only). Results:
+// create/lookup/take append a result-code byte and a ret descriptor (nil on
+// failure); the other operations append only the code byte.
+#define AVM_SHIM_ETS_CREATE 0
+#define AVM_SHIM_ETS_INSERT 1
+#define AVM_SHIM_ETS_LOOKUP 2
+#define AVM_SHIM_ETS_MEMBER 3
+#define AVM_SHIM_ETS_TAKE 4
+#define AVM_SHIM_ETS_DELETE 5
+#define AVM_SHIM_ETS_DELETE_OBJECT 6
+#define AVM_SHIM_ETS_DELETE_TABLE 7
+
+static term avm_shim_ets_slot_term(
+    term *names, uint64_t *ticks, bool *named_slots, size_t slot, Heap *heap)
+{
+    return named_slots[slot] ? names[slot] : term_from_ref_ticks(ticks[slot], heap);
+}
+
+bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        switch (opcode) {
+            case AVM_SHIM_ETS_CREATE:
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || end - scan < 7) {
+                    return false;
+                }
+                scan += 7;
+                break;
+            case AVM_SHIM_ETS_INSERT:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                break;
+            case AVM_SHIM_ETS_LOOKUP:
+            case AVM_SHIM_ETS_MEMBER:
+            case AVM_SHIM_ETS_TAKE:
+            case AVM_SHIM_ETS_DELETE:
+            case AVM_SHIM_ETS_DELETE_OBJECT:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_ETS_DELETE_TABLE:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                break;
+            default:
+                return false;
+        }
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    // Slack for the per-operation reconstructed table ref terms.
+    heap_bound += 2 * op_count + 64;
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    // Unnamed table ref terms live on the context heap and may be moved or
+    // freed by GC, so store only their ticks and rebuild a fresh ref term
+    // per use. Named tables return their name atom, which is an immediate.
+    uint64_t table_ticks[256];
+    term table_names[256];
+    bool table_named[256];
+    size_t table_count = 0;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_ETS_CREATE: {
+                term name = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(name) || end - p < 7)) {
+                    ok = false;
+                    break;
+                }
+                bool named = *p++ != 0;
+                ets_table_type_t type = (ets_table_type_t) *p++;
+                ets_table_access_t access = (ets_table_access_t) *p++;
+                uint32_t key_index = 0;
+                memcpy(&key_index, p, 4);
+                p += 4;
+                term ret = term_nil();
+                ets_result_t result = ets_create_table_maybe_gc(
+                    name, named, type, access, key_index, &ret, ctx);
+                if (result == EtsOk) {
+                    if (table_count >= sizeof(table_ticks) / sizeof(table_ticks[0])) {
+                        ok = false;
+                        break;
+                    }
+                    if (named) {
+                        table_names[table_count] = name;
+                        table_named[table_count] = true;
+                    } else {
+                        table_ticks[table_count] = term_to_ref_ticks(ret);
+                        table_named[table_count] = false;
+                    }
+                    table_count++;
+                } else {
+                    ret = term_nil();
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                break;
+            }
+            case AVM_SHIM_ETS_INSERT: {
+                uint8_t slot = *p++;
+                term entry = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(entry) || end - p < 1 || slot >= table_count)) {
+                    ok = false;
+                    break;
+                }
+                bool as_new = *p++ != 0;
+                ets_result_t result = ets_insert(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), entry, as_new, ctx);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                break;
+            }
+            case AVM_SHIM_ETS_LOOKUP:
+            case AVM_SHIM_ETS_TAKE: {
+                uint8_t slot = *p++;
+                term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(key) || slot >= table_count)) {
+                    ok = false;
+                    break;
+                }
+                term ret = term_nil();
+                ets_result_t result = opcode == AVM_SHIM_ETS_LOOKUP
+                    ? ets_lookup_maybe_gc(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), key, &ret, ctx)
+                    : ets_take_maybe_gc(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), key, &ret, ctx);
+                if (result != EtsOk) {
+                    ret = term_nil();
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                break;
+            }
+            case AVM_SHIM_ETS_MEMBER:
+            case AVM_SHIM_ETS_DELETE: {
+                uint8_t slot = *p++;
+                term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(key) || slot >= table_count)) {
+                    ok = false;
+                    break;
+                }
+                ets_result_t result = opcode == AVM_SHIM_ETS_MEMBER
+                    ? ets_member(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), key, ctx)
+                    : ets_delete(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), key, ctx);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                break;
+            }
+            case AVM_SHIM_ETS_DELETE_OBJECT: {
+                uint8_t slot = *p++;
+                term tuple = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(tuple) || slot >= table_count)) {
+                    ok = false;
+                    break;
+                }
+                ets_result_t result = ets_delete_object(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), tuple, ctx);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                break;
+            }
+            case AVM_SHIM_ETS_DELETE_TABLE: {
+                uint8_t slot = *p++;
+                if (slot >= table_count) {
+                    ok = false;
+                    break;
+                }
+                ets_result_t result = ets_delete_table(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), ctx);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    // Delete any tables still alive so teardown leaves nothing behind.
+    for (size_t i = 0; i < table_count; i++) {
+        ets_delete_table(avm_shim_ets_slot_term(table_names, table_ticks, table_named, i, &heap), ctx);
+    }
+    free(heap.root);
+    context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
