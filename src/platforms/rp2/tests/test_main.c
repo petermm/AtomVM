@@ -188,9 +188,15 @@ int _kill(pid_t pid, int sig)
     return 0;
 }
 
+void ephyra_run_target_corpus(void);
+
 int main()
 {
     stdio_init_all();
+#ifdef AVM_EPHYRA_TARGET_REPLAY
+    ephyra_run_target_corpus();
+    return 0;
+#endif
     UNITY_BEGIN();
     unity_run_all_tests();
     return UNITY_END();

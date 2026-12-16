@@ -69,6 +69,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `family` to the addresses that `socket:sockname/1`, `socket:peername/1` and, with lwIP,
   `socket:recvfrom/1,2,3` return, so that they can be used in other calls
 
+- Added an optional Ephyra embedded target replay harness (`AVM_EPHYRA_TARGET_REPLAY`)
+  that replays deterministic host-generated C test cases on ESP32 and RP2 firmware
+
 ### Changed
 - `Map#{Key := Value}` now raises `{badkey, Key}` instead of `badarg` when the key is missing
 - With BSD sockets (generic_unix, ESP32), `socket:connect/2` returns the reason a connect failed,
