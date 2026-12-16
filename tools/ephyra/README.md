@@ -113,6 +113,11 @@ existing C test suite.
   (`enif_alloc_resource` and friends) with a counting destructor, checking
   refcounts, idempotent serialize refs while marked, round-trip lookup,
   and exactly-once destruction.
+- `tests/crypto_hash.rs` drives `crypto:hash/2` through its registered
+  NIF over generated iolist data and algorithm atoms, checking digests
+  against a pure-Rust MD5/SHA-1/SHA-2 oracle (constants derived exactly
+  from the prime fractional parts and pinned to FIPS vectors) and `badarg`
+  exceptions for invalid iolists and unknown algorithms.
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
