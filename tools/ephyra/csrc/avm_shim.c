@@ -4564,6 +4564,106 @@ bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     return ok;
 }
 
+// crypto:pbkdf2_hmac/5 operations. Each operation is a digest atom
+// (u16le length + bytes), password, salt, iterations and key-length
+// descriptors. Results: a status byte (1 = derived key follows as u64le
+// length + bytes, 0 = exception term descriptor follows).
+bool avm_shim_crypto_pbkdf2_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint16_t len;
+        if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+            || (size_t) (end - scan) < len) {
+            return false;
+        }
+        scan += len;
+        for (int i = 0; i < 4; i++) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        }
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *nif = otp_crypto_nif_get_nif("crypto:pbkdf2_hmac/5");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint16_t digest_len;
+        if (!avm_shim_take_u16le(&p, end, &digest_len) || digest_len > 254
+            || (size_t) (end - p) < digest_len) {
+            ok = false;
+            break;
+        }
+        term digest = globalcontext_insert_atom_maybe_copy(glb, p, digest_len, true);
+        p += digest_len;
+        term password = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term salt = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term iterations = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term key_len = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(digest) || term_is_invalid_term(password)
+                || term_is_invalid_term(salt) || term_is_invalid_term(iterations)
+                || term_is_invalid_term(key_len))) {
+            ok = false;
+            break;
+        }
+        term argv[5] = { digest, password, salt, iterations, key_len };
+        ctx->exception_reason = term_invalid_term();
+        term ret = nif->nif_ptr(ctx, 5, argv);
+        if (term_is_invalid_term(ret)) {
+            term reason = ctx->exception_reason;
+            ctx->exception_reason = term_invalid_term();
+            ok = avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+        } else {
+            ctx->exception_reason = term_invalid_term();
+            size_t result_len = term_binary_size(ret);
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) result_len)
+                && avm_shim_desc_write(&writer, term_binary_data(ret), result_len);
+        }
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
     size_t *required_heap, size_t *required_stack, size_t *bytes_read)
 {
