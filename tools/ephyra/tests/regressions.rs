@@ -956,3 +956,32 @@ fn module_load_long_import_names_stay_unresolved() {
     assert!(ok);
     assert_eq!(out[0], 1, "module with long unresolved import must load");
 }
+
+#[test]
+fn bitstring_f32_preserves_subnormal_values() {
+    // On targets where libgcc/Pico SDK float casts flush denormals (RP2040),
+    // extracting a float32 subnormal used to return 0.0 when widened to double.
+    let cases: &[([u8; 4], u64)] = &[
+        ([0x00, 0x00, 0x00, 0x01], 0x36A0_0000_0000_0000),
+        ([0x00, 0x4F, 0x00, 0x00], 0x3803_C000_0000_0000),
+        ([0x00, 0x7F, 0xFF, 0xFF], 0x380F_FFFF_C000_0000),
+        ([0x80, 0x00, 0x00, 0x01], 0xB6A0_0000_0000_0000),
+        ([0x00, 0x80, 0x00, 0x00], 0x3810_0000_0000_0000),
+    ];
+    for &(bytes, expected_bits) in cases {
+        let mut out = 0.0f64;
+        let ok = unsafe {
+            ffi::avm_shim_bitstring_extract_float(
+                32,
+                bytes.as_ptr(),
+                bytes.len(),
+                0,
+                32,
+                0,
+                &mut out,
+            )
+        };
+        assert!(ok, "bytes={bytes:?}");
+        assert_eq!(out.to_bits(), expected_bits, "bytes={bytes:?}");
+    }
+}
