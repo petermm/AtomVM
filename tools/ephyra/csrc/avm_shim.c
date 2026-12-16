@@ -1776,6 +1776,49 @@ void avm_shim_global_destroy(void *glb)
     }
 }
 
+bool avm_shim_global_insert_atom(void *glb_ptr, const uint8_t *data, size_t len,
+    bool copy, uint32_t *index_out)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(data) || IS_NULL_PTR(index_out)) {
+        return false;
+    }
+    term t = globalcontext_insert_atom_maybe_copy(
+        (GlobalContext *) glb_ptr, data, len, copy);
+    if (term_is_invalid_term(t)) {
+        return false;
+    }
+    *index_out = term_to_atom_index(t);
+    return true;
+}
+
+bool avm_shim_global_existing_atom(
+    void *glb_ptr, const uint8_t *data, size_t len, uint32_t *index_out)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(data) || IS_NULL_PTR(index_out)) {
+        return false;
+    }
+    term t = globalcontext_existing_atom_from_buf((GlobalContext *) glb_ptr, data, len);
+    if (term_is_invalid_term(t)) {
+        return false;
+    }
+    *index_out = term_to_atom_index(t);
+    return true;
+}
+
+int32_t avm_shim_global_is_atom_equal(
+    void *glb_ptr, uint32_t index, const uint8_t *data, size_t len)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(data) || len > 254) {
+        return -1;
+    }
+    uint8_t atom_string[255];
+    atom_string[0] = (uint8_t) len;
+    memcpy(atom_string + 1, data, len);
+    bool equal = globalcontext_is_atom_index_equal_to_atom_string(
+        (GlobalContext *) glb_ptr, index, (AtomString) atom_string);
+    return equal ? 1 : 0;
+}
+
 bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
     const uint8_t *b, size_t b_len, bool exact, int32_t *result)
 {
