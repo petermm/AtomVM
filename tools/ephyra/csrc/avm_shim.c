@@ -38,10 +38,10 @@
 #include "bitstring.h"
 #include "dictionary.h"
 #include "external_term.h"
-#include "interop.h"
 #include "float_utils.h"
 #include "globalcontext.h"
 #include "iff.h"
+#include "interop.h"
 #include "intn.h"
 #include "memory.h"
 #include "term.h"
@@ -2062,6 +2062,8 @@ int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *ato
 //   5 list_to_string: term descriptor
 //   6 list_to_utf8_string: term descriptor
 //   7 term_to_string: term descriptor
+//   8 chardata_size:  term descriptor, in/out encoding bytes
+//   9 chardata_bytes: term descriptor, in/out encoding bytes
 // Results are appended to the output buffer in operation order.
 #define AVM_SHIM_INTEROP_PROPLIST_GET 0
 #define AVM_SHIM_INTEROP_MAP_GET 1
@@ -2071,6 +2073,8 @@ int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *ato
 #define AVM_SHIM_INTEROP_LIST_TO_STRING 5
 #define AVM_SHIM_INTEROP_LIST_TO_UTF8_STRING 6
 #define AVM_SHIM_INTEROP_TERM_TO_STRING 7
+#define AVM_SHIM_INTEROP_CHARDATA_SIZE 8
+#define AVM_SHIM_INTEROP_CHARDATA_BYTES 9
 
 static bool avm_shim_interop_write_bytes_result(
     struct AvmShimDescWriter *writer, const char *data, size_t len)
@@ -2114,6 +2118,8 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             case AVM_SHIM_INTEROP_LIST_TO_STRING:
             case AVM_SHIM_INTEROP_LIST_TO_UTF8_STRING:
             case AVM_SHIM_INTEROP_TERM_TO_STRING:
+            case AVM_SHIM_INTEROP_CHARDATA_SIZE:
+            case AVM_SHIM_INTEROP_CHARDATA_BYTES:
                 descriptors = 1;
                 break;
             default:
@@ -2123,6 +2129,13 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
                 return false;
             }
+        }
+        if (opcode == AVM_SHIM_INTEROP_CHARDATA_SIZE
+            || opcode == AVM_SHIM_INTEROP_CHARDATA_BYTES) {
+            if (end - scan < 2 || *scan > 1 || scan[1] > 2) {
+                return false;
+            }
+            scan += 2;
         }
         op_count++;
         if (op_count > 1024) {
@@ -2267,6 +2280,53 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
                     && avm_shim_interop_write_bytes_result(&writer, bytes, len);
                 free(str);
+                break;
+            }
+            case AVM_SHIM_INTEROP_CHARDATA_SIZE: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t) || end - p < 2)) {
+                    ok = false;
+                    break;
+                }
+                enum CharDataEncoding in_encoding = (enum CharDataEncoding) * p++;
+                enum CharDataEncoding out_encoding = (enum CharDataEncoding) * p++;
+                size_t size = 0;
+                size_t rest_size = 0;
+                enum UnicodeConversionResult result = interop_chardata_to_bytes_size(
+                    t, &size, &rest_size, in_encoding, out_encoding);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) size)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) rest_size);
+                break;
+            }
+            case AVM_SHIM_INTEROP_CHARDATA_BYTES: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t) || end - p < 2)) {
+                    ok = false;
+                    break;
+                }
+                enum CharDataEncoding in_encoding = (enum CharDataEncoding) * p++;
+                enum CharDataEncoding out_encoding = (enum CharDataEncoding) * p++;
+                size_t size = 0;
+                size_t rest_size = 0;
+                enum UnicodeConversionResult size_result = interop_chardata_to_bytes_size(
+                    t, &size, &rest_size, in_encoding, out_encoding);
+                (void) size_result;
+                // The size call reports no size on BadArg, but the conversion
+                // still writes the converted prefix; give it generous slack
+                // (the term is bounded by the descriptor size limits).
+                uint8_t *buffer = malloc(262144 + (size == 0 ? 1 : size));
+                if (IS_NULL_PTR(buffer)) {
+                    ok = false;
+                    break;
+                }
+                term rest = term_nil();
+                enum UnicodeConversionResult result = interop_chardata_to_bytes(
+                    t, buffer, &rest, in_encoding, out_encoding, &heap);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    && avm_shim_interop_write_bytes_result(&writer, (const char *) buffer, size)
+                    && avm_shim_write_term_desc(&writer, rest, glb, 0);
+                free(buffer);
                 break;
             }
             default:

@@ -2900,6 +2900,8 @@ pub const INTEROP_OP_IOLIST_WRITE: u8 = 4;
 pub const INTEROP_OP_LIST_TO_STRING: u8 = 5;
 pub const INTEROP_OP_LIST_TO_UTF8_STRING: u8 = 6;
 pub const INTEROP_OP_TERM_TO_STRING: u8 = 7;
+pub const INTEROP_OP_CHARDATA_SIZE: u8 = 8;
+pub const INTEROP_OP_CHARDATA_BYTES: u8 = 9;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InteropOp {
@@ -2932,6 +2934,16 @@ pub enum InteropOp {
     },
     TermToString {
         term: CompareTerm,
+    },
+    ChardataSize {
+        term: CompareTerm,
+        in_encoding: u8,
+        out_encoding: u8,
+    },
+    ChardataBytes {
+        term: CompareTerm,
+        in_encoding: u8,
+        out_encoding: u8,
     },
 }
 
@@ -2982,6 +2994,26 @@ pub fn encode_interop_ops(case: &InteropCase) -> Vec<u8> {
             InteropOp::TermToString { term } => {
                 out.push(INTEROP_OP_TERM_TO_STRING);
                 encode_compare_term(term, &mut out);
+            }
+            InteropOp::ChardataSize {
+                term,
+                in_encoding,
+                out_encoding,
+            } => {
+                out.push(INTEROP_OP_CHARDATA_SIZE);
+                encode_compare_term(term, &mut out);
+                out.push(*in_encoding);
+                out.push(*out_encoding);
+            }
+            InteropOp::ChardataBytes {
+                term,
+                in_encoding,
+                out_encoding,
+            } => {
+                out.push(INTEROP_OP_CHARDATA_BYTES);
+                encode_compare_term(term, &mut out);
+                out.push(*in_encoding);
+                out.push(*out_encoding);
             }
         }
     }
@@ -3129,6 +3161,110 @@ fn gen_codepoint_list(g: &mut Source) -> CompareTerm {
     }
 }
 
+fn gen_scalar(g: &mut Source) -> u32 {
+    match g.index(6) {
+        0 => g.int(0u32..=127),
+        1 => g.int(0u32..=255),
+        2 => g.int(0x100u32..=0x2FFF),
+        3 => g.int(0x1F300u32..=0x1FBFF),
+        4 => *g.pick(&[0u32, 9, 10, 32, 65, 97, 233, 0x20AC, 0x1F600]),
+        _ => {
+            let value = g.int(0u32..=0x10FFFF);
+            if (0xD800..=0xDFFF).contains(&value) {
+                0xE9
+            } else {
+                value
+            }
+        }
+    }
+}
+
+fn encode_scalar_in(scalar: u32, in_encoding: u8) -> Vec<u8> {
+    if in_encoding == 0 {
+        vec![scalar as u8]
+    } else {
+        let c = char::from_u32(scalar).expect("generator scalars are valid");
+        let mut buf = [0u8; 4];
+        c.encode_utf8(&mut buf).as_bytes().to_vec()
+    }
+}
+
+fn gen_chardata_op(g: &mut Source, bytes: bool) -> InteropOp {
+    let count = match g.index(5) {
+        0 => 0,
+        1 => g.int(0usize..=4),
+        _ => g.int(0usize..=12),
+    };
+    let scalars: Vec<u32> = (0..count).map(|_| gen_scalar(g)).collect();
+    let any_above_latin1 = scalars.iter().any(|&s| s > 255);
+    let in_encoding = if any_above_latin1 {
+        1
+    } else {
+        g.index(2) as u8
+    };
+    let out_encoding = if any_above_latin1 {
+        1 + g.index(2) as u8
+    } else {
+        g.index(3) as u8
+    };
+
+    let mut elements: Vec<CompareTerm> = Vec::new();
+    let mut i = 0;
+    while i < scalars.len() {
+        let chunk_len = 1 + g.int(0usize..=3).min(scalars.len() - i - 1);
+        let chunk = &scalars[i..i + chunk_len];
+        match g.index(3) {
+            0 => {
+                let mut data = Vec::new();
+                for &s in chunk {
+                    data.extend_from_slice(&encode_scalar_in(s, in_encoding));
+                }
+                elements.push(CompareTerm::Binary(data));
+            }
+            1 => {
+                for &s in chunk {
+                    elements.push(CompareTerm::Int(s as i64));
+                }
+            }
+            _ => {
+                let mut data = Vec::new();
+                for &s in chunk {
+                    data.extend_from_slice(&encode_scalar_in(s, in_encoding));
+                }
+                elements.push(CompareTerm::List(
+                    vec![CompareTerm::Binary(data)],
+                    Box::new(CompareTerm::Nil),
+                ));
+            }
+        }
+        i += chunk_len;
+    }
+    let term = if elements.len() == 1 {
+        match &elements[0] {
+            CompareTerm::Binary(data) => CompareTerm::Binary(data.clone()),
+            other => CompareTerm::List(vec![other.clone()], Box::new(CompareTerm::Nil)),
+        }
+    } else if elements.is_empty() {
+        CompareTerm::Binary(Vec::new())
+    } else {
+        CompareTerm::List(elements, Box::new(CompareTerm::Nil))
+    };
+
+    if bytes {
+        InteropOp::ChardataBytes {
+            term,
+            in_encoding,
+            out_encoding,
+        }
+    } else {
+        InteropOp::ChardataSize {
+            term,
+            in_encoding,
+            out_encoding,
+        }
+    }
+}
+
 #[ephyra::generator(interop_case_support, metrics = interop_case_metrics)]
 pub fn interop_cases() -> impl Gen<Value = InteropCase> {
     (|g: &mut Source| {
@@ -3139,7 +3275,7 @@ pub fn interop_cases() -> impl Gen<Value = InteropCase> {
             _ => g.int(0usize..=12),
         };
         let ops = (0..count)
-            .map(|_| match g.index(8) {
+            .map(|_| match g.index(10) {
                 0 => InteropOp::ProplistGet {
                     list: gen_proplist(g),
                     key: gen_immediate_key(g),
@@ -3171,7 +3307,7 @@ pub fn interop_cases() -> impl Gen<Value = InteropCase> {
                 6 => InteropOp::ListToUtf8String {
                     term: gen_codepoint_list(g),
                 },
-                _ => InteropOp::TermToString {
+                7 => InteropOp::TermToString {
                     term: match g.index(4) {
                         0 => CompareTerm::Binary({
                             let len = g.int(0usize..=8);
@@ -3181,6 +3317,8 @@ pub fn interop_cases() -> impl Gen<Value = InteropCase> {
                         _ => gen_compare_term(g, 1),
                     },
                 },
+                8 => gen_chardata_op(g, false),
+                _ => gen_chardata_op(g, true),
             })
             .collect();
         InteropCase { ops }
