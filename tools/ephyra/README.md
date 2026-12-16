@@ -77,6 +77,10 @@ existing C test suite.
   insert-before sequences over a fixed node pool against the intrusive
   list helpers and a vector model, walking the list in both directions
   (next and prev links) after every operation.
+- `tests/globalcontext_atoms.rs` checks globalcontext atom insertion
+  (copied and borrowed), by-bytes lookup of existing atoms (seeded with the
+  pre-registered default atoms), stable/distinct indices, and atom-string
+  equality by index.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that

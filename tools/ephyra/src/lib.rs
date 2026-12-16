@@ -207,6 +207,25 @@ pub mod ffi {
         ) -> bool;
         pub fn avm_shim_global_new() -> *mut core::ffi::c_void;
         pub fn avm_shim_global_destroy(glb: *mut core::ffi::c_void);
+        pub fn avm_shim_global_insert_atom(
+            glb: *mut core::ffi::c_void,
+            data: *const u8,
+            len: usize,
+            copy: bool,
+            index_out: *mut u32,
+        ) -> bool;
+        pub fn avm_shim_global_existing_atom(
+            glb: *mut core::ffi::c_void,
+            data: *const u8,
+            len: usize,
+            index_out: *mut u32,
+        ) -> bool;
+        pub fn avm_shim_global_is_atom_equal(
+            glb: *mut core::ffi::c_void,
+            index: u32,
+            data: *const u8,
+            len: usize,
+        ) -> i32;
         pub fn avm_shim_term_compare_desc(
             glb: *mut core::ffi::c_void,
             a: *const u8,
@@ -3576,6 +3595,109 @@ pub fn list_cases() -> impl Gen<Value = ListCase> {
         ListCase { node_count, ops }
     })
     .with_shrink(shrink_list_case)
+}
+
+// ---------------------------------------------------------------------------
+// globalcontext atom lookup
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalAtomInsert {
+    pub bytes: Vec<u8>,
+    pub copy: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalAtomCase {
+    pub inserts: Vec<GlobalAtomInsert>,
+    pub queries: Vec<Vec<u8>>,
+}
+
+impl GlobalAtomCase {
+    pub fn size(&self) -> u64 {
+        self.inserts
+            .iter()
+            .map(|i| i.bytes.len() as u64 + 1)
+            .sum::<u64>()
+            + self.queries.iter().map(|q| q.len() as u64 + 1).sum::<u64>()
+    }
+}
+
+#[ephyra::generator]
+pub fn global_atom_case_support(case: &GlobalAtomCase) -> bool {
+    case.inserts.len() <= 64
+        && case.queries.len() <= 64
+        && case.inserts.iter().all(|i| i.bytes.len() <= 128)
+        && case.queries.iter().all(|q| q.len() <= 128)
+}
+
+pub fn global_atom_case_metrics(case: &GlobalAtomCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("inserts", case.inserts.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_global_atom_case(case: &GlobalAtomCase) -> Vec<GlobalAtomCase> {
+    let mut candidates = Vec::new();
+    let empty = GlobalAtomCase {
+        inserts: Vec::new(),
+        queries: Vec::new(),
+    };
+    if empty.size() < case.size() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+fn gen_atom_bytes(g: &mut Source) -> Vec<u8> {
+    match g.index(6) {
+        0 => Vec::new(),
+        1 => (*g.pick(&[
+            &b"a"[..],
+            &b"true"[..],
+            &b"false"[..],
+            &b"undefined"[..],
+            &b"hello"[..],
+        ]))
+        .to_vec(),
+        2 => {
+            let len = g.int(0usize..=8);
+            draw_bytes(g, len)
+        }
+        _ => {
+            let len = g.int(0usize..=32);
+            draw_bytes(g, len)
+        }
+    }
+}
+
+#[ephyra::generator(global_atom_case_support, metrics = global_atom_case_metrics)]
+pub fn global_atom_cases() -> impl Gen<Value = GlobalAtomCase> {
+    (|g: &mut Source| {
+        let insert_count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            _ => g.int(0usize..=16),
+        };
+        let inserts: Vec<GlobalAtomInsert> = (0..insert_count)
+            .map(|_| GlobalAtomInsert {
+                bytes: gen_atom_bytes(g),
+                copy: g.bool_with(0.5),
+            })
+            .collect();
+        let query_count = g.int(0usize..=16);
+        let queries = (0..query_count)
+            .map(|_| {
+                if !inserts.is_empty() && g.bool_with(0.5) {
+                    let i = g.int(0usize..inserts.len());
+                    inserts[i].bytes.clone()
+                } else {
+                    gen_atom_bytes(g)
+                }
+            })
+            .collect();
+        GlobalAtomCase { inserts, queries }
+    })
+    .with_shrink(shrink_global_atom_case)
 }
 
 // ---------------------------------------------------------------------------
