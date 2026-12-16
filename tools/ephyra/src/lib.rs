@@ -658,6 +658,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_mac_stream_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_crypto_aead_run(
             ops: *const u8,
             ops_len: usize,
@@ -6349,6 +6356,213 @@ pub fn crypto_pbkdf2_cases() -> impl Gen<Value = CryptoPbkdf2Case> {
         CryptoPbkdf2Case { ops }
     })
     .with_shrink(shrink_crypto_pbkdf2_case)
+}
+
+// ---------------------------------------------------------------------------
+// streaming crypto mac
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CryptoMacStreamOp {
+    Init {
+        mac_type: Vec<u8>,
+        sub_type: Vec<u8>,
+        key: CompareTerm,
+    },
+    Update {
+        slot: u8,
+        data: CompareTerm,
+    },
+    Final {
+        slot: u8,
+    },
+    FinalN {
+        slot: u8,
+        len: CompareTerm,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoMacStreamCase {
+    pub ops: Vec<CryptoMacStreamOp>,
+}
+
+pub fn encode_crypto_mac_stream_ops(case: &CryptoMacStreamCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            CryptoMacStreamOp::Init {
+                mac_type,
+                sub_type,
+                key,
+            } => {
+                out.push(0);
+                out.extend_from_slice(&(mac_type.len() as u16).to_le_bytes());
+                out.extend_from_slice(mac_type);
+                out.extend_from_slice(&(sub_type.len() as u16).to_le_bytes());
+                out.extend_from_slice(sub_type);
+                encode_compare_term(key, &mut out);
+            }
+            CryptoMacStreamOp::Update { slot, data } => {
+                out.push(1);
+                out.push(*slot);
+                encode_compare_term(data, &mut out);
+            }
+            CryptoMacStreamOp::Final { slot } => {
+                out.push(2);
+                out.push(*slot);
+            }
+            CryptoMacStreamOp::FinalN { slot, len } => {
+                out.push(3);
+                out.push(*slot);
+                encode_compare_term(len, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_mac_stream_case_support(case: &CryptoMacStreamCase) -> bool {
+    case.ops.len() <= 128
+        && case.ops.iter().all(|op| match op {
+            CryptoMacStreamOp::Init {
+                mac_type, sub_type, ..
+            } => mac_type.len() <= 254 && sub_type.len() <= 254,
+            _ => true,
+        })
+}
+
+pub fn crypto_mac_stream_case_metrics(
+    case: &CryptoMacStreamCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_mac_stream_case(case: &CryptoMacStreamCase) -> Vec<CryptoMacStreamCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoMacStreamCase { ops: Vec::new() };
+    if encode_crypto_mac_stream_ops(&empty).len() < encode_crypto_mac_stream_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_mac_stream_case_support, metrics = crypto_mac_stream_case_metrics)]
+pub fn crypto_mac_stream_cases() -> impl Gen<Value = CryptoMacStreamCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            _ => g.int(0usize..=24),
+        };
+        // Slot simulation: (finalized?) per slot; init appends on the
+        // generator's validity model (known mac/sub types), final/finalN
+        // consume the slot.
+        let mut finalized: Vec<bool> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            match g.index(8) {
+                0..=1 => {
+                    let mac_type = match g.index(5) {
+                        0..=2 => b"hmac".to_vec(),
+                        3 => b"cmac".to_vec(),
+                        _ => b"bogus".to_vec(),
+                    };
+                    let (sub_type, key) = if mac_type == b"cmac" {
+                        let (sub, key_len) = match g.index(4) {
+                            0 => (b"aes_128_cbc".to_vec(), 16usize),
+                            1 => (b"aes_192_ecb".to_vec(), 24),
+                            2 => (b"aes_256_cbc".to_vec(), 32),
+                            _ => (b"bogus".to_vec(), 16),
+                        };
+                        let key = match g.index(4) {
+                            0 => CompareTerm::Binary(draw_bytes(g, key_len)),
+                            1 => {
+                                let len = g.int(0usize..=32);
+                                CompareTerm::Binary(draw_bytes(g, len))
+                            }
+                            _ => gen_iolist(g, 0),
+                        };
+                        (sub, key)
+                    } else {
+                        let sub = match g.index(8) {
+                            0 => b"md5".to_vec(),
+                            1 => b"sha".to_vec(),
+                            2 => b"sha224".to_vec(),
+                            3 => b"sha256".to_vec(),
+                            4 => b"sha384".to_vec(),
+                            5 => b"sha512".to_vec(),
+                            6 => b"bogus".to_vec(),
+                            _ => b"sha999".to_vec(),
+                        };
+                        (sub, gen_iolist(g, 0))
+                    };
+                    let key_len_ok = flatten_iolist_bytes(&key).is_some();
+                    let valid = match (mac_type.as_slice(), sub_type.as_slice()) {
+                        (
+                            b"hmac",
+                            b"md5" | b"sha" | b"sha224" | b"sha256" | b"sha384" | b"sha512",
+                        ) => key_len_ok,
+                        (b"cmac", b"aes_128_cbc" | b"aes_128_ecb") => {
+                            flatten_iolist_bytes(&key).is_some_and(|b| b.len() == 16)
+                        }
+                        (b"cmac", b"aes_192_cbc" | b"aes_192_ecb") => {
+                            flatten_iolist_bytes(&key).is_some_and(|b| b.len() == 24)
+                        }
+                        (b"cmac", b"aes_256_cbc" | b"aes_256_ecb") => {
+                            flatten_iolist_bytes(&key).is_some_and(|b| b.len() == 32)
+                        }
+                        _ => false,
+                    };
+                    ops.push(CryptoMacStreamOp::Init {
+                        mac_type,
+                        sub_type,
+                        key,
+                    });
+                    if valid {
+                        finalized.push(false);
+                    }
+                }
+                2..=4 if !finalized.is_empty() => {
+                    let slot = g.int(0usize..finalized.len()) as u8;
+                    ops.push(CryptoMacStreamOp::Update {
+                        slot,
+                        data: gen_iolist(g, 0),
+                    });
+                }
+                5..=6 if !finalized.is_empty() => {
+                    let slot = g.int(0usize..finalized.len()) as u8;
+                    finalized[slot as usize] = true;
+                    ops.push(CryptoMacStreamOp::Final { slot });
+                }
+                7 if !finalized.is_empty() => {
+                    let slot = g.int(0usize..finalized.len()) as u8;
+                    finalized[slot as usize] = true;
+                    let len = match g.index(5) {
+                        0 => CompareTerm::Int(*g.pick(&[1i64, 4, 8, 16, 32])),
+                        1 => CompareTerm::Int(0),
+                        2 => CompareTerm::Int(-1),
+                        3 => CompareTerm::Int(1i64 << 40),
+                        _ => gen_compare_leaf(g),
+                    };
+                    ops.push(CryptoMacStreamOp::FinalN { slot, len });
+                }
+                _ => {
+                    finalized.push(false);
+                    ops.push(CryptoMacStreamOp::Init {
+                        mac_type: b"hmac".to_vec(),
+                        sub_type: b"sha256".to_vec(),
+                        key: CompareTerm::Binary(vec![1, 2, 3]),
+                    })
+                }
+            }
+        }
+        CryptoMacStreamCase { ops }
+    })
+    .with_shrink(shrink_crypto_mac_stream_case)
 }
 
 // ---------------------------------------------------------------------------
