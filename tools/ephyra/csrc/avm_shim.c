@@ -34,6 +34,7 @@
 
 #include "atom.h"
 #include "atom_table.h"
+#include "avmpack.h"
 #include "bitstring.h"
 #include "external_term.h"
 #include "float_utils.h"
@@ -1573,6 +1574,159 @@ bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
     }
     free(heap.root);
     return ok;
+}
+
+bool avm_shim_avmpack_is_valid(const uint8_t *buf, uint32_t size)
+{
+    if (IS_NULL_PTR(buf)) {
+        return false;
+    }
+    return avmpack_is_valid(buf, size);
+}
+
+bool avm_shim_avmpack_is_complete(const uint8_t *buf, size_t size)
+{
+    if (IS_NULL_PTR(buf)) {
+        return false;
+    }
+    return avmpack_is_complete(buf, size);
+}
+
+bool avm_shim_avmpack_compute_size(const uint8_t *buf, uint32_t max_size, uint32_t *real_size)
+{
+    if (IS_NULL_PTR(buf) || IS_NULL_PTR(real_size)) {
+        return false;
+    }
+    return avmpack_compute_size(buf, max_size, real_size);
+}
+
+static bool avm_shim_avmpack_copy_name(
+    const char *name, char *name_out, size_t name_cap, uint32_t *name_len_out)
+{
+    size_t len = strlen(name);
+    if (len + 1 > name_cap) {
+        return false;
+    }
+    memcpy(name_out, name, len + 1);
+    *name_len_out = (uint32_t) len;
+    return true;
+}
+
+int32_t avm_shim_avmpack_find_by_flag(const uint8_t *buf, uint32_t size, uint32_t flags_mask,
+    uint32_t flags_value, uint32_t *offset_out, uint32_t *size_out, char *name_out,
+    size_t name_cap, uint32_t *name_len_out)
+{
+    if (IS_NULL_PTR(buf) || IS_NULL_PTR(offset_out) || IS_NULL_PTR(size_out)
+        || IS_NULL_PTR(name_out) || IS_NULL_PTR(name_len_out)) {
+        return -1;
+    }
+    const void *ptr = NULL;
+    uint32_t section_size = 0;
+    const char *name = NULL;
+    int found = avmpack_find_section_by_flag(
+        buf, size, flags_mask, flags_value, &ptr, &section_size, &name);
+    if (found == 0) {
+        return 0;
+    }
+    if (!avm_shim_avmpack_copy_name(name, name_out, name_cap, name_len_out)) {
+        return -1;
+    }
+    *offset_out = (uint32_t) ((const uint8_t *) ptr - buf);
+    *size_out = section_size;
+    return 1;
+}
+
+int32_t avm_shim_avmpack_find_by_name(const uint8_t *buf, uint32_t size, const uint8_t *name,
+    size_t name_len, uint32_t *offset_out, uint32_t *size_out)
+{
+    if (IS_NULL_PTR(buf) || IS_NULL_PTR(name) || name_len >= 256 || IS_NULL_PTR(offset_out)
+        || IS_NULL_PTR(size_out)) {
+        return -1;
+    }
+    char query[256];
+    memcpy(query, name, name_len);
+    query[name_len] = '\0';
+    const void *ptr = NULL;
+    uint32_t section_size = 0;
+    int found = avmpack_find_section_by_name(buf, size, query, &ptr, &section_size);
+    if (found == 0) {
+        return 0;
+    }
+    *offset_out = (uint32_t) ((const uint8_t *) ptr - buf);
+    *size_out = section_size;
+    return 1;
+}
+
+struct AvmShimAvmpackFoldState
+{
+    const uint8_t *base;
+    uint32_t capacity;
+    uint32_t count;
+    uint32_t *section_offsets;
+    uint32_t *section_sizes;
+    uint32_t *flags_values;
+    uint32_t *data_offsets;
+    uint32_t *data_sizes;
+    uint32_t *name_lens;
+    char *names;
+    size_t names_cap;
+    size_t names_len;
+    bool overflow;
+};
+
+static void *avm_shim_avmpack_fold_callback(void *accum, const void *section_ptr,
+    uint32_t section_size, const void *beam_ptr, uint32_t flags, const char *section_name)
+{
+    struct AvmShimAvmpackFoldState *state = (struct AvmShimAvmpackFoldState *) accum;
+    if (state->count >= state->capacity) {
+        state->overflow = true;
+        return accum;
+    }
+    size_t name_len = strlen(section_name);
+    if (state->names_len + name_len > state->names_cap) {
+        state->overflow = true;
+        return accum;
+    }
+    uint32_t i = state->count++;
+    state->section_offsets[i] = (uint32_t) ((const uint8_t *) section_ptr - state->base);
+    state->section_sizes[i] = section_size;
+    state->flags_values[i] = flags;
+    state->data_offsets[i] = (uint32_t) ((const uint8_t *) beam_ptr - state->base);
+    state->data_sizes[i] = state->section_offsets[i] + section_size - state->data_offsets[i];
+    state->name_lens[i] = (uint32_t) name_len;
+    memcpy(state->names + state->names_len, section_name, name_len);
+    state->names_len += name_len;
+    return accum;
+}
+
+bool avm_shim_avmpack_fold(const uint8_t *buf, uint32_t size, uint32_t capacity,
+    uint32_t *count_out, uint32_t *section_offsets, uint32_t *section_sizes,
+    uint32_t *flags_values, uint32_t *data_offsets, uint32_t *data_sizes, uint32_t *name_lens,
+    char *names, size_t names_cap)
+{
+    if (IS_NULL_PTR(buf) || IS_NULL_PTR(count_out) || IS_NULL_PTR(section_offsets)
+        || IS_NULL_PTR(section_sizes) || IS_NULL_PTR(flags_values) || IS_NULL_PTR(data_offsets)
+        || IS_NULL_PTR(data_sizes) || IS_NULL_PTR(name_lens) || IS_NULL_PTR(names)) {
+        return false;
+    }
+    struct AvmShimAvmpackFoldState state = {
+        .base = buf,
+        .capacity = capacity,
+        .count = 0,
+        .section_offsets = section_offsets,
+        .section_sizes = section_sizes,
+        .flags_values = flags_values,
+        .data_offsets = data_offsets,
+        .data_sizes = data_sizes,
+        .name_lens = name_lens,
+        .names = names,
+        .names_cap = names_cap,
+        .names_len = 0,
+        .overflow = false,
+    };
+    avmpack_fold(&state, buf, size, avm_shim_avmpack_fold_callback);
+    *count_out = state.count;
+    return !state.overflow;
 }
 
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,

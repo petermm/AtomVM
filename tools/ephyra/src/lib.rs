@@ -216,6 +216,46 @@ pub mod ffi {
             exact: bool,
             result: *mut i32,
         ) -> bool;
+        pub fn avm_shim_avmpack_is_valid(buf: *const u8, size: u32) -> bool;
+        pub fn avm_shim_avmpack_is_complete(buf: *const u8, size: usize) -> bool;
+        pub fn avm_shim_avmpack_compute_size(
+            buf: *const u8,
+            max_size: u32,
+            real_size: *mut u32,
+        ) -> bool;
+        pub fn avm_shim_avmpack_find_by_flag(
+            buf: *const u8,
+            size: u32,
+            flags_mask: u32,
+            flags_value: u32,
+            offset_out: *mut u32,
+            size_out: *mut u32,
+            name_out: *mut u8,
+            name_cap: usize,
+            name_len_out: *mut u32,
+        ) -> i32;
+        pub fn avm_shim_avmpack_find_by_name(
+            buf: *const u8,
+            size: u32,
+            name: *const u8,
+            name_len: usize,
+            offset_out: *mut u32,
+            size_out: *mut u32,
+        ) -> i32;
+        pub fn avm_shim_avmpack_fold(
+            buf: *const u8,
+            size: u32,
+            capacity: u32,
+            count_out: *mut u32,
+            section_offsets: *mut u32,
+            section_sizes: *mut u32,
+            flags_values: *mut u32,
+            data_offsets: *mut u32,
+            data_sizes: *mut u32,
+            name_lens: *mut u32,
+            names: *mut u8,
+            names_cap: usize,
+        ) -> bool;
         pub fn avm_shim_intn_cmpu(a: *const u32, a_len: usize, b: *const u32, b_len: usize) -> i32;
         pub fn avm_shim_intn_cmp(
             a: *const u32,
@@ -2182,6 +2222,235 @@ pub fn term_compare_cases() -> impl Gen<Value = TermCompareCase> {
         }
     })
     .with_shrink(shrink_term_compare_case)
+}
+
+// ---------------------------------------------------------------------------
+// avmpack parsing
+// ---------------------------------------------------------------------------
+
+pub const AVMPACK_HEADER: &[u8; 24] = b"#!/usr/bin/env AtomVM\n\0\0";
+pub const AVMPACK_HEADER_SIZE: usize = 24;
+pub const AVMPACK_END_MARKER_SIZE: usize = 16;
+
+/// One regular section of an AVM pack: a name, flags and payload whose length
+/// is a multiple of four (as produced by the packer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvmPackSection {
+    pub name: Vec<u8>,
+    pub flags: u32,
+    pub data: Vec<u8>,
+}
+
+/// A generated AVM pack together with the queries to run against it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvmPackCase {
+    pub sections: Vec<AvmPackSection>,
+    pub end_name: Vec<u8>,
+    pub include_end: bool,
+    pub trailing_len: usize,
+    pub flag_mask: u32,
+    pub flag_value: u32,
+    pub name_query: Vec<u8>,
+}
+
+pub fn avmpack_pad4(size: usize) -> usize {
+    size.div_ceil(4) * 4
+}
+
+pub fn avmpack_section_size(section: &AvmPackSection) -> usize {
+    12 + avmpack_pad4(section.name.len() + 1) + section.data.len()
+}
+
+/// Encodes a pack: magic header, sections (big-endian size/flags, NUL-padded
+/// name, payload), the 16-byte end marker, and optional trailing padding.
+pub fn encode_avmpack(case: &AvmPackCase) -> Vec<u8> {
+    let mut out = Vec::from(*AVMPACK_HEADER);
+    for section in &case.sections {
+        out.extend_from_slice(&(avmpack_section_size(section) as u32).to_be_bytes());
+        out.extend_from_slice(&section.flags.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&section.name);
+        out.push(0);
+        // Pad the name field (name plus NUL) up to a multiple of four bytes,
+        // relative to the start of the section header's name field.
+        let name_field = avmpack_pad4(section.name.len() + 1);
+        let section_start = out.len() - (12 + section.name.len() + 1);
+        while out.len() - section_start - 12 < name_field {
+            out.push(0);
+        }
+        out.extend_from_slice(&section.data);
+    }
+    if case.include_end {
+        let end_start = out.len();
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&case.end_name);
+        out.push(0);
+        while out.len() - end_start < AVMPACK_END_MARKER_SIZE {
+            out.push(0);
+        }
+        debug_assert_eq!(out.len() - end_start, AVMPACK_END_MARKER_SIZE);
+    }
+    out.resize(out.len() + case.trailing_len, 0);
+    out
+}
+
+#[ephyra::generator]
+pub fn avmpack_case_support(case: &AvmPackCase) -> bool {
+    case.sections.len() <= 8
+        && case.sections.iter().all(|section| {
+            section.name.len() <= 64
+                && !section.name.contains(&0)
+                && section.data.len() <= 256
+                && section.data.len() % 4 == 0
+        })
+        && case.end_name.len() == 3
+        && case
+            .end_name
+            .iter()
+            .zip(b"end".iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        && case.trailing_len <= 8
+        && case.name_query.len() <= 64
+        && !case.name_query.contains(&0)
+}
+
+pub fn avmpack_case_metrics(case: &AvmPackCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("sections", case.sections.len() as f64),
+        ("pack_len", encode_avmpack(case).len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_avmpack_case(case: &AvmPackCase) -> Vec<AvmPackCase> {
+    let original_len = encode_avmpack(case).len();
+    let mut candidates = Vec::new();
+    let empty = AvmPackCase {
+        sections: Vec::new(),
+        end_name: b"end".to_vec(),
+        include_end: true,
+        trailing_len: 0,
+        flag_mask: 0,
+        flag_value: 0,
+        name_query: Vec::new(),
+    };
+    if encode_avmpack(&empty).len() < original_len {
+        candidates.push(empty);
+    }
+    if let Some(first) = case.sections.first() {
+        let single = AvmPackCase {
+            sections: vec![AvmPackSection {
+                name: first.name.clone(),
+                flags: 0,
+                data: Vec::new(),
+            }],
+            end_name: b"end".to_vec(),
+            include_end: true,
+            trailing_len: 0,
+            flag_mask: 0,
+            flag_value: 0,
+            name_query: first.name.clone(),
+        };
+        if avmpack_case_support(&single) && encode_avmpack(&single).len() < original_len {
+            candidates.push(single);
+        }
+    }
+    candidates
+}
+
+fn gen_avmpack_name(g: &mut Source) -> Vec<u8> {
+    match g.index(6) {
+        0 => Vec::new(),
+        1 => (*g.pick(&[
+            &b"a"[..],
+            &b"END"[..],
+            &b"end"[..],
+            &b"module.beam"[..],
+            &b"export_test_module.beam"[..],
+            &b"BeamCode"[..],
+        ]))
+        .to_vec(),
+        2 => {
+            let len = g.int(0usize..=8);
+            (0..len).map(|_| g.int(1u8..=255)).collect()
+        }
+        _ => {
+            let len = g.int(0usize..=24);
+            (0..len).map(|_| g.int(1u8..=255)).collect()
+        }
+    }
+}
+
+#[ephyra::generator(avmpack_case_support, metrics = avmpack_case_metrics)]
+pub fn avmpack_cases() -> impl Gen<Value = AvmPackCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=2),
+            _ => g.int(0usize..=4),
+        };
+        let sections: Vec<AvmPackSection> = (0..count)
+            .map(|_| {
+                let data_len = match g.index(5) {
+                    0 => 0,
+                    1 => *g.pick(&[4usize, 8, 12, 16]),
+                    2 => g.int(0usize..=8) * 4,
+                    _ => g.int(0usize..=16) * 4,
+                };
+                AvmPackSection {
+                    name: gen_avmpack_name(g),
+                    flags: match g.index(5) {
+                        0 => 0,
+                        1 => *g.pick(&[0u32, 1, 2, 3, 255, 256]),
+                        2 => g.int(0u32..=255),
+                        _ => g.int(0u32..=u32::MAX),
+                    },
+                    data: draw_bytes(g, data_len),
+                }
+            })
+            .collect();
+
+        let flag_mask = match g.index(5) {
+            0 => 0,
+            1 => *g.pick(&[1u32, 2, 3, 7, 255, 0xFF00]),
+            _ => g.int(0u32..=u32::MAX),
+        };
+        let flag_value = match g.index(5) {
+            0 if !sections.is_empty() => {
+                let i = g.int(0usize..sections.len());
+                sections[i].flags & flag_mask
+            }
+            1 => 0,
+            2 => g.int(0u32..=255),
+            _ => g.int(0u32..=u32::MAX),
+        };
+        let name_query = if !sections.is_empty() && g.bool_with(0.5) {
+            let i = g.int(0usize..sections.len());
+            sections[i].name.clone()
+        } else {
+            gen_avmpack_name(g)
+        };
+
+        AvmPackCase {
+            sections,
+            end_name: g
+                .pick(&[&b"end"[..], &b"END"[..], &b"End"[..], &b"eND"[..]])
+                .to_vec(),
+            include_end: !g.bool_with(0.15),
+            trailing_len: match g.index(4) {
+                0 => 0,
+                1 => 4,
+                2 => 8,
+                _ => 0,
+            },
+            flag_mask,
+            flag_value,
+            name_query,
+        }
+    })
+    .with_shrink(shrink_avmpack_case)
 }
 
 // ---------------------------------------------------------------------------

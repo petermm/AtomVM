@@ -46,6 +46,12 @@ existing C test suite.
   keys are always compared exactly), proper and improper lists, binaries and
   bitstrings. Terms are built from a descriptor format with a real
   `GlobalContext`, so atom ordering goes through the atom table.
+- `tests/avmpack.rs` checks the AVM pack parser (`avmpack_is_valid`,
+  `avmpack_is_complete`, `avmpack_compute_size`, section lookup by name and
+  by flags, and folding) against a section-list model. Generated packs are
+  also truncated at every byte offset and must behave like the shortened
+  model, and corrupt section sizes, missing name terminators and bad end
+  markers are rejected.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
