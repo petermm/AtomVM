@@ -48,6 +48,7 @@
 #include "list.h"
 #include "mailbox.h"
 #include "memory.h"
+#include "module.h"
 #include "refc_binary.h"
 #include "tempstack.h"
 #include "term.h"
@@ -3490,6 +3491,85 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     free(heap.root);
     context_destroy(ctx);
     globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+static bool avm_shim_module_write_atom(
+    struct AvmShimDescWriter *writer, GlobalContext *glb, term atom)
+{
+    size_t len;
+    const uint8_t *data = atom_table_get_atom_string(glb->atom_table, term_to_atom_index(atom), &len);
+    if (IS_NULL_PTR(data)) {
+        return false;
+    }
+    return avm_shim_desc_write_u64le(writer, (uint64_t) len)
+        && avm_shim_desc_write(writer, data, len);
+}
+
+// Loads a BEAM binary with module_new_from_iff_binary and reports, after a
+// success byte: the module name atom, every local atom (ids 1..n), every
+// import's module/function atoms, the export count, and for each export the
+// label module_search_exported_function returns for its (function, arity).
+// Atom strings are u64le length + bytes. Length-prefixed counts are u64le.
+bool avm_shim_module_load(void *glb_ptr, const uint8_t *beam, size_t len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = (GlobalContext *) glb_ptr;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+
+    unsigned long offsets[MAX_OFFS];
+    unsigned long sizes[MAX_SIZES];
+    scan_iff(beam, (int) len, offsets, sizes);
+
+    Module *mod = module_new_from_iff_binary(glb, beam, len);
+    if (IS_NULL_PTR(mod)) {
+        if (!avm_shim_desc_write_u8(&writer, 0)) {
+            return false;
+        }
+        *out_len = writer.pos;
+        return true;
+    }
+
+    bool ok = avm_shim_desc_write_u8(&writer, 1)
+        && avm_shim_module_write_atom(&writer, glb, module_get_name(mod));
+
+    int32_t atoms_count = (int32_t) READ_32_UNALIGNED(beam + offsets[AT8U] + 8);
+    if (atoms_count < 0) {
+        atoms_count = -atoms_count;
+    }
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) atoms_count);
+    for (int32_t i = 1; ok && i <= atoms_count; i++) {
+        ok = avm_shim_module_write_atom(&writer, glb, module_get_atom_term_by_id(mod, i));
+    }
+
+    uint32_t imports_count = READ_32_UNALIGNED(beam + offsets[IMPT] + 8);
+    ok = ok && avm_shim_desc_write_u64le(&writer, imports_count);
+    for (uint32_t i = 0; ok && i < imports_count; i++) {
+        term module_atom;
+        term function_atom;
+        module_get_imported_function_module_and_name_atoms(mod, (int) i, &module_atom, &function_atom);
+        ok = avm_shim_module_write_atom(&writer, glb, module_atom)
+            && avm_shim_module_write_atom(&writer, glb, function_atom);
+    }
+
+    size_t exports_count = module_get_exported_functions_count(mod);
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) exports_count);
+    for (size_t i = 0; ok && i < exports_count; i++) {
+        const uint8_t *entry = (const uint8_t *) mod->export_table + i * 12 + 8;
+        int32_t local_atom_id = (int32_t) READ_32_UNALIGNED(entry + 4);
+        int32_t arity = (int32_t) READ_32_UNALIGNED(entry + 8);
+        atom_index_t global_index = mod->local_atoms_to_global_table[local_atom_id];
+        uint32_t label = module_search_exported_function(mod, global_index, arity);
+        ok = avm_shim_desc_write_u64le(&writer, label);
+    }
+
+    module_destroy(mod);
     if (ok) {
         *out_len = writer.pos;
     }
