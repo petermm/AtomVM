@@ -4,13 +4,13 @@
 //! behaviour, an out-of-bounds access, or an incorrect result in
 //! `src/libAtomVM/atom_table.c`, `src/libAtomVM/bitstring.c`,
 //! `src/libAtomVM/external_term.c`, `src/libAtomVM/iff.c`,
-//! `src/libAtomVM/intn.c`, `src/libAtomVM/memory.c`,
+//! `src/libAtomVM/intn.c`, `src/libAtomVM/memory.c`, `src/libAtomVM/module.c`,
 //! `src/libAtomVM/term.c`, `src/libAtomVM/term.h` or
 //! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{
-    encode_beam, encode_compare_desc, ffi, CompareTerm, IffCase, IffChunk,
-    BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
+    encode_beam, encode_compare_desc, encode_module_beam, ffi, BeamCase, CompareTerm, IffCase,
+    IffChunk, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
 };
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -887,4 +887,72 @@ fn memory_estimate_usage_counts_empty_tuple() {
     assert_eq!(&out[..3], &desc[..]);
     let estimate = u64::from_le_bytes(out[3..11].try_into().unwrap());
     assert_eq!(estimate, 1);
+}
+
+// ---------------------------------------------------------------------------
+// module.c / atom.c
+// ---------------------------------------------------------------------------
+
+#[test]
+fn module_load_unknown_import_does_not_deref_null_nif() {
+    // module_build_imported_functions_table used to evaluate
+    // &nifs_get(mfa)->base unconditionally, dereferencing NULL for imports
+    // that are neither BIFs nor NIFs (the common unresolved-call case).
+    let case = BeamCase {
+        atoms: vec![b"somesuchmod".to_vec(), b"somefun".to_vec()],
+        long_format: false,
+        imports: vec![(1, 2, 3)],
+        exports: vec![],
+    };
+    let beam = encode_module_beam(&case);
+    let glb = unsafe { ffi::avm_shim_global_new() };
+    assert!(!glb.is_null());
+    let mut out = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_load(
+            glb,
+            beam.as_ptr(),
+            beam.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    unsafe { ffi::avm_shim_global_destroy(glb) };
+    assert!(ok);
+    assert_eq!(out[0], 1, "module with unresolved import must load");
+}
+
+#[test]
+fn module_load_long_import_names_stay_unresolved() {
+    // atom_write_mfa used to memcpy the module name before its bounds check
+    // (stack overflow for >260-byte names) and the import builder aborted
+    // the load for MFA strings that do not fit. Long imports now stay
+    // unresolved and the module loads.
+    let long_atom = vec![b'x'; 300];
+    let case = BeamCase {
+        atoms: vec![b"m".to_vec(), long_atom],
+        long_format: true,
+        imports: vec![(2, 1, 0)],
+        exports: vec![],
+    };
+    let beam = encode_module_beam(&case);
+    let glb = unsafe { ffi::avm_shim_global_new() };
+    assert!(!glb.is_null());
+    let mut out = vec![0u8; 16384];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_load(
+            glb,
+            beam.as_ptr(),
+            beam.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    unsafe { ffi::avm_shim_global_destroy(glb) };
+    assert!(ok);
+    assert_eq!(out[0], 1, "module with long unresolved import must load");
 }

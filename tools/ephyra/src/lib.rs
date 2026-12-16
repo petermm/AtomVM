@@ -608,6 +608,14 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_module_load(
+            glb: *mut core::ffi::c_void,
+            beam: *const u8,
+            len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -4694,6 +4702,202 @@ pub fn timer_cases() -> impl Gen<Value = TimerCase> {
         TimerCase { expiries, ops }
     })
     .with_shrink(shrink_timer_case)
+}
+
+// ---------------------------------------------------------------------------
+// BEAM module loading
+// ---------------------------------------------------------------------------
+
+/// A generated minimal BEAM module: an atoms table, an import table, an
+/// export table, and a code chunk whose stream is a single int_call_end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BeamCase {
+    pub atoms: Vec<Vec<u8>>,
+    pub long_format: bool,
+    pub imports: Vec<(u32, u32, u32)>,
+    pub exports: Vec<(u32, u32, u32)>,
+}
+
+fn encode_atoms_short(atoms: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for atom in atoms {
+        out.push(atom.len() as u8);
+        out.extend_from_slice(atom);
+    }
+    out
+}
+
+fn encode_atoms_long(atoms: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for atom in atoms {
+        let len = atom.len();
+        debug_assert!(len <= 2047);
+        if len <= 15 {
+            out.push((len as u8) << 4);
+        } else {
+            out.push(0x08 | (((len >> 8) as u8) << 5));
+            out.push((len & 0xFF) as u8);
+        }
+        out.extend_from_slice(atom);
+    }
+    out
+}
+
+/// Encodes a minimal loadable BEAM: AtU8 atoms, ImpT imports, ExpT exports
+/// and a Code chunk (28-byte header with zero labels, then int_call_end).
+pub fn encode_module_beam(case: &BeamCase) -> Vec<u8> {
+    let mut atoms_data = Vec::new();
+    let count = case.atoms.len() as i32;
+    let signed_count = if case.long_format { -count } else { count };
+    atoms_data.extend_from_slice(&signed_count.to_be_bytes());
+    if case.long_format {
+        atoms_data.extend_from_slice(&encode_atoms_long(&case.atoms));
+    } else {
+        atoms_data.extend_from_slice(&encode_atoms_short(&case.atoms));
+    }
+
+    let mut imports_data = Vec::new();
+    imports_data.extend_from_slice(&(case.imports.len() as u32).to_be_bytes());
+    for (module, function, arity) in &case.imports {
+        imports_data.extend_from_slice(&module.to_be_bytes());
+        imports_data.extend_from_slice(&function.to_be_bytes());
+        imports_data.extend_from_slice(&arity.to_be_bytes());
+    }
+
+    let mut exports_data = Vec::new();
+    exports_data.extend_from_slice(&(case.exports.len() as u32).to_be_bytes());
+    for (atom_id, arity, label) in &case.exports {
+        exports_data.extend_from_slice(&atom_id.to_be_bytes());
+        exports_data.extend_from_slice(&arity.to_be_bytes());
+        exports_data.extend_from_slice(&label.to_be_bytes());
+    }
+
+    // CodeChunk overlays the chunk header (name+size), so its fields are:
+    // info_size, version, opcode_max, labels, functions_count (5 words of
+    // chunk data), followed by the instruction stream.
+    let mut code_data = vec![0u8; 20];
+    code_data.push(3);
+
+    encode_beam(&IffCase {
+        chunks: vec![
+            IffChunk {
+                name: *b"AtU8",
+                data: atoms_data,
+            },
+            IffChunk {
+                name: *b"Code",
+                data: code_data,
+            },
+            IffChunk {
+                name: *b"ImpT",
+                data: imports_data,
+            },
+            IffChunk {
+                name: *b"ExpT",
+                data: exports_data,
+            },
+        ],
+    })
+}
+
+#[ephyra::generator]
+pub fn beam_case_support(case: &BeamCase) -> bool {
+    !case.atoms.is_empty()
+        && case.atoms.len() <= 16
+        && case
+            .atoms
+            .iter()
+            .all(|a| a.len() <= 2047 && (case.long_format || a.len() <= 255))
+        && case.imports.len() <= 16
+        && case.exports.len() <= 16
+        && case.imports.iter().all(|&(m, f, _)| {
+            m >= 1 && f >= 1 && (m as usize) <= case.atoms.len() && (f as usize) <= case.atoms.len()
+        })
+        && case
+            .exports
+            .iter()
+            .all(|&(f, _, _)| f >= 1 && (f as usize) <= case.atoms.len())
+}
+
+pub fn beam_case_metrics(case: &BeamCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("atoms", case.atoms.len() as f64),
+        ("imports", case.imports.len() as f64),
+        ("exports", case.exports.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_beam_case(case: &BeamCase) -> Vec<BeamCase> {
+    let mut candidates = Vec::new();
+    if let Some(first) = case.atoms.first() {
+        let minimal = BeamCase {
+            atoms: vec![first.clone()],
+            long_format: case.long_format,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        };
+        if encode_module_beam(&minimal).len() < encode_module_beam(case).len() {
+            candidates.push(minimal);
+        }
+    }
+    candidates
+}
+
+fn gen_beam_atom(g: &mut Source, long_format: bool) -> Vec<u8> {
+    match g.index(6) {
+        0 => (*g.pick(&[
+            &b"m"[..],
+            &b"hello"[..],
+            &b"lists"[..],
+            &b"erlang"[..],
+            &b"undefined"[..],
+        ]))
+        .to_vec(),
+        1 => {
+            let len = g.int(1usize..=16);
+            draw_bytes(g, len)
+        }
+        2 if long_format => {
+            let len = *g.pick(&[0usize, 15, 16, 255, 256, 300]);
+            draw_bytes(g, len)
+        }
+        _ => {
+            let len = g.int(0usize..=64);
+            draw_bytes(g, len)
+        }
+    }
+}
+
+#[ephyra::generator(beam_case_support, metrics = beam_case_metrics)]
+pub fn beam_cases() -> impl Gen<Value = BeamCase> {
+    (|g: &mut Source| {
+        let long_format = g.bool_with(0.35);
+        let atom_count = 1 + g.int(0usize..=7);
+        let atoms: Vec<Vec<u8>> = (0..atom_count)
+            .map(|_| gen_beam_atom(g, long_format))
+            .collect();
+        let max_id = atoms.len() as u32;
+        let imports: Vec<(u32, u32, u32)> = (0..g.int(0usize..=6))
+            .map(|_| (g.int(1u32..=max_id), g.int(1u32..=max_id), g.int(0u32..=10)))
+            .collect();
+        let exports: Vec<(u32, u32, u32)> = (0..g.int(0usize..=6))
+            .map(|_| {
+                (
+                    g.int(1u32..=max_id),
+                    g.int(0u32..=10),
+                    *g.pick(&[1u32, 2, 3, 17, 100]),
+                )
+            })
+            .collect();
+        BeamCase {
+            atoms,
+            long_format,
+            imports,
+            exports,
+        }
+    })
+    .with_shrink(shrink_beam_case)
 }
 
 // ---------------------------------------------------------------------------
