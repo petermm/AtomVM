@@ -191,6 +191,20 @@ pub mod ffi {
         pub fn avm_shim_unicode_buf_is_ascii(buf: *const u8, len: usize) -> bool;
         pub fn avm_shim_unicode_latin1_buf_size_as_utf8(buf: *const u8, len: usize) -> usize;
         pub fn avm_shim_unicode_is_valid_codepoint(codepoint: u32) -> bool;
+        pub fn avm_shim_external_roundtrip(
+            desc: *const u8,
+            desc_len: usize,
+            serialized_out: *mut u8,
+            serialized_cap: usize,
+            serialized_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_external_validate_raw(
+            buf: *const u8,
+            len: usize,
+            required_heap: *mut usize,
+            required_stack: *mut usize,
+            bytes_read: *mut usize,
+        ) -> bool;
         pub fn avm_shim_intn_cmpu(a: *const u32, a_len: usize, b: *const u32, b_len: usize) -> i32;
         pub fn avm_shim_intn_cmp(
             a: *const u32,
@@ -792,6 +806,467 @@ pub fn slice_cases() -> impl Gen<Value = SliceCase> {
         }
     })
     .with_shrink(shrink_slice_case)
+}
+
+// ---------------------------------------------------------------------------
+// external term serialization / deserialization
+// ---------------------------------------------------------------------------
+
+const EXT_DESC_NIL: u8 = 0;
+const EXT_DESC_INT: u8 = 1;
+const EXT_DESC_BIGINT: u8 = 2;
+const EXT_DESC_FLOAT: u8 = 3;
+const EXT_DESC_BINARY: u8 = 4;
+const EXT_DESC_BITSTRING: u8 = 5;
+const EXT_DESC_TUPLE: u8 = 6;
+const EXT_DESC_LIST: u8 = 7;
+const EXT_DESC_MAP: u8 = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalTermCase {
+    pub desc: Vec<u8>,
+}
+
+impl ExternalTermCase {
+    pub fn size(&self) -> u64 {
+        self.desc.len() as u64
+    }
+}
+
+fn read_desc_u16(bytes: &[u8], pos: usize) -> Option<u16> {
+    let slice = bytes.get(pos..pos + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_desc_u64(bytes: &[u8], pos: usize) -> Option<u64> {
+    let slice = bytes.get(pos..pos + 8)?;
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(slice);
+    Some(u64::from_le_bytes(arr))
+}
+
+fn validate_external_desc_at(bytes: &[u8], pos: usize, depth: usize) -> Option<usize> {
+    if depth > 8 {
+        return None;
+    }
+    let tag = *bytes.get(pos)?;
+    let mut p = pos + 1;
+    match tag {
+        EXT_DESC_NIL => Some(p),
+        EXT_DESC_INT => {
+            read_desc_u64(bytes, p)?;
+            Some(p + 8)
+        }
+        EXT_DESC_BIGINT => {
+            let len = *bytes.get(p)? as usize;
+            p += 1;
+            let sign = *bytes.get(p)?;
+            p += 1;
+            if len == 0 || len > 32 || sign > 1 || bytes.len().saturating_sub(p) < len {
+                return None;
+            }
+            Some(p + len)
+        }
+        EXT_DESC_FLOAT => {
+            let bits = read_desc_u64(bytes, p)?;
+            if !f64::from_bits(bits).is_finite() {
+                return None;
+            }
+            Some(p + 8)
+        }
+        EXT_DESC_BINARY => {
+            let len = read_desc_u16(bytes, p)? as usize;
+            p += 2;
+            if len >= 64 || bytes.len().saturating_sub(p) < len {
+                return None;
+            }
+            Some(p + len)
+        }
+        EXT_DESC_BITSTRING => {
+            let trailing = *bytes.get(p)?;
+            p += 1;
+            let len = read_desc_u16(bytes, p)? as usize;
+            p += 2;
+            if !(1..=7).contains(&trailing)
+                || len == 0
+                || len >= 64
+                || bytes.len().saturating_sub(p) < len
+            {
+                return None;
+            }
+            Some(p + len)
+        }
+        EXT_DESC_TUPLE => {
+            let arity = read_desc_u16(bytes, p)? as usize;
+            p += 2;
+            if arity > 1024 {
+                return None;
+            }
+            for _ in 0..arity {
+                p = validate_external_desc_at(bytes, p, depth + 1)?;
+            }
+            Some(p)
+        }
+        EXT_DESC_LIST => {
+            let count = read_desc_u16(bytes, p)? as usize;
+            p += 2;
+            if count > 256 {
+                return None;
+            }
+            for _ in 0..count {
+                p = validate_external_desc_at(bytes, p, depth + 1)?;
+            }
+            p = validate_external_desc_at(bytes, p, depth + 1)?;
+            Some(p)
+        }
+        EXT_DESC_MAP => {
+            let count = *bytes.get(p)? as usize;
+            p += 1;
+            if count > 32 {
+                return None;
+            }
+            let mut prev: Option<i64> = None;
+            for _ in 0..count {
+                if *bytes.get(p)? != EXT_DESC_INT {
+                    return None;
+                }
+                p += 1;
+                let key = read_desc_u64(bytes, p)? as i64;
+                p += 8;
+                if let Some(prev_key) = prev {
+                    if key <= prev_key {
+                        return None;
+                    }
+                }
+                prev = Some(key);
+                p = validate_external_desc_at(bytes, p, depth + 1)?;
+            }
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+fn validate_external_desc(bytes: &[u8]) -> bool {
+    bytes.len() <= 4096 && validate_external_desc_at(bytes, 0, 0) == Some(bytes.len())
+}
+
+#[ephyra::generator]
+pub fn external_term_case_support(case: &ExternalTermCase) -> bool {
+    validate_external_desc(&case.desc)
+}
+
+pub fn external_term_case_metrics(
+    case: &ExternalTermCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("desc_len", case.desc.len() as f64),
+        ("tag", case.desc.first().copied().unwrap_or(0) as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_external_term_case(case: &ExternalTermCase) -> Vec<ExternalTermCase> {
+    let mut out = Vec::new();
+    let mut int_zero = vec![EXT_DESC_INT];
+    int_zero.extend_from_slice(&0i64.to_le_bytes());
+    for candidate in [vec![EXT_DESC_NIL], int_zero, vec![EXT_DESC_BINARY, 0, 0]] {
+        if candidate.len() < case.desc.len() && candidate != case.desc {
+            out.push(ExternalTermCase { desc: candidate });
+        }
+    }
+    out
+}
+
+fn gen_external_leaf(g: &mut Source, out: &mut Vec<u8>) {
+    match g.index(6) {
+        0 => out.push(EXT_DESC_NIL),
+        1 => {
+            out.push(EXT_DESC_INT);
+            let value = match g.index(5) {
+                0 => *g.pick(&[
+                    0i64,
+                    1,
+                    127,
+                    128,
+                    255,
+                    256,
+                    -1,
+                    -128,
+                    -129,
+                    i32::MIN as i64,
+                    i32::MAX as i64,
+                    i64::MIN,
+                    i64::MAX,
+                ]),
+                1 => g.int(-1000i64..=1000),
+                2 => g.int(i32::MIN as i64..=i32::MAX as i64),
+                3 => *g.pick(&[i64::MIN, i64::MAX, -(1i64 << 60), (1i64 << 60) - 1]),
+                _ => draw_u64(g) as i64,
+            };
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        2 => {
+            out.push(EXT_DESC_BIGINT);
+            let len = match g.index(4) {
+                0 => *g.pick(&[1usize, 8, 9, 16, 31, 32]),
+                1 => g.int(1usize..=32),
+                2 => g.int(1usize..=8),
+                _ => g.int(8usize..=16).min(32),
+            };
+            let sign = if g.bool_with(0.5) { 0u8 } else { 1u8 };
+            out.push(len as u8);
+            out.push(sign);
+            let high_nonzero = g.bool_with(0.7);
+            for i in 0..len {
+                let byte = if high_nonzero && i + 1 == len {
+                    let b = g.int(1u8..=255);
+                    b
+                } else {
+                    g.int(0u8..=255)
+                };
+                out.push(byte);
+            }
+        }
+        3 => {
+            out.push(EXT_DESC_FLOAT);
+            let bits = match g.index(5) {
+                0 => *g.pick(&[
+                    0.0f64.to_bits(),
+                    (-0.0f64).to_bits(),
+                    1.0f64.to_bits(),
+                    (-1.5f64).to_bits(),
+                    0.5f64.to_bits(),
+                    f64::MAX.to_bits(),
+                    f64::MIN_POSITIVE.to_bits(),
+                    f64::from_bits(1).to_bits(),
+                ]),
+                1 => ((g.int(-100_000i32..=100_000) as f64) / 100.0).to_bits(),
+                2 => draw_finite_float_bits(g),
+                _ => draw_finite_float_bits(g),
+            };
+            let bits = if f64::from_bits(bits).is_finite() {
+                bits
+            } else {
+                0
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        4 => {
+            out.push(EXT_DESC_BINARY);
+            let len = match g.index(4) {
+                0 => 0,
+                1 => g.int(0usize..=8),
+                2 => g.int(0usize..=63),
+                _ => *g.pick(&[0usize, 1, 7, 8, 16, 32, 63]),
+            };
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            for _ in 0..len {
+                out.push(g.int(0u8..=255));
+            }
+        }
+        5 => {
+            out.push(EXT_DESC_BITSTRING);
+            let trailing = *g.pick(&[1u8, 2, 3, 7]);
+            let len = match g.index(3) {
+                0 => 1,
+                1 => g.int(1usize..=8),
+                _ => g.int(1usize..=63),
+            };
+            out.push(trailing);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            for _ in 0..len {
+                out.push(g.int(0u8..=255));
+            }
+        }
+        _ => out.push(EXT_DESC_NIL),
+    }
+}
+
+fn gen_external_desc(g: &mut Source, depth: usize, out: &mut Vec<u8>) {
+    if depth >= 4 || g.bool_with(0.35) {
+        gen_external_leaf(g, out);
+        return;
+    }
+    match g.index(9) {
+        0..=4 => gen_external_leaf(g, out),
+        5 => {
+            out.push(EXT_DESC_TUPLE);
+            let arity = match g.index(5) {
+                0 => 0,
+                1 => g.int(0usize..=4),
+                2 => g.int(0usize..=16),
+                3 => *g.pick(&[255usize, 256, 300]),
+                _ => g.int(0usize..=32),
+            };
+            out.extend_from_slice(&(arity as u16).to_le_bytes());
+            if arity >= 64 {
+                for _ in 0..arity {
+                    out.push(EXT_DESC_NIL);
+                }
+            } else if arity >= 16 {
+                for _ in 0..arity {
+                    gen_external_leaf(g, out);
+                }
+            } else {
+                for _ in 0..arity {
+                    gen_external_desc(g, depth + 1, out);
+                }
+            }
+        }
+        6 => {
+            out.push(EXT_DESC_LIST);
+            let count = match g.index(5) {
+                0 => 0,
+                1 => g.int(0usize..=4),
+                2 => g.int(0usize..=16),
+                3 => *g.pick(&[0usize, 1, 2, 8, 16, 32, 64]),
+                _ => g.int(0usize..=32),
+            };
+            out.extend_from_slice(&(count as u16).to_le_bytes());
+            if count >= 32 {
+                for _ in 0..count {
+                    gen_external_leaf(g, out);
+                }
+            } else {
+                for _ in 0..count {
+                    gen_external_desc(g, depth + 1, out);
+                }
+            }
+            if g.bool_with(0.8) {
+                out.push(EXT_DESC_NIL);
+            } else {
+                gen_external_desc(g, depth + 1, out);
+            }
+        }
+        7 => {
+            out.push(EXT_DESC_MAP);
+            let count = match g.index(4) {
+                0 => 0,
+                1 => g.int(0usize..=3),
+                2 => g.int(0usize..=8),
+                _ => *g.pick(&[0usize, 1, 2, 4, 8]),
+            };
+            out.push(count as u8);
+            let base = *g.pick(&[0i64, -10, 250, 1000, -1000, i32::MAX as i64 - 8]);
+            for i in 0..count {
+                out.push(EXT_DESC_INT);
+                out.extend_from_slice(&(base + i as i64).to_le_bytes());
+                gen_external_desc(g, depth + 1, out);
+            }
+        }
+        8 => {
+            out.push(EXT_DESC_LIST);
+            let count = 2usize;
+            out.extend_from_slice(&(count as u16).to_le_bytes());
+            // A short ASCII-friendly character list exercises STRING_EXT.
+            for _ in 0..count {
+                out.push(EXT_DESC_INT);
+                out.extend_from_slice(&(g.int(0i64..=255)).to_le_bytes());
+            }
+            out.push(EXT_DESC_NIL);
+        }
+        _ => gen_external_leaf(g, out),
+    }
+}
+
+#[ephyra::generator(
+    external_term_case_support,
+    metrics = external_term_case_metrics
+)]
+pub fn external_term_cases() -> impl Gen<Value = ExternalTermCase> {
+    (|g: &mut Source| {
+        let mut desc = Vec::new();
+        gen_external_desc(g, 0, &mut desc);
+        if desc.len() > 4096 || !validate_external_desc(&desc) {
+            desc = vec![EXT_DESC_NIL];
+        }
+        ExternalTermCase { desc }
+    })
+    .with_shrink(shrink_external_term_case)
+}
+
+/// Arbitrary raw external-term bytes for validator robustness checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawExternalCase {
+    pub bytes: Vec<u8>,
+}
+
+impl RawExternalCase {
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn raw_external_case_support(case: &RawExternalCase) -> bool {
+    case.bytes.len() <= 64
+}
+
+pub fn raw_external_case_metrics(case: &RawExternalCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.bytes.len() as f64),
+        ("tag", case.bytes.first().copied().unwrap_or(0) as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_raw_external_case(case: &RawExternalCase) -> Vec<RawExternalCase> {
+    let mut out = Vec::new();
+    if !case.bytes.is_empty() {
+        out.push(RawExternalCase { bytes: Vec::new() });
+        if case.bytes.len() > 1 {
+            out.push(RawExternalCase {
+                bytes: case.bytes[..case.bytes.len() / 2].to_vec(),
+            });
+            out.push(RawExternalCase {
+                bytes: case.bytes[1..].to_vec(),
+            });
+        }
+    }
+    out
+}
+
+const EXTERNAL_TAGS: [u8; 20] = [
+    70, 77, 88, 90, 97, 98, 100, 104, 105, 106, 107, 108, 109, 110, 112, 113, 116, 118, 119, 120,
+];
+
+const EXTERNAL_INTERESTING_BYTES: [u8; 16] =
+    [0, 1, 2, 3, 4, 8, 16, 29, 30, 31, 32, 63, 64, 127, 128, 255];
+
+#[ephyra::generator(
+    raw_external_case_support,
+    metrics = raw_external_case_metrics
+)]
+pub fn raw_external_cases() -> impl Gen<Value = RawExternalCase> {
+    (|g: &mut Source| {
+        let len = match g.index(4) {
+            0 => 0,
+            1 => g.int(0usize..=8),
+            2 => g.int(0usize..=64),
+            _ => *g.pick(&[1usize, 2, 3, 4, 5, 6, 9, 30, 34, 63, 64]),
+        };
+        let mut bytes = Vec::with_capacity(len);
+        if len != 0 {
+            if g.bool_with(0.75) {
+                bytes.push(EXTERNAL_TAGS[g.index(EXTERNAL_TAGS.len())]);
+            } else {
+                bytes.push(g.int(0u8..=255));
+            }
+            for _ in 1..len {
+                if g.bool_with(0.5) {
+                    bytes.push(
+                        EXTERNAL_INTERESTING_BYTES[g.index(EXTERNAL_INTERESTING_BYTES.len())],
+                    );
+                } else {
+                    bytes.push(g.int(0u8..=255));
+                }
+            }
+        }
+        RawExternalCase { bytes }
+    })
+    .with_shrink(shrink_raw_external_case)
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,8 @@
 //!
 //! Each test pins a minimal input that previously triggered undefined
 //! behaviour, an out-of-bounds access, or an incorrect result in
-//! `src/libAtomVM/bitstring.c`, `src/libAtomVM/intn.c` or
+//! `src/libAtomVM/bitstring.c`, `src/libAtomVM/external_term.c`,
+//! `src/libAtomVM/intn.c`, `src/libAtomVM/term.h` or
 //! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{ffi, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE};
@@ -495,6 +496,44 @@ fn intn_is_uint64_accepts_short_magnitudes() {
     assert!(unsafe { ffi::avm_shim_intn_is_uint64(full.as_ptr(), 2) });
     let wide = [0u32, 0, 1];
     assert!(!unsafe { ffi::avm_shim_intn_is_uint64(wide.as_ptr(), 3) });
+}
+
+#[test]
+fn term_from_int_handles_negative_values_without_signed_shift_overflow() {
+    let mut desc = vec![1];
+    desc.extend_from_slice(&(-1i64).to_le_bytes());
+    let mut out = [0u8; 64];
+    let mut len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_external_roundtrip(
+            desc.as_ptr(),
+            desc.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut len,
+        )
+    };
+    assert!(ok);
+    assert_eq!(&out[..len], &[98, 0xFF, 0xFF, 0xFF, 0xFF]);
+}
+
+#[test]
+fn external_term_validator_handles_short_bigint_tag() {
+    for bytes in [&[110u8][..], &[110u8, 8]] {
+        let mut required_heap = 0usize;
+        let mut required_stack = 0usize;
+        let mut bytes_read = 0usize;
+        let valid = unsafe {
+            ffi::avm_shim_external_validate_raw(
+                bytes.as_ptr(),
+                bytes.len(),
+                &mut required_heap,
+                &mut required_stack,
+                &mut bytes_read,
+            )
+        };
+        assert!(!valid, "bytes={bytes:?}");
+    }
 }
 
 #[test]

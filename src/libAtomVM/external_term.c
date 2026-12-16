@@ -1282,6 +1282,9 @@ static int calculate_simple_heap_usage(const uint8_t *external_term_buf, size_t 
         }
 
         case SMALL_BIG_EXT: {
+            if (UNLIKELY(remaining < SMALL_BIG_EXT_BASE_SIZE)) {
+                return INVALID_TERM_SIZE;
+            }
             size_t num_bytes = external_term_buf[1];
             if (UNLIKELY(remaining < (SMALL_BIG_EXT_BASE_SIZE + num_bytes)
                     || num_bytes > INTN_MAX_UNSIGNED_BYTES_SIZE)) {
