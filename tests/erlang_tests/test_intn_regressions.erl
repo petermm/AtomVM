@@ -30,6 +30,7 @@ start() ->
     ok = test_intn_parse(),
     ok = test_float_to_bigint(),
     ok = test_utf32_decode(),
+    ok = test_unaligned_bit_fields(),
     0.
 
 test_intn_division() ->
@@ -140,6 +141,18 @@ test_utf32_decode() ->
             <<0, 1>> -> id(<<16#80, 0, 0, 0>>)
         end,
     ok = expect_badmatch(fun() -> decode_utf32_native(NativeInvalid) end),
+    ok.
+
+test_unaligned_bit_fields() ->
+    B16 = id(<<16#AA, 16#12, 16#34, 16#55>>),
+    <<16#AA:8, X16:16/big, _:8>> = B16,
+    16#1234 = X16,
+    B32 = id(<<16#A5, 0, 0, 0, 16#80>>),
+    <<16#A5:8, X32:32/little>> = B32,
+    16#80000000 = X32,
+    V64 = id(16#0102030405060708),
+    B64 = id(<<16#AA:8, V64:64/big>>),
+    <<16#AA, 1, 2, 3, 4, 5, 6, 7, 8>> = B64,
     ok.
 
 decode_utf32_big(Bin) ->

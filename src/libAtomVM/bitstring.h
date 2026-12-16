@@ -43,7 +43,10 @@ extern "C" {
     } while (0)
 
 #define READ_32LE_UNALIGNED(ptr) \
-    ((((uint8_t *) (ptr))[3] << 24) | (((uint8_t *) (ptr))[2] << 16) | (((uint8_t *) (ptr))[1] << 8) | ((uint8_t *) (ptr))[0])
+    ((((uint32_t) ((const uint8_t *) (ptr))[3]) << 24) \
+        | (((uint32_t) ((const uint8_t *) (ptr))[2]) << 16) \
+        | (((uint32_t) ((const uint8_t *) (ptr))[1]) << 8) \
+        | ((uint32_t) ((const uint8_t *) (ptr))[0]))
 
 #define WRITE_32LE_UNALIGNED(ptr, val)                            \
     do {                                                          \
