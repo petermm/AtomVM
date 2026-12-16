@@ -623,6 +623,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_hash_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -5075,6 +5082,84 @@ pub fn resource_cases() -> impl Gen<Value = ResourceCase> {
         ResourceCase { ops }
     })
     .with_shrink(shrink_resource_case)
+}
+
+// ---------------------------------------------------------------------------
+// crypto hash
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoHashOp {
+    pub algo: Vec<u8>,
+    pub data: CompareTerm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoCase {
+    pub ops: Vec<CryptoHashOp>,
+}
+
+pub fn encode_crypto_ops(case: &CryptoCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        out.extend_from_slice(&(op.algo.len() as u16).to_le_bytes());
+        out.extend_from_slice(&op.algo);
+        encode_compare_term(&op.data, &mut out);
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_case_support(case: &CryptoCase) -> bool {
+    case.ops.len() <= 64 && case.ops.iter().all(|op| op.algo.len() <= 254)
+}
+
+pub fn crypto_case_metrics(case: &CryptoCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_case(case: &CryptoCase) -> Vec<CryptoCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoCase { ops: Vec::new() };
+    if encode_crypto_ops(&empty).len() < encode_crypto_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_case_support, metrics = crypto_case_metrics)]
+pub fn crypto_cases() -> impl Gen<Value = CryptoCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=3),
+            _ => g.int(0usize..=12),
+        };
+        let ops = (0..count)
+            .map(|_| {
+                let algo = match g.index(9) {
+                    0 => b"md5".to_vec(),
+                    1 => b"sha".to_vec(),
+                    2 => b"sha224".to_vec(),
+                    3 => b"sha256".to_vec(),
+                    4 => b"sha384".to_vec(),
+                    5 => b"sha512".to_vec(),
+                    6 => (*g.pick(&[&b"bogus"[..], &b"sha3_256"[..], &b""[..]])).to_vec(),
+                    _ => {
+                        let len = g.int(0usize..=10);
+                        draw_bytes(g, len)
+                    }
+                };
+                CryptoHashOp {
+                    algo,
+                    data: gen_iolist(g, 0),
+                }
+            })
+            .collect();
+        CryptoCase { ops }
+    })
+    .with_shrink(shrink_crypto_case)
 }
 
 // ---------------------------------------------------------------------------
