@@ -131,10 +131,13 @@ existing C test suite.
   is rejected for ECB, and unaligned CBC input returns only complete
   blocks (with padding validated only when block-aligned).
 - `tests/crypto_aead.rs` drives `crypto:crypto_one_time_aead/6,7`
-  (AES-GCM) through its registered NIF against a pure-Rust GCM oracle
-  (GHASH + AES-CTR, pinned to a Python `cryptography` vector), covering
-  default and shortened tags, non-12-byte IVs, binary-only keys/IVs, and
-  the `error` atom returned on authentication failure.
+  (AES-GCM, AES-CCM and ChaCha20-Poly1305) through its registered NIF
+  against pure-Rust AEAD oracles (GHASH + AES-CTR, CCM formatting with
+  padded AAD sections, and ChaCha20 with a limb-based Poly1305), pinned
+  to Python `cryptography` vectors. It covers default and shortened
+  tags (CCM tags must be even, ChaCha tags must be full-length),
+  nonce length rules per family, binary-only keys/IVs, and the `error`
+  atom returned on authentication failure.
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports

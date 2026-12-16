@@ -169,11 +169,278 @@ fn gcm_encrypt(key: &[u8], iv: &[u8], aad: &[u8], plaintext: &[u8]) -> (Vec<u8>,
     (ciphertext, tag)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AeadFamily {
+    Gcm,
+    Ccm,
+    ChaCha,
+}
+
+fn ccm_tag(key: &[u8], nonce: &[u8], aad: &[u8], plaintext: &[u8], tag_len: usize) -> Vec<u8> {
+    let q = 15 - nonce.len();
+    let mut flags = (((tag_len - 2) / 2) as u8) << 3;
+    if !aad.is_empty() {
+        flags |= 0x40;
+    }
+    flags |= (q - 1) as u8;
+    let mut b0 = vec![flags];
+    b0.extend_from_slice(nonce);
+    b0.extend_from_slice(&(plaintext.len() as u64).to_be_bytes()[8 - q..]);
+
+    let mut mac_data = b0;
+    if !aad.is_empty() {
+        if aad.len() < 0xFF00 {
+            mac_data.extend_from_slice(&(aad.len() as u16).to_be_bytes());
+        } else if (aad.len() as u64) < 0x1_0000_0000 {
+            mac_data.extend_from_slice(&[0xFF, 0xFE]);
+            mac_data.extend_from_slice(&(aad.len() as u32).to_be_bytes());
+        } else {
+            mac_data.extend_from_slice(&[0xFF, 0xFF]);
+            mac_data.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+        }
+        mac_data.extend_from_slice(aad);
+        // The encoded associated-data section is padded to a multiple of
+        // 16 octets before the plaintext in the CBC-MAC input.
+        while mac_data.len() % 16 != 0 {
+            mac_data.push(0);
+        }
+    }
+    mac_data.extend_from_slice(plaintext);
+
+    let mut x = [0u8; 16];
+    for chunk in mac_data.chunks(16) {
+        let mut block = [0u8; 16];
+        block[..chunk.len()].copy_from_slice(chunk);
+        for i in 0..16 {
+            x[i] ^= block[i];
+        }
+        x = aes_encrypt_block(key, &x);
+    }
+
+    let mut counter_block = vec![(q - 1) as u8];
+    counter_block.extend_from_slice(nonce);
+    counter_block.resize(16, 0);
+    let s0 = aes_encrypt_block(key, &counter_block.try_into().unwrap());
+    (0..tag_len).map(|i| x[i] ^ s0[i]).collect()
+}
+
+fn ccm_crypt(key: &[u8], nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let q = 15 - nonce.len();
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter: u64 = 1;
+    for chunk in data.chunks(16) {
+        let mut counter_block = vec![(q - 1) as u8];
+        counter_block.extend_from_slice(nonce);
+        counter_block.extend_from_slice(&counter.to_be_bytes()[8 - q..]);
+        debug_assert_eq!(counter_block.len(), 16);
+        let stream = aes_encrypt_block(key, &counter_block.try_into().unwrap());
+        for i in 0..chunk.len() {
+            out.push(chunk[i] ^ stream[i]);
+        }
+        counter += 1;
+    }
+    out
+}
+
+fn ccm_encrypt(
+    key: &[u8],
+    nonce: &[u8],
+    aad: &[u8],
+    plaintext: &[u8],
+    tag_len: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let ciphertext = ccm_crypt(key, nonce, plaintext);
+    let tag = ccm_tag(key, nonce, aad, plaintext, tag_len);
+    (ciphertext, tag)
+}
+
+fn chacha_quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(12);
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(7);
+}
+
+fn chacha20_block(key: &[u8; 32], nonce: &[u8; 12], counter: u32) -> [u8; 64] {
+    let constants: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+    let mut state = [0u32; 16];
+    state[..4].copy_from_slice(&constants);
+    for i in 0..8 {
+        state[4 + i] = u32::from_le_bytes(key[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    state[12] = counter;
+    for i in 0..3 {
+        state[13 + i] = u32::from_le_bytes(nonce[i * 4..i * 4 + 4].try_into().unwrap());
+    }
+    let mut working = state;
+    for _ in 0..10 {
+        chacha_quarter_round(&mut working, 0, 4, 8, 12);
+        chacha_quarter_round(&mut working, 1, 5, 9, 13);
+        chacha_quarter_round(&mut working, 2, 6, 10, 14);
+        chacha_quarter_round(&mut working, 3, 7, 11, 15);
+        chacha_quarter_round(&mut working, 0, 5, 10, 15);
+        chacha_quarter_round(&mut working, 1, 6, 11, 12);
+        chacha_quarter_round(&mut working, 2, 7, 8, 13);
+        chacha_quarter_round(&mut working, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        out[i * 4..i * 4 + 4].copy_from_slice(&working[i].wrapping_add(state[i]).to_le_bytes());
+    }
+    out
+}
+
+fn chacha20_crypt(key: &[u8; 32], nonce: &[u8; 12], initial_counter: u32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut counter = initial_counter;
+    for chunk in data.chunks(64) {
+        let stream = chacha20_block(key, nonce, counter);
+        counter = counter.wrapping_add(1);
+        for i in 0..chunk.len() {
+            out.push(chunk[i] ^ stream[i]);
+        }
+    }
+    out
+}
+
+// Minimal 192-bit unsigned arithmetic for Poly1305 modulo 2^130 - 5.
+type U192 = [u64; 3];
+
+fn u192_from_u128_le(bytes: &[u8]) -> U192 {
+    let mut out = [0u64; 3];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i / 8] |= (b as u64) << (8 * (i % 8));
+    }
+    out
+}
+
+fn u192_cmp(a: &U192, b: &U192) -> std::cmp::Ordering {
+    for i in (0..3).rev() {
+        match a[i].cmp(&b[i]) {
+            std::cmp::Ordering::Equal => continue,
+            other => return other,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn u192_add(a: &U192, b: &U192) -> U192 {
+    let mut out = [0u64; 3];
+    let mut carry = 0u64;
+    for i in 0..3 {
+        let (v1, c1) = a[i].overflowing_add(b[i]);
+        let (v2, c2) = v1.overflowing_add(carry);
+        out[i] = v2;
+        carry = u64::from(c1) + u64::from(c2);
+    }
+    out
+}
+
+fn poly_p() -> U192 {
+    // 2^130 - 5
+    [(u64::MAX - 4), u64::MAX, 3]
+}
+
+fn u192_sub(a: &U192, b: &U192) -> U192 {
+    let mut out = [0u64; 3];
+    let mut borrow = 0i128;
+    for i in 0..3 {
+        let v = a[i] as i128 - b[i] as i128 - borrow;
+        out[i] = v as u64;
+        borrow = if v < 0 { 1 } else { 0 };
+    }
+    out
+}
+
+fn u192_addmod(a: &U192, b: &U192) -> U192 {
+    let sum = u192_add(a, b);
+    if u192_cmp(&sum, &poly_p()) != std::cmp::Ordering::Less {
+        u192_sub(&sum, &poly_p())
+    } else {
+        sum
+    }
+}
+
+fn u192_bit(a: &U192, i: usize) -> bool {
+    (a[i / 64] >> (i % 64)) & 1 == 1
+}
+
+fn u192_mulmod(a: &U192, b: &U192) -> U192 {
+    let mut result = [0u64; 3];
+    let mut aa = *a;
+    for i in 0..130 {
+        if u192_bit(b, i) {
+            result = u192_addmod(&result, &aa);
+        }
+        aa = u192_addmod(&aa, &aa);
+    }
+    result
+}
+
+fn poly1305_tag(key: &[u8; 32], data: &[u8]) -> [u8; 16] {
+    let r_bytes: [u8; 16] = key[..16].try_into().unwrap();
+    let mut r = u128::from_le_bytes(r_bytes) & 0x0FFF_FFFC_0FFF_FFFC_0FFF_FFFC_0FFF_FFFFu128;
+    let r192: U192 = [r as u64, (r >> 64) as u64, 0];
+    let s = u128::from_le_bytes(key[16..32].try_into().unwrap());
+    let mut acc: U192 = [0, 0, 0];
+    for chunk in data.chunks(16) {
+        let mut n = u192_from_u128_le(chunk);
+        // Add the 1 bit at position 8*len.
+        let bit = chunk.len() * 8;
+        n[bit / 64] |= 1u64 << (bit % 64);
+        acc = u192_mulmod(&u192_addmod(&acc, &n), &r192);
+    }
+    let s192: U192 = [s as u64, (s >> 64) as u64, 0];
+    let total = u192_add(&acc, &s192);
+    let mut tag = [0u8; 16];
+    tag[..8].copy_from_slice(&total[0].to_le_bytes());
+    tag[8..].copy_from_slice(&total[1].to_le_bytes());
+    let _ = &mut r;
+    tag
+}
+
+fn chacha20_poly1305_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> (Vec<u8>, [u8; 16]) {
+    let poly_key_full = chacha20_block(key, nonce, 0);
+    let poly_key: [u8; 32] = poly_key_full[..32].try_into().unwrap();
+    let ciphertext = chacha20_crypt(key, nonce, 1, plaintext);
+    let mut mac_data = Vec::new();
+    mac_data.extend_from_slice(aad);
+    while mac_data.len() % 16 != 0 {
+        mac_data.push(0);
+    }
+    let ct_start = mac_data.len();
+    mac_data.extend_from_slice(&ciphertext);
+    while (mac_data.len() - ct_start) % 16 != 0 {
+        mac_data.push(0);
+    }
+    mac_data.extend_from_slice(&(aad.len() as u64).to_le_bytes());
+    mac_data.extend_from_slice(&(ciphertext.len() as u64).to_le_bytes());
+    let tag = poly1305_tag(&poly_key, &mac_data);
+    (ciphertext, tag)
+}
+
 fn expected(op: &CryptoAeadOp) -> AeadResult {
-    let key_len = match op.cipher.as_slice() {
-        b"aes_128_gcm" => 16,
-        b"aes_192_gcm" => 24,
-        b"aes_256_gcm" => 32,
+    let (key_len, family) = match op.cipher.as_slice() {
+        b"aes_128_gcm" => (16, AeadFamily::Gcm),
+        b"aes_192_gcm" => (24, AeadFamily::Gcm),
+        b"aes_256_gcm" => (32, AeadFamily::Gcm),
+        b"aes_128_ccm" => (16, AeadFamily::Ccm),
+        b"aes_192_ccm" => (24, AeadFamily::Ccm),
+        b"aes_256_ccm" => (32, AeadFamily::Ccm),
+        b"chacha20_poly1305" => (32, AeadFamily::ChaCha),
         _ => return AeadResult::Fail,
     };
     let (CompareTerm::Binary(key), CompareTerm::Binary(iv)) = (&op.key, &op.iv) else {
@@ -182,51 +449,87 @@ fn expected(op: &CryptoAeadOp) -> AeadResult {
     if key.len() != key_len {
         return AeadResult::Fail;
     }
-    if iv.is_empty() {
-        // PSA rejects zero-length GCM nonces.
+    let nonce_ok = match family {
+        AeadFamily::Gcm => !iv.is_empty(),
+        AeadFamily::Ccm => (7..=13).contains(&iv.len()),
+        AeadFamily::ChaCha => iv.len() == 12,
+    };
+    if !nonce_ok {
         return AeadResult::Fail;
     }
     let (Some(intext), Some(aad)) = (flatten(&op.intext), flatten(&op.aad)) else {
         return AeadResult::Fail;
     };
+    let tag_len_valid = |tag_len: usize| match family {
+        AeadFamily::Ccm => (4..=16).contains(&tag_len) && tag_len % 2 == 0,
+        // PSA does not offer shortened tags for ChaCha20-Poly1305.
+        AeadFamily::ChaCha => tag_len == 16,
+        _ => (4..=16).contains(&tag_len),
+    };
+    let encrypt_full = |tag_len: usize| -> (Vec<u8>, Vec<u8>) {
+        match family {
+            AeadFamily::Gcm => {
+                let (ct, tag) = gcm_encrypt(key, iv, &aad, &intext);
+                (ct, tag[..tag_len].to_vec())
+            }
+            AeadFamily::Ccm => ccm_encrypt(key, iv, &aad, &intext, tag_len),
+            AeadFamily::ChaCha => {
+                let (ct, tag) = chacha20_poly1305_encrypt(
+                    key.as_slice().try_into().unwrap(),
+                    iv.as_slice().try_into().unwrap(),
+                    &aad,
+                    &intext,
+                );
+                (ct, tag[..tag_len].to_vec())
+            }
+        }
+    };
     match &op.mode {
         AeadMode::EncryptDefaultTag => {
-            let (ciphertext, tag) = gcm_encrypt(key, iv, &aad, &intext);
+            let (ciphertext, tag) = encrypt_full(16);
             AeadResult::Term(CompareTerm::Tuple(vec![
                 CompareTerm::Binary(ciphertext),
-                CompareTerm::Binary(tag.to_vec()),
+                CompareTerm::Binary(tag),
             ]))
         }
         AeadMode::EncryptTagLength(tag_len) => {
-            if !(4..=16).contains(tag_len) {
+            if !tag_len_valid(*tag_len as usize) {
                 return AeadResult::Fail;
             }
-            let (ciphertext, tag) = gcm_encrypt(key, iv, &aad, &intext);
+            let (ciphertext, tag) = encrypt_full(*tag_len as usize);
             AeadResult::Term(CompareTerm::Tuple(vec![
                 CompareTerm::Binary(ciphertext),
-                CompareTerm::Binary(tag[..*tag_len as usize].to_vec()),
+                CompareTerm::Binary(tag),
             ]))
         }
         AeadMode::Decrypt { tag } => {
             let CompareTerm::Binary(tag_bytes) = tag else {
                 return AeadResult::Fail;
             };
-            if !(4..=16).contains(&tag_bytes.len()) {
+            if !tag_len_valid(tag_bytes.len()) {
                 return AeadResult::Fail;
             }
-            let (ciphertext, expected_tag) = {
-                // Recompute the tag over the supplied ciphertext.
-                let h = u128::from_be_bytes(aes_encrypt_block(key, &[0u8; 16]));
-                let j0 = gcm_j0(h, iv);
-                let calculated = gcm_tag(key, iv, &aad, &intext);
-                (j0, calculated)
-            };
-            if expected_tag[..tag_bytes.len()] != tag_bytes[..] {
+            let (expected_ciphertext_for_tag, expected_tag) = encrypt_full(tag_bytes.len());
+            let _ = expected_ciphertext_for_tag;
+            if expected_tag != *tag_bytes {
                 // Authentication failure is reported as the atom `error`,
                 // not an exception.
                 return AeadResult::Term(CompareTerm::Atom(b"error".to_vec()));
             }
-            let plaintext = gcm_crypt(key, ciphertext, &intext);
+            let plaintext = match family {
+                AeadFamily::Gcm => {
+                    let h = u128::from_be_bytes(aes_encrypt_block(key, &[0u8; 16]));
+                    let j0 = gcm_j0(h, iv);
+                    gcm_crypt(key, j0, &intext)
+                }
+                AeadFamily::Ccm => ccm_crypt(key, iv, &intext),
+                AeadFamily::ChaCha => chacha20_crypt(
+                    key.as_slice().try_into().unwrap(),
+                    iv.as_slice().try_into().unwrap(),
+                    1,
+                    &intext,
+                ),
+            };
             AeadResult::Term(CompareTerm::Binary(plaintext))
         }
     }
@@ -318,4 +621,42 @@ fn gcm_known_vector_and_roundtrip() {
         AeadResult::Term(CompareTerm::Atom(b"error".to_vec())),
         "auth failure returns the error atom"
     );
+}
+
+#[test]
+fn ccm_and_chacha_known_vectors() {
+    // Python cryptography: AESCCM(bytes(range(16))).encrypt(bytes(range(12)), b"abc", b"ad")
+    // = 527790 || 56f96c65b3777615f3559ccf3c1bbcc2 (ciphertext || tag)
+    // ChaCha20Poly1305(bytes(range(32))).encrypt(bytes(range(12)), b"abc", b"ad")
+    // = e8996b || e6dcada2314971a315d1ea62fee7758b
+    let ccm_op = CryptoAeadOp {
+        cipher: b"aes_128_ccm".to_vec(),
+        key: CompareTerm::Binary((0u8..16).collect()),
+        iv: CompareTerm::Binary((0u8..12).collect()),
+        intext: CompareTerm::Binary(b"abc".to_vec()),
+        aad: CompareTerm::Binary(b"ad".to_vec()),
+        mode: AeadMode::EncryptDefaultTag,
+    };
+    let cha_op = CryptoAeadOp {
+        cipher: b"chacha20_poly1305".to_vec(),
+        key: CompareTerm::Binary((0u8..32).collect()),
+        iv: CompareTerm::Binary((0u8..12).collect()),
+        intext: CompareTerm::Binary(b"abc".to_vec()),
+        aad: CompareTerm::Binary(b"ad".to_vec()),
+        mode: AeadMode::EncryptDefaultTag,
+    };
+    for (op, ct_hex, tag_hex) in [
+        (&ccm_op, "527790", "56f96c65b3777615f3559ccf3c1bbcc2"),
+        (&cha_op, "e8996b", "e6dcada2314971a315d1ea62fee7758b"),
+    ] {
+        let expected_term = AeadResult::Term(CompareTerm::Tuple(vec![
+            CompareTerm::Binary(hex_bytes(ct_hex)),
+            CompareTerm::Binary(hex_bytes(tag_hex)),
+        ]));
+        assert_eq!(expected(op), expected_term, "oracle cipher={:?}", op.cipher);
+        let case = CryptoAeadCase {
+            ops: vec![op.clone()],
+        };
+        assert_eq!(run_ops(&case)[0], expected_term, "C cipher={:?}", op.cipher);
+    }
 }
