@@ -43,6 +43,7 @@
 #include "iff.h"
 #include "interop.h"
 #include "intn.h"
+#include "list.h"
 #include "memory.h"
 #include "tempstack.h"
 #include "term.h"
@@ -994,6 +995,172 @@ bool avm_shim_temp_stack_is_empty(void *handle)
 {
     struct AvmShimTempStack *typed = (struct AvmShimTempStack *) handle;
     return temp_stack_is_empty(&typed->stack);
+}
+
+struct AvmShimListNode
+{
+    struct ListHead head;
+    uint64_t id;
+    bool in_list;
+};
+
+struct AvmShimList
+{
+    struct ListHead head;
+    uint32_t node_count;
+    struct AvmShimListNode *nodes;
+};
+
+void *avm_shim_list_new(uint32_t node_count)
+{
+    struct AvmShimList *list = malloc(sizeof(struct AvmShimList));
+    if (IS_NULL_PTR(list)) {
+        return NULL;
+    }
+    list->nodes = calloc(node_count == 0 ? 1 : node_count, sizeof(struct AvmShimListNode));
+    if (IS_NULL_PTR(list->nodes)) {
+        free(list);
+        return NULL;
+    }
+    list->node_count = node_count;
+    list_init(&list->head);
+    for (uint32_t i = 0; i < node_count; i++) {
+        list->nodes[i].id = i;
+        list->nodes[i].in_list = false;
+        list_init(&list->nodes[i].head);
+    }
+    return list;
+}
+
+void avm_shim_list_destroy(void *handle)
+{
+    if (!IS_NULL_PTR(handle)) {
+        struct AvmShimList *list = (struct AvmShimList *) handle;
+        free(list->nodes);
+        free(list);
+    }
+}
+
+static bool avm_shim_list_node_for_insert(
+    struct AvmShimList *list, uint32_t index, struct AvmShimListNode **out)
+{
+    if (index >= list->node_count || list->nodes[index].in_list) {
+        return false;
+    }
+    *out = &list->nodes[index];
+    return true;
+}
+
+static bool avm_shim_list_member(
+    struct AvmShimList *list, uint32_t index, struct AvmShimListNode **out)
+{
+    if (index >= list->node_count || !list->nodes[index].in_list) {
+        return false;
+    }
+    *out = &list->nodes[index];
+    return true;
+}
+
+bool avm_shim_list_prepend(void *handle, uint32_t index)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    struct AvmShimListNode *node;
+    if (!avm_shim_list_node_for_insert(list, index, &node)) {
+        return false;
+    }
+    list_prepend(&list->head, &node->head);
+    node->in_list = true;
+    return true;
+}
+
+bool avm_shim_list_append(void *handle, uint32_t index)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    struct AvmShimListNode *node;
+    if (!avm_shim_list_node_for_insert(list, index, &node)) {
+        return false;
+    }
+    list_append(&list->head, &node->head);
+    node->in_list = true;
+    return true;
+}
+
+bool avm_shim_list_remove(void *handle, uint32_t index)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    struct AvmShimListNode *node;
+    if (!avm_shim_list_member(list, index, &node)) {
+        return false;
+    }
+    list_remove(&node->head);
+    node->in_list = false;
+    return true;
+}
+
+bool avm_shim_list_insert_after(void *handle, uint32_t anchor, uint32_t index)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    struct AvmShimListNode *anchor_node;
+    struct AvmShimListNode *node;
+    if (!avm_shim_list_member(list, anchor, &anchor_node)
+        || !avm_shim_list_node_for_insert(list, index, &node)) {
+        return false;
+    }
+    list_insert(&node->head, &anchor_node->head, anchor_node->head.next);
+    node->in_list = true;
+    return true;
+}
+
+bool avm_shim_list_insert_before(void *handle, uint32_t anchor, uint32_t index)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    struct AvmShimListNode *anchor_node;
+    struct AvmShimListNode *node;
+    if (!avm_shim_list_member(list, anchor, &anchor_node)
+        || !avm_shim_list_node_for_insert(list, index, &node)) {
+        return false;
+    }
+    list_insert(&node->head, anchor_node->head.prev, &anchor_node->head);
+    node->in_list = true;
+    return true;
+}
+
+bool avm_shim_list_snapshot(void *handle, uint64_t *forward, uint32_t forward_cap,
+    uint32_t *forward_len, uint64_t *backward, uint32_t backward_cap,
+    uint32_t *backward_len, bool *is_empty, uint64_t *first, uint64_t *last)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    if (IS_NULL_PTR(list) || IS_NULL_PTR(forward) || IS_NULL_PTR(backward)
+        || IS_NULL_PTR(forward_len) || IS_NULL_PTR(backward_len) || IS_NULL_PTR(is_empty)
+        || IS_NULL_PTR(first) || IS_NULL_PTR(last)) {
+        return false;
+    }
+    *is_empty = list_is_empty(&list->head);
+    uint32_t count = 0;
+    struct ListHead *item;
+    LIST_FOR_EACH (item, &list->head) {
+        if (count >= forward_cap) {
+            return false;
+        }
+        forward[count++] = GET_LIST_ENTRY(item, struct AvmShimListNode, head)->id;
+    }
+    *forward_len = count;
+    uint32_t back_count = 0;
+    for (struct ListHead *rev = list->head.prev; rev != &list->head; rev = rev->prev) {
+        if (back_count >= backward_cap) {
+            return false;
+        }
+        backward[back_count++] = GET_LIST_ENTRY(rev, struct AvmShimListNode, head)->id;
+    }
+    *backward_len = back_count;
+    if (count > 0) {
+        *first = GET_LIST_ENTRY(list_first(&list->head), struct AvmShimListNode, head)->id;
+        *last = GET_LIST_ENTRY(list_last(&list->head), struct AvmShimListNode, head)->id;
+    } else {
+        *first = UINT64_MAX;
+        *last = UINT64_MAX;
+    }
+    return true;
 }
 
 bool avm_shim_atom_table_get_atom_string(struct AtomTable *table, uint32_t index,
