@@ -60,6 +60,7 @@
 #include "otp_crypto.h"
 #include "refc_binary.h"
 #include "scheduler.h"
+#include "smp.h"
 #include "tempstack.h"
 #include "term.h"
 #include "timer_list.h"
@@ -4528,16 +4529,31 @@ void avm_shim_timer_set_reenter(void *handle, int64_t on_id, uint32_t insert_id)
 }
 
 // Mailbox operations against a fresh process context owned by the shim.
-//   0 send:    term descriptor
-//   1 process: move outer list into the inner list (result: signals-null byte)
-//   2 peek:    has byte + term descriptor (nil when empty)
-//   3 next:    advance the receive cursor
-//   4 remove:  remove the message at the cursor and reset it
-//   5 has_next: byte
-//   6 len:     u64le mailbox_len
-//   7 normal_len: u64le mailbox_normal_message_len
-//   8 reset:   reset the receive cursor
-//   9 first:   has byte + term descriptor (nil when empty)
+//   0 send:             term descriptor
+//   1 process:          move outer list to inner list / detach signals
+//   2 peek:             has byte + term descriptor
+//   3 next:             advance the receive cursor
+//   4 remove:           remove the message at the cursor and reset it
+//   5 has_next:         byte
+//   6 len:              u64le mailbox_len
+//   7 normal_len:       u64le mailbox_normal_message_len
+//   8 reset:            reset the receive cursor
+//   9 first:            has byte + term descriptor
+//   10 send term signal:      type u8, term descriptor
+//   11 send immediate signal: type u8, immediate descriptor
+//   12 send ref signal:       type u8, ref_ticks u64le
+//   13 send immediate+ref:    type u8, immediate descriptor, ref_ticks u64le
+//   14 send monitor signal:   type u8
+//   15 send empty-body signal: type u8
+//   16 send process-info signal: sender_pid u32le, mode u8, atom_count u8,
+//                                atom_count * atom descriptors
+//   17 pending:         u64le count + signal summaries
+//   18 requeue:         requeue detached signals behind newer outer messages
+//   19 dispose pending: dispose detached signals into the heap
+//   20 dispose pending unsent: sweep detached term signals immediately
+//   21 destroy mailbox: destroy queued messages, then reinitialize
+//   22 collect:         force GC to sweep heap-disposed message fragments
+//   23 refc stats:      u64le count, total_refs, total_bytes
 #define AVM_SHIM_MAILBOX_SEND 0
 #define AVM_SHIM_MAILBOX_PROCESS 1
 #define AVM_SHIM_MAILBOX_PEEK 2
@@ -4548,6 +4564,142 @@ void avm_shim_timer_set_reenter(void *handle, int64_t on_id, uint32_t insert_id)
 #define AVM_SHIM_MAILBOX_NORMAL_LEN 7
 #define AVM_SHIM_MAILBOX_RESET 8
 #define AVM_SHIM_MAILBOX_FIRST 9
+#define AVM_SHIM_MAILBOX_SEND_TERM_SIGNAL 10
+#define AVM_SHIM_MAILBOX_SEND_IMMEDIATE_SIGNAL 11
+#define AVM_SHIM_MAILBOX_SEND_REF_SIGNAL 12
+#define AVM_SHIM_MAILBOX_SEND_IMMEDIATE_REF_SIGNAL 13
+#define AVM_SHIM_MAILBOX_SEND_MONITOR_SIGNAL 14
+#define AVM_SHIM_MAILBOX_SEND_EMPTY_SIGNAL 15
+#define AVM_SHIM_MAILBOX_SEND_PROCESS_INFO_SIGNAL 16
+#define AVM_SHIM_MAILBOX_PENDING 17
+#define AVM_SHIM_MAILBOX_REQUEUE 18
+#define AVM_SHIM_MAILBOX_DISPOSE_PENDING 19
+#define AVM_SHIM_MAILBOX_DISPOSE_PENDING_UNSENT 20
+#define AVM_SHIM_MAILBOX_DESTROY_MAILBOX 21
+#define AVM_SHIM_MAILBOX_COLLECT 22
+#define AVM_SHIM_MAILBOX_REFC_STATS 23
+#define AVM_SHIM_MAILBOX_MAX_ATOMS 16
+
+static bool avm_shim_mailbox_is_term_signal_type(enum MessageType type)
+{
+    switch (type) {
+        case KillSignal:
+        case TrapAnswerSignal:
+        case SetGroupLeaderSignal:
+        case UnlinkRemoteIDSignal:
+        case UnlinkRemoteIDAckSignal:
+        case LinkExitSignal:
+        case MonitorDownSignal:
+        case AliasMessageSignal:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool avm_shim_mailbox_is_ref_signal_type(enum MessageType type)
+{
+    return type == FlushMonitorSignal || type == FlushInfoMonitorSignal
+        || type == DemonitorSignal;
+}
+
+static bool avm_shim_mailbox_is_immediate_ref_signal_type(enum MessageType type)
+{
+    return type == UnlinkIDSignal || type == UnlinkIDAckSignal;
+}
+
+static bool avm_shim_mailbox_is_empty_body_signal_type(enum MessageType type)
+{
+    return type == GCSignal || type == CodeServerResumeSignal;
+}
+
+static void avm_shim_mailbox_dispose_pending(
+    Context *ctx, MailboxMessage *list, bool unsent)
+{
+    while (list) {
+        MailboxMessage *next = list->next;
+        if (unsent
+            && (list->type == NormalMessage
+                || avm_shim_mailbox_is_term_signal_type(list->type))) {
+            mailbox_message_dispose_unsent(
+                CONTAINER_OF(list, Message, base), ctx->global, false);
+        } else {
+            mailbox_message_dispose(list, &ctx->heap);
+        }
+        list = next;
+    }
+}
+
+static bool avm_shim_mailbox_write_pending(struct AvmShimDescWriter *writer,
+    GlobalContext *glb, MailboxMessage *list)
+{
+    size_t count = 0;
+    for (MailboxMessage *msg = list; msg; msg = msg->next) {
+        count++;
+    }
+    bool ok = avm_shim_desc_write_u64le(writer, (uint64_t) count);
+    while (ok && list) {
+        enum MessageType type = list->type;
+        ok = avm_shim_desc_write_u8(writer, (uint8_t) type);
+        if (!ok) {
+            break;
+        }
+        if (avm_shim_mailbox_is_term_signal_type(type)) {
+            struct TermSignal *signal = CONTAINER_OF(list, struct TermSignal, base);
+            ok = avm_shim_write_term_desc(writer, signal->signal_term, glb, 0);
+        } else if (type == TrapExceptionSignal) {
+            struct ImmediateSignal *signal = CONTAINER_OF(list, struct ImmediateSignal, base);
+            ok = avm_shim_write_term_desc(writer, signal->immediate, glb, 0);
+        } else if (avm_shim_mailbox_is_ref_signal_type(type)) {
+            struct RefSignal *signal = CONTAINER_OF(list, struct RefSignal, base);
+            ok = avm_shim_desc_write_u64le(writer, signal->ref_ticks);
+        } else if (avm_shim_mailbox_is_immediate_ref_signal_type(type)) {
+            struct ImmediateRefSignal *signal
+                = CONTAINER_OF(list, struct ImmediateRefSignal, base);
+            ok = avm_shim_write_term_desc(writer, signal->immediate, glb, 0)
+                && avm_shim_desc_write_u64le(writer, signal->ref_ticks);
+        } else if (type == MonitorSignal) {
+            // The pointer is not serialized; only the signal type and its
+            // presence in the pending list are observable here.
+        } else if (avm_shim_mailbox_is_empty_body_signal_type(type)) {
+            // No payload.
+        } else if (type == ProcessInfoRequestSignal) {
+            struct ProcessInfoRequestSignal *signal
+                = CONTAINER_OF(list, struct ProcessInfoRequestSignal, base);
+            ok = avm_shim_desc_write_u64le(
+                    writer, (uint64_t) (int64_t) signal->sender_pid)
+                && avm_shim_desc_write_u8(writer, (uint8_t) signal->mode)
+                && avm_shim_desc_write_u64le(writer, (uint64_t) signal->atoms_len);
+            for (size_t i = 0; ok && i < signal->atoms_len; i++) {
+                ok = avm_shim_write_term_desc(writer, signal->atoms[i], glb, 0);
+            }
+        } else {
+            ok = false;
+        }
+        list = list->next;
+    }
+    return ok;
+}
+
+static bool avm_shim_mailbox_write_refc_stats(
+    struct AvmShimDescWriter *writer, GlobalContext *glb)
+{
+    uint64_t count = 0;
+    uint64_t refs = 0;
+    uint64_t bytes = 0;
+    struct ListHead *item;
+    struct ListHead *head = synclist_rdlock(&glb->refc_binaries);
+    LIST_FOR_EACH (item, head) {
+        struct RefcBinary *refc = GET_LIST_ENTRY(item, struct RefcBinary, head);
+        count++;
+        refs += (uint64_t) refc_binary_get_refcount(refc);
+        bytes += (uint64_t) refc->size;
+    }
+    synclist_unlock(&glb->refc_binaries);
+    return avm_shim_desc_write_u64le(writer, count)
+        && avm_shim_desc_write_u64le(writer, refs)
+        && avm_shim_desc_write_u64le(writer, bytes);
+}
 
 bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t out_cap, size_t *out_len)
@@ -4561,12 +4713,70 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t op_count = 0;
     while (scan < end) {
         uint8_t opcode = *scan++;
-        if (opcode > AVM_SHIM_MAILBOX_FIRST) {
+        if (opcode > AVM_SHIM_MAILBOX_REFC_STATS) {
             return false;
         }
-        if (opcode == AVM_SHIM_MAILBOX_SEND
-            && !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
-            return false;
+        switch (opcode) {
+            case AVM_SHIM_MAILBOX_SEND:
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_MAILBOX_SEND_TERM_SIGNAL:
+            case AVM_SHIM_MAILBOX_SEND_IMMEDIATE_SIGNAL:
+            case AVM_SHIM_MAILBOX_SEND_REF_SIGNAL:
+            case AVM_SHIM_MAILBOX_SEND_MONITOR_SIGNAL:
+            case AVM_SHIM_MAILBOX_SEND_EMPTY_SIGNAL: {
+                if (scan >= end) {
+                    return false;
+                }
+                scan++;
+                if (opcode == AVM_SHIM_MAILBOX_SEND_TERM_SIGNAL
+                    || opcode == AVM_SHIM_MAILBOX_SEND_IMMEDIATE_SIGNAL) {
+                    if (!avm_shim_external_desc_heap_bound(
+                            &scan, end, 0, &heap_bound, true)) {
+                        return false;
+                    }
+                } else if (opcode == AVM_SHIM_MAILBOX_SEND_REF_SIGNAL) {
+                    if (end - scan < 8) {
+                        return false;
+                    }
+                    scan += 8;
+                }
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_IMMEDIATE_REF_SIGNAL: {
+                if (scan >= end) {
+                    return false;
+                }
+                scan++;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || end - scan < 8) {
+                    return false;
+                }
+                scan += 8;
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_PROCESS_INFO_SIGNAL: {
+                uint32_t sender_pid;
+                uint8_t mode;
+                uint8_t atoms_count;
+                if (!avm_shim_take_u32le(&scan, end, &sender_pid)
+                    || !avm_shim_take_u8(&scan, end, &mode)
+                    || !avm_shim_take_u8(&scan, end, &atoms_count)
+                    || mode > ProcessInfoList || atoms_count > AVM_SHIM_MAILBOX_MAX_ATOMS) {
+                    return false;
+                }
+                for (uint8_t i = 0; i < atoms_count; i++) {
+                    if (!avm_shim_external_desc_heap_bound(
+                            &scan, end, 0, &heap_bound, true)) {
+                        return false;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
         }
         if (++op_count > 4096) {
             return false;
@@ -4584,12 +4794,15 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
         globalcontext_destroy(glb);
         return false;
     }
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
         context_destroy(ctx);
         globalcontext_destroy(glb);
         return false;
     }
+    static struct Monitor avm_shim_mailbox_dummy_monitor;
+    MailboxMessage *pending_signals = NULL;
 
     struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
     const uint8_t *p = ops;
@@ -4607,7 +4820,12 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 break;
             }
             case AVM_SHIM_MAILBOX_PROCESS: {
+                if (!IS_NULL_PTR(pending_signals)) {
+                    ok = false;
+                    break;
+                }
                 MailboxMessage *signals = mailbox_process_outer_list_native(&ctx->mailbox);
+                pending_signals = signals;
                 ok = avm_shim_desc_write_u8(&writer, IS_NULL_PTR(signals) ? 1 : 0);
                 break;
             }
@@ -4646,11 +4864,158 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     && avm_shim_write_term_desc(&writer, out_term, glb, 0);
                 break;
             }
+            case AVM_SHIM_MAILBOX_SEND_TERM_SIGNAL: {
+                uint8_t type;
+                if (!avm_shim_take_u8(&p, end, &type)
+                    || !avm_shim_mailbox_is_term_signal_type((enum MessageType) type)) {
+                    ok = false;
+                    break;
+                }
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send_term_signal(ctx, (enum MessageType) type, t);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_IMMEDIATE_SIGNAL: {
+                uint8_t type;
+                if (!avm_shim_take_u8(&p, end, &type) || type != TrapExceptionSignal) {
+                    ok = false;
+                    break;
+                }
+                term immediate = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(immediate))) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send_immediate_signal(ctx, (enum MessageType) type, immediate);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_REF_SIGNAL: {
+                uint8_t type;
+                uint64_t ref_ticks;
+                if (!avm_shim_take_u8(&p, end, &type)
+                    || !avm_shim_mailbox_is_ref_signal_type((enum MessageType) type)
+                    || !avm_shim_take_u64le(&p, end, &ref_ticks)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send_ref_signal(ctx, (enum MessageType) type, ref_ticks);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_IMMEDIATE_REF_SIGNAL: {
+                uint8_t type;
+                uint64_t ref_ticks;
+                if (!avm_shim_take_u8(&p, end, &type)
+                    || !avm_shim_mailbox_is_immediate_ref_signal_type((enum MessageType) type)) {
+                    ok = false;
+                    break;
+                }
+                term immediate = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(immediate))
+                    || !avm_shim_take_u64le(&p, end, &ref_ticks)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send_immediate_ref_signal(
+                    ctx, (enum MessageType) type, immediate, ref_ticks);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_MONITOR_SIGNAL: {
+                uint8_t type;
+                if (!avm_shim_take_u8(&p, end, &type) || type != MonitorSignal) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send_monitor_signal(
+                    ctx, (enum MessageType) type, &avm_shim_mailbox_dummy_monitor);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_EMPTY_SIGNAL: {
+                uint8_t type;
+                if (!avm_shim_take_u8(&p, end, &type)
+                    || !avm_shim_mailbox_is_empty_body_signal_type((enum MessageType) type)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send_empty_body_signal(ctx, (enum MessageType) type);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_SEND_PROCESS_INFO_SIGNAL: {
+                uint32_t sender_pid;
+                uint8_t mode;
+                uint8_t atoms_count;
+                if (!avm_shim_take_u32le(&p, end, &sender_pid)
+                    || !avm_shim_take_u8(&p, end, &mode)
+                    || !avm_shim_take_u8(&p, end, &atoms_count)
+                    || mode > ProcessInfoList || atoms_count > AVM_SHIM_MAILBOX_MAX_ATOMS) {
+                    ok = false;
+                    break;
+                }
+                term atoms[AVM_SHIM_MAILBOX_MAX_ATOMS];
+                for (uint8_t i = 0; i < atoms_count; i++) {
+                    atoms[i] = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                    if (UNLIKELY(term_is_invalid_term(atoms[i]))) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) {
+                    break;
+                }
+                if (!mailbox_send_process_info_request_signal(ctx, (int32_t) sender_pid,
+                        (process_info_mode_t) mode, atoms, atoms_count)) {
+                    ok = false;
+                }
+                break;
+            }
+            case AVM_SHIM_MAILBOX_PENDING:
+                ok = avm_shim_mailbox_write_pending(&writer, glb, pending_signals);
+                break;
+            case AVM_SHIM_MAILBOX_REQUEUE:
+                mailbox_requeue_outer_signals(&ctx->mailbox, pending_signals);
+                pending_signals = NULL;
+                break;
+            case AVM_SHIM_MAILBOX_DISPOSE_PENDING:
+                avm_shim_mailbox_dispose_pending(ctx, pending_signals, false);
+                pending_signals = NULL;
+                break;
+            case AVM_SHIM_MAILBOX_DISPOSE_PENDING_UNSENT:
+                avm_shim_mailbox_dispose_pending(ctx, pending_signals, true);
+                pending_signals = NULL;
+                break;
+            case AVM_SHIM_MAILBOX_DESTROY_MAILBOX:
+                if (!IS_NULL_PTR(pending_signals)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_destroy(&ctx->mailbox, &ctx->heap);
+                mailbox_init(&ctx->mailbox);
+                break;
+            case AVM_SHIM_MAILBOX_COLLECT: {
+                enum MemoryGCResult res = memory_ensure_free_with_roots(
+                    ctx, 64, 0, NULL, MEMORY_FORCE_SHRINK);
+                ok = res == MEMORY_GC_OK;
+                break;
+            }
+            case AVM_SHIM_MAILBOX_REFC_STATS:
+                ok = avm_shim_mailbox_write_refc_stats(&writer, glb);
+                break;
             default:
                 ok = false;
                 break;
         }
     }
+    if (!IS_NULL_PTR(pending_signals)) {
+        avm_shim_mailbox_dispose_pending(ctx, pending_signals, false);
+        pending_signals = NULL;
+    }
+    // Queued test signals may carry arbitrary payloads; dispose them through
+    // the mailbox API instead of letting context_destroy interpret them.
+    mailbox_destroy(&ctx->mailbox, &ctx->heap);
+    mailbox_init(&ctx->mailbox);
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
@@ -6861,6 +7226,198 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     for (size_t i = 0; i < slot_count; i++) {
         if (alive[i]) {
             scheduler_terminate(contexts[i]);
+        }
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Deterministic scheduler timeout operations over fresh contexts.
+// Ops:
+//   0 create:              -> ok u8
+//   1 set timeout: slot u8, timeout_ms i64le -> ok u8
+//   2 cancel timeout: slot u8               -> ok u8
+//   3 tick: slot u8        -> fired count u64le, then fired slot ids u8 in callback order
+//   4 flags: slot u8       -> flags u64le (UINT64_MAX for dead)
+//   5 timer count:         -> u64le
+//   6 timer empty:         -> u8
+#define AVM_SHIM_ST_CREATE 0
+#define AVM_SHIM_ST_SET 1
+#define AVM_SHIM_ST_CANCEL 2
+#define AVM_SHIM_ST_TICK 3
+#define AVM_SHIM_ST_FLAGS 4
+#define AVM_SHIM_ST_TIMER_COUNT 5
+#define AVM_SHIM_ST_TIMER_EMPTY 6
+#define AVM_SHIM_ST_MAX_CONTEXTS 64
+
+struct AvmShimTimeoutCapture
+{
+    Context **contexts;
+    size_t slot_count;
+    uint8_t fired[AVM_SHIM_ST_MAX_CONTEXTS];
+    size_t fired_len;
+};
+
+static struct AvmShimTimeoutCapture *avm_shim_timeout_capture = NULL;
+
+static void avm_shim_timeout_callback(struct TimerListItem *it)
+{
+    Context *ctx = GET_LIST_ENTRY(it, Context, timer_list_head);
+    struct AvmShimTimeoutCapture *capture = avm_shim_timeout_capture;
+    if (capture) {
+        for (size_t i = 0; i < capture->slot_count; i++) {
+            if (capture->contexts[i] == ctx) {
+                if (capture->fired_len < AVM_SHIM_ST_MAX_CONTEXTS) {
+                    capture->fired[capture->fired_len++] = (uint8_t) i;
+                }
+                break;
+            }
+        }
+    }
+    scheduler_timeout_callback(it);
+}
+
+bool avm_shim_scheduler_timeout_run(const uint8_t *ops, size_t ops_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        if (opcode > AVM_SHIM_ST_TIMER_EMPTY) {
+            return false;
+        }
+        if (opcode == AVM_SHIM_ST_SET) {
+            if (end - scan < 9 || scan[0] >= AVM_SHIM_ST_MAX_CONTEXTS) {
+                return false;
+            }
+            scan += 9;
+        } else if (opcode >= AVM_SHIM_ST_CANCEL && opcode <= AVM_SHIM_ST_FLAGS) {
+            if (scan >= end || *scan >= AVM_SHIM_ST_MAX_CONTEXTS) {
+                return false;
+            }
+            scan++;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *contexts[AVM_SHIM_ST_MAX_CONTEXTS] = { NULL };
+    bool alive[AVM_SHIM_ST_MAX_CONTEXTS] = { false };
+    uint64_t expiries[AVM_SHIM_ST_MAX_CONTEXTS] = { 0 };
+    bool has_expiry[AVM_SHIM_ST_MAX_CONTEXTS] = { false };
+    size_t slot_count = 0;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_ST_CREATE: {
+                if (slot_count >= AVM_SHIM_ST_MAX_CONTEXTS) {
+                    ok = false;
+                    break;
+                }
+                Context *ctx = context_new(glb);
+                if (IS_NULL_PTR(ctx)) {
+                    ok = avm_shim_desc_write_u8(&writer, 0);
+                    break;
+                }
+                contexts[slot_count] = ctx;
+                alive[slot_count] = true;
+                has_expiry[slot_count] = false;
+                slot_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case AVM_SHIM_ST_SET: {
+                uint8_t slot;
+                uint64_t timeout_bits;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= slot_count || !alive[slot]
+                    || !avm_shim_take_u64le(&p, end, &timeout_bits)
+                    || context_get_flags(contexts[slot], WaitingTimeout)) {
+                    ok = false;
+                    break;
+                }
+                scheduler_set_timeout(contexts[slot], (avm_int64_t) timeout_bits);
+                expiries[slot] = contexts[slot]->timer_list_head.expiry_time;
+                has_expiry[slot] = true;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case AVM_SHIM_ST_CANCEL: {
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= slot_count || !alive[slot]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_cancel_timeout(contexts[slot]);
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case AVM_SHIM_ST_TICK: {
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= slot_count || !alive[slot]
+                    || !has_expiry[slot] || !context_get_flags(contexts[slot], WaitingTimeout)) {
+                    ok = false;
+                    break;
+                }
+                uint64_t now = expiries[slot];
+                struct AvmShimTimeoutCapture capture = {
+                    .contexts = contexts,
+                    .slot_count = slot_count,
+                    .fired_len = 0,
+                };
+                avm_shim_timeout_capture = &capture;
+                SMP_SPINLOCK_LOCK(&glb->timer_spinlock);
+                timer_list_next(&glb->timer_list, now, avm_shim_timeout_callback);
+                SMP_SPINLOCK_UNLOCK(&glb->timer_spinlock);
+                avm_shim_timeout_capture = NULL;
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) capture.fired_len);
+                for (size_t i = 0; ok && i < capture.fired_len; i++) {
+                    ok = avm_shim_desc_write_u8(&writer, capture.fired[i]);
+                }
+                break;
+            }
+            case AVM_SHIM_ST_FLAGS: {
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= slot_count) {
+                    ok = false;
+                    break;
+                }
+                uint64_t flags = alive[slot] ? (uint64_t) contexts[slot]->flags : UINT64_MAX;
+                ok = avm_shim_desc_write_u64le(&writer, flags);
+                break;
+            }
+            case AVM_SHIM_ST_TIMER_COUNT:
+                ok = avm_shim_desc_write_u64le(
+                    &writer, (uint64_t) timer_list_timers_count(&glb->timer_list));
+                break;
+            case AVM_SHIM_ST_TIMER_EMPTY:
+                ok = avm_shim_desc_write_u8(
+                    &writer, timer_list_is_empty(&glb->timer_list) ? 1 : 0);
+                break;
+            default:
+                ok = false;
+                break;
+        }
+    }
+    for (size_t i = 0; i < slot_count; i++) {
+        if (alive[i]) {
+            context_destroy(contexts[i]);
         }
     }
     globalcontext_destroy(glb);

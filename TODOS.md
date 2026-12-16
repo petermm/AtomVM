@@ -2,26 +2,25 @@
 
 Current baseline: core host properties pass under ASan/UBSan, and the
 embedded target replay corpus covers the portable parser, external-term, GC,
-binary reuse and map suites on both esp32sim and rp2040js.
+binary reuse, map, mailbox and scheduler-timeout suites on both esp32sim and
+rp2040js.
 
 ## Next core Ephyra targets
 
-1. **Mailbox signals and scheduler timers**
-   - Extend mailbox tests beyond normal messages to term/immediate/ref/
-     monitor signals, `mailbox_requeue_outer_signals` ordering, and refc
-     cleanup on message disposal.
-   - Add `scheduler_set_timeout` / `scheduler_cancel_timeout` properties
-     against `TimerList` ordering, firing, and cancellation, then move
-     toward `context.c` monitor/link/unlink and process-info state
-     machines.
+1. **Context monitors, links, aliases and process info**
+   - Property-test `context.c` monitor/link/unlink/alias state machines:
+     add/remove monitors, link/unlink acknowledgements, monitor-down and
+     link-exit signal processing, alias activation/deactivation and
+     `active_alias_count` saturation, plus process-info queries and
+     process-info request signal answers.
 
 2. **Mirror portable suites into target replay**
-   - As each new generator becomes target-safe, add it to
-     `tools/ephyra/sim` so 32-bit ESP32/RP2040 replay catches layout and
-     libc differences automatically.
+   - Add the remaining portable suites (for example ETS, scheduler lifecycle,
+     timer list and context monitor state) to `tools/ephyra/sim` so 32-bit
+     ESP32/RP2040 replay catches layout and libc differences automatically.
 
 ## Suggested starting point
 
-Start with **mailbox signals and scheduler timers**, extending the mailbox
-tests to signals and refc cleanup, then covering scheduler timeout
-set/cancel behavior.
+Start with **context monitor/link/alias and process-info state machines**,
+building on the mailbox signal coverage and verifying monitor list mutations,
+signal-generated replies and alias lifetime transitions against a model.
