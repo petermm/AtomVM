@@ -458,6 +458,92 @@ void test_bigint_fields(void)
     }
 }
 
+void test_f32_subnormal_float_bits(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    struct
+    {
+        uint32_t f32_bits;
+        uint64_t double_bits;
+    } extract_cases[] = {
+        { 0x00000001, 0x36A0000000000000ULL }, // smallest positive subnormal
+        { 0x004F0000, 0x3803C00000000000ULL },
+        { 0x007FFFFF, 0x380FFFFFC0000000ULL }, // largest subnormal
+        { 0x80000001, 0xB6A0000000000000ULL }, // negative smallest subnormal
+        { 0x00800000, 0x3810000000000000ULL }, // smallest normal
+    };
+    for (size_t i = 0; i < sizeof(extract_cases) / sizeof(extract_cases[0]); i++) {
+        assert(memory_ensure_free(ctx, term_binary_heap_size(4)) == MEMORY_GC_OK);
+        term bin = term_create_empty_binary(4, &ctx->heap, glb);
+        uint8_t *data = (uint8_t *) term_binary_data(bin);
+        data[0] = (uint8_t) (extract_cases[i].f32_bits >> 24);
+        data[1] = (uint8_t) (extract_cases[i].f32_bits >> 16);
+        data[2] = (uint8_t) (extract_cases[i].f32_bits >> 8);
+        data[3] = (uint8_t) extract_cases[i].f32_bits;
+
+        avm_float_t value = 0;
+        assert(bitstring_extract_f32(bin, 0, 32, BigEndianInteger, &value));
+#if !defined(AVM_USE_SINGLE_PRECISION)
+        union
+        {
+            avm_float_t f;
+            uint64_t u;
+        } got;
+        memset(&got, 0, sizeof(got));
+        got.f = value;
+        assert(got.u == extract_cases[i].double_bits);
+#else
+        union
+        {
+            avm_float_t f;
+            uint32_t u;
+        } got;
+        got.f = value;
+        assert(got.u == extract_cases[i].f32_bits);
+#endif
+    }
+
+#if !defined(AVM_USE_SINGLE_PRECISION)
+    struct
+    {
+        uint64_t double_bits;
+        uint32_t f32_bits;
+    } insert_cases[] = {
+        { 0x3690000000000000ULL, 0x00000000 }, // 2^-150 ties to even zero
+        { 0x3690000000000001ULL, 0x00000001 }, // just above half min subnormal
+        { 0x36A0000000000000ULL, 0x00000001 }, // min subnormal
+        { 0x3803C00000000000ULL, 0x004F0000 },
+    };
+    for (size_t i = 0; i < sizeof(insert_cases) / sizeof(insert_cases[0]); i++) {
+        assert(memory_ensure_free(ctx, term_binary_heap_size(4)) == MEMORY_GC_OK);
+        term bin = term_create_empty_binary(4, &ctx->heap, glb);
+        union
+        {
+            avm_float_t f;
+            uint64_t u;
+        } src;
+        memset(&src, 0, sizeof(src));
+        src.u = insert_cases[i].double_bits;
+        assert(bitstring_insert_f32(bin, 0, src.f, BigEndianInteger));
+        const uint8_t *data = (const uint8_t *) term_binary_data(bin);
+        uint32_t got = ((uint32_t) data[0] << 24) | ((uint32_t) data[1] << 16)
+            | ((uint32_t) data[2] << 8) | (uint32_t) data[3];
+        assert(got == insert_cases[i].f32_bits);
+    }
+#endif
+
+    assert(memory_ensure_free(ctx, term_binary_heap_size(4)) == MEMORY_GC_OK);
+    term nan_bin = term_create_empty_binary(4, &ctx->heap, glb);
+    memset((uint8_t *) term_binary_data(nan_bin), 0xFF, 4);
+    avm_float_t value;
+    assert(!bitstring_extract_f32(nan_bin, 0, 32, BigEndianInteger, &value));
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -468,6 +554,7 @@ int main(int argc, char **argv)
     test_copy_bits_exact_allocation();
     test_print_bitstring();
     test_slice_shares_byte_aligned_bitstrings();
+    test_f32_subnormal_float_bits();
     test_bigint_fields();
 
     return EXIT_SUCCESS;
