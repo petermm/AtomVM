@@ -1292,12 +1292,16 @@ term term_from_refc_binary(struct RefcBinary *refc, Heap *heap, GlobalContext *g
 
 term term_reuse_binary(term src, size_t size, Heap *heap, GlobalContext *glb)
 {
+    if (UNLIKELY(size > TERM_MAX_BINARY_SIZE)) {
+        return term_invalid_term();
+    }
     if (term_is_sub_binary(src)) {
         // OTP compiler only emits private_append for bitstrings with offset at 0
         assert(term_get_sub_binary_offset(src) == 0);
         src = term_get_sub_binary_ref(src);
     }
-    if (term_is_refc_binary(src) && !term_refc_binary_is_const(src)) {
+    if (term_is_refc_binary(src) && !term_refc_binary_is_const(src)
+        && !term_refc_binary_is_resource_managed(src)) {
         term *boxed_value = term_to_term_ptr(src);
         struct RefcBinary *old_refc = (struct RefcBinary *) boxed_value[3];
         size_t old_size = old_refc->size;

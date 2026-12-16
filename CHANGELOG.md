@@ -79,6 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `r22` or `r23` compiler options
 
 ### Fixed
+- Fixed `term_reuse_binary` (used by `bs_private_append` and binary comprehensions)
+  reallocating resource-managed binaries instead of copying them, and overflowing its
+  allocation calculation for result sizes above `TERM_MAX_BINARY_SIZE`; resource-managed
+  binaries now take the copy path and oversized sizes return an invalid term
 - Fixed the ordering of improper lists: a scalar tail now compares against nil by term order,
   so `[1,2|3] < [1,2]` like BEAM (the previous scheme inverted it)
 - Fixed a null dereference when loading a module whose imports are neither BIFs nor NIFs

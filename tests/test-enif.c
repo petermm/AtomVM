@@ -524,6 +524,20 @@ void test_resource_binary(void)
     assert(term_binary_size(binary) == 5);
     assert(memcmp(term_binary_data(binary), "hello", 5) == 0);
 
+    // Reusing a resource-managed binary must copy it into a new binary
+    // instead of reallocating the resource-managed refc binary.
+    assert(memory_erl_nif_env_ensure_free(env, 16) == MEMORY_GC_OK);
+    term reused = term_reuse_binary(binary, 10, &env->heap, env->global);
+    assert(!term_is_invalid_term(reused));
+    assert(reused != binary);
+    assert(!term_is_refc_binary(reused));
+    assert(term_binary_size(reused) == 10);
+    assert(memcmp(term_binary_data(reused), "hello", 5) == 0);
+    assert(memcmp(term_binary_data(reused) + 5, "\0\0\0\0\0", 5) == 0);
+    assert(term_refc_binary_is_resource_managed(binary));
+    assert(term_binary_size(binary) == 5);
+    assert(memcmp(term_binary_data(binary), "hello", 5) == 0);
+
     // When serialized, a resource-managed binary appears becomes a regular binary
     // There is no external_term_to_binary_with_roots, so we use the process dictionary
     term old;

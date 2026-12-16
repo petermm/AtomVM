@@ -100,6 +100,17 @@ existing C test suite.
   identically after the source heap is freed, proving a deep copy, including
   refc-backed binaries) and `memory_estimate_usage` against a word-accounting
   model of AtomVM's term layout.
+- `tests/gc.rs` drives `memory_ensure_free_with_roots` over generated heap
+  root sets and unrooted garbage terms, checking root survival and
+  compaction, unrooted refc binary sweeping, heap fragment consolidation,
+  `MEMORY_NO_GC` fragments, all three heap growth strategies, minimum and
+  maximum heap sizes, shrink passes and denied allocations against a state
+  machine model.
+- `tests/term_reuse.rs` checks `term_reuse_binary` on automatic, explicit
+  refc, const and sub-binary sources with refcount 1 or shared, shrinking and
+  growing the result, verifying in-place reuse, zero padding, truncation,
+  fallback copies for const/shared/subbinary sources and alias survival,
+  plus oversized result rejection.
 - `tests/term_query.rs` checks the `term.h` inline predicates
   (`term_is_*`, including the immediate/boxed integer boundary at 2^59 and
   the sign/uint8/int32 predicates) plus `term_list_length`,
@@ -230,6 +241,9 @@ existing C test suite.
   literal entries and chunk sizes extending past the end of the BEAM.
   External-term regressions cover `[safe]` decoding of an `EXPORT_EXT` with
   255-byte existing module and function atoms aborting in MFA formatting.
+  The binary reuse regression covers oversized result sizes overflowing
+  `term_reuse_binary`'s refc allocation arithmetic; `tests/test-enif.c` also
+  covers resource-managed binaries falling back to a copy.
   The term comparison regression covers improper list tails comparing against nil
   by term order rather than a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
