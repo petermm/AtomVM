@@ -59,6 +59,10 @@ existing C test suite.
   `scan_iff`) against a chunk-list model for generated well-formed files, and
   pins truncated trailing headers, header-only files and chunk sizes that
   run past the end of the file or wrap the advance arithmetic.
+- `tests/dictionary.rs` replays generated put/get/erase sequences against
+  the process dictionary under exact term-comparison key semantics (`1` and
+  `1.0` are different keys; `-0.0`/`0.0` collide), returning old values
+  through a term serializer in the shim.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
