@@ -63,6 +63,10 @@ existing C test suite.
   the process dictionary under exact term-comparison key semantics (`1` and
   `1.0` are different keys; `-0.0`/`0.0` collide), returning old values
   through a term serializer in the shim.
+- `tests/interop.rs` checks `interop.c` proplist/map/kv lookups (immediate
+  keys for proplists, sorted exact keys for maps) and the iolist/list string
+  conversions against flattening and byte-list models, including invalid
+  elements, improper tails and embedded-NUL truncation of C strings.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
