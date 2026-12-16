@@ -1797,7 +1797,7 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
     const uint8_t *end = desc + desc_len;
     const uint8_t *scan = desc;
     size_t heap_bound = 0;
-    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, false) || scan != end) {
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true) || scan != end) {
         return false;
     }
     GlobalContext *temp_glb = globalcontext_new();
@@ -1822,13 +1822,13 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
     }
 
     size_t size = 0;
-    external_term_compute_external_size_raw(t, &size, NULL);
+    external_term_compute_external_size_raw(t, &size, temp_glb);
     if (size > serialized_cap) {
         memory_destroy_heap(&build_heap, temp_glb);
         globalcontext_destroy(temp_glb);
         return false;
     }
-    external_term_serialize_term_raw(t, serialized_out, NULL);
+    external_term_serialize_term_raw(t, serialized_out, temp_glb);
     *serialized_len = size;
     memory_destroy_heap(&build_heap, temp_glb);
 
@@ -1836,7 +1836,7 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
     size_t required_stack = 0;
     size_t bytes_read = 0;
     if (external_term_validate_buf_raw(serialized_out, size, ExternalTermReadNoOpts,
-            &required_heap, &required_stack, &bytes_read, NULL)
+            &required_heap, &required_stack, &bytes_read, temp_glb)
             != ExternalTermReadOk
         || bytes_read != size) {
         globalcontext_destroy(temp_glb);
@@ -1861,12 +1861,12 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
     }
 
     size_t size2 = 0;
-    external_term_compute_external_size_raw(decoded, &size2, NULL);
+    external_term_compute_external_size_raw(decoded, &size2, temp_glb);
     bool equal = false;
     if (size2 == size) {
         uint8_t *buf2 = malloc(size2 == 0 ? 1 : size2);
         if (!IS_NULL_PTR(buf2)) {
-            external_term_serialize_term_raw(decoded, buf2, NULL);
+            external_term_serialize_term_raw(decoded, buf2, temp_glb);
             equal = memcmp(buf2, serialized_out, size2) == 0;
             free(buf2);
         }
@@ -1981,7 +1981,7 @@ bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
             ok = true;
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     return ok;
 }
 
@@ -2408,7 +2408,7 @@ bool avm_shim_dictionary_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
         }
     }
     dictionary_destroy(&dict);
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
@@ -2724,7 +2724,7 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 break;
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
@@ -2762,7 +2762,7 @@ bool avm_shim_memory_copy_run(const uint8_t *desc, size_t desc_len, uint8_t *out
     const uint8_t *p = desc;
     term t = avm_shim_build_external_desc(&p, end, &heap1, glb, 0);
     if (UNLIKELY(term_is_invalid_term(t) || p != end)) {
-        free(heap1.root);
+        memory_destroy_heap(&heap1, glb);
         globalcontext_destroy(glb);
         return false;
     }
@@ -2782,14 +2782,16 @@ bool avm_shim_memory_copy_run(const uint8_t *desc, size_t desc_len, uint8_t *out
     }
     if (ok) {
         copied = memory_copy_term_tree(&heap2, t);
-        // Scribble over the source storage: the copy must be independent.
-        memset(heap1.heap_start, 0xA5, (size_t) (heap1.heap_end - heap1.heap_start) * sizeof(term));
+        // Release the source heap before serializing: the copy must be
+        // independent, and ASan catches any pointer back into the source.
+        memory_destroy_heap(&heap1, glb);
         ok = !term_is_invalid_term(copied)
             && avm_shim_write_term_desc(&writer, copied, glb, 0);
+    } else {
+        memory_destroy_heap(&heap1, glb);
     }
-    free(heap1.root);
     if (!IS_NULL_PTR(heap2.root)) {
-        free(heap2.root);
+        memory_destroy_heap(&heap2, glb);
     }
     globalcontext_destroy(glb);
     if (ok) {
@@ -2980,7 +2982,7 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             ok = avm_shim_desc_write_u64le(&writer, (uint64_t) arity);
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
@@ -3306,7 +3308,7 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     for (size_t i = 0; i < table_count; i++) {
         ets_delete_table(avm_shim_ets_slot_term(table_names, table_ticks, table_named, i, &heap), ctx);
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -3564,7 +3566,7 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 break;
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4018,7 +4020,7 @@ bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
         }
         ctx->exception_reason = term_invalid_term();
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4217,7 +4219,7 @@ bool avm_shim_crypto_stream_run(const uint8_t *ops, size_t ops_len, uint8_t *out
             ok = false;
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4323,7 +4325,7 @@ bool avm_shim_crypto_mac_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 && avm_shim_desc_write(&writer, term_binary_data(ret), mac_len);
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4481,7 +4483,7 @@ bool avm_shim_crypto_one_time_run(const uint8_t *ops, size_t ops_len, uint8_t *o
                 && avm_shim_desc_write(&writer, term_binary_data(ret), out_len_bytes);
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4627,7 +4629,7 @@ bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 && avm_shim_write_term_desc(&writer, ret, glb, 0);
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4727,7 +4729,7 @@ bool avm_shim_crypto_pbkdf2_run(const uint8_t *ops, size_t ops_len, uint8_t *out
                 && avm_shim_desc_write(&writer, term_binary_data(ret), result_len);
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -4952,7 +4954,7 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
             }
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {
@@ -5350,7 +5352,7 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             }
         }
     }
-    free(heap.root);
+    memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     if (ok) {

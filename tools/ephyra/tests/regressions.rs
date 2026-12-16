@@ -9,8 +9,9 @@
 //! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{
-    encode_beam, encode_compare_desc, encode_module_beam, ffi, BeamCase, CompareTerm, IffCase,
-    IffChunk, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
+    encode_beam, encode_compare_desc, encode_module_beam, encode_module_beam_with_line, ffi,
+    BeamCase, CompareTerm, IffCase, IffChunk, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE,
+    INTN_POSITIVE,
 };
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -984,4 +985,34 @@ fn bitstring_f32_preserves_subnormal_values() {
         assert!(ok, "bytes={bytes:?}");
         assert_eq!(out.to_bits(), expected_bits, "bytes={bytes:?}");
     }
+}
+
+
+#[test]
+fn module_line_table_truncated_line_refs_does_not_read_past_chunk() {
+    // A Line chunk with num_refs = 1 but no line-ref bytes used to pass the
+    // end-of-buffer check (pos - data > len) and read one byte past the chunk.
+    let mut line_data = Vec::new();
+    line_data.extend_from_slice(&0u32.to_be_bytes()); // version
+    line_data.extend_from_slice(&0u32.to_be_bytes()); // flags
+    line_data.extend_from_slice(&0u32.to_be_bytes()); // num_instr
+    line_data.extend_from_slice(&1u32.to_be_bytes()); // num_refs
+    line_data.extend_from_slice(&0u32.to_be_bytes()); // num_filenames
+    let beam = encode_module_beam_with_line(&line_data);
+    let glb = unsafe { ffi::avm_shim_global_new() };
+    assert!(!glb.is_null());
+    let mut out = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_load(
+            glb,
+            beam.as_ptr(),
+            beam.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    unsafe { ffi::avm_shim_global_destroy(glb) };
+    assert!(ok, "module load shim failed");
 }

@@ -1145,6 +1145,10 @@ const EXT_DESC_BITSTRING: u8 = 5;
 const EXT_DESC_TUPLE: u8 = 6;
 const EXT_DESC_LIST: u8 = 7;
 const EXT_DESC_MAP: u8 = 8;
+const EXT_DESC_ATOM: u8 = 9;
+const EXT_DESC_REF: u8 = 10;
+const EXT_DESC_PID: u8 = 11;
+const EXT_DESC_PORT: u8 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalTermCase {
@@ -1201,7 +1205,7 @@ fn validate_external_desc_at(bytes: &[u8], pos: usize, depth: usize) -> Option<u
         EXT_DESC_BINARY => {
             let len = read_desc_u16(bytes, p)? as usize;
             p += 2;
-            if len >= 64 || bytes.len().saturating_sub(p) < len {
+            if len > 1024 || bytes.len().saturating_sub(p) < len {
                 return None;
             }
             Some(p + len)
@@ -1213,7 +1217,7 @@ fn validate_external_desc_at(bytes: &[u8], pos: usize, depth: usize) -> Option<u
             p += 2;
             if !(1..=7).contains(&trailing)
                 || len == 0
-                || len >= 64
+                || len > 1024
                 || bytes.len().saturating_sub(p) < len
             {
                 return None;
@@ -1267,6 +1271,25 @@ fn validate_external_desc_at(bytes: &[u8], pos: usize, depth: usize) -> Option<u
             }
             Some(p)
         }
+        EXT_DESC_ATOM => {
+            let len = read_desc_u16(bytes, p)? as usize;
+            p += 2;
+            if len > 4095 || bytes.len().saturating_sub(p) < len {
+                return None;
+            }
+            Some(p + len)
+        }
+        EXT_DESC_REF => {
+            read_desc_u64(bytes, p)?;
+            Some(p + 8)
+        }
+        EXT_DESC_PID | EXT_DESC_PORT => {
+            let bits = read_desc_u64(bytes, p)?;
+            if bits > 0x0FFF_FFFF {
+                return None;
+            }
+            Some(p + 8)
+        }
         _ => None,
     }
 }
@@ -1304,7 +1327,7 @@ fn shrink_external_term_case(case: &ExternalTermCase) -> Vec<ExternalTermCase> {
 }
 
 fn gen_external_leaf(g: &mut Source, out: &mut Vec<u8>) {
-    match g.index(6) {
+    match g.index(10) {
         0 => out.push(EXT_DESC_NIL),
         1 => {
             out.push(EXT_DESC_INT);
@@ -1379,11 +1402,15 @@ fn gen_external_leaf(g: &mut Source, out: &mut Vec<u8>) {
         }
         4 => {
             out.push(EXT_DESC_BINARY);
-            let len = match g.index(4) {
+            let len = match g.index(6) {
                 0 => 0,
                 1 => g.int(0usize..=8),
                 2 => g.int(0usize..=63),
-                _ => *g.pick(&[0usize, 1, 7, 8, 16, 32, 63]),
+                3 => g.int(0usize..=256),
+                4 => *g.pick(&[
+                    0usize, 1, 7, 8, 16, 31, 32, 63, 64, 65, 127, 128, 255, 256, 512, 1024,
+                ]),
+                _ => g.int(0usize..=1024),
             };
             out.extend_from_slice(&(len as u16).to_le_bytes());
             for _ in 0..len {
@@ -1393,10 +1420,12 @@ fn gen_external_leaf(g: &mut Source, out: &mut Vec<u8>) {
         5 => {
             out.push(EXT_DESC_BITSTRING);
             let trailing = *g.pick(&[1u8, 2, 3, 7]);
-            let len = match g.index(3) {
+            let len = match g.index(5) {
                 0 => 1,
                 1 => g.int(1usize..=8),
-                _ => g.int(1usize..=63),
+                2 => g.int(1usize..=63),
+                3 => g.int(1usize..=256),
+                _ => *g.pick(&[1usize, 31, 32, 63, 64, 65, 127, 128, 255, 256, 512, 1024]),
             };
             out.push(trailing);
             out.extend_from_slice(&(len as u16).to_le_bytes());
@@ -1404,16 +1433,76 @@ fn gen_external_leaf(g: &mut Source, out: &mut Vec<u8>) {
                 out.push(g.int(0u8..=255));
             }
         }
-        _ => out.push(EXT_DESC_NIL),
+        6 => {
+            out.push(EXT_DESC_ATOM);
+            let len = match g.index(5) {
+                0 => 0,
+                1 => g.int(0usize..=8),
+                2 => g.int(0usize..=32),
+                3 => *g.pick(&[0usize, 1, 2, 15, 16, 254, 255, 256, 300, 4095]),
+                _ => g.int(0usize..=4095),
+            };
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            for _ in 0..len {
+                // ASCII keeps UTF-8 atom encoding canonical across round trips.
+                out.push(g.int(b'a'..=b'z'));
+            }
+        }
+        7 => {
+            out.push(EXT_DESC_REF);
+            out.extend_from_slice(&draw_u64(g).to_le_bytes());
+        }
+        8 => {
+            out.push(EXT_DESC_PID);
+            out.extend_from_slice(&(g.int(0u64..=0x0FFF_FFFF)).to_le_bytes());
+        }
+        _ => {
+            out.push(EXT_DESC_PORT);
+            out.extend_from_slice(&(g.int(0u64..=0x0FFF_FFFF)).to_le_bytes());
+        }
+    }
+}
+
+fn gen_external_deep(g: &mut Source, depth: usize, out: &mut Vec<u8>) {
+    if depth >= 8 {
+        gen_external_leaf(g, out);
+        return;
+    }
+    let is_list = match g.index(3) {
+        0 => {
+            out.push(EXT_DESC_TUPLE);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            false
+        }
+        1 => {
+            out.push(EXT_DESC_LIST);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            true
+        }
+        _ => {
+            out.push(EXT_DESC_MAP);
+            out.push(1);
+            out.push(EXT_DESC_INT);
+            out.extend_from_slice(&(depth as i64).to_le_bytes());
+            false
+        }
+    };
+    gen_external_deep(g, depth + 1, out);
+    if is_list {
+        out.push(EXT_DESC_NIL);
     }
 }
 
 fn gen_external_desc(g: &mut Source, depth: usize, out: &mut Vec<u8>) {
+    if depth == 0 && g.index(8) == 0 {
+        gen_external_deep(g, 0, out);
+        return;
+    }
     if depth >= 4 || g.bool_with(0.35) {
         gen_external_leaf(g, out);
         return;
     }
-    match g.index(9) {
+    match g.index(10) {
         0..=4 => gen_external_leaf(g, out),
         5 => {
             out.push(EXT_DESC_TUPLE);
@@ -1845,7 +1934,7 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
         }
         EXT_DESC_BINARY => {
             let len = read_compare_u16(bytes, pos)? as usize;
-            if len >= 64 {
+            if len > 1024 {
                 return None;
             }
             let data = bytes.get(*pos..*pos + len)?.to_vec();
@@ -1856,7 +1945,7 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
             let trailing = *bytes.get(*pos)? as usize;
             *pos += 1;
             let len = read_compare_u16(bytes, pos)? as usize;
-            if !(1..=7).contains(&trailing) || len == 0 || len >= 64 {
+            if !(1..=7).contains(&trailing) || len == 0 || len > 1024 {
                 return None;
             }
             let data = bytes.get(*pos..*pos + len)?.to_vec();
@@ -1976,7 +2065,7 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
         }
         CompareTerm::Bitstring { bytes, bits } => {
             let trailing = bits % 8;
-            debug_assert!(trailing != 0 && !bytes.is_empty() && bytes.len() < 64);
+            debug_assert!(trailing != 0 && !bytes.is_empty() && bytes.len() <= 1024);
             out.push(EXT_DESC_BITSTRING);
             out.push(trailing as u8);
             out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
@@ -2103,20 +2192,24 @@ fn gen_compare_leaf(g: &mut Source) -> CompareTerm {
         4 => CompareTerm::Pid(g.int(0u32..=0x0FFF_FFFF)),
         5 => CompareTerm::Port(g.int(0u32..=0x0FFF_FFFF)),
         6 => {
-            let len = match g.index(4) {
+            let len = match g.index(5) {
                 0 => 0,
                 1 => g.int(0usize..=8),
-                2 => g.int(0usize..=32),
-                _ => *g.pick(&[0usize, 1, 2, 7, 8, 16, 31, 63]),
+                2 => g.int(0usize..=63),
+                3 => g.int(0usize..=256),
+                _ => *g.pick(&[
+                    0usize, 1, 2, 7, 8, 16, 31, 32, 63, 64, 65, 127, 128, 255, 256, 512, 1024,
+                ]),
             };
             CompareTerm::Binary(draw_bytes(g, len))
         }
         _ => {
-            let (len, trailing) = match g.index(4) {
+            let (len, trailing) = match g.index(5) {
                 0 => (1, *g.pick(&[1usize, 2, 7])),
                 1 => (g.int(1usize..=8), g.int(1usize..=7)),
                 2 => (g.int(1usize..=32), g.int(1usize..=7)),
-                _ => (*g.pick(&[1usize, 2, 8, 16, 63]), *g.pick(&[1usize, 3, 7])),
+                3 => (g.int(1usize..=256), g.int(1usize..=7)),
+                _ => (*g.pick(&[1usize, 2, 8, 16, 63, 64, 65, 128, 256, 512, 1024]), *g.pick(&[1usize, 3, 7])),
             };
             CompareTerm::Bitstring {
                 bytes: draw_bytes(g, len),
@@ -2288,7 +2381,7 @@ fn perturb_compare_leaf(g: &mut Source, term: &CompareTerm) -> CompareTerm {
                     }
                 }
                 1 => {
-                    if bytes.len() < 63 {
+                    if bytes.len() < 1024 {
                         bytes.push(g.int(0u8..=255));
                     }
                 }
@@ -2321,7 +2414,7 @@ fn perturb_compare_leaf(g: &mut Source, term: &CompareTerm) -> CompareTerm {
                     }
                 }
                 _ => {
-                    if bits + 8 <= 503 {
+                    if bytes.len() < 1024 {
                         bits += 8;
                         bytes.push(g.int(0u8..=255));
                     }
@@ -5032,6 +5125,182 @@ pub fn encode_module_beam(case: &BeamCase) -> Vec<u8> {
             },
         ],
     })
+}
+
+/// Encodes a minimal valid module with one extra `Line` chunk payload.
+pub fn encode_module_beam_with_line(line_data: &[u8]) -> Vec<u8> {
+    let mut atoms_data = Vec::new();
+    atoms_data.extend_from_slice(&1i32.to_be_bytes());
+    atoms_data.push(1);
+    atoms_data.push(b'm');
+    let mut code_data = vec![0u8; 20];
+    code_data.push(3);
+    let imports_data = 0u32.to_be_bytes().to_vec();
+    let exports_data = 0u32.to_be_bytes().to_vec();
+    encode_beam(&IffCase {
+        chunks: vec![
+            IffChunk {
+                name: *b"AtU8",
+                data: atoms_data,
+            },
+            IffChunk {
+                name: *b"Code",
+                data: code_data,
+            },
+            IffChunk {
+                name: *b"ImpT",
+                data: imports_data,
+            },
+            IffChunk {
+                name: *b"ExpT",
+                data: exports_data,
+            },
+            IffChunk {
+                name: *b"Line",
+                data: line_data.to_vec(),
+            },
+        ],
+    })
+}
+
+/// Arbitrary or truncated BEAM `Line` chunk payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleLineCase {
+    pub chunk: Vec<u8>,
+}
+
+impl ModuleLineCase {
+    pub fn size(&self) -> u64 {
+        self.chunk.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn module_line_case_support(case: &ModuleLineCase) -> bool {
+    case.chunk.len() <= 2048
+}
+
+pub fn module_line_case_metrics(case: &ModuleLineCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.chunk.len() as f64),
+        ("version", case.chunk.first().copied().unwrap_or(0) as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_line_case(case: &ModuleLineCase) -> Vec<ModuleLineCase> {
+    let mut out = Vec::new();
+    if !case.chunk.is_empty() {
+        out.push(ModuleLineCase { chunk: Vec::new() });
+    }
+    if case.chunk.len() > 1 {
+        out.push(ModuleLineCase {
+            chunk: case.chunk[..case.chunk.len() / 2].to_vec(),
+        });
+        out.push(ModuleLineCase {
+            chunk: case.chunk[..case.chunk.len() - 1].to_vec(),
+        });
+    }
+    out
+}
+
+fn push_compact_line_ref(out: &mut Vec<u8>, line: u32) {
+    const COMPACT_INTEGER: u8 = 1;
+    const COMPACT_LARGE_INTEGER: u8 = 9;
+    const COMPACT_11BITS_VALUE: u8 = 0x8;
+    const COMPACT_NBITS_VALUE: u8 = 0x18;
+    if line <= 15 {
+        out.push(((line as u8) << 4) | COMPACT_INTEGER);
+    } else if line <= 0x7FF {
+        let high = ((line >> 8) & 0x7) as u8;
+        out.push((high << 5) | COMPACT_LARGE_INTEGER | COMPACT_11BITS_VALUE);
+        out.push(line as u8);
+    } else {
+        let (sz, bytes) = if line <= 0xFFFF {
+            (2usize, line.to_be_bytes()[2..].to_vec())
+        } else if line <= 0xFF_FFFF {
+            (3usize, line.to_be_bytes()[1..].to_vec())
+        } else {
+            (4usize, line.to_be_bytes().to_vec())
+        };
+        out.push((((sz - 2) as u8) << 5) | COMPACT_LARGE_INTEGER | COMPACT_NBITS_VALUE);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+#[ephyra::generator(module_line_case_support, metrics = module_line_case_metrics)]
+pub fn module_line_cases() -> impl Gen<Value = ModuleLineCase> {
+    (|g: &mut Source| {
+        let files = match g.index(4) {
+            0 => 0usize,
+            1 => g.int(0usize..=2),
+            2 => g.int(0usize..=4),
+            _ => *g.pick(&[0usize, 1, 2, 8, 16]),
+        };
+        let refs = match g.index(4) {
+            0 => 0usize,
+            1 => g.int(0usize..=4),
+            2 => g.int(0usize..=12),
+            _ => *g.pick(&[0usize, 1, 2, 4, 8]),
+        };
+        let version = if g.bool_with(0.85) {
+            0u32
+        } else {
+            g.int(1u32..=3)
+        };
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&version.to_be_bytes());
+        chunk.extend_from_slice(&(g.int(0u32..=255)).to_be_bytes());
+        chunk.extend_from_slice(&(g.int(0u32..=64)).to_be_bytes());
+        chunk.extend_from_slice(&(refs as u32).to_be_bytes());
+        chunk.extend_from_slice(&(files as u32).to_be_bytes());
+        for _ in 0..refs {
+            if files > 0 && g.bool_with(0.4) {
+                let loc = g.int(0usize..=files) as u32;
+                if loc <= 15 && g.bool_with(0.7) {
+                    chunk.push((((loc as u8) << 4) & 0xF0) | 2);
+                } else {
+                    chunk.push(((((loc >> 8) & 0x7) as u8) << 5) | 0x0A);
+                    chunk.push((loc & 0xFF) as u8);
+                }
+            }
+            let line = match g.index(5) {
+                0 => g.int(0u32..=15),
+                1 => g.int(0u32..=0x7FF),
+                2 => g.int(0u32..=0xFFFF),
+                3 => g.int(0u32..=0xFF_FFFF),
+                _ => g.int(0u32..=0x7FFF_FFFF),
+            };
+            push_compact_line_ref(&mut chunk, line);
+        }
+        for _ in 0..files {
+            let name_len = g.int(0usize..=12);
+            chunk.extend_from_slice(&(name_len as u16).to_be_bytes());
+            for _ in 0..name_len {
+                chunk.push(g.int(b'a'..=b'z'));
+            }
+        }
+        match g.index(4) {
+            0 | 1 => {}
+            2 => {
+                if !chunk.is_empty() {
+                    let cut = g.int(0usize..=chunk.len());
+                    chunk.truncate(cut);
+                }
+            }
+            _ => {
+                if !chunk.is_empty() {
+                    let pos = g.int(0usize..chunk.len());
+                    chunk[pos] ^= g.int(1u8..=255);
+                }
+            }
+        }
+        if chunk.len() > 2048 {
+            chunk.truncate(2048);
+        }
+        ModuleLineCase { chunk }
+    })
+    .with_shrink(shrink_module_line_case)
 }
 
 #[ephyra::generator]

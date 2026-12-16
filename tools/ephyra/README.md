@@ -30,9 +30,10 @@ existing C test suite.
   flags-to-intn options mapping.
 - `tests/external_term.rs` checks external-term serialization,
   validation and deserialization round trips for integers, bigints, floats,
-  binaries, bitstrings, tuples, lists, maps and strings, including malformed
-  and truncated buffer rejection and refc-backed binaries around both 32-bit
-  and 64-bit `REFC_BINARY_MIN` thresholds.
+  binaries, bitstrings, atoms, references, pids, ports, tuples, lists, maps
+  and strings, including deep nesting, larger refc-backed binaries and
+  bitstrings around both 32-bit and 64-bit `REFC_BINARY_MIN` thresholds, and
+  malformed or truncated buffer rejection.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf`, `unicode_is_valid_codepoint` and the UTF-8
   buffer helpers against Rust's `std::str::from_utf8` and simple reference
@@ -89,9 +90,9 @@ existing C test suite.
   wrapping model, stopping at the decrement that frees it, plus the packed
   resource layout where the getter masks out monitor/dying bits.
 - `tests/memory.rs` checks `memory_copy_term_tree` (the copy must serialize
-  identically after the source heap is scribbled over, proving a deep copy)
-  and `memory_estimate_usage` against a word-accounting model of AtomVM's
-  term layout.
+  identically after the source heap is freed, proving a deep copy, including
+  refc-backed binaries) and `memory_estimate_usage` against a word-accounting
+  model of AtomVM's term layout.
 - `tests/term_query.rs` checks the `term.h` inline predicates
   (`term_is_*`, including the immediate/boxed integer boundary at 2^59 and
   the sign/uint8/int32 predicates) plus `term_list_length`,
@@ -177,7 +178,8 @@ existing C test suite.
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
   the module name, local atoms, imports, and export label searches, including
-  modules with empty import, export and label tables.
+  modules with empty import, export and label tables and valid, truncated or
+  corrupted `Line` chunks.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -208,15 +210,17 @@ existing C test suite.
   index. IFF regressions cover a header-only BEAM being read past the buffer,
   misaligned chunk headers and a wrapping chunk size looping forever.
   Module-load regressions cover a null dereference on unresolved imports,
-  long MFA names overflowing or aborting the load and empty tables on targets
-  where `calloc(0)` returns `NULL`. The term comparison regression
+  long MFA names overflowing or aborting the load, empty tables on targets
+  where `calloc(0)` returns `NULL` and a truncated `Line` line-ref table
+  reading past its chunk. The term comparison regression
   covers improper list tails comparing against nil by term order rather than
   a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`,
   `tests/erlang_tests/test_binary_to_term.erl`,
-  `tests/erlang_tests/test_improper_cmp.erl` and
-  `tests/erlang_tests/test_flat_size_empty_tuple.erl`, so `test-erlang` runs
+  `tests/erlang_tests/test_improper_cmp.erl`,
+  `tests/erlang_tests/test_flat_size_empty_tuple.erl` and
+  `tests/erlang_tests/test_code_load_bad_line.erl`, so `test-erlang` runs
   them in CI without the Ephyra toolchain.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
