@@ -89,6 +89,11 @@ existing C test suite.
   identically after the source heap is scribbled over, proving a deep copy)
   and `memory_estimate_usage` against a word-accounting model of AtomVM's
   term layout.
+- `tests/term_query.rs` checks the `term.h` inline predicates
+  (`term_is_*`, including the immediate/boxed integer boundary at 2^59 and
+  the sign/uint8/int32 predicates) plus `term_list_length`,
+  `term_conv_to_float`, `term_to_int64` and `term_get_tuple_arity` against
+  a model over descriptor terms.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that

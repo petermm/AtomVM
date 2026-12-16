@@ -2805,6 +2805,196 @@ bool avm_shim_memory_copy_run(const uint8_t *desc, size_t desc_len, uint8_t *out
     return ok;
 }
 
+// Term predicate/conversion queries over descriptor-built terms. The stream
+// is a sequence of (opcode, descriptor) pairs. Predicate opcodes 0..34
+// append one status byte; 35 (list_length) appends two u64le words
+// (length, proper); 36 (conv_to_float) and 37 (to_int64) append one u64le
+// bit pattern; 38 (tuple_arity) appends one i64le arity or -1.
+#define AVM_SHIM_TQ_IS_ATOM 0
+#define AVM_SHIM_TQ_IS_NIL 1
+#define AVM_SHIM_TQ_IS_NONEMPTY_LIST 2
+#define AVM_SHIM_TQ_IS_LIST 3
+#define AVM_SHIM_TQ_IS_BOXED 4
+#define AVM_SHIM_TQ_IS_BITSTRING 5
+#define AVM_SHIM_TQ_IS_BINARY 6
+#define AVM_SHIM_TQ_IS_REFC_BINARY 7
+#define AVM_SHIM_TQ_IS_HEAP_BINARY 8
+#define AVM_SHIM_TQ_IS_SUB_BINARY 9
+#define AVM_SHIM_TQ_IS_INT 10
+#define AVM_SHIM_TQ_IS_INTEGER 11
+#define AVM_SHIM_TQ_IS_BOXED_INTEGER 12
+#define AVM_SHIM_TQ_IS_ANY_INTEGER 13
+#define AVM_SHIM_TQ_IS_INT32 14
+#define AVM_SHIM_TQ_IS_INT64 15
+#define AVM_SHIM_TQ_IS_UINT8 16
+#define AVM_SHIM_TQ_IS_NON_NEG_INT 17
+#define AVM_SHIM_TQ_IS_POS_INT 18
+#define AVM_SHIM_TQ_IS_NEG_INT 19
+#define AVM_SHIM_TQ_IS_POS_BOXED_INTEGER 20
+#define AVM_SHIM_TQ_IS_NEG_BOXED_INTEGER 21
+#define AVM_SHIM_TQ_IS_LOCAL_PID 22
+#define AVM_SHIM_TQ_IS_PID 23
+#define AVM_SHIM_TQ_IS_LOCAL_PORT 24
+#define AVM_SHIM_TQ_IS_PORT 25
+#define AVM_SHIM_TQ_IS_LOCAL_PID_OR_PORT 26
+#define AVM_SHIM_TQ_IS_TUPLE 27
+#define AVM_SHIM_TQ_IS_LOCAL_REFERENCE 28
+#define AVM_SHIM_TQ_IS_REFERENCE 29
+#define AVM_SHIM_TQ_IS_FUNCTION 30
+#define AVM_SHIM_TQ_IS_FLOAT 31
+#define AVM_SHIM_TQ_IS_CATCH_LABEL 32
+#define AVM_SHIM_TQ_IS_EXTERNAL 33
+#define AVM_SHIM_TQ_IS_MAP 34
+#define AVM_SHIM_TQ_LIST_LENGTH 35
+#define AVM_SHIM_TQ_CONV_TO_FLOAT 36
+#define AVM_SHIM_TQ_TO_INT64 37
+#define AVM_SHIM_TQ_TUPLE_ARITY 38
+
+static bool avm_shim_term_query_predicate(uint8_t opcode, term t)
+{
+    switch (opcode) {
+        case AVM_SHIM_TQ_IS_ATOM:
+            return term_is_atom(t);
+        case AVM_SHIM_TQ_IS_NIL:
+            return term_is_nil(t);
+        case AVM_SHIM_TQ_IS_NONEMPTY_LIST:
+            return term_is_nonempty_list(t);
+        case AVM_SHIM_TQ_IS_LIST:
+            return term_is_list(t);
+        case AVM_SHIM_TQ_IS_BOXED:
+            return term_is_boxed(t);
+        case AVM_SHIM_TQ_IS_BITSTRING:
+            return term_is_bitstring(t);
+        case AVM_SHIM_TQ_IS_BINARY:
+            return term_is_binary(t);
+        case AVM_SHIM_TQ_IS_REFC_BINARY:
+            return term_is_refc_binary(t);
+        case AVM_SHIM_TQ_IS_HEAP_BINARY:
+            return term_is_heap_binary(t);
+        case AVM_SHIM_TQ_IS_SUB_BINARY:
+            return term_is_sub_binary(t);
+        case AVM_SHIM_TQ_IS_INT:
+            return term_is_int(t);
+        case AVM_SHIM_TQ_IS_INTEGER:
+            return term_is_integer(t);
+        case AVM_SHIM_TQ_IS_BOXED_INTEGER:
+            return term_is_boxed_integer(t);
+        case AVM_SHIM_TQ_IS_ANY_INTEGER:
+            return term_is_any_integer(t);
+        case AVM_SHIM_TQ_IS_INT32:
+            return term_is_int32(t);
+        case AVM_SHIM_TQ_IS_INT64:
+            return term_is_int64(t);
+        case AVM_SHIM_TQ_IS_UINT8:
+            return term_is_uint8(t);
+        case AVM_SHIM_TQ_IS_NON_NEG_INT:
+            return term_is_non_neg_int(t);
+        case AVM_SHIM_TQ_IS_POS_INT:
+            return term_is_pos_int(t);
+        case AVM_SHIM_TQ_IS_NEG_INT:
+            return term_is_neg_int(t);
+        case AVM_SHIM_TQ_IS_POS_BOXED_INTEGER:
+            return term_is_pos_boxed_integer(t);
+        case AVM_SHIM_TQ_IS_NEG_BOXED_INTEGER:
+            return term_is_neg_boxed_integer(t);
+        case AVM_SHIM_TQ_IS_LOCAL_PID:
+            return term_is_local_pid(t);
+        case AVM_SHIM_TQ_IS_PID:
+            return term_is_pid(t);
+        case AVM_SHIM_TQ_IS_LOCAL_PORT:
+            return term_is_local_port(t);
+        case AVM_SHIM_TQ_IS_PORT:
+            return term_is_port(t);
+        case AVM_SHIM_TQ_IS_LOCAL_PID_OR_PORT:
+            return term_is_local_pid_or_port(t);
+        case AVM_SHIM_TQ_IS_TUPLE:
+            return term_is_tuple(t);
+        case AVM_SHIM_TQ_IS_LOCAL_REFERENCE:
+            return term_is_local_reference(t);
+        case AVM_SHIM_TQ_IS_REFERENCE:
+            return term_is_reference(t);
+        case AVM_SHIM_TQ_IS_FUNCTION:
+            return term_is_function(t);
+        case AVM_SHIM_TQ_IS_FLOAT:
+            return term_is_float(t);
+        case AVM_SHIM_TQ_IS_CATCH_LABEL:
+            return term_is_catch_label(t);
+        case AVM_SHIM_TQ_IS_EXTERNAL:
+            return term_is_external(t);
+        case AVM_SHIM_TQ_IS_MAP:
+            return term_is_map(t);
+        default:
+            return false;
+    }
+}
+
+bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        if (*scan++ > AVM_SHIM_TQ_TUPLE_ARITY
+            || !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    size_t words = heap_bound == 0 ? 1 : heap_bound;
+    if (UNLIKELY(memory_init_heap(&heap, words) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(t))) {
+            ok = false;
+            break;
+        }
+        if (opcode <= AVM_SHIM_TQ_IS_MAP) {
+            ok = avm_shim_desc_write_u8(
+                &writer, avm_shim_term_query_predicate(opcode, t) ? 1 : 0);
+        } else if (opcode == AVM_SHIM_TQ_LIST_LENGTH) {
+            int proper = 0;
+            int len = term_list_length(t, &proper);
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) len)
+                && avm_shim_desc_write_u64le(&writer, proper ? 1 : 0);
+        } else if (opcode == AVM_SHIM_TQ_CONV_TO_FLOAT) {
+            avm_float_t f = term_conv_to_float(t);
+            uint64_t bits;
+            memcpy(&bits, &f, 8);
+            ok = avm_shim_desc_write_u64le(&writer, bits);
+        } else if (opcode == AVM_SHIM_TQ_TO_INT64) {
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) term_to_int64(t));
+        } else {
+            int64_t arity = term_is_tuple(t) ? term_get_tuple_arity(t) : -1;
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) arity);
+        }
+    }
+    free(heap.root);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
     size_t *required_heap, size_t *required_stack, size_t *bytes_read)
 {
