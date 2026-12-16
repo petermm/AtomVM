@@ -498,6 +498,33 @@ pub mod ffi {
         pub fn avm_shim_temp_stack_push(handle: *mut core::ffi::c_void, value: u64) -> bool;
         pub fn avm_shim_temp_stack_pop(handle: *mut core::ffi::c_void) -> u64;
         pub fn avm_shim_temp_stack_is_empty(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_list_new(node_count: u32) -> *mut core::ffi::c_void;
+        pub fn avm_shim_list_destroy(handle: *mut core::ffi::c_void);
+        pub fn avm_shim_list_prepend(handle: *mut core::ffi::c_void, index: u32) -> bool;
+        pub fn avm_shim_list_append(handle: *mut core::ffi::c_void, index: u32) -> bool;
+        pub fn avm_shim_list_remove(handle: *mut core::ffi::c_void, index: u32) -> bool;
+        pub fn avm_shim_list_insert_after(
+            handle: *mut core::ffi::c_void,
+            anchor: u32,
+            index: u32,
+        ) -> bool;
+        pub fn avm_shim_list_insert_before(
+            handle: *mut core::ffi::c_void,
+            anchor: u32,
+            index: u32,
+        ) -> bool;
+        pub fn avm_shim_list_snapshot(
+            handle: *mut core::ffi::c_void,
+            forward: *mut u64,
+            forward_cap: u32,
+            forward_len: *mut u32,
+            backward: *mut u64,
+            backward_cap: u32,
+            backward_len: *mut u32,
+            is_empty: *mut bool,
+            first: *mut u64,
+            last: *mut u64,
+        ) -> bool;
         pub fn avm_shim_dictionary_run(
             ops: *const u8,
             ops_len: usize,
@@ -3414,6 +3441,135 @@ pub fn temp_stack_cases() -> impl Gen<Value = TempStackCase> {
         TempStackCase { capacity, ops }
     })
     .with_shrink(shrink_temp_stack_case)
+}
+
+// ---------------------------------------------------------------------------
+// intrusive list
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListOp {
+    Prepend(u32),
+    Append(u32),
+    Remove(u32),
+    InsertAfter { anchor: u32, node: u32 },
+    InsertBefore { anchor: u32, node: u32 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListCase {
+    pub node_count: u32,
+    pub ops: Vec<ListOp>,
+}
+
+impl ListCase {
+    pub fn size(&self) -> u64 {
+        self.ops.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn list_case_support(case: &ListCase) -> bool {
+    case.node_count <= 128 && case.ops.len() <= 512
+}
+
+pub fn list_case_metrics(case: &ListCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_list_case(case: &ListCase) -> Vec<ListCase> {
+    let mut candidates = Vec::new();
+    let empty = ListCase {
+        node_count: case.node_count,
+        ops: Vec::new(),
+    };
+    if empty.size() < case.size() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(list_case_support, metrics = list_case_metrics)]
+pub fn list_cases() -> impl Gen<Value = ListCase> {
+    (|g: &mut Source| {
+        let node_count = match g.index(5) {
+            0 => 1,
+            1 => g.int(1u32..=8),
+            2 => g.int(1u32..=32),
+            _ => g.int(1u32..=128),
+        };
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=8),
+            2 => g.int(0usize..=32),
+            _ => g.int(0usize..=128),
+        };
+        // Simulate membership and order so operations are always valid:
+        // inserts use free nodes, removes/anchors use live ones.
+        let mut model: Vec<u32> = Vec::new();
+        let mut in_list = vec![false; node_count as usize];
+        let pick_free = |g: &mut Source, in_list: &[bool]| -> Option<u32> {
+            let free: Vec<u32> = (0..node_count).filter(|&i| !in_list[i as usize]).collect();
+            if free.is_empty() {
+                None
+            } else {
+                Some(free[g.int(0usize..free.len())])
+            }
+        };
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let insert_kind = g.index(5);
+            if model.is_empty() || insert_kind >= 1 {
+                let Some(node) = pick_free(g, &in_list) else {
+                    // Pool exhausted: remove a random live node instead.
+                    let i = g.int(0usize..model.len());
+                    let node = model.remove(i);
+                    in_list[node as usize] = false;
+                    ops.push(ListOp::Remove(node));
+                    continue;
+                };
+                in_list[node as usize] = true;
+                match insert_kind {
+                    1 => {
+                        model.insert(0, node);
+                        ops.push(ListOp::Prepend(node));
+                    }
+                    2 => {
+                        model.push(node);
+                        ops.push(ListOp::Append(node));
+                    }
+                    3 if !model.is_empty() => {
+                        let at = g.int(0usize..model.len());
+                        let anchor = model[at];
+                        model.insert(at + 1, node);
+                        ops.push(ListOp::InsertAfter { anchor, node });
+                    }
+                    3 => {
+                        model.push(node);
+                        ops.push(ListOp::Append(node));
+                    }
+                    _ if !model.is_empty() => {
+                        let at = g.int(0usize..model.len());
+                        let anchor = model[at];
+                        model.insert(at, node);
+                        ops.push(ListOp::InsertBefore { anchor, node });
+                    }
+                    _ => {
+                        model.push(node);
+                        ops.push(ListOp::Append(node));
+                    }
+                }
+            } else {
+                let i = g.int(0usize..model.len());
+                let node = model.remove(i);
+                in_list[node as usize] = false;
+                ops.push(ListOp::Remove(node));
+            }
+        }
+        ListCase { node_count, ops }
+    })
+    .with_shrink(shrink_list_case)
 }
 
 // ---------------------------------------------------------------------------
