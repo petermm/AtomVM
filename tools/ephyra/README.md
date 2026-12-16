@@ -148,6 +148,9 @@ existing C test suite.
   against the name list parsed at compile time from the same
   `bifs.gperf` source the word set is generated from (registered names,
   arity/case mutations, truncations, and random names).
+- `tests/scheduler.rs` drives fresh process contexts through
+  make-ready/terminate flag transitions (`Ready` set unless Killed,
+  terminate sets `Killed` and frees the context) against a flag model.
 - `tests/crypto_compute_key.rs` drives ECDH `compute_key/4` over keys
   generated in-run, checking shared-secret symmetry
   ((A priv, B pub) == (B priv, A pub)), field-size lengths, and failures
