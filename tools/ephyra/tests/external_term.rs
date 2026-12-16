@@ -180,6 +180,35 @@ fn external_term_known_encodings() {
 }
 
 #[test]
+fn external_term_special_values_roundtrip() {
+    let mut short_atom = vec![9];
+    short_atom.extend_from_slice(&2u16.to_le_bytes());
+    short_atom.extend_from_slice(b"hi");
+    assert_eq!(roundtrip_desc(&short_atom), vec![119, 2, b'h', b'i']);
+
+    let long_atom_bytes = vec![b'a'; 300];
+    let mut long_atom = vec![9];
+    long_atom.extend_from_slice(&(long_atom_bytes.len() as u16).to_le_bytes());
+    long_atom.extend_from_slice(&long_atom_bytes);
+    let serialized = roundtrip_desc(&long_atom);
+    assert_eq!(serialized[0], 118);
+    assert_eq!(&serialized[1..3], &[0x01, 0x2C]);
+    assert_eq!(&serialized[3..], long_atom_bytes.as_slice());
+
+    let mut ref_desc = vec![10];
+    ref_desc.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(roundtrip_desc(&ref_desc)[0], 90);
+
+    let mut pid_desc = vec![11];
+    pid_desc.extend_from_slice(&0x0123_4567u64.to_le_bytes());
+    assert_eq!(roundtrip_desc(&pid_desc)[0], 88);
+
+    let mut port_desc = vec![12];
+    port_desc.extend_from_slice(&0x0765_4321u64.to_le_bytes());
+    assert_eq!(roundtrip_desc(&port_desc)[0], 120);
+}
+
+#[test]
 fn external_term_roundtrip_handles_refc_backed_binaries() {
     // Binaries at or above REFC_BINARY_MIN live behind a refc in heap by
     // default; exercise sizes around both 32-bit (32) and 64-bit (64) limits.
