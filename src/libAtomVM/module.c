@@ -918,7 +918,10 @@ static enum ModuleLoadResult module_build_imported_functions_table(Module *this_
 {
     int functions_count = READ_32_UNALIGNED(table_data + 8);
 
-    this_module->imported_funcs = calloc(functions_count, sizeof(struct ExportedFunction *));
+    // Some embedded C libraries (such as newlib on ESP32) return NULL for a
+    // zero-sized calloc, while a module with no imports is valid.
+    size_t imports_alloc_count = functions_count == 0 ? 1 : (size_t) functions_count;
+    this_module->imported_funcs = calloc(imports_alloc_count, sizeof(struct ExportedFunction *));
     if (IS_NULL_PTR(this_module->imported_funcs)) {
         fprintf(stderr, "Cannot allocate memory while loading module (line: %i).\n", __LINE__);
         return MODULE_ERROR_FAILED_ALLOCATION;
@@ -1215,7 +1218,10 @@ Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary
 #endif
 #ifndef AVM_NO_EMU
         uint32_t num_labels = ENDIAN_SWAP_32(mod->code->labels);
-        mod->labels = calloc(num_labels, sizeof(void *));
+        // A module with no labels is valid; do not treat calloc(0) returning
+        // NULL as an allocation failure.
+        size_t labels_alloc_count = num_labels == 0 ? 1 : (size_t) num_labels;
+        mod->labels = calloc(labels_alloc_count, sizeof(void *));
         if (IS_NULL_PTR(mod->labels)) {
             fprintf(stderr, "Error: Null module labels: %s:%i.\n", __FILE__, __LINE__);
             module_destroy(mod);
@@ -1390,7 +1396,8 @@ static struct LiteralEntry *module_build_literals_table(const void *literalsBuf)
 
     const uint8_t *pos = (const uint8_t *) literalsBuf + sizeof(uint32_t);
 
-    struct LiteralEntry *literals_table = calloc(terms_count, sizeof(struct LiteralEntry));
+    size_t literals_alloc_count = terms_count == 0 ? 1 : (size_t) terms_count;
+    struct LiteralEntry *literals_table = calloc(literals_alloc_count, sizeof(struct LiteralEntry));
     if (IS_NULL_PTR(literals_table)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         return NULL;
