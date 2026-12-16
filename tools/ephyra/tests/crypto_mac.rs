@@ -8,9 +8,8 @@
 //! an `{error, ...}` tuple built by `make_crypto_error`.
 
 use atomvm_ephyra::{
-    crypto_mac_cases, encode_crypto_mac_ops, ffi, md5, parse_compare_desc_prefix, sha1,
-    sha256_with_iv, sha512_with_iv, CompareTerm, CryptoMacCase, CryptoMacOp, SHA224_IV, SHA256_IV,
-    SHA384_IV, SHA512_IV,
+    crypto_mac_cases, encode_crypto_mac_ops, ffi, oracle_hmac, parse_compare_desc_prefix,
+    CompareTerm, CryptoMacCase, CryptoMacOp,
 };
 
 #[derive(Debug, PartialEq)]
@@ -87,38 +86,6 @@ fn flatten(term: &CompareTerm) -> Option<Vec<u8>> {
     }
 }
 
-fn hash(algo: &[u8], data: &[u8]) -> Option<(Vec<u8>, usize)> {
-    // (digest, block size)
-    match algo {
-        b"md5" => Some((md5(data).to_vec(), 64)),
-        b"sha" => Some((sha1(data).to_vec(), 64)),
-        b"sha224" => Some((sha256_with_iv(data, &SHA224_IV)[..28].to_vec(), 64)),
-        b"sha256" => Some((sha256_with_iv(data, &SHA256_IV).to_vec(), 64)),
-        b"sha384" => Some((sha512_with_iv(data, &SHA384_IV)[..48].to_vec(), 128)),
-        b"sha512" => Some((sha512_with_iv(data, &SHA512_IV).to_vec(), 128)),
-        _ => None,
-    }
-}
-
-fn hmac(algo: &[u8], key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    let (_, block_size) = hash(algo, b"")?;
-    let mut key_block = vec![0u8; block_size];
-    if key.len() > block_size {
-        let hashed = hash(algo, key)?.0;
-        key_block[..hashed.len()].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-    let ipad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
-    let opad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
-    let mut inner: Vec<u8> = ipad;
-    inner.extend_from_slice(data);
-    let inner_digest = hash(algo, &inner)?.0;
-    let mut outer = opad;
-    outer.extend_from_slice(&inner_digest);
-    hash(algo, &outer).map(|(digest, _)| digest)
-}
-
 fn expected(op: &CryptoMacOp) -> MacResult {
     if op.mac_type.as_slice() != b"hmac" {
         // Unknown types and CMAC (generated only with a bad key size) fail.
@@ -127,7 +94,7 @@ fn expected(op: &CryptoMacOp) -> MacResult {
     let (Some(key), Some(data)) = (flatten(&op.key), flatten(&op.data)) else {
         return MacResult::Fail;
     };
-    match hmac(&op.sub_type, &key, &data) {
+    match oracle_hmac(&op.sub_type, &key, &data) {
         Some(mac) => MacResult::Mac(mac),
         None => MacResult::Fail,
     }
