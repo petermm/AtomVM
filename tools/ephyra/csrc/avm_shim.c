@@ -862,6 +862,20 @@ size_t avm_shim_int64_write_to_ascii_buf(
     return len;
 }
 
+size_t avm_shim_intptr_write_to_ascii_buf(
+    int64_t value, uint32_t base, char *out, size_t out_len)
+{
+    char buf[INT64_WRITE_TO_ASCII_BUF_LEN];
+    char *end = buf + sizeof(buf);
+    size_t len = intptr_write_to_ascii_buf((intptr_t) value, (unsigned int) base, end);
+    if (len + 1 > out_len) {
+        return SIZE_MAX;
+    }
+    memcpy(out, end - len, len);
+    out[len] = '\0';
+    return len;
+}
+
 int avm_shim_int64_parse_ascii_buf(
     const char *buf, size_t buf_len, uint32_t base, int32_t options, int64_t *out)
 {

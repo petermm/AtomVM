@@ -453,6 +453,12 @@ pub mod ffi {
             out: *mut u8,
             out_len: usize,
         ) -> usize;
+        pub fn avm_shim_intptr_write_to_ascii_buf(
+            value: i64,
+            base: u32,
+            out: *mut u8,
+            out_len: usize,
+        ) -> usize;
         pub fn avm_shim_int64_parse_ascii_buf(
             buf: *const u8,
             buf_len: usize,

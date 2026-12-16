@@ -83,8 +83,9 @@ existing C test suite.
   differ from the shortest representation are pinned as expected differences
   in `known_grisu3_fallback_expected_failures` so changes to them are caught.
 - `tests/utils.rs` checks `int64_write_to_ascii_buf`,
-  `int64_parse_ascii_buf`, alignment helpers and the inline integer
-  shift/overflow helpers against Rust reference implementations.
+  `intptr_write_to_ascii_buf`, `int64_parse_ascii_buf`, alignment helpers
+  and the inline integer shift/overflow helpers against Rust reference
+  implementations.
 - `tests/intn.rs` checks AtomVM's multi-precision integer arithmetic,
   bitwise and shift operations, byte conversions, decimal/string round trips,
   double conversion and inline width/range helpers against a small
