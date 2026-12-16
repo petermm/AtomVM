@@ -150,9 +150,10 @@ fn copy_bits_incomplete_bytes_matches_reference_and_keeps_guards(case: CopyBitsC
 // ---------------------------------------------------------------------------
 
 use atomvm_ephyra::{
-    codepoint_cases, encoded_bytes_cases, float_field_extract_cases, float_field_insert_cases,
-    half_insert_cases, integer_field_cases, CodepointCase, EncodedBytesCase, FloatFieldExtractCase,
-    FloatFieldInsertCase, HalfInsertCase, IntegerFieldCase,
+    bigint_field_extract_cases, bigint_field_insert_cases, codepoint_cases, encoded_bytes_cases,
+    float_field_extract_cases, float_field_insert_cases, half_insert_cases, integer_field_cases,
+    BigintFieldExtractCase, BigintFieldInsertCase, CodepointCase, EncodedBytesCase,
+    FloatFieldExtractCase, FloatFieldInsertCase, HalfInsertCase, IntegerFieldCase, INTN_NEGATIVE,
 };
 
 const BIG_ENDIAN: u32 = 0;
@@ -1001,6 +1002,176 @@ fn bitstring_insert_f16_exact_half_roundtrips(case: HalfInsertCase) {
         "raw={:#06x} offset={} flags={}",
         case.raw,
         case.offset,
+        case.flags
+    );
+}
+
+fn reference_insert_bigint_field(
+    initial: &[u8],
+    offset: usize,
+    digits: &[u32],
+    sign: i32,
+    n: usize,
+    flags: u32,
+) -> Vec<u8> {
+    let mut twos = vec![0u8; 32];
+    for (i, &digit) in digits.iter().enumerate() {
+        let base = i * 4;
+        if base + 4 <= twos.len() {
+            twos[base..base + 4].copy_from_slice(&digit.to_le_bytes());
+        }
+    }
+    let negative = sign == INTN_NEGATIVE;
+    if negative {
+        for byte in &mut twos {
+            *byte = !*byte;
+        }
+        let mut carry = 1u16;
+        for byte in &mut twos {
+            let sum = *byte as u16 + carry;
+            *byte = sum as u8;
+            carry = sum >> 8;
+        }
+    }
+    let little = is_little_endian(flags);
+    let mut dst = initial.to_vec();
+    for p in 0..n {
+        let value_bit = if little {
+            let whole = n & !7;
+            if p < whole {
+                (p / 8) * 8 + (7 - (p % 8))
+            } else {
+                let rem = n - whole;
+                whole + (rem - 1 - (p - whole))
+            }
+        } else {
+            n - 1 - p
+        };
+        let bit = if value_bit < twos.len() * 8 {
+            (twos[value_bit / 8] >> (value_bit % 8)) & 1
+        } else if negative {
+            1
+        } else {
+            0
+        };
+        let bit_pos = offset + p;
+        let mask = 1u8 << (7 - (bit_pos % 8));
+        if bit != 0 {
+            dst[bit_pos / 8] |= mask;
+        } else {
+            dst[bit_pos / 8] &= !mask;
+        }
+    }
+    dst
+}
+
+fn reference_extract_bigint_bytes(bytes: &[u8], offset: usize, n: usize, flags: u32) -> Vec<u8> {
+    let nbytes = (n + 7) / 8;
+    let rem = n & 7;
+    let mut field = [0u8; 32];
+    reference_copy_bits_from(&mut field, bytes, offset, n);
+    let mut out = vec![0u8; nbytes];
+    let little = is_little_endian(flags);
+    let signed = flags & SIGNED != 0;
+    if little {
+        out[..n / 8].copy_from_slice(&field[..n / 8]);
+        if rem != 0 {
+            out[n / 8] = field[n / 8] >> (8 - rem);
+        }
+        let msb_shift = if rem != 0 { rem } else { 8 } - 1;
+        let negative = n != 0 && (out[nbytes - 1] >> msb_shift) & 1 != 0;
+        if negative && signed && rem != 0 {
+            out[nbytes - 1] |= 0xFFu8 << rem;
+        }
+    } else {
+        let pad = nbytes * 8 - n;
+        reference_copy_bits(&mut out, pad, &field, n);
+        let negative = n != 0 && (out[0] >> (7 - pad)) & 1 != 0;
+        if negative && signed && pad != 0 {
+            out[0] |= 0xFFu8 << (8 - pad);
+        }
+    }
+    out
+}
+
+#[ephyra::test(gen = bigint_field_insert_cases())]
+fn bitstring_insert_bigint_matches_reference(case: BigintFieldInsertCase) {
+    let expected = reference_insert_bigint_field(
+        &case.initial,
+        case.offset,
+        &case.digits,
+        case.sign,
+        case.n,
+        case.flags,
+    );
+    let mut out = guarded(&case.initial);
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_bigint(
+            case.initial.as_ptr(),
+            case.initial.len(),
+            case.offset,
+            case.digits.as_ptr(),
+            case.digits.len(),
+            case.sign,
+            case.n,
+            case.flags as i32,
+            out.as_mut_ptr().add(PAD),
+        )
+    };
+    assert!(
+        ok,
+        "offset={} n={} flags={} digits={:?} sign={}",
+        case.offset, case.n, case.flags, case.digits, case.sign
+    );
+    assert_eq!(
+        out,
+        guarded(&expected),
+        "offset={} n={} flags={} digits={:?} sign={}",
+        case.offset,
+        case.n,
+        case.flags,
+        case.digits,
+        case.sign
+    );
+}
+
+#[ephyra::test(gen = bigint_field_extract_cases())]
+fn bitstring_extract_bigint_bytes_matches_reference(case: BigintFieldExtractCase) {
+    let expected = reference_extract_bigint_bytes(&case.bytes, case.offset, case.n, case.flags);
+    let mut out = vec![0xAAu8; 33];
+    let mut out_size = usize::MAX;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_extract_bigint_bytes(
+            case.bytes.as_ptr(),
+            case.bytes.len(),
+            case.offset,
+            case.n,
+            case.flags as i32,
+            out.as_mut_ptr(),
+            &mut out_size,
+        )
+    };
+    assert!(
+        ok,
+        "bytes={:?} offset={} n={} flags={}",
+        case.bytes, case.offset, case.n, case.flags
+    );
+    assert_eq!(out_size, expected.len());
+    assert_eq!(
+        &out[..expected.len()],
+        expected.as_slice(),
+        "bytes={:?} offset={} n={} flags={}",
+        case.bytes,
+        case.offset,
+        case.n,
+        case.flags
+    );
+    assert!(
+        out[expected.len()..].iter().all(|&b| b == 0xAA),
+        "bytes={:?} offset={} n={} flags={}",
+        case.bytes,
+        case.offset,
+        case.n,
         case.flags
     );
 }
