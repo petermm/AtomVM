@@ -1891,6 +1891,27 @@ static bool suite_term_reuse(Reader *r, Writer *w)
     return wok;
 }
 
+static bool suite_map(Reader *r, Writer *w)
+{
+    const uint8_t *input;
+    size_t input_len;
+    if (!rd_bytes(r, &input, &input_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(32768);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_map_run(input, input_len, out, 32768, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 32768) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
 static bool suite_bif_registry(Reader *r, Writer *w)
 {
     const uint8_t *name;
@@ -1969,6 +1990,7 @@ static const Suite SUITES[] = {
     { "external_const_literal", suite_external_const_literal },
     { "gc", suite_gc },
     { "term_reuse", suite_term_reuse },
+    { "map", suite_map },
     { "bif_registry", suite_bif_registry },
 };
 

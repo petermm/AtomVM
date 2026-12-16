@@ -100,6 +100,13 @@ existing C test suite.
   identically after the source heap is freed, proving a deep copy, including
   refc-backed binaries) and `memory_estimate_usage` against a word-accounting
   model of AtomVM's term layout.
+- `tests/map.rs` drives map allocation, `term_set_map_assoc`,
+  `term_set_map_value`, exact-key `term_get_map_assoc`/default lookup and the
+  `is_map_key`/`map_get`/`map_size` BIFs over complex keys (including
+  numeric int/float exactness boundaries, tuples, lists, maps, binaries and
+  bitstrings). It checks shared versus independent keys tuples, map updates
+  and ordering through `term_compare`, and exact GC heap-word accounting
+  after map updates and shared-key clones.
 - `tests/gc.rs` drives `memory_ensure_free_with_roots` over generated heap
   root sets and unrooted garbage terms, checking root survival and
   compaction, unrooted refc binary sweeping, heap fragment consolidation,
