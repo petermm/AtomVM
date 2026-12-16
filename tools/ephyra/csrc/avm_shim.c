@@ -3030,6 +3030,7 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
 #define AVM_SHIM_ETS_DELETE_TABLE 7
 #define AVM_SHIM_ETS_UPDATE_ELEMENT 8
 #define AVM_SHIM_ETS_UPDATE_COUNTER 9
+#define AVM_SHIM_ETS_LOOKUP_ELEMENT 10
 
 static term avm_shim_ets_slot_term(
     term *names, uint64_t *ticks, bool *named_slots, size_t slot, Heap *heap)
@@ -3067,6 +3068,16 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     return false;
                 }
                 scan += 1;
+                break;
+            case AVM_SHIM_ETS_LOOKUP_ELEMENT:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
                 break;
             case AVM_SHIM_ETS_UPDATE_ELEMENT:
             case AVM_SHIM_ETS_UPDATE_COUNTER:
@@ -3234,6 +3245,32 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 }
                 ets_result_t result = ets_delete_object(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), tuple, ctx);
                 ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                break;
+            }
+            case AVM_SHIM_ETS_LOOKUP_ELEMENT: {
+                uint8_t slot = *p++;
+                term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                term index_term = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(index_term)
+                        || slot >= table_count)) {
+                    ok = false;
+                    break;
+                }
+                term ret = term_nil();
+                ets_result_t result = EtsBadIndex;
+                if (term_is_integer(index_term) && term_to_int(index_term) >= 1) {
+                    result = ets_lookup_element_maybe_gc(
+                        avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap),
+                        key,
+                        (size_t) (term_to_int(index_term) - 1),
+                        &ret,
+                        ctx);
+                }
+                if (result != EtsOk) {
+                    ret = term_nil();
+                }
+                ok = avm_shim_desc_write_u8(&writer, result == EtsOk ? 1 : 0)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
                 break;
             }
             case AVM_SHIM_ETS_UPDATE_ELEMENT:

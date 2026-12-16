@@ -94,8 +94,9 @@ existing C test suite.
   the sign/uint8/int32 predicates) plus `term_list_length`,
   `term_conv_to_float`, `term_to_int64` and `term_get_tuple_arity` against
   a model over descriptor terms.
-- `tests/ets.rs` replays generated create/insert/insert_new/lookup/member/
-  take/delete/delete_object/delete_table/update_element/update_counter
+- `tests/ets.rs` replays generated create/insert/insert_new/lookup/
+  lookup_element/member/take/delete/delete_object/delete_table/
+  update_element/update_counter
   sequences against ETS tables of
   all four types under a real `GlobalContext`/`Context`, with a model for
   set replacement, bag duplicate suppression, duplicate bags, exact-key
