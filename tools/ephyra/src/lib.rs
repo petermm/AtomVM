@@ -658,6 +658,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_zlib_compress_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_crypto_pbkdf2_run(
             ops: *const u8,
             ops_len: usize,
@@ -6940,6 +6947,57 @@ pub fn crypto_compute_cases() -> impl Gen<Value = CryptoComputeCase> {
         CryptoComputeCase { ops }
     })
     .with_shrink(shrink_crypto_compute_case)
+}
+
+// ---------------------------------------------------------------------------
+// zlib compress
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZlibCase {
+    pub datas: Vec<CompareTerm>,
+}
+
+pub fn encode_zlib_ops(case: &ZlibCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for data in &case.datas {
+        encode_compare_term(data, &mut out);
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn zlib_case_support(case: &ZlibCase) -> bool {
+    case.datas.len() <= 64
+}
+
+pub fn zlib_case_metrics(case: &ZlibCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("datas", case.datas.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_zlib_case(case: &ZlibCase) -> Vec<ZlibCase> {
+    let mut candidates = Vec::new();
+    let empty = ZlibCase { datas: Vec::new() };
+    if encode_zlib_ops(&empty).len() < encode_zlib_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(zlib_case_support, metrics = zlib_case_metrics)]
+pub fn zlib_cases() -> impl Gen<Value = ZlibCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=3),
+            _ => g.int(0usize..=12),
+        };
+        ZlibCase {
+            datas: (0..count).map(|_| gen_iolist(g, 0)).collect(),
+        }
+    })
+    .with_shrink(shrink_zlib_case)
 }
 
 // ---------------------------------------------------------------------------
