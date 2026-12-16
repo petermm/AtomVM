@@ -4948,6 +4948,21 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     while (scan < end) {
         uint8_t opcode = *scan++;
         switch (opcode) {
+            case 5: {
+                for (int i = 0; i < 2; i++) {
+                    uint16_t len;
+                    if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                        || (size_t) (end - scan) < len) {
+                        return false;
+                    }
+                    scan += len;
+                }
+                if (end - scan < 2) {
+                    return false;
+                }
+                scan += 2;
+                break;
+            }
             case AVM_SHIM_ECDSA_GENKEY: {
                 uint16_t len;
                 if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
@@ -5017,7 +5032,9 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     const struct Nif *genkey_nif = otp_crypto_nif_get_nif("crypto:generate_key/2");
     const struct Nif *sign_nif = otp_crypto_nif_get_nif("crypto:sign/4");
     const struct Nif *verify_nif = otp_crypto_nif_get_nif("crypto:verify/5");
-    if (IS_NULL_PTR(genkey_nif) || IS_NULL_PTR(sign_nif) || IS_NULL_PTR(verify_nif)) {
+    const struct Nif *compute_nif = otp_crypto_nif_get_nif("crypto:compute_key/4");
+    if (IS_NULL_PTR(genkey_nif) || IS_NULL_PTR(sign_nif) || IS_NULL_PTR(verify_nif)
+        || IS_NULL_PTR(compute_nif)) {
         return false;
     }
     GlobalContext *glb = globalcontext_new();
@@ -5139,6 +5156,56 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     ok = avm_shim_desc_write_u8(&writer, 1)
                         && avm_shim_write_term_desc(&writer, ret, glb, 0);
                 }
+            }
+        } else if (opcode == 5) {
+            term type_terms[2];
+            for (int i = 0; i < 2 && ok; i++) {
+                uint16_t len;
+                if (!avm_shim_take_u16le(&p, end, &len) || len > 254
+                    || (size_t) (end - p) < len) {
+                    ok = false;
+                    break;
+                }
+                type_terms[i] = globalcontext_insert_atom_maybe_copy(glb, p, len, true);
+                p += len;
+                if (term_is_invalid_term(type_terms[i])) {
+                    ok = false;
+                }
+            }
+            if (!ok || end - p < 2) {
+                ok = false;
+                break;
+            }
+            uint8_t priv_slot = *p++;
+            uint8_t pub_slot = *p++;
+            term priv_keys;
+            term priv_curve;
+            term pub_keys;
+            term pub_curve;
+            if (priv_slot >= slot_count || pub_slot >= slot_count
+                || !avm_shim_ecdsa_load_slot(ctx, priv_slot, &priv_keys, &priv_curve)
+                || !avm_shim_ecdsa_load_slot(ctx, pub_slot, &pub_keys, &pub_curve)) {
+                ok = false;
+                break;
+            }
+            UNUSED(priv_curve);
+            UNUSED(pub_curve);
+            term priv_bin = term_get_tuple_element(priv_keys, 1);
+            term pub_bin = term_get_tuple_element(pub_keys, 0);
+            term argv2[4] = { type_terms[0], pub_bin, priv_bin, type_terms[1] };
+            ctx->exception_reason = term_invalid_term();
+            term ret = compute_nif->nif_ptr(ctx, 4, argv2);
+            if (term_is_invalid_term(ret)) {
+                term reason = ctx->exception_reason;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            } else {
+                ctx->exception_reason = term_invalid_term();
+                size_t secret_len = term_binary_size(ret);
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) secret_len)
+                    && avm_shim_desc_write(&writer, term_binary_data(ret), secret_len);
             }
         } else {
             uint8_t slot = *p++;

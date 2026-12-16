@@ -6784,6 +6784,166 @@ pub fn crypto_sign_cases() -> impl Gen<Value = CryptoSignCase> {
 }
 
 // ---------------------------------------------------------------------------
+// ECDH compute_key
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CryptoComputeOp {
+    GenerateKey {
+        curve: Vec<u8>,
+    },
+    Compute {
+        key_type: Vec<u8>,
+        curve: Vec<u8>,
+        priv_slot: u8,
+        pub_slot: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoComputeCase {
+    pub ops: Vec<CryptoComputeOp>,
+}
+
+pub fn encode_crypto_compute_ops(case: &CryptoComputeCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            CryptoComputeOp::GenerateKey { curve } => {
+                out.push(0);
+                out.extend_from_slice(&(curve.len() as u16).to_le_bytes());
+                out.extend_from_slice(curve);
+            }
+            CryptoComputeOp::Compute {
+                key_type,
+                curve,
+                priv_slot,
+                pub_slot,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&(key_type.len() as u16).to_le_bytes());
+                out.extend_from_slice(key_type);
+                out.extend_from_slice(&(curve.len() as u16).to_le_bytes());
+                out.extend_from_slice(curve);
+                out.push(*priv_slot);
+                out.push(*pub_slot);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_compute_case_support(case: &CryptoComputeCase) -> bool {
+    case.ops.len() <= 64
+        && case.ops.iter().all(|op| match op {
+            CryptoComputeOp::GenerateKey { curve } => curve.len() <= 254,
+            CryptoComputeOp::Compute {
+                key_type, curve, ..
+            } => key_type.len() <= 254 && curve.len() <= 254,
+        })
+}
+
+pub fn crypto_compute_case_metrics(
+    case: &CryptoComputeCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_compute_case(case: &CryptoComputeCase) -> Vec<CryptoComputeCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoComputeCase { ops: Vec::new() };
+    if encode_crypto_compute_ops(&empty).len() < encode_crypto_compute_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_compute_case_support, metrics = crypto_compute_case_metrics)]
+pub fn crypto_compute_cases() -> impl Gen<Value = CryptoComputeCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            _ => g.int(0usize..=16),
+        };
+        // Slot curves for successful generations, in order.
+        let mut slots: Vec<Vec<u8>> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            match g.index(6) {
+                0..=1 => {
+                    let curve = match g.index(9) {
+                        0 => b"secp256r1".to_vec(),
+                        1 => b"secp384r1".to_vec(),
+                        2 => b"secp521r1".to_vec(),
+                        3 => b"secp256k1".to_vec(),
+                        4 => b"brainpoolP256r1".to_vec(),
+                        5 => b"x25519".to_vec(),
+                        6 => b"x448".to_vec(),
+                        7 => b"ed25519".to_vec(),
+                        _ => b"bogus".to_vec(),
+                    };
+                    let valid = matches!(
+                        curve.as_slice(),
+                        b"secp256r1"
+                            | b"secp384r1"
+                            | b"secp521r1"
+                            | b"secp256k1"
+                            | b"brainpoolP256r1"
+                            | b"x25519"
+                            | b"x448"
+                    );
+                    ops.push(CryptoComputeOp::GenerateKey {
+                        curve: curve.clone(),
+                    });
+                    if valid {
+                        slots.push(curve);
+                    }
+                }
+                _ if !slots.is_empty() => {
+                    let priv_slot = g.int(0usize..slots.len()) as u8;
+                    let pub_slot = if g.bool_with(0.7) {
+                        // Prefer a same-curve peer when one exists.
+                        let same: Vec<u8> = (0..slots.len() as u8)
+                            .filter(|&i| slots[i as usize] == slots[priv_slot as usize])
+                            .collect();
+                        same[g.int(0usize..same.len())]
+                    } else {
+                        g.int(0usize..slots.len()) as u8
+                    };
+                    let key_type = match g.index(4) {
+                        0 => b"ecdh".to_vec(),
+                        1 => b"eddh".to_vec(),
+                        2 => b"bogus".to_vec(),
+                        _ => b"ecdh".to_vec(),
+                    };
+                    // The curve argument always matches the private key's
+                    // curve; the public slot may be from another curve, in
+                    // which case agreement fails point validation.
+                    let curve = slots[priv_slot as usize].clone();
+                    ops.push(CryptoComputeOp::Compute {
+                        key_type,
+                        curve,
+                        priv_slot,
+                        pub_slot,
+                    });
+                }
+                _ => {
+                    let curve = b"secp256r1".to_vec();
+                    slots.push(curve.clone());
+                    ops.push(CryptoComputeOp::GenerateKey { curve });
+                }
+            }
+        }
+        CryptoComputeCase { ops }
+    })
+    .with_shrink(shrink_crypto_compute_case)
+}
+
+// ---------------------------------------------------------------------------
 // bitstring float helpers
 // ---------------------------------------------------------------------------
 
