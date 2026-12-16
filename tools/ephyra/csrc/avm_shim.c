@@ -37,6 +37,7 @@
 #include "avmpack.h"
 #include "bitstring.h"
 #include "context.h"
+#include "defaultatoms.h"
 #include "dictionary.h"
 #include "erl_nif.h"
 #include "erl_nif_priv.h"
@@ -4248,6 +4249,164 @@ bool avm_shim_crypto_mac_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             ok = avm_shim_desc_write_u8(&writer, 1)
                 && avm_shim_desc_write_u64le(&writer, (uint64_t) mac_len)
                 && avm_shim_desc_write(&writer, term_binary_data(ret), mac_len);
+        }
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// crypto:crypto_one_time/4,5 operations. Each operation is a cipher atom
+// (u16le length + bytes), a has_iv byte, key descriptor, IV descriptor
+// (nil when absent), data descriptor, an encrypt byte and a padding byte
+// (0 = none, 1 = pkcs_padding). Results: a status byte (1 = cipher text
+// follows as u64le length + bytes, 0 = exception term descriptor follows).
+bool avm_shim_crypto_one_time_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint16_t len;
+        if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+            || (size_t) (end - scan) < len) {
+            return false;
+        }
+        scan += len;
+        if (end - scan < 1) {
+            return false;
+        }
+        scan += 1;
+        for (int i = 0; i < 3; i++) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        }
+        if (end - scan < 2) {
+            return false;
+        }
+        scan += 2;
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *nif4 = otp_crypto_nif_get_nif("crypto:crypto_one_time/4");
+    const struct Nif *nif5 = otp_crypto_nif_get_nif("crypto:crypto_one_time/5");
+    if (IS_NULL_PTR(nif4) || IS_NULL_PTR(nif5)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 64 * op_count + 4096) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint16_t cipher_len;
+        if (!avm_shim_take_u16le(&p, end, &cipher_len) || cipher_len > 254
+            || (size_t) (end - p) < cipher_len) {
+            ok = false;
+            break;
+        }
+        term cipher = globalcontext_insert_atom_maybe_copy(glb, p, cipher_len, true);
+        p += cipher_len;
+        if (UNLIKELY(term_is_invalid_term(cipher) || end - p < 3)) {
+            ok = false;
+            break;
+        }
+        bool has_iv = *p++ != 0;
+        term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term iv = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(iv)
+                || term_is_invalid_term(data) || end - p < 2)) {
+            ok = false;
+            break;
+        }
+        bool encrypt = *p++ != 0;
+        bool pkcs7 = *p++ != 0;
+
+        // Options list: [{encrypt, true|false}] plus {padding, pkcs_padding}
+        // when requested (the default padding is none).
+        term encrypt_atom = globalcontext_insert_atom_maybe_copy(
+            glb, (const uint8_t *) "encrypt", 7, true);
+        term padding_atom = globalcontext_insert_atom_maybe_copy(
+            glb, (const uint8_t *) "padding", 7, true);
+        term pkcs_atom = globalcontext_insert_atom_maybe_copy(
+            glb, (const uint8_t *) "pkcs_padding", 12, true);
+        term options = term_nil();
+        if (pkcs7) {
+            term pair = term_alloc_tuple(2, &heap);
+            term_put_tuple_element(pair, 0, padding_atom);
+            term_put_tuple_element(pair, 1, pkcs_atom);
+            options = term_list_prepend(pair, options, &heap);
+        }
+        {
+            term pair = term_alloc_tuple(2, &heap);
+            term_put_tuple_element(pair, 0, encrypt_atom);
+            term_put_tuple_element(pair, 1, encrypt ? TRUE_ATOM : FALSE_ATOM);
+            options = term_list_prepend(pair, options, &heap);
+        }
+        if (UNLIKELY(term_is_invalid_term(encrypt_atom) || term_is_invalid_term(padding_atom)
+                || term_is_invalid_term(pkcs_atom))) {
+            ok = false;
+            break;
+        }
+
+        term argv[5];
+        int argc;
+        if (has_iv) {
+            argv[0] = cipher;
+            argv[1] = key;
+            argv[2] = iv;
+            argv[3] = data;
+            argv[4] = options;
+            argc = 5;
+        } else {
+            argv[0] = cipher;
+            argv[1] = key;
+            argv[2] = data;
+            argv[3] = options;
+            argc = 4;
+        }
+        ctx->exception_reason = term_invalid_term();
+        term ret = (has_iv ? nif5 : nif4)->nif_ptr(ctx, argc, argv);
+        if (term_is_invalid_term(ret)) {
+            term reason = ctx->exception_reason;
+            ctx->exception_reason = term_invalid_term();
+            ok = avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+        } else {
+            ctx->exception_reason = term_invalid_term();
+            size_t out_len_bytes = term_binary_size(ret);
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) out_len_bytes)
+                && avm_shim_desc_write(&writer, term_binary_data(ret), out_len_bytes);
         }
     }
     free(heap.root);
