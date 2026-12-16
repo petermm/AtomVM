@@ -100,6 +100,10 @@ existing C test suite.
   set replacement, bag duplicate suppression, duplicate bags, exact-key
   matching, lookup ordering, and BadAccess on deleted tables. Named slots
   resolve by name, so the generator never reuses a named table's name.
+- `tests/mailbox.rs` replays generated send/process/peek/next/remove/reset/
+  first/length sequences against a process mailbox under a real
+  `Context`, modelling the LIFO outer list, FIFO inner list, and receive
+  cursor (including processing more mail while the cursor is exhausted).
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
