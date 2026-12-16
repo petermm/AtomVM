@@ -388,6 +388,60 @@ fn int64_parse_ascii_buf_rejects_invalid_edges() {
 }
 
 #[test]
+fn bitstring_unaligned_reads_and_writes_are_safe() {
+    let mut c = 0i32;
+    let mut out_size = 0usize;
+    let source = [0xAAu8, 0x12, 0x34, 0x55];
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_match_utf16(
+            source.as_ptr(),
+            source.len(),
+            8,
+            &mut c,
+            &mut out_size,
+            0,
+        )
+    };
+    assert!(ok);
+    assert_eq!(c as u32, 0x1234);
+    assert_eq!(out_size, 2);
+
+    let bytes = [0x00u8, 0x00, 0x00, 0x80];
+    let mut extracted = 0u64;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_extract_integer(
+            bytes.as_ptr(),
+            bytes.len(),
+            0,
+            32,
+            2,
+            &mut extracted,
+        )
+    };
+    assert!(ok);
+    assert_eq!(extracted, 0x8000_0000);
+
+    let initial = [0u8; 9];
+    let mut inserted = [0u8; 9];
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_integer(
+            initial.as_ptr(),
+            initial.len(),
+            8,
+            0x0102_0304_0506_0708,
+            64,
+            0,
+            inserted.as_mut_ptr(),
+        )
+    };
+    assert!(ok);
+    assert_eq!(
+        inserted,
+        [0, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+    );
+}
+
+#[test]
 fn atom_write_mfa_handles_multi_digit_arities() {
     for arity in [0u32, 9, 10, 99, 100, 9999, 10_000, u32::MAX] {
         let mut out = [0xAAu8; 64];

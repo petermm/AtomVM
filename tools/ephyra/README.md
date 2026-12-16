@@ -21,7 +21,9 @@ existing C test suite.
   against a bit-at-a-time reference with guard bytes; it also checks
   `bitstring_insert_any_integer`/`bitstring_extract_any_integer` and the
   UTF-8/16/32 encode/decode helpers across endianness, signedness and bit
-  offset boundaries.
+  offset boundaries. It also checks the static-inline integer fast paths and
+  term-backed UTF insert/match helpers using temporary heap binaries in the
+  shim.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf` and the UTF-8 buffer helpers against Rust's
   `std::str::from_utf8` and simple reference implementations.

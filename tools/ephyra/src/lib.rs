@@ -43,6 +43,70 @@ pub mod ffi {
             n: usize,
             bs_flags: i32,
         ) -> bool;
+        pub fn avm_shim_bitstring_extract_integer(
+            src: *const u8,
+            src_size: usize,
+            offset: usize,
+            n: usize,
+            bs_flags: i32,
+            out: *mut u64,
+        ) -> bool;
+        pub fn avm_shim_bitstring_insert_integer(
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            value: i64,
+            n: usize,
+            bs_flags: i32,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_insert_utf8(
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            c: u32,
+            out_size: *mut usize,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_insert_utf16(
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            c: u32,
+            bs_flags: i32,
+            out_size: *mut usize,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_insert_utf32(
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            c: u32,
+            bs_flags: i32,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_match_utf8(
+            src: *const u8,
+            src_size: usize,
+            offset: usize,
+            c: *mut u32,
+            out_size: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_bitstring_match_utf16(
+            src: *const u8,
+            src_size: usize,
+            offset: usize,
+            c: *mut i32,
+            out_size: *mut usize,
+            bs_flags: i32,
+        ) -> bool;
+        pub fn avm_shim_bitstring_match_utf32(
+            src: *const u8,
+            src_size: usize,
+            offset: usize,
+            c: *mut i32,
+            bs_flags: i32,
+        ) -> bool;
         pub fn avm_shim_bitstring_utf8_encode(c: u32, buf: *mut u8, out_size: *mut usize) -> bool;
         pub fn avm_shim_bitstring_utf16_encode(
             c: u32,
