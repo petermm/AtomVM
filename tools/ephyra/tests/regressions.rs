@@ -4,9 +4,12 @@
 //! behaviour, an out-of-bounds access, or an incorrect result in
 //! `src/libAtomVM/atom_table.c`, `src/libAtomVM/bitstring.c`,
 //! `src/libAtomVM/external_term.c`, `src/libAtomVM/intn.c`,
-//! `src/libAtomVM/term.h` or `src/libAtomVM/unicode.h`.
+//! `src/libAtomVM/term.c`, `src/libAtomVM/term.h` or
+//! `src/libAtomVM/unicode.h`.
 
-use atomvm_ephyra::{ffi, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE};
+use atomvm_ephyra::{
+    encode_compare_desc, ffi, CompareTerm, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
+};
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
 
@@ -751,4 +754,64 @@ fn atom_table_round_trips_empty_copied_atom() {
     assert_eq!(result, 0);
     assert_eq!(existing, index);
     assert_eq!(table.count(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// term.c
+// ---------------------------------------------------------------------------
+
+struct GlobalGuard(*mut core::ffi::c_void);
+
+impl GlobalGuard {
+    fn new() -> Self {
+        let ptr = unsafe { ffi::avm_shim_global_new() };
+        assert!(!ptr.is_null());
+        GlobalGuard(ptr)
+    }
+
+    fn compare(&self, a: &CompareTerm, b: &CompareTerm, exact: bool) -> i32 {
+        let a = encode_compare_desc(a);
+        let b = encode_compare_desc(b);
+        let mut result = 0;
+        let ok = unsafe {
+            ffi::avm_shim_term_compare_desc(
+                self.0,
+                a.as_ptr(),
+                a.len(),
+                b.as_ptr(),
+                b.len(),
+                exact,
+                &mut result,
+            )
+        };
+        assert!(ok);
+        result
+    }
+}
+
+impl Drop for GlobalGuard {
+    fn drop(&mut self) {
+        unsafe { ffi::avm_shim_global_destroy(self.0) };
+    }
+}
+
+#[test]
+fn term_compare_improper_list_tails_compare_against_nil() {
+    // The list case used to substitute invalid-term (a bottom element) for nil
+    // tails. That inverted improper tails: [1, 2 | 3] compared 3 against
+    // bottom and sorted above [1, 2], while BEAM compares 3 against nil
+    // (number < nil) and sorts it below.
+    const LESS: i32 = 2;
+    const GREATER: i32 = 4;
+    let global = GlobalGuard::new();
+    let improper = CompareTerm::List(
+        vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+        Box::new(CompareTerm::Int(3)),
+    );
+    let proper = CompareTerm::List(
+        vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+        Box::new(CompareTerm::Nil),
+    );
+    assert_eq!(global.compare(&improper, &proper, false), LESS);
+    assert_eq!(global.compare(&proper, &improper, false), GREATER);
 }

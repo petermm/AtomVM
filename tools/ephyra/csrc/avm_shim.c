@@ -37,8 +37,10 @@
 #include "bitstring.h"
 #include "external_term.h"
 #include "float_utils.h"
+#include "globalcontext.h"
 #include "intn.h"
 #include "memory.h"
+#include "term.h"
 #include "unicode.h"
 #include "unlocalized.h"
 #include "utils.h"
@@ -1066,6 +1068,11 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_TUPLE 6
 #define AVM_SHIM_DESC_LIST 7
 #define AVM_SHIM_DESC_MAP 8
+#define AVM_SHIM_DESC_ATOM 9
+#define AVM_SHIM_DESC_REF 10
+#define AVM_SHIM_DESC_PID 11
+#define AVM_SHIM_DESC_PORT 12
+#define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
 
 static bool avm_shim_take_u8(const uint8_t **p, const uint8_t *end, uint8_t *out)
 {
@@ -1112,7 +1119,7 @@ static bool avm_shim_add_heap_bound(size_t *bound, size_t add)
 }
 
 static bool avm_shim_external_desc_heap_bound(
-    const uint8_t **p, const uint8_t *end, int depth, size_t *bound)
+    const uint8_t **p, const uint8_t *end, int depth, size_t *bound, bool allow_special)
 {
     if (depth > 8) {
         return false;
@@ -1176,7 +1183,7 @@ static bool avm_shim_external_desc_heap_bound(
                 return false;
             }
             for (uint16_t i = 0; i < arity; i++) {
-                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound)) {
+                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound, allow_special)) {
                     return false;
                 }
             }
@@ -1189,11 +1196,11 @@ static bool avm_shim_external_desc_heap_bound(
                 return false;
             }
             for (uint16_t i = 0; i < count; i++) {
-                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound)) {
+                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound, allow_special)) {
                     return false;
                 }
             }
-            return avm_shim_external_desc_heap_bound(p, end, depth + 1, bound);
+            return avm_shim_external_desc_heap_bound(p, end, depth + 1, bound, allow_special);
         }
         case AVM_SHIM_DESC_MAP: {
             uint8_t count;
@@ -1202,10 +1209,35 @@ static bool avm_shim_external_desc_heap_bound(
                 return false;
             }
             for (uint8_t i = 0; i < count; i++) {
-                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound)
-                    || !avm_shim_external_desc_heap_bound(p, end, depth + 1, bound)) {
+                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound, allow_special)
+                    || !avm_shim_external_desc_heap_bound(
+                        p, end, depth + 1, bound, allow_special)) {
                     return false;
                 }
+            }
+            return true;
+        }
+        case AVM_SHIM_DESC_ATOM: {
+            uint16_t len;
+            if (!allow_special || !avm_shim_take_u16le(p, end, &len) || len > AVM_SHIM_DESC_MAX_ATOM_LEN
+                || *p > end || (size_t) (end - *p) < len) {
+                return false;
+            }
+            *p += len;
+            return avm_shim_add_heap_bound(bound, 8);
+        }
+        case AVM_SHIM_DESC_REF: {
+            uint64_t ticks;
+            if (!allow_special || !avm_shim_take_u64le(p, end, &ticks)) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, 8);
+        }
+        case AVM_SHIM_DESC_PID:
+        case AVM_SHIM_DESC_PORT: {
+            uint64_t bits;
+            if (!allow_special || !avm_shim_take_u64le(p, end, &bits) || bits > 0x0FFFFFFF) {
+                return false;
             }
             return true;
         }
@@ -1238,7 +1270,7 @@ static term avm_shim_build_bigint(
 }
 
 static term avm_shim_build_external_desc(
-    const uint8_t **p, const uint8_t *end, Heap *heap, int depth)
+    const uint8_t **p, const uint8_t *end, Heap *heap, GlobalContext *glb, int depth)
 {
     if (depth > 8) {
         return term_invalid_term();
@@ -1313,7 +1345,7 @@ static term avm_shim_build_external_desc(
             }
             term tuple = term_alloc_tuple(arity, heap);
             for (uint16_t i = 0; i < arity; i++) {
-                term child = avm_shim_build_external_desc(p, end, heap, depth + 1);
+                term child = avm_shim_build_external_desc(p, end, heap, glb, depth + 1);
                 if (UNLIKELY(term_is_invalid_term(child))) {
                     return child;
                 }
@@ -1328,12 +1360,12 @@ static term avm_shim_build_external_desc(
             }
             term elems[256];
             for (uint16_t i = 0; i < count; i++) {
-                elems[i] = avm_shim_build_external_desc(p, end, heap, depth + 1);
+                elems[i] = avm_shim_build_external_desc(p, end, heap, glb, depth + 1);
                 if (UNLIKELY(term_is_invalid_term(elems[i]))) {
                     return elems[i];
                 }
             }
-            term list = avm_shim_build_external_desc(p, end, heap, depth + 1);
+            term list = avm_shim_build_external_desc(p, end, heap, glb, depth + 1);
             if (UNLIKELY(term_is_invalid_term(list))) {
                 return list;
             }
@@ -1349,17 +1381,50 @@ static term avm_shim_build_external_desc(
             }
             term map = term_alloc_map(count, heap);
             for (uint8_t i = 0; i < count; i++) {
-                term key = avm_shim_build_external_desc(p, end, heap, depth + 1);
+                term key = avm_shim_build_external_desc(p, end, heap, glb, depth + 1);
                 if (UNLIKELY(term_is_invalid_term(key))) {
                     return key;
                 }
-                term value = avm_shim_build_external_desc(p, end, heap, depth + 1);
+                term value = avm_shim_build_external_desc(p, end, heap, glb, depth + 1);
                 if (UNLIKELY(term_is_invalid_term(value))) {
                     return value;
                 }
                 term_set_map_assoc(map, i, key, value);
             }
             return map;
+        }
+        case AVM_SHIM_DESC_ATOM: {
+            uint16_t len;
+            if (IS_NULL_PTR(glb) || !avm_shim_take_u16le(p, end, &len)
+                || len > AVM_SHIM_DESC_MAX_ATOM_LEN || *p > end || (size_t) (end - *p) < len) {
+                return term_invalid_term();
+            }
+            const uint8_t *data = *p;
+            *p += len;
+            return globalcontext_insert_atom_maybe_copy(glb, data, len, true);
+        }
+        case AVM_SHIM_DESC_REF: {
+            uint64_t ticks;
+            if (IS_NULL_PTR(glb) || !avm_shim_take_u64le(p, end, &ticks)) {
+                return term_invalid_term();
+            }
+            return term_from_ref_ticks(ticks, heap);
+        }
+        case AVM_SHIM_DESC_PID: {
+            uint64_t bits;
+            if (IS_NULL_PTR(glb) || !avm_shim_take_u64le(p, end, &bits)
+                || bits > 0x0FFFFFFF) {
+                return term_invalid_term();
+            }
+            return term_from_local_process_id((uint32_t) bits);
+        }
+        case AVM_SHIM_DESC_PORT: {
+            uint64_t bits;
+            if (IS_NULL_PTR(glb) || !avm_shim_take_u64le(p, end, &bits)
+                || bits > 0x0FFFFFFF) {
+                return term_invalid_term();
+            }
+            return term_port_from_local_process_id((uint32_t) bits);
         }
         default:
             return term_invalid_term();
@@ -1377,7 +1442,7 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
     const uint8_t *end = desc + desc_len;
     const uint8_t *scan = desc;
     size_t heap_bound = 0;
-    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound) || scan != end) {
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, false) || scan != end) {
         return false;
     }
     size_t heap_words = heap_bound == 0 ? 1 : heap_bound;
@@ -1386,7 +1451,7 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
         return false;
     }
     const uint8_t *p = desc;
-    term t = avm_shim_build_external_desc(&p, end, &build_heap, 0);
+    term t = avm_shim_build_external_desc(&p, end, &build_heap, NULL, 0);
     bool built = !term_is_invalid_term(t) && p == end
         && build_heap.heap_ptr <= build_heap.heap_end;
     if (UNLIKELY(!built)) {
@@ -1442,6 +1507,72 @@ bool avm_shim_external_roundtrip(const uint8_t *desc, size_t desc_len,
     }
     free(decode_heap.root);
     return equal;
+}
+
+void *avm_shim_global_new(void)
+{
+    return globalcontext_new();
+}
+
+void avm_shim_global_destroy(void *glb)
+{
+    if (!IS_NULL_PTR(glb)) {
+        globalcontext_destroy((GlobalContext *) glb);
+    }
+}
+
+bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
+    const uint8_t *b, size_t b_len, bool exact, int32_t *result)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(result) || IS_NULL_PTR(a) || a_len == 0
+        || a_len > 4096 || IS_NULL_PTR(b) || b_len == 0 || b_len > 4096) {
+        return false;
+    }
+    GlobalContext *glb = (GlobalContext *) glb_ptr;
+
+    const uint8_t *a_end = a + a_len;
+    const uint8_t *scan = a;
+    size_t a_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, a_end, 0, &a_bound, true) || scan != a_end) {
+        return false;
+    }
+    const uint8_t *b_end = b + b_len;
+    scan = b;
+    size_t b_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, b_end, 0, &b_bound, true) || scan != b_end) {
+        return false;
+    }
+    if (a_bound > AVM_SHIM_MAX_TERM_HEAP_TERMS
+        || b_bound > AVM_SHIM_MAX_TERM_HEAP_TERMS - a_bound) {
+        return false;
+    }
+    size_t heap_words = a_bound + b_bound;
+    if (heap_words == 0) {
+        heap_words = 1;
+    }
+
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_words) != MEMORY_GC_OK)) {
+        return false;
+    }
+    const uint8_t *p = a;
+    term ta = avm_shim_build_external_desc(&p, a_end, &heap, glb, 0);
+    const uint8_t *q = b;
+    term tb = avm_shim_build_external_desc(&q, b_end, &heap, glb, 0);
+    bool built = !term_is_invalid_term(ta) && p == a_end && !term_is_invalid_term(tb)
+        && q == b_end && heap.heap_ptr <= heap.heap_end;
+
+    bool ok = false;
+    if (LIKELY(built)) {
+        TermCompareResult cmp = term_compare(
+            ta, tb, exact ? TermCompareExact : TermCompareNoOpts, glb);
+        if (LIKELY(cmp != TermCompareMemoryAllocFail)) {
+            *result = (int32_t) cmp;
+            ok = true;
+        }
+    }
+    free(heap.root);
+    return ok;
 }
 
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
