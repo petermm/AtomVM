@@ -25,12 +25,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-struct IFFRecord
-{
-    const char name[4];
-    uint32_t size;
-};
-
 static uint32_t iff_align(uint32_t size)
 {
     return ((size + 4 - 1) >> 2) << 2;
@@ -74,49 +68,49 @@ void scan_iff(const void *iff_binary, int buf_size, unsigned long *offsets, unsi
     // header, or a header landing exactly at the end must stop the scan
     // instead of reading past the buffer.
     while (current_pos + 8 <= scan_limit) {
-        struct IFFRecord *current_record = (struct IFFRecord *) (data + current_pos);
-        uint32_t chunk_size = ENDIAN_SWAP_32(current_record->size);
+        const uint8_t *current_record = data + current_pos;
+        uint32_t chunk_size = READ_32_UNALIGNED(current_record + 4);
 
-        if (!memcmp(current_record->name, "AtU8", 4)) {
+        if (!memcmp(current_record, "AtU8", 4)) {
             offsets[AT8U] = current_pos;
             sizes[AT8U] = chunk_size;
 
-        } else if (!memcmp(current_record->name, "Code", 4)) {
+        } else if (!memcmp(current_record, "Code", 4)) {
             offsets[CODE] = current_pos;
             sizes[CODE] = chunk_size;
 
-        } else if (!memcmp(current_record->name, "ExpT", 4)) {
+        } else if (!memcmp(current_record, "ExpT", 4)) {
             offsets[EXPT] = current_pos;
             sizes[EXPT] = chunk_size;
 
-        } else if (!memcmp(current_record->name, "LocT", 4)) {
+        } else if (!memcmp(current_record, "LocT", 4)) {
             offsets[LOCT] = current_pos;
             sizes[LOCT] = chunk_size;
 
-        } else if (!memcmp(current_record->name, "LitT", 4)) {
+        } else if (!memcmp(current_record, "LitT", 4)) {
             offsets[LITT] = current_pos;
             sizes[LITT] = chunk_size;
 
-        } else if (!memcmp(current_record->name, "LitU", 4)) {
+        } else if (!memcmp(current_record, "LitU", 4)) {
             offsets[LITU] = current_pos;
             sizes[LITU] = chunk_size;
 
-        } else if (!memcmp(current_record->name, "ImpT", 4)) {
+        } else if (!memcmp(current_record, "ImpT", 4)) {
             offsets[IMPT] = current_pos;
             sizes[IMPT] = chunk_size;
-        } else if (!memcmp(current_record->name, "FunT", 4)) {
+        } else if (!memcmp(current_record, "FunT", 4)) {
             offsets[FUNT] = current_pos;
             sizes[FUNT] = chunk_size;
-        } else if (!memcmp(current_record->name, "StrT", 4)) {
+        } else if (!memcmp(current_record, "StrT", 4)) {
             offsets[STRT] = current_pos;
             sizes[STRT] = chunk_size;
-        } else if (!memcmp(current_record->name, "Line", 4)) {
+        } else if (!memcmp(current_record, "Line", 4)) {
             offsets[LINT] = current_pos;
             sizes[LINT] = chunk_size;
-        } else if (!memcmp(current_record->name, "avmN", 4)) {
+        } else if (!memcmp(current_record, "avmN", 4)) {
             offsets[AVMN] = current_pos;
             sizes[AVMN] = chunk_size;
-        } else if (!memcmp(current_record->name, "Type", 4)) {
+        } else if (!memcmp(current_record, "Type", 4)) {
             offsets[TYPE] = current_pos;
             sizes[TYPE] = chunk_size;
         }

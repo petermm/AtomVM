@@ -176,6 +176,28 @@ fn scan_iff_zero_size_chunk_advances_by_header() {
 }
 
 #[test]
+fn scan_iff_handles_misaligned_buffer() {
+    let beam = beam_with_chunks(vec![IffChunk {
+        name: *b"AtU8",
+        data: vec![1, 2, 3, 4],
+    }]);
+    let mut storage = vec![0xAAu8];
+    storage.extend_from_slice(&beam);
+    let mut offsets = [usize::MAX; MAX_OFFS];
+    let mut sizes = [usize::MAX; MAX_OFFS];
+    unsafe {
+        ffi::avm_shim_scan_iff(
+            storage.as_ptr().add(1),
+            beam.len() as i32,
+            offsets.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+        );
+    }
+    assert_eq!(offsets[0], 12);
+    assert_eq!(sizes[0], 4);
+}
+
+#[test]
 fn scan_iff_last_duplicate_chunk_wins() {
     let beam = beam_with_chunks(vec![
         IffChunk {
