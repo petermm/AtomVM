@@ -85,6 +85,10 @@ existing C test suite.
   decrement operations against a plain refc binary's count word and a
   wrapping model, stopping at the decrement that frees it, plus the packed
   resource layout where the getter masks out monitor/dying bits.
+- `tests/memory.rs` checks `memory_copy_term_tree` (the copy must serialize
+  identically after the source heap is scribbled over, proving a deep copy)
+  and `memory_estimate_usage` against a word-accounting model of AtomVM's
+  term layout.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -117,9 +121,10 @@ existing C test suite.
   a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`,
-  `tests/erlang_tests/test_binary_to_term.erl` and
-  `tests/erlang_tests/test_improper_cmp.erl`, so `test-erlang` runs them in
-  CI without the Ephyra toolchain.
+  `tests/erlang_tests/test_binary_to_term.erl`,
+  `tests/erlang_tests/test_improper_cmp.erl` and
+  `tests/erlang_tests/test_flat_size_empty_tuple.erl`, so `test-erlang` runs
+  them in CI without the Ephyra toolchain.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
 

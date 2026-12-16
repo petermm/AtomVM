@@ -580,6 +580,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_memory_copy_run(
+            desc: *const u8,
+            desc_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -2333,6 +2340,29 @@ pub fn term_compare_cases() -> impl Gen<Value = TermCompareCase> {
         }
     })
     .with_shrink(shrink_term_compare_case)
+}
+
+#[ephyra::generator]
+pub fn generated_term_support(_term: &CompareTerm) -> bool {
+    true
+}
+
+#[ephyra::shrinker]
+fn shrink_generated_term(term: &CompareTerm) -> Vec<CompareTerm> {
+    let mut candidates = Vec::new();
+    for candidate in [CompareTerm::Nil, CompareTerm::Int(0)] {
+        if encode_compare_desc(&candidate).len() < encode_compare_desc(term).len() {
+            candidates.push(candidate);
+        }
+    }
+    candidates
+}
+
+/// Generator of single descriptor terms, for suites that operate on one term
+/// at a time (copying, estimating, converting).
+#[ephyra::generator(generated_term_support)]
+pub fn generated_terms() -> impl Gen<Value = CompareTerm> {
+    (|g: &mut Source| gen_compare_term(g, 0)).with_shrink(shrink_generated_term)
 }
 
 // ---------------------------------------------------------------------------
