@@ -121,7 +121,9 @@ existing C test suite.
   in `src/lib.rs` and is shared with `tests/crypto_stream.rs`, which
   drives the streaming `hash_init`/`hash_update`/`hash_final` API and
   checks clone semantics (updates and finals do not mutate the source
-  context) with slot terms rooted in the process dictionary.
+  context) with slot terms rooted in the process dictionary, and with
+  `tests/crypto_mac.rs`, which checks HMAC construction (including empty
+  keys) over the same oracle.
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
