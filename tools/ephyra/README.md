@@ -26,6 +26,10 @@ existing C test suite.
   bigint field insertion/extraction, float extraction/insertion and
   `bitstring_slice` (including heap-size reservation checks) using temporary
   heap binaries in the shim, plus the flags-to-intn options mapping.
+- `tests/external_term.rs` checks external-term serialization,
+  validation and deserialization round trips for integers, bigints, floats,
+  binaries, bitstrings, tuples, lists, maps and strings, including malformed
+  and truncated buffer rejection.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf`, `unicode_is_valid_codepoint` and the UTF-8
   buffer helpers against Rust's `std::str::from_utf8` and simple reference
@@ -50,11 +54,14 @@ existing C test suite.
   zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
   `intn_bsr` edge cases, `INT64_MIN` parsing without negation overflow,
   `intn_is_uint64` accepting short magnitudes, unaligned bit writes
-  overwriting existing bits and `unicode_is_valid_codepoint` excluding the
-  surrogate range endpoints.
+  overwriting existing bits, `unicode_is_valid_codepoint` excluding the
+  surrogate range endpoints, signed left-shift undefined behavior in
+  `term_from_int*` for negative values and a validator heap-buffer-overflow
+  on a truncated `SMALL_BIG_EXT` header.
   The same user-visible cases are covered in AtomVM's pure Erlang test
-  harness by `tests/erlang_tests/test_intn_regressions.erl`, so `test-erlang`
-  runs them in CI without the Ephyra toolchain.
+  harness by `tests/erlang_tests/test_intn_regressions.erl` and
+  `tests/erlang_tests/test_binary_to_term.erl`, so `test-erlang` runs them in
+  CI without the Ephyra toolchain.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
 
