@@ -33,6 +33,7 @@
 #include <string.h>
 
 #include "atom.h"
+#include "atom_table.h"
 #include "bitstring.h"
 #include "external_term.h"
 #include "float_utils.h"
@@ -885,6 +886,79 @@ void avm_shim_atom_write_mfa(char *buf, size_t buf_size, const uint8_t *module,
 {
     atom_write_mfa(
         buf, buf_size, module_len, module, function_len, function, (unsigned int) arity);
+}
+
+struct AtomTable *avm_shim_atom_table_new(void)
+{
+    return atom_table_new();
+}
+
+void avm_shim_atom_table_destroy(struct AtomTable *table)
+{
+    atom_table_destroy(table);
+}
+
+size_t avm_shim_atom_table_count(struct AtomTable *table)
+{
+    return atom_table_count(table);
+}
+
+int avm_shim_atom_table_ensure_atom(struct AtomTable *table, const uint8_t *data,
+    size_t len, int opts, uint32_t *result)
+{
+    atom_index_t index = 0;
+    enum AtomTableEnsureAtomResult ensure_result = atom_table_ensure_atom(
+        table, data, len, (enum AtomTableCopyOpt) opts, &index);
+    *result = (uint32_t) index;
+    return (int) ensure_result;
+}
+
+int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *atoms,
+    size_t count, uint32_t *translate, int opts)
+{
+    return (int) atom_table_ensure_atoms(
+        table, atoms, count, (atom_index_t *) translate, (enum EnsureAtomsOpt) opts);
+}
+
+bool avm_shim_atom_table_get_atom_string(struct AtomTable *table, uint32_t index,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    size_t len = 0;
+    const uint8_t *data = atom_table_get_atom_string(table, index, &len);
+    if (IS_NULL_PTR(data) || len > out_cap) {
+        return false;
+    }
+    if (len > 0) {
+        memcpy(out, data, len);
+    }
+    *out_len = len;
+    return true;
+}
+
+bool avm_shim_atom_table_get_ptr_and_len(struct AtomTable *table, uint32_t index,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    size_t len = 0;
+    atom_ref_t ref = atom_table_get_atom_ptr_and_len(table, index, &len);
+    if (IS_NULL_PTR(ref) || len > out_cap) {
+        return false;
+    }
+    if (len > 0) {
+        memcpy(out, ref, len);
+    }
+    *out_len = len;
+    return true;
+}
+
+int avm_shim_atom_table_cmp(struct AtomTable *table, uint32_t a, uint32_t b)
+{
+    return atom_table_cmp_using_atom_index(table, a, b);
+}
+
+bool avm_shim_atom_table_is_equal(
+    struct AtomTable *table, uint32_t index, const uint8_t *atom_string)
+{
+    return atom_table_is_equal_to_atom_string(table, index, (AtomString) atom_string);
 }
 
 size_t avm_shim_size_align_up_pow2(size_t n, size_t align)
