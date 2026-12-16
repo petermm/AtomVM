@@ -3028,6 +3028,8 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
 #define AVM_SHIM_ETS_DELETE 5
 #define AVM_SHIM_ETS_DELETE_OBJECT 6
 #define AVM_SHIM_ETS_DELETE_TABLE 7
+#define AVM_SHIM_ETS_UPDATE_ELEMENT 8
+#define AVM_SHIM_ETS_UPDATE_COUNTER 9
 
 static term avm_shim_ets_slot_term(
     term *names, uint64_t *ticks, bool *named_slots, size_t slot, Heap *heap)
@@ -3065,6 +3067,22 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     return false;
                 }
                 scan += 1;
+                break;
+            case AVM_SHIM_ETS_UPDATE_ELEMENT:
+            case AVM_SHIM_ETS_UPDATE_COUNTER:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                    || end - scan < 1) {
+                    return false;
+                }
+                if (*scan++ != 0
+                    && !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
                 break;
             case AVM_SHIM_ETS_LOOKUP:
             case AVM_SHIM_ETS_MEMBER:
@@ -3216,6 +3234,39 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 }
                 ets_result_t result = ets_delete_object(avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap), tuple, ctx);
                 ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                break;
+            }
+            case AVM_SHIM_ETS_UPDATE_ELEMENT:
+            case AVM_SHIM_ETS_UPDATE_COUNTER: {
+                uint8_t slot = *p++;
+                term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                term spec_or_op = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(spec_or_op)
+                        || slot >= table_count || end - p < 1)) {
+                    ok = false;
+                    break;
+                }
+                bool has_default = *p++ != 0;
+                term default_tuple = term_invalid_term();
+                if (has_default) {
+                    default_tuple = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                    if (UNLIKELY(term_is_invalid_term(default_tuple))) {
+                        ok = false;
+                        break;
+                    }
+                }
+                term table_term = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &heap);
+                if (opcode == AVM_SHIM_ETS_UPDATE_ELEMENT) {
+                    ets_result_t result = ets_update_element(
+                        table_term, key, spec_or_op, default_tuple, ctx);
+                    ok = avm_shim_desc_write_u8(&writer, (uint8_t) result);
+                } else {
+                    term ret = term_nil();
+                    ets_result_t result = ets_update_counter_maybe_gc(
+                        table_term, key, spec_or_op, default_tuple, &ret, ctx);
+                    ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                        && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                }
                 break;
             }
             case AVM_SHIM_ETS_DELETE_TABLE: {

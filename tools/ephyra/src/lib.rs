@@ -4204,6 +4204,18 @@ pub enum EtsOp {
     DeleteTable {
         slot: u8,
     },
+    UpdateElement {
+        slot: u8,
+        key: CompareTerm,
+        spec: CompareTerm,
+        default: Option<CompareTerm>,
+    },
+    UpdateCounter {
+        slot: u8,
+        key: CompareTerm,
+        op: CompareTerm,
+        default: Option<CompareTerm>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4267,6 +4279,36 @@ pub fn encode_ets_ops(case: &EtsCase) -> Vec<u8> {
             EtsOp::DeleteTable { slot } => {
                 out.push(ETS_OP_DELETE_TABLE);
                 out.push(*slot);
+            }
+            EtsOp::UpdateElement {
+                slot,
+                key,
+                spec,
+                default,
+            } => {
+                out.push(8);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(spec, &mut out);
+                out.push(u8::from(default.is_some()));
+                if let Some(default) = default {
+                    encode_compare_term(default, &mut out);
+                }
+            }
+            EtsOp::UpdateCounter {
+                slot,
+                key,
+                op,
+                default,
+            } => {
+                out.push(9);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(op, &mut out);
+                out.push(u8::from(default.is_some()));
+                if let Some(default) = default {
+                    encode_compare_term(default, &mut out);
+                }
             }
         }
     }
@@ -4438,7 +4480,7 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
                     gen_ets_key(g)
                 }
             };
-            match g.index(10) {
+            match g.index(12) {
                 0..=2 => {
                     let entry = gen_ets_entry(g, tables[slot as usize].key_index);
                     ets_sim_insert(&mut tables[slot as usize], &entry, false);
@@ -4490,6 +4532,97 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
                         });
                     }
                     ops.push(EtsOp::Delete { slot, key });
+                }
+                9 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    let key_index = tables[slot as usize].key_index;
+                    let gen_spec = |g: &mut Source| -> CompareTerm {
+                        let pos_term = match g.index(6) {
+                            0 => CompareTerm::Int(0),
+                            1 => CompareTerm::Int((key_index + 1) as i64),
+                            2 => CompareTerm::Int(g.int(1i64..=4)),
+                            3 => CompareTerm::Int(99),
+                            4 => CompareTerm::Int(1i64 << 62),
+                            _ => CompareTerm::Atom(b"x".to_vec()),
+                        };
+                        match g.index(4) {
+                            0 => CompareTerm::Tuple(vec![pos_term, gen_compare_leaf(g)]),
+                            1 => CompareTerm::List(
+                                vec![CompareTerm::Tuple(vec![pos_term, gen_compare_leaf(g)])],
+                                Box::new(CompareTerm::Nil),
+                            ),
+                            _ => CompareTerm::Tuple(vec![pos_term, gen_compare_leaf(g)]),
+                        }
+                    };
+                    let spec = gen_spec(g);
+                    let default = if g.bool_with(0.5) {
+                        let arity = g.int(0usize..=4);
+                        Some(CompareTerm::Tuple(
+                            (0..arity).map(|_| gen_compare_leaf(g)).collect(),
+                        ))
+                    } else {
+                        None
+                    };
+                    ops.push(EtsOp::UpdateElement {
+                        slot,
+                        key,
+                        spec,
+                        default,
+                    });
+                }
+                10 => {
+                    let key = key_of(g, &tables[slot as usize]);
+                    let key_index = tables[slot as usize].key_index;
+                    let gen_pos = |g: &mut Source| -> CompareTerm {
+                        match g.index(5) {
+                            0 => CompareTerm::Int((key_index + 1) as i64),
+                            1 => CompareTerm::Int(g.int(1i64..=5)),
+                            2 => CompareTerm::Int(0),
+                            3 => CompareTerm::Int(1i64 << 62),
+                            _ => CompareTerm::Atom(b"x".to_vec()),
+                        }
+                    };
+                    let gen_incr = |g: &mut Source| -> CompareTerm {
+                        match g.index(5) {
+                            0 => CompareTerm::Int(*g.pick(&[1i64, -1, 2, -3])),
+                            1 => CompareTerm::Int(g.int(-10i64..=10)),
+                            2 => CompareTerm::Int(i64::MAX),
+                            3 => CompareTerm::Int(i64::MIN),
+                            _ => gen_compare_leaf(g),
+                        }
+                    };
+                    let op_term = match g.index(5) {
+                        0 => gen_incr(g),
+                        1 => CompareTerm::Tuple(vec![gen_pos(g), gen_incr(g)]),
+                        2 => CompareTerm::Tuple(vec![
+                            gen_pos(g),
+                            gen_incr(g),
+                            CompareTerm::Int(g.int(-5i64..=5)),
+                            CompareTerm::Int(g.int(-5i64..=5)),
+                        ]),
+                        3 => CompareTerm::List(
+                            vec![
+                                CompareTerm::Tuple(vec![gen_pos(g), gen_incr(g)]),
+                                CompareTerm::Tuple(vec![gen_pos(g), gen_incr(g)]),
+                            ],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        _ => CompareTerm::Atom(b"x".to_vec()),
+                    };
+                    let default = if g.bool_with(0.5) {
+                        let arity = g.int(0usize..=4);
+                        Some(CompareTerm::Tuple(
+                            (0..arity).map(|_| gen_compare_leaf(g)).collect(),
+                        ))
+                    } else {
+                        None
+                    };
+                    ops.push(EtsOp::UpdateCounter {
+                        slot,
+                        key,
+                        op: op_term,
+                        default,
+                    });
                 }
                 _ => {
                     if g.bool_with(0.3) {
