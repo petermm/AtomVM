@@ -1912,6 +1912,48 @@ static bool suite_map(Reader *r, Writer *w)
     return wok;
 }
 
+static bool suite_mailbox(Reader *r, Writer *w)
+{
+    const uint8_t *input;
+    size_t input_len;
+    if (!rd_bytes(r, &input, &input_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(65536);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_mailbox_run(input, input_len, out, 65536, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 65536) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_scheduler_timeout(Reader *r, Writer *w)
+{
+    const uint8_t *input;
+    size_t input_len;
+    if (!rd_bytes(r, &input, &input_len)) {
+        return false;
+    }
+    uint8_t *out = malloc(4096);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_scheduler_timeout_run(input, input_len, out, 4096, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 4096) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
 static bool suite_bif_registry(Reader *r, Writer *w)
 {
     const uint8_t *name;
@@ -1991,6 +2033,8 @@ static const Suite SUITES[] = {
     { "gc", suite_gc },
     { "term_reuse", suite_term_reuse },
     { "map", suite_map },
+    { "mailbox", suite_mailbox },
+    { "scheduler_timeout", suite_scheduler_timeout },
     { "bif_registry", suite_bif_registry },
 };
 

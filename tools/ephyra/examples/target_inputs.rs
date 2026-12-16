@@ -706,6 +706,26 @@ fn main() {
             one(e)
         });
         idx += 1; add("map", v);
+
+        let v = gen_inputs(idx, 20, mailbox_cases(), |c| {
+            if !mailbox_case_target_safe(c) {
+                return Vec::new();
+            }
+            let mut e = Enc::default();
+            e.bytes(&encode_mailbox_ops(c));
+            one(e)
+        });
+        idx += 1; add("mailbox", v);
+
+        let v = gen_inputs(idx, 20, scheduler_timeout_cases(), |c| {
+            if !scheduler_timeout_case_target_safe(c) {
+                return Vec::new();
+            }
+            let mut e = Enc::default();
+            e.bytes(&encode_scheduler_timeout_ops(c));
+            one(e)
+        });
+        idx += 1; add("scheduler_timeout", v);
     }
 
     // bif registry

@@ -135,12 +135,23 @@ existing C test suite.
   name.
 - `tests/mailbox.rs` replays generated send/process/peek/next/remove/reset/
   first/length sequences against a process mailbox under a real
-  `Context`, modelling the LIFO outer list, FIFO inner list, and receive
-  cursor (including processing more mail while the cursor is exhausted).
+  `Context`, modelling the LIFO outer list, FIFO inner list, receive cursor
+  and signal separation. It sends term, immediate, ref, immediate-ref,
+  monitor and process-info signals, checks exact pending-signal order,
+  `mailbox_normal_message_len` alias accounting, requeue-after-newer-send
+  ordering, unsent signal disposal, mailbox destruction and GC collection,
+  and validates refc binary counts/refcounts/payload bytes around disposal
+  and collection.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
   firing callback.
+- `tests/scheduler_timeout.rs` drives `scheduler_set_timeout`,
+  `scheduler_cancel_timeout`, and the real timeout callback through
+  `TimerList` over fresh contexts. Widely separated timeout values make
+  expiry order deterministic; it checks insertion-order firing, flag
+  transitions (`WaitingTimeout`, `WaitingTimeoutExpired`, `Ready`),
+  cancellation and expired-flag clearing, timer counts and emptiness.
 - `tests/resource.rs` replays generated alloc/keep/release/serialize/
   unserialize/unmark sequences against the NIF resource lifecycle
   (`enif_alloc_resource` and friends) with a counting destructor, checking
