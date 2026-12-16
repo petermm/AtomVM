@@ -40,6 +40,12 @@ existing C test suite.
   stable indices, lexicographic comparison, copied versus borrowed atom bytes
   and both module atom-table encodings (one-byte lengths and the long
   two-byte length format), including bulk rehashing.
+- `tests/term_compare.rs` checks `term_compare` against an independent
+  ordering model for numbers (including int/float exact and inexact
+  comparisons), atoms, local references, pids, ports, tuples, maps (whose
+  keys are always compared exactly), proper and improper lists, binaries and
+  bitstrings. Terms are built from a descriptor format with a real
+  `GlobalContext`, so atom ordering goes through the atom table.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -65,10 +71,12 @@ existing C test suite.
   byte lengths above 1023 being truncated, the `atom_ref` length/lock bug,
   duplicate atoms in a bulk insert, copied atoms being leaked at table
   destruction and empty copied atoms staying distinguishable from an invalid
-  index.
+  index. The term comparison regression covers improper list tails comparing
+  against nil by term order rather than a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
-  harness by `tests/erlang_tests/test_intn_regressions.erl` and
-  `tests/erlang_tests/test_binary_to_term.erl`, so `test-erlang` runs them in
+  harness by `tests/erlang_tests/test_intn_regressions.erl`,
+  `tests/erlang_tests/test_binary_to_term.erl` and
+  `tests/erlang_tests/test_improper_cmp.erl`, so `test-erlang` runs them in
   CI without the Ephyra toolchain.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.
