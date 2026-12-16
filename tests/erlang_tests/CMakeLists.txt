@@ -307,6 +307,7 @@ compile_erlang(nested_list_size2)
 compile_erlang(nested_list_size3)
 compile_erlang(nested_list_size4)
 compile_erlang(nested_tuple_size0)
+compile_erlang(test_flat_size_empty_tuple)
 compile_erlang(nested_tuple_size1)
 compile_erlang(nested_tuple_size2)
 compile_erlang(nested_tuple_size3)
@@ -877,6 +878,7 @@ set(erlang_test_beams
     nested_list_size4.beam
 
     nested_tuple_size0.beam
+    test_flat_size_empty_tuple.beam
     nested_tuple_size1.beam
     nested_tuple_size2.beam
     nested_tuple_size3.beam
