@@ -126,6 +126,26 @@ pub mod ffi {
             out: *mut u8,
         ) -> bool;
         pub fn avm_shim_bitstring_flags_to_intn_opts(bs_flags: i32) -> i32;
+        pub fn avm_shim_bitstring_insert_bigint(
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            digits: *const u32,
+            big_len: usize,
+            big_sign: i32,
+            n: usize,
+            bs_flags: i32,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_extract_bigint_bytes(
+            src: *const u8,
+            src_size: usize,
+            offset: usize,
+            n: usize,
+            bs_flags: i32,
+            out: *mut u8,
+            out_size: *mut usize,
+        ) -> bool;
         pub fn avm_shim_bitstring_utf8_encode(c: u32, buf: *mut u8, out_size: *mut usize) -> bool;
         pub fn avm_shim_bitstring_utf16_encode(
             c: u32,
@@ -969,6 +989,283 @@ pub fn half_insert_cases() -> impl Gen<Value = HalfInsertCase> {
         }
     })
     .with_shrink(shrink_half_insert_case)
+}
+
+// ---------------------------------------------------------------------------
+// bitstring bigint field helpers
+// ---------------------------------------------------------------------------
+
+const BIGINT_FIELD_FLAGS: [u32; 8] = [0, 2, 4, 6, 0x10, 0x12, 0x14, 0x16];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BigintFieldInsertCase {
+    pub offset: usize,
+    pub n: usize,
+    pub flags: u32,
+    pub digits: Vec<u32>,
+    pub sign: i32,
+    pub initial: Vec<u8>,
+}
+
+impl BigintFieldInsertCase {
+    pub fn size(&self) -> u64 {
+        (self.offset + self.n + self.initial.len() + self.digits.len()) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn bigint_field_insert_case_support(case: &BigintFieldInsertCase) -> bool {
+    !case.digits.is_empty()
+        && case.digits.len() <= INTN_MAX_IN_LEN
+        && normalized_digits(&case.digits)
+        && valid_sign(case.sign)
+        && (!magnitude_is_zero(&case.digits) || case.sign == INTN_POSITIVE)
+        && BIGINT_FIELD_FLAGS.contains(&case.flags)
+        && case.initial.len() <= 32
+        && case.n <= 256
+        && case.offset + case.n <= case.initial.len() * 8
+}
+
+pub fn bigint_field_insert_case_metrics(
+    case: &BigintFieldInsertCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.initial.len() as f64),
+        ("offset", case.offset as f64),
+        ("n", case.n as f64),
+        ("digits_len", case.digits.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_bigint_field_insert_case(case: &BigintFieldInsertCase) -> Vec<BigintFieldInsertCase> {
+    let mut out = Vec::new();
+    if case.digits != vec![0] {
+        out.push(BigintFieldInsertCase {
+            digits: vec![0],
+            sign: INTN_POSITIVE,
+            ..case.clone()
+        });
+    }
+    if case.sign != INTN_POSITIVE {
+        out.push(BigintFieldInsertCase {
+            sign: INTN_POSITIVE,
+            ..case.clone()
+        });
+    }
+    if case.flags != 0 {
+        out.push(BigintFieldInsertCase {
+            flags: 0,
+            ..case.clone()
+        });
+    }
+    if case.offset != 0 {
+        out.push(BigintFieldInsertCase {
+            offset: 0,
+            ..case.clone()
+        });
+    }
+    if case.n != 0 {
+        out.push(BigintFieldInsertCase {
+            n: 0,
+            ..case.clone()
+        });
+        if case.n > 1 {
+            out.push(BigintFieldInsertCase {
+                n: case.n / 2,
+                ..case.clone()
+            });
+        }
+    }
+    let min_len = bits_to_bytes(case.offset + case.n);
+    if case.initial.len() > min_len {
+        out.push(BigintFieldInsertCase {
+            initial: case.initial[..min_len].to_vec(),
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    bigint_field_insert_case_support,
+    metrics = bigint_field_insert_case_metrics
+)]
+pub fn bigint_field_insert_cases() -> impl Gen<Value = BigintFieldInsertCase> {
+    (|g: &mut Source| {
+        let len = draw_digit_len(g, INTN_MAX_IN_LEN);
+        let digits = trimmed_digits(&draw_digits(g, len));
+        let sign = if magnitude_is_zero(&digits) {
+            INTN_POSITIVE
+        } else {
+            draw_sign(g)
+        };
+        let flags = *g.pick(&BIGINT_FIELD_FLAGS);
+        let n = match g.index(4) {
+            0 => *g.pick(&[
+                0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200, 255, 256,
+            ]),
+            1 => g.int(0usize..=128),
+            2 => g.int(0usize..=256),
+            _ => g.int(0usize..=32),
+        };
+        let n = n.min(256);
+        let offset = if g.bool_with(0.5) {
+            *g.pick(&[0usize, 1, 7, 8, 9, 15, 16, 24, 31, 32])
+        } else {
+            0
+        };
+        let n = n.min(256usize.saturating_sub(offset));
+        let min_len = bits_to_bytes(offset + n);
+        let extra = if g.bool_with(0.3) && min_len < 32 {
+            g.int(0usize..=(32 - min_len).min(2))
+        } else {
+            0
+        };
+        let binary_size = min_len + extra;
+        let initial = (0..binary_size)
+            .map(|_| *g.pick(&[0x00u8, 0xFF, 0x5A, 0xA5, 0x01, 0x80]))
+            .collect();
+        BigintFieldInsertCase {
+            offset,
+            n,
+            flags,
+            digits,
+            sign,
+            initial,
+        }
+    })
+    .with_shrink(shrink_bigint_field_insert_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BigintFieldExtractCase {
+    pub bytes: Vec<u8>,
+    pub offset: usize,
+    pub n: usize,
+    pub flags: u32,
+}
+
+impl BigintFieldExtractCase {
+    pub fn size(&self) -> u64 {
+        (self.bytes.len() + self.offset + self.n) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn bigint_field_extract_case_support(case: &BigintFieldExtractCase) -> bool {
+    case.bytes.len() <= 32
+        && case.n <= 256
+        && BIGINT_FIELD_FLAGS.contains(&case.flags)
+        && case.offset <= case.bytes.len() * 8
+        && case.offset + case.n <= case.bytes.len() * 8
+}
+
+pub fn bigint_field_extract_case_metrics(
+    case: &BigintFieldExtractCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("len", case.bytes.len() as f64),
+        ("offset", case.offset as f64),
+        ("n", case.n as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_bigint_field_extract_case(case: &BigintFieldExtractCase) -> Vec<BigintFieldExtractCase> {
+    let mut out = Vec::new();
+    if case.flags != 0 {
+        out.push(BigintFieldExtractCase {
+            flags: 0,
+            ..case.clone()
+        });
+    }
+    if case.offset != 0 {
+        out.push(BigintFieldExtractCase {
+            offset: 0,
+            ..case.clone()
+        });
+    }
+    if case.n != 0 {
+        out.push(BigintFieldExtractCase {
+            n: 0,
+            ..case.clone()
+        });
+        if case.n > 1 {
+            out.push(BigintFieldExtractCase {
+                n: case.n / 2,
+                ..case.clone()
+            });
+        }
+    }
+    let min_len = bits_to_bytes(case.offset + case.n);
+    if case.bytes.len() > min_len {
+        out.push(BigintFieldExtractCase {
+            bytes: case.bytes[..min_len].to_vec(),
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    bigint_field_extract_case_support,
+    metrics = bigint_field_extract_case_metrics
+)]
+pub fn bigint_field_extract_cases() -> impl Gen<Value = BigintFieldExtractCase> {
+    (|g: &mut Source| {
+        let len = match g.index(4) {
+            0 => *g.pick(&[1usize, 2, 4, 8, 16, 32]),
+            1 => g.int(1usize..=8),
+            2 => g.int(1usize..=16),
+            _ => g.int(1usize..=32),
+        };
+        let max_bits = len * 8;
+        let max_n = max_bits.min(256);
+        let n = match g.index(4) {
+            0 => {
+                let picked = *g.pick(&[
+                    0usize, 1, 7, 8, 9, 15, 16, 31, 32, 33, 63, 64, 65, 127, 128, 129, 200,
+                ]);
+                picked.min(max_n)
+            }
+            1 => g.int(0usize..=max_n),
+            2 => g.int(0usize..=max_n.min(64)),
+            _ => g.int(0usize..=max_n.min(16)),
+        };
+        let max_offset = max_bits - n;
+        let offset = if max_offset == 0 {
+            0
+        } else {
+            match g.index(3) {
+                0 => {
+                    let picked = *g.pick(&[0usize, 1, 7, 8, 9, 15, 16, 24, 31, 32]);
+                    picked.min(max_offset)
+                }
+                1 => g.int(0..=max_offset),
+                _ => draw_edge_usize(g, max_offset),
+            }
+        };
+        let flags = *g.pick(&BIGINT_FIELD_FLAGS);
+        let bytes = (0..len)
+            .map(|_| {
+                if g.bool_with(0.5) {
+                    *g.pick(&[0x00u8, 0xFF, 0x80, 0x7F, 0x01, 0x5A, 0xA5])
+                } else {
+                    g.int(0u8..=255)
+                }
+            })
+            .collect();
+        BigintFieldExtractCase {
+            bytes,
+            offset,
+            n,
+            flags,
+        }
+    })
+    .with_shrink(shrink_bigint_field_extract_case)
 }
 
 // ---------------------------------------------------------------------------

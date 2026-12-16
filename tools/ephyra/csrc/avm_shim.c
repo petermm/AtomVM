@@ -369,6 +369,55 @@ int32_t avm_shim_bitstring_flags_to_intn_opts(int32_t bs_flags)
     return (int32_t) bitstring_flags_to_intn_opts((enum BitstringFlags) bs_flags);
 }
 
+bool avm_shim_bitstring_insert_bigint(const uint8_t *initial, size_t binary_size, size_t offset,
+    const uint32_t *digits, size_t big_len, int32_t big_sign, size_t n, int32_t bs_flags,
+    uint8_t *out)
+{
+    if (binary_size >= REFC_BINARY_MIN) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(initial, binary_size, &heap, (HeapFragment *) &root);
+    bool ok = bitstring_insert_bigint(bin, offset, digits, big_len,
+        (intn_integer_sign_t) big_sign, n, (enum BitstringFlags) bs_flags);
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_extract_bigint_bytes(const uint8_t *src, size_t src_size, size_t offset,
+    size_t n, int32_t bs_flags, uint8_t *out, size_t *out_size)
+{
+    if (src_size >= REFC_BINARY_MIN || offset > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(src, src_size, &heap, (HeapFragment *) &root);
+    return bitstring_extract_bigint_bytes(
+        bin, offset, n, (enum BitstringFlags) bs_flags, out, out_size);
+}
+
 bool avm_shim_bitstring_utf8_encode(uint32_t c, uint8_t *buf, size_t *out_size)
 {
     return bitstring_utf8_encode(c, buf, out_size);
