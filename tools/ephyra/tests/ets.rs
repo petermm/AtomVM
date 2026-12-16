@@ -51,7 +51,10 @@ fn run_ops(case: &EtsCase) -> Vec<EtsResult> {
         let code = out[pos];
         pos += 1;
         let result = match op {
-            EtsOp::Create { .. } | EtsOp::Lookup { .. } | EtsOp::Take { .. } => {
+            EtsOp::Create { .. }
+            | EtsOp::Lookup { .. }
+            | EtsOp::Take { .. }
+            | EtsOp::UpdateCounter { .. } => {
                 let (ret, consumed) =
                     parse_compare_desc_prefix(&out[pos..]).expect("ret term must parse");
                 pos += consumed;
@@ -236,6 +239,30 @@ fn ets_matches_model(case: EtsCase) {
                 };
                 assert_eq!(result, &EtsResult::Code(expected), "op={op:?}");
             }
+            EtsOp::UpdateElement {
+                slot,
+                key,
+                spec,
+                default,
+            } => {
+                let table = &mut tables[*slot as usize];
+                let expected = update_element_expected(table, key, spec, default.as_ref());
+                assert_eq!(
+                    result,
+                    &EtsResult::Code(expected),
+                    "op={op:?} case={case:?}"
+                );
+            }
+            EtsOp::UpdateCounter {
+                slot,
+                key,
+                op: counter_op,
+                default,
+            } => {
+                let table = &mut tables[*slot as usize];
+                let expected = update_counter_expected(table, key, counter_op, default.as_ref());
+                assert_result_eq(result, &expected, op, &case);
+            }
             EtsOp::DeleteTable { slot } => {
                 let table = &mut tables[*slot as usize];
                 let expected = if table.alive {
@@ -248,6 +275,215 @@ fn ets_matches_model(case: EtsCase) {
             }
         }
     }
+}
+
+fn cons_cells(term: &CompareTerm) -> (Vec<&CompareTerm>, &CompareTerm) {
+    let mut heads = Vec::new();
+    let mut current = term;
+    loop {
+        match current {
+            CompareTerm::List(cell_heads, tail) => {
+                heads.extend(cell_heads.iter());
+                current = tail;
+            }
+            other => return (heads, other),
+        }
+    }
+}
+
+fn immediate_int(term: &CompareTerm) -> Option<i64> {
+    match term {
+        CompareTerm::Int(v) if (-(1i64 << 59)..(1i64 << 59)).contains(v) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Mirrors lookup_or_default: set tables only; existing entry copy, or the
+/// default tuple with the key element overwritten.
+fn lookup_or_default_items(
+    table: &TableModel,
+    key: &CompareTerm,
+    default: Option<&CompareTerm>,
+) -> Result<Vec<CompareTerm>, u8> {
+    if table.table_type != 0 {
+        return Err(ETS_BAD_ACCESS);
+    }
+    if let Some(entry) = table
+        .entries
+        .iter()
+        .find(|e| entry_key(e, table.key_index).is_some_and(|k| exact_equal(k, key)))
+    {
+        return Ok(match entry {
+            CompareTerm::Tuple(items) => items.clone(),
+            _ => unreachable!("entries are tuples"),
+        });
+    }
+    let Some(default) = default else {
+        return Err(3); // EtsTupleNotExists
+    };
+    let CompareTerm::Tuple(items) = default else {
+        return Err(4); // EtsBadEntry (unreachable for generated defaults)
+    };
+    if items.len() <= table.key_index as usize {
+        return Err(4);
+    }
+    let mut items = items.clone();
+    items[table.key_index as usize] = key.clone();
+    Ok(items)
+}
+
+fn replace_entry(table: &mut TableModel, key: &CompareTerm, items: Vec<CompareTerm>) {
+    let key_index = table.key_index;
+    table
+        .entries
+        .retain(|e| entry_key(e, key_index).is_none_or(|k| !exact_equal(k, key)));
+    table.entries.push(CompareTerm::Tuple(items));
+}
+
+fn apply_spec(items: &mut Vec<CompareTerm>, spec: &CompareTerm, key_index: u32) -> Result<(), u8> {
+    let CompareTerm::Tuple(spec_items) = spec else {
+        return Err(4);
+    };
+    if spec_items.len() != 2 {
+        return Err(4);
+    }
+    let Some(pos) = immediate_int(&spec_items[0]) else {
+        return Err(4);
+    };
+    let index = pos - 1;
+    if index < 0 || index as usize >= items.len() || index as u32 == key_index {
+        return Err(4);
+    }
+    items[index as usize] = spec_items[1].clone();
+    Ok(())
+}
+
+fn apply_op(items: &mut Vec<CompareTerm>, op: &CompareTerm, key_index: u32) -> Result<i64, u8> {
+    let CompareTerm::Tuple(op_items) = op else {
+        return Err(4);
+    };
+    if op_items.len() != 2 && op_items.len() != 4 {
+        return Err(4);
+    }
+    let (Some(pos), Some(delta)) = (immediate_int(&op_items[0]), immediate_int(&op_items[1]))
+    else {
+        return Err(4);
+    };
+    let index = pos - 1;
+    if index < 0 || index as usize >= items.len() || index as u32 == key_index {
+        return Err(4);
+    }
+    let Some(current) = immediate_int(&items[index as usize]) else {
+        return Err(4);
+    };
+    let mut new_value = match current.checked_add(delta) {
+        Some(v) => v,
+        None => return Err(8), // EtsOverflow
+    };
+    if op_items.len() == 4 {
+        let (Some(threshold), Some(setvalue)) =
+            (immediate_int(&op_items[2]), immediate_int(&op_items[3]))
+        else {
+            return Err(4);
+        };
+        if (delta >= 0 && new_value > threshold) || (delta < 0 && new_value < threshold) {
+            new_value = setvalue;
+        }
+    }
+    items[index as usize] = CompareTerm::Int(new_value);
+    Ok(new_value)
+}
+
+fn update_element_expected(
+    table: &mut TableModel,
+    key: &CompareTerm,
+    spec: &CompareTerm,
+    default: Option<&CompareTerm>,
+) -> u8 {
+    if !table.alive {
+        return ETS_BAD_ACCESS;
+    }
+    let mut items = match lookup_or_default_items(table, key, default) {
+        Ok(items) => items,
+        Err(code) => return code,
+    };
+    let key_index = table.key_index;
+    let specs: Vec<&CompareTerm> = match spec {
+        CompareTerm::Tuple(_) => vec![spec],
+        CompareTerm::List(_, _) => {
+            let (heads, tail) = cons_cells(spec);
+            if !matches!(tail, CompareTerm::Nil) {
+                return 4;
+            }
+            heads
+        }
+        _ => return 4,
+    };
+    for one in specs {
+        if let Err(code) = apply_spec(&mut items, one, key_index) {
+            return code;
+        }
+    }
+    replace_entry(table, key, items);
+    ETS_OK
+}
+
+fn update_counter_expected(
+    table: &mut TableModel,
+    key: &CompareTerm,
+    op: &CompareTerm,
+    default: Option<&CompareTerm>,
+) -> EtsResult {
+    if !table.alive {
+        return EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil);
+    }
+    let mut items = match lookup_or_default_items(table, key, default) {
+        Ok(items) => items,
+        Err(code) => return EtsResult::WithRet(code, CompareTerm::Nil),
+    };
+    let key_index = table.key_index;
+    let ret = match op {
+        CompareTerm::Int(_delta) => {
+            // Integer-increment form targets the element after the key.
+            let Some(delta) = immediate_int(op) else {
+                return EtsResult::WithRet(4, CompareTerm::Nil);
+            };
+            let index = key_index as usize + 1;
+            if index >= items.len() {
+                return EtsResult::WithRet(4, CompareTerm::Nil);
+            }
+            let Some(current) = immediate_int(&items[index]) else {
+                return EtsResult::WithRet(4, CompareTerm::Nil);
+            };
+            let Some(new_value) = current.checked_add(delta) else {
+                return EtsResult::WithRet(8, CompareTerm::Nil);
+            };
+            items[index] = CompareTerm::Int(new_value);
+            CompareTerm::Int(new_value)
+        }
+        CompareTerm::Tuple(_) => match apply_op(&mut items, op, key_index) {
+            Ok(value) => CompareTerm::Int(value),
+            Err(code) => return EtsResult::WithRet(code, CompareTerm::Nil),
+        },
+        CompareTerm::List(_, _) => {
+            let (heads, tail) = cons_cells(op);
+            if !matches!(tail, CompareTerm::Nil) {
+                return EtsResult::WithRet(4, CompareTerm::Nil);
+            }
+            let mut values = Vec::new();
+            for one in heads {
+                match apply_op(&mut items, one, key_index) {
+                    Ok(value) => values.push(value),
+                    Err(code) => return EtsResult::WithRet(code, CompareTerm::Nil),
+                }
+            }
+            let value_terms: Vec<CompareTerm> = values.into_iter().map(CompareTerm::Int).collect();
+            as_list(value_terms)
+        }
+        _ => return EtsResult::WithRet(4, CompareTerm::Nil),
+    };
+    replace_entry(table, key, items);
+    EtsResult::WithRet(ETS_OK, ret)
 }
 
 fn name_bytes(name: &CompareTerm) -> Vec<u8> {
@@ -446,4 +682,98 @@ fn ets_named_table_and_deleted_table_access() {
         EtsResult::WithRet(ETS_OK, CompareTerm::Atom(b"named_t".to_vec())),
         "name reusable after delete"
     );
+}
+
+#[test]
+fn ets_update_element_and_counter() {
+    let counter =
+        |slot: u8, key: i64, op: CompareTerm, default: Option<CompareTerm>| EtsOp::UpdateCounter {
+            slot,
+            key: CompareTerm::Int(key),
+            op,
+            default,
+        };
+    let ops = vec![
+        EtsOp::Create {
+            name: atom("counters"),
+            named: false,
+            table_type: 0,
+            access: 1,
+            key_index: 0,
+        },
+        // Default-tuple insert via update_counter with an integer increment
+        // targeting element 2 (key_index + 1): {k, 41} + 1 = {k, 42}.
+        counter(
+            0,
+            7,
+            CompareTerm::Int(1),
+            Some(tuple(vec![CompareTerm::Int(0), CompareTerm::Int(41)])),
+        ),
+        EtsOp::Lookup {
+            slot: 0,
+            key: CompareTerm::Int(7),
+        },
+        // update_element replaces element 2.
+        EtsOp::UpdateElement {
+            slot: 0,
+            key: CompareTerm::Int(7),
+            spec: tuple(vec![CompareTerm::Int(2), CompareTerm::Int(100)]),
+            default: None,
+        },
+        EtsOp::Lookup {
+            slot: 0,
+            key: CompareTerm::Int(7),
+        },
+        // Specs may not touch the key position (1).
+        EtsOp::UpdateElement {
+            slot: 0,
+            key: CompareTerm::Int(7),
+            spec: tuple(vec![CompareTerm::Int(1), CompareTerm::Int(0)]),
+            default: None,
+        },
+        // Threshold form: 100 + 5 > 104? No: stays 105... value becomes 105.
+        counter(
+            0,
+            7,
+            tuple(vec![
+                CompareTerm::Int(2),
+                CompareTerm::Int(5),
+                CompareTerm::Int(104),
+                CompareTerm::Int(0),
+            ]),
+            None,
+        ),
+        // A boxed (non-immediate) increment is rejected as a bad entry
+        // before any addition happens.
+        counter(
+            0,
+            7,
+            CompareTerm::Tuple(vec![CompareTerm::Int(2), CompareTerm::Int(i64::MAX)]),
+            None,
+        ),
+    ];
+    let results = run_ops(&EtsCase { ops });
+    assert!(matches!(results[0], EtsResult::WithRet(ETS_OK, _)));
+    assert_eq!(results[1], EtsResult::WithRet(ETS_OK, CompareTerm::Int(42)));
+    assert_eq!(
+        results[2],
+        EtsResult::WithRet(
+            ETS_OK,
+            as_list(vec![tuple(vec![CompareTerm::Int(7), CompareTerm::Int(42)])])
+        )
+    );
+    assert_eq!(results[3], EtsResult::Code(ETS_OK));
+    assert_eq!(
+        results[4],
+        EtsResult::WithRet(
+            ETS_OK,
+            as_list(vec![tuple(vec![
+                CompareTerm::Int(7),
+                CompareTerm::Int(100)
+            ])])
+        )
+    );
+    assert_eq!(results[5], EtsResult::Code(4), "key position is immutable");
+    assert_eq!(results[6], EtsResult::WithRet(ETS_OK, CompareTerm::Int(0)));
+    assert_eq!(results[7], EtsResult::WithRet(4, CompareTerm::Nil));
 }
