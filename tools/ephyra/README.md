@@ -128,6 +128,13 @@ existing C test suite.
   and `tests/crypto_mac_stream.rs`, which drives the streaming
   `mac_init`/`mac_update`/`mac_final`/`mac_finalN` API over HMAC and CMAC
   (RFC 4493 oracle) with slot terms rooted in the process dictionary.
+- `tests/crypto_sign.rs` drives ECDSA `generate_key`/`sign`/`verify`
+  through their registered NIFs over generated keys and iodata, checking
+  generation success per curve family, DER signature structure, and
+  `false` for signatures not produced in-run, plus a full
+  generate/sign/verify round trip across shim runs. The descriptor
+  builder now accepts binaries of 64+ bytes (refc-backed) so public keys
+  can travel as descriptor terms.
 - `tests/crypto_one_time.rs` drives `crypto:crypto_one_time/4,5` (AES
   ECB/CBC/CFB128/CTR) through its registered NIF against a pure-Rust AES
   oracle (S-box derived by GF(2^8) inversion, pinned to FIPS-197 vectors),
