@@ -205,6 +205,38 @@ pub mod ffi {
             required_stack: *mut usize,
             bytes_read: *mut usize,
         ) -> bool;
+        pub fn avm_shim_external_safe_run(
+            body: *const u8,
+            body_len: usize,
+            safe: bool,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_external_binary_roots_run(
+            data: *const u8,
+            data_len: usize,
+            offset: u32,
+            extra_desc: *const u8,
+            extra_desc_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_external_to_binary_run(
+            desc: *const u8,
+            desc_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_external_const_literal_run(
+            literal: *const u8,
+            len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_global_new() -> *mut core::ffi::c_void;
         pub fn avm_shim_global_destroy(glb: *mut core::ffi::c_void);
         pub fn avm_shim_global_insert_atom(
@@ -1707,6 +1739,887 @@ pub fn raw_external_cases() -> impl Gen<Value = RawExternalCase> {
         RawExternalCase { bytes }
     })
     .with_shrink(shrink_raw_external_case)
+}
+
+// ---------------------------------------------------------------------------
+// external term safe mode, binary roots and full entrypoints
+// ---------------------------------------------------------------------------
+
+/// Atom names seeded by `avm_shim_external_seed_safe_atoms` in the C shim.
+pub fn external_safe_known_atoms() -> Vec<Vec<u8>> {
+    vec![
+        b"foo".to_vec(),
+        b"bar".to_vec(),
+        b"erlang".to_vec(),
+        b"+".to_vec(),
+        b"-".to_vec(),
+        b"lists".to_vec(),
+        b"reverse".to_vec(),
+        b"no_such".to_vec(),
+        b"true".to_vec(),
+        b"false".to_vec(),
+        b"nonode@nohost".to_vec(),
+        b"ok".to_vec(),
+        b"id".to_vec(),
+        b"caf\xC3\xA9".to_vec(),
+        vec![b'm'; 255],
+        vec![b'f'; 255],
+    ]
+}
+
+fn latin1_to_utf8(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        if byte < 0x80 {
+            out.push(byte);
+        } else {
+            out.push(0xC0 | (byte >> 6));
+            out.push(0x80 | (byte & 0x3F));
+        }
+    }
+    out
+}
+
+fn encode_small_atom_utf8(bytes: &[u8]) -> Vec<u8> {
+    debug_assert!(bytes.len() <= 255);
+    let mut out = vec![119, bytes.len() as u8];
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn encode_atom_utf8_ext(bytes: &[u8]) -> Vec<u8> {
+    debug_assert!(bytes.len() <= 255);
+    let mut out = vec![118];
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn encode_atom_ext_latin1(raw: &[u8]) -> Vec<u8> {
+    debug_assert!(raw.len() <= 255);
+    let mut out = vec![100];
+    out.extend_from_slice(&(raw.len() as u16).to_be_bytes());
+    out.extend_from_slice(raw);
+    out
+}
+
+fn gen_safe_atom_token(g: &mut Source, force_fresh: bool) -> (Vec<u8>, Vec<u8>, bool) {
+    let is_fresh = force_fresh || g.bool_with(0.35);
+    if !is_fresh {
+        let known = external_safe_known_atoms();
+        let simple_count = known.len() - 2;
+        let norm = known[g.int(0usize..simple_count)].clone();
+        let encoded = match g.index(3) {
+            0 => encode_small_atom_utf8(&norm),
+            1 => encode_atom_utf8_ext(&norm),
+            _ => {
+                if norm == b"caf\xC3\xA9" {
+                    encode_atom_ext_latin1(b"caf\xE9")
+                } else {
+                    encode_atom_ext_latin1(&norm)
+                }
+            }
+        };
+        return (encoded, norm, false);
+    }
+    match g.index(3) {
+        0 | 1 => {
+            let norm: Vec<u8> = match g.index(4) {
+                0 => b"\xC3\x9F".to_vec(),
+                1 => b"\xE2\x98\x83".to_vec(),
+                2 => b"zz_fresh_utf8".to_vec(),
+                _ => format!("zz_fresh_{}", g.int(0u32..=999)).into_bytes(),
+            };
+            let encoded = if g.bool_with(0.5) {
+                encode_small_atom_utf8(&norm)
+            } else {
+                encode_atom_utf8_ext(&norm)
+            };
+            (encoded, norm, true)
+        }
+        _ => {
+            let raw: Vec<u8> = match g.index(4) {
+                0 => vec![0xE9, 0xE9],
+                1 => vec![0xFF],
+                2 => vec![b'z', 0x80],
+                _ => vec![b'q', 0xC0, g.int(0x80u8..=0xBF)],
+            };
+            let norm = latin1_to_utf8(&raw);
+            (encode_atom_ext_latin1(&raw), norm, true)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SafeModel {
+    term: CompareTerm,
+    has_fresh: bool,
+    export_resolvable: bool,
+}
+
+fn combine_safe_terms(terms: Vec<SafeModel>, make: impl FnOnce(Vec<CompareTerm>) -> CompareTerm) -> SafeModel {
+    let has_fresh = terms.iter().any(|model| model.has_fresh);
+    let export_resolvable = terms.iter().all(|model| model.export_resolvable);
+    let expected = terms.into_iter().map(|model| model.term).collect();
+    SafeModel {
+        term: make(expected),
+        has_fresh,
+        export_resolvable,
+    }
+}
+
+fn gen_safe_simple(g: &mut Source, depth: usize, out: &mut Vec<u8>) -> SafeModel {
+    let kind = if depth >= 3 {
+        g.index(3)
+    } else {
+        g.index(7)
+    };
+    match kind {
+        0 => {
+            let (encoded, norm, fresh) = gen_safe_atom_token(g, false);
+            out.extend_from_slice(&encoded);
+            SafeModel {
+                term: CompareTerm::Atom(norm),
+                has_fresh: fresh,
+                export_resolvable: true,
+            }
+        }
+        1 => {
+            let value = match g.index(4) {
+                0 => g.int(0i32..=255),
+                1 => g.int(-1000i32..=1000),
+                2 => *g.pick(&[i32::MIN, -1, 0, 255, 256, i32::MAX]),
+                _ => draw_u64(g) as u32 as i32,
+            };
+            if (0..=255).contains(&value) {
+                out.push(97);
+                out.push(value as u8);
+            } else {
+                out.push(98);
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+            SafeModel {
+                term: CompareTerm::Int(value as i64),
+                has_fresh: false,
+                export_resolvable: true,
+            }
+        }
+        2 => {
+            let len = match g.index(4) {
+                0 => 0,
+                1 => g.int(0usize..=16),
+                2 => g.int(0usize..=96),
+                _ => *g.pick(&[31usize, 32, 33, 64, 80]),
+            };
+            let bytes = draw_bytes(g, len);
+            out.push(109);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+            out.extend_from_slice(&bytes);
+            SafeModel {
+                term: CompareTerm::Binary(bytes),
+                has_fresh: false,
+                export_resolvable: true,
+            }
+        }
+        3 => {
+            let trailing_bits = *g.pick(&[1u8, 2, 3, 7]);
+            let len = *g.pick(&[1usize, 2, 5, 8, 9, 32]);
+            let mut bytes = draw_bytes(g, len);
+            bytes[len - 1] &= !((1u8 << (8 - trailing_bits)) - 1);
+            out.push(77);
+            out.extend_from_slice(&(len as u32).to_be_bytes());
+            out.push(trailing_bits);
+            out.extend_from_slice(&bytes);
+            SafeModel {
+                term: CompareTerm::Bitstring {
+                    bits: (len - 1) * 8 + trailing_bits as usize,
+                    bytes,
+                },
+                has_fresh: false,
+                export_resolvable: true,
+            }
+        }
+        4 => {
+            let arity = g.int(0usize..=3);
+            out.push(104);
+            out.push(arity as u8);
+            let mut elements = Vec::new();
+            for _ in 0..arity {
+                elements.push(gen_safe_simple(g, depth + 1, out));
+            }
+            combine_safe_terms(elements, CompareTerm::Tuple)
+        }
+        5 => {
+            let count = g.int(0usize..=3);
+            out.push(108);
+            out.extend_from_slice(&(count as u32).to_be_bytes());
+            let mut elements = Vec::new();
+            for _ in 0..count {
+                elements.push(gen_safe_simple(g, depth + 1, out));
+            }
+            out.push(106);
+            combine_safe_terms(elements, |heads| {
+                if heads.is_empty() {
+                    CompareTerm::Nil
+                } else {
+                    CompareTerm::List(heads, Box::new(CompareTerm::Nil))
+                }
+            })
+        }
+        6 => {
+            let count = g.int(0u32..=2) as i64;
+            out.push(116);
+            out.extend_from_slice(&(count as u32).to_be_bytes());
+            let mut entries = Vec::new();
+            let mut models = Vec::new();
+            for i in 0..count {
+                let key = i;
+                out.push(97);
+                out.push(key as u8);
+                let value = gen_safe_simple(g, depth + 1, out);
+                entries.push((CompareTerm::Int(key), value.term.clone()));
+                models.push(value);
+            }
+            combine_safe_terms(models, |_| CompareTerm::Map(entries))
+        }
+        _ => {
+            out.push(106);
+            SafeModel {
+                term: CompareTerm::Nil,
+                has_fresh: false,
+                export_resolvable: true,
+            }
+        }
+    }
+}
+
+fn gen_safe_special(g: &mut Source, kind: usize, out: &mut Vec<u8>) -> SafeModel {
+    match kind {
+        0 => {
+            // NEW_PID_EXT
+            let node_choice = g.index(3);
+            let (node_encoded, node_norm, node_fresh) = if node_choice == 0 {
+                (encode_small_atom_utf8(b"nonode@nohost"), b"nonode@nohost".to_vec(), false)
+            } else if node_choice == 1 {
+                (encode_small_atom_utf8(b"foo"), b"foo".to_vec(), false)
+            } else {
+                let norm = b"zz_fresh_node".to_vec();
+                (encode_small_atom_utf8(&norm), norm, true)
+            };
+            let number = g.int(0u32..=1000);
+            let serial = if node_norm == b"nonode@nohost" {
+                0
+            } else {
+                g.int(0u32..=100)
+            };
+            let creation = if node_norm == b"nonode@nohost" {
+                0
+            } else {
+                g.int(0u32..=100)
+            };
+            out.push(88);
+            out.extend_from_slice(&node_encoded);
+            out.extend_from_slice(&number.to_be_bytes());
+            out.extend_from_slice(&serial.to_be_bytes());
+            out.extend_from_slice(&creation.to_be_bytes());
+            let term = if node_norm == b"nonode@nohost" {
+                CompareTerm::Pid(number)
+            } else {
+                CompareTerm::Tuple(vec![
+                    CompareTerm::Atom(b"ext_pid".to_vec()),
+                    CompareTerm::Atom(node_norm),
+                    CompareTerm::Int(number as i64),
+                    CompareTerm::Int(serial as i64),
+                    CompareTerm::Int(creation as i64),
+                ])
+            };
+            SafeModel {
+                term,
+                has_fresh: node_fresh,
+                export_resolvable: true,
+            }
+        }
+        1 => {
+            // V4_PORT_EXT
+            let node_choice = g.index(3);
+            let (node_encoded, node_norm, node_fresh) = if node_choice == 0 {
+                (encode_small_atom_utf8(b"nonode@nohost"), b"nonode@nohost".to_vec(), false)
+            } else if node_choice == 1 {
+                (encode_small_atom_utf8(b"foo"), b"foo".to_vec(), false)
+            } else {
+                let norm = b"zz_fresh_port_node".to_vec();
+                (encode_small_atom_utf8(&norm), norm, true)
+            };
+            let number = g.int(0u64..=1000);
+            let creation = if node_norm == b"nonode@nohost" {
+                0
+            } else {
+                g.int(0u32..=100)
+            };
+            out.push(120);
+            out.extend_from_slice(&node_encoded);
+            out.extend_from_slice(&number.to_be_bytes());
+            out.extend_from_slice(&creation.to_be_bytes());
+            let term = if node_norm == b"nonode@nohost" {
+                CompareTerm::Port(number as u32)
+            } else {
+                CompareTerm::Tuple(vec![
+                    CompareTerm::Atom(b"ext_port".to_vec()),
+                    CompareTerm::Atom(node_norm),
+                    CompareTerm::Int(number as i64),
+                    CompareTerm::Int(creation as i64),
+                ])
+            };
+            SafeModel {
+                term,
+                has_fresh: node_fresh,
+                export_resolvable: true,
+            }
+        }
+        2 => {
+            // NEWER_REFERENCE_EXT with two words.
+            let node_choice = g.index(3);
+            let (node_encoded, node_norm, node_fresh) = if node_choice == 0 {
+                (encode_small_atom_utf8(b"nonode@nohost"), b"nonode@nohost".to_vec(), false)
+            } else if node_choice == 1 {
+                (encode_small_atom_utf8(b"foo"), b"foo".to_vec(), false)
+            } else {
+                let norm = b"zz_fresh_ref_node".to_vec();
+                (encode_small_atom_utf8(&norm), norm, true)
+            };
+            let creation = if node_norm == b"nonode@nohost" {
+                0
+            } else {
+                g.int(0u32..=100)
+            };
+            let word0 = g.int(0u32..=0xFFFF);
+            let word1 = g.int(0u32..=0xFFFF);
+            out.push(90);
+            out.extend_from_slice(&2u16.to_be_bytes());
+            out.extend_from_slice(&node_encoded);
+            out.extend_from_slice(&creation.to_be_bytes());
+            out.extend_from_slice(&word0.to_be_bytes());
+            out.extend_from_slice(&word1.to_be_bytes());
+            let term = if node_norm == b"nonode@nohost" && creation == 0 {
+                CompareTerm::Ref(((word0 as u64) << 32) | word1 as u64)
+            } else {
+                CompareTerm::Tuple(vec![
+                    CompareTerm::Atom(b"ext_ref".to_vec()),
+                    CompareTerm::Atom(node_norm),
+                    CompareTerm::Int(creation as i64),
+                    CompareTerm::Int(2),
+                    CompareTerm::Int(word0 as i64),
+                    CompareTerm::Int(word1 as i64),
+                ])
+            };
+            SafeModel {
+                term,
+                has_fresh: node_fresh,
+                export_resolvable: true,
+            }
+        }
+        3 => {
+            // EXPORT_EXT
+            let combo = g.index(7);
+            let (m_bytes, m_norm, m_fresh) = match combo {
+                0 => (encode_small_atom_utf8(b"erlang"), b"erlang".to_vec(), false),
+                1 => (encode_small_atom_utf8(b"lists"), b"lists".to_vec(), false),
+                2 => (encode_small_atom_utf8(b"erlang"), b"erlang".to_vec(), false),
+                3 => (encode_small_atom_utf8(&[b'm'; 255]), vec![b'm'; 255], false),
+                4 => (
+                    encode_small_atom_utf8(b"zz_fresh_mod"),
+                    b"zz_fresh_mod".to_vec(),
+                    true,
+                ),
+                5 => (encode_small_atom_utf8(b"foo"), b"foo".to_vec(), false),
+                _ => (encode_small_atom_utf8(b"erlang"), b"erlang".to_vec(), false),
+            };
+            let (f_bytes, f_norm, f_fresh) = match combo {
+                0 | 6 => (encode_small_atom_utf8(b"+"), b"+".to_vec(), false),
+                1 => (encode_small_atom_utf8(b"reverse"), b"reverse".to_vec(), false),
+                2 => (encode_small_atom_utf8(b"no_such"), b"no_such".to_vec(), false),
+                3 => (encode_small_atom_utf8(&[b'f'; 255]), vec![b'f'; 255], false),
+                4 => (encode_small_atom_utf8(b"id"), b"id".to_vec(), false),
+                5 => (
+                    encode_small_atom_utf8(b"zz_fresh_fun"),
+                    b"zz_fresh_fun".to_vec(),
+                    true,
+                ),
+                _ => (encode_small_atom_utf8(b"+"), b"+".to_vec(), false),
+            };
+            let arity = match combo {
+                0 => 2u32,
+                1 => 1,
+                2 => 1,
+                3 => 1,
+                4 => 1,
+                5 => 0,
+                _ => 256,
+            };
+            out.push(113);
+            out.extend_from_slice(&m_bytes);
+            out.extend_from_slice(&f_bytes);
+            if arity <= 255 {
+                out.push(97);
+                out.push(arity as u8);
+            } else {
+                out.push(98);
+                out.extend_from_slice(&(arity as i32).to_be_bytes());
+            }
+            let resolvable = combo == 0 || combo == 1;
+            SafeModel {
+                term: CompareTerm::Tuple(vec![
+                    CompareTerm::Atom(b"ext_fun".to_vec()),
+                    CompareTerm::Atom(m_norm),
+                    CompareTerm::Atom(f_norm),
+                    CompareTerm::Int(arity as i64),
+                ]),
+                has_fresh: m_fresh || f_fresh,
+                export_resolvable: resolvable,
+            }
+        }
+        _ => {
+            // NEW_FUN_EXT
+            let module_fresh = g.bool_with(0.35);
+            let module_norm = if module_fresh {
+                b"zz_fresh_fun_mod".to_vec()
+            } else {
+                b"foo".to_vec()
+            };
+            let module_bytes = encode_small_atom_utf8(&module_norm);
+            let num_free = g.int(0u32..=1);
+            let mut free_bytes = Vec::new();
+            let mut free_fresh = false;
+            if num_free == 1 {
+                let (encoded, _, fresh) = gen_safe_atom_token(g, false);
+                free_bytes.extend_from_slice(&encoded);
+                free_fresh = fresh;
+            }
+            let pid_node_fresh = g.bool_with(0.25);
+            let pid_node_norm = if pid_node_fresh {
+                b"zz_fresh_fun_pid".to_vec()
+            } else {
+                b"nonode@nohost".to_vec()
+            };
+            let mut pid_bytes = vec![88];
+            pid_bytes.extend_from_slice(&encode_small_atom_utf8(&pid_node_norm));
+            pid_bytes.extend_from_slice(&0u32.to_be_bytes());
+            pid_bytes.extend_from_slice(&0u32.to_be_bytes());
+            pid_bytes.extend_from_slice(&0u32.to_be_bytes());
+            let arity = 1u8;
+            let index = 0u32;
+            let mut rest = vec![arity];
+            rest.extend_from_slice(&[0u8; 16]);
+            rest.extend_from_slice(&index.to_be_bytes());
+            rest.extend_from_slice(&num_free.to_be_bytes());
+            rest.extend_from_slice(&module_bytes);
+            rest.push(97);
+            rest.push(0); // old_index
+            rest.push(97);
+            rest.push(0); // old_uniq
+            rest.extend_from_slice(&pid_bytes);
+            rest.extend_from_slice(&free_bytes);
+            out.push(112);
+            out.extend_from_slice(&((4 + rest.len()) as u32).to_be_bytes());
+            out.extend_from_slice(&rest);
+            SafeModel {
+                term: CompareTerm::Tuple(vec![
+                    CompareTerm::Atom(b"fun".to_vec()),
+                    CompareTerm::Atom(module_norm),
+                    CompareTerm::Int(index as i64),
+                    CompareTerm::Int(arity as i64),
+                ]),
+                has_fresh: module_fresh || free_fresh || pid_node_fresh,
+                export_resolvable: true,
+            }
+        }
+    }
+}
+
+/// Structured external-term body for safe/no-safe validation and decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalSafeCase {
+    pub body: Vec<u8>,
+    pub safe: bool,
+    pub expect_validate_ok: bool,
+    pub expect_decode_ok: bool,
+    pub expected_term: Option<CompareTerm>,
+    pub expect_atoms_changed: bool,
+}
+
+impl ExternalSafeCase {
+    pub fn size(&self) -> u64 {
+        self.body.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn external_safe_case_support(case: &ExternalSafeCase) -> bool {
+    case.body.len() <= 2048
+        && case.expected_term.as_ref().map_or(true, |term| {
+            encode_compare_desc(term).len() <= 4096
+        })
+}
+
+pub fn external_safe_case_metrics(case: &ExternalSafeCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("body_len", case.body.len() as f64),
+        ("safe", if case.safe { 1.0 } else { 0.0 }),
+        ("decode_ok", if case.expect_decode_ok { 1.0 } else { 0.0 }),
+    ]
+}
+
+fn external_safe_trivial_case(safe: bool) -> ExternalSafeCase {
+    ExternalSafeCase {
+        body: encode_small_atom_utf8(b"foo"),
+        safe,
+        expect_validate_ok: true,
+        expect_decode_ok: true,
+        expected_term: Some(CompareTerm::Atom(b"foo".to_vec())),
+        expect_atoms_changed: false,
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_external_safe_case(case: &ExternalSafeCase) -> Vec<ExternalSafeCase> {
+    let mut out = Vec::new();
+    let minimal = external_safe_trivial_case(case.safe);
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    let other = external_safe_trivial_case(!case.safe);
+    if other.size() < case.size() {
+        out.push(other);
+    }
+    if !case.body.is_empty() && case.body.len() <= 8 {
+        out.push(ExternalSafeCase {
+            body: Vec::new(),
+            safe: case.safe,
+            expect_validate_ok: false,
+            expect_decode_ok: false,
+            expected_term: None,
+            expect_atoms_changed: false,
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    external_safe_case_support,
+    metrics = external_safe_case_metrics
+)]
+pub fn external_safe_cases() -> impl Gen<Value = ExternalSafeCase> {
+    (|g: &mut Source| {
+        let mut body = Vec::new();
+        let model = if g.index(12) < 7 {
+            gen_safe_simple(g, 0, &mut body)
+        } else {
+            let kind = g.index(5);
+            gen_safe_special(g, kind, &mut body)
+        };
+        let safe = g.bool_with(0.5);
+        let expect_validate_ok = !safe || !model.has_fresh;
+        let expect_decode_ok = !safe || (!model.has_fresh && model.export_resolvable);
+        let expected_term = if expect_decode_ok {
+            Some(model.term)
+        } else {
+            None
+        };
+        ExternalSafeCase {
+            body,
+            safe,
+            expect_validate_ok,
+            expect_decode_ok,
+            expected_term,
+            expect_atoms_changed: !safe && model.has_fresh,
+        }
+    })
+    .with_shrink(shrink_external_safe_case)
+}
+
+/// Case for `external_term_from_binary_with_roots`: binary root contents and
+/// offset plus a heap-allocated extra root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalBinaryRootsCase {
+    pub data: Vec<u8>,
+    pub offset: u32,
+    pub extra_desc: Vec<u8>,
+    pub expected_term: Option<CompareTerm>,
+    pub expected_bytes_read: Option<u64>,
+}
+
+impl ExternalBinaryRootsCase {
+    pub fn size(&self) -> u64 {
+        (self.data.len() + self.extra_desc.len()) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn external_binary_roots_case_support(case: &ExternalBinaryRootsCase) -> bool {
+    case.data.len() <= 1200
+        && case.extra_desc.len() <= 256
+        && parse_compare_desc(&case.extra_desc).is_some()
+        && case.expected_term.as_ref().map_or(true, |term| {
+            encode_compare_desc(term).len() <= 4096
+        })
+}
+
+pub fn external_binary_roots_case_metrics(
+    case: &ExternalBinaryRootsCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("data_len", case.data.len() as f64),
+        ("offset", case.offset as f64),
+        ("valid", if case.expected_term.is_some() { 1.0 } else { 0.0 }),
+    ]
+}
+
+fn external_binary_roots_trivial_case() -> ExternalBinaryRootsCase {
+    let term = vec![131, 104, 2, 97, 1, 97, 2];
+    let extra = CompareTerm::Tuple(vec![CompareTerm::Int(7), CompareTerm::Int(8)]);
+    ExternalBinaryRootsCase {
+        data: term.clone(),
+        offset: 0,
+        extra_desc: encode_compare_desc(&extra),
+        expected_term: Some(CompareTerm::Tuple(vec![
+            CompareTerm::Int(1),
+            CompareTerm::Int(2),
+        ])),
+        expected_bytes_read: Some(term.len() as u64),
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_external_binary_roots_case(case: &ExternalBinaryRootsCase) -> Vec<ExternalBinaryRootsCase> {
+    let mut out = Vec::new();
+    let minimal = external_binary_roots_trivial_case();
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    if !case.data.is_empty() {
+        out.push(ExternalBinaryRootsCase {
+            data: Vec::new(),
+            offset: case.offset,
+            extra_desc: case.extra_desc.clone(),
+            expected_term: None,
+            expected_bytes_read: None,
+        });
+    }
+    out
+}
+
+fn encode_wrapped_tuple(spec: &LiteralSpec) -> Vec<u8> {
+    let mut out = vec![131, 104, 2];
+    spec.encode_etf_body(&mut out);
+    out.push(97);
+    out.push(42);
+    out
+}
+
+#[ephyra::generator(
+    external_binary_roots_case_support,
+    metrics = external_binary_roots_case_metrics
+)]
+pub fn external_binary_roots_cases() -> impl Gen<Value = ExternalBinaryRootsCase> {
+    (|g: &mut Source| {
+        let spec = gen_literal_spec(g, 0);
+        let wrapped = encode_wrapped_tuple(&spec);
+        let expected_tuple = CompareTerm::Tuple(vec![spec.to_compare_term(), CompareTerm::Int(42)]);
+        let extra_desc = encode_compare_desc(&CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"extra".to_vec()),
+            CompareTerm::Int(g.int(-100i64..=100)),
+            CompareTerm::Int(g.int(0i64..=1000)),
+        ]));
+        let prefix_len = g.int(0usize..=6);
+        let suffix_len = g.int(0usize..=6);
+        let mut prefix = draw_bytes(g, prefix_len);
+        if !prefix.is_empty() {
+            prefix[0] = if g.bool_with(0.9) {
+                g.int(0u8..=130)
+            } else {
+                g.int(132u8..=255)
+            };
+        }
+        let suffix = draw_bytes(g, suffix_len);
+        let mut data = Vec::new();
+        data.extend_from_slice(&prefix);
+        let term_start = data.len();
+        data.extend_from_slice(&wrapped);
+        data.extend_from_slice(&suffix);
+        let default_offset = term_start as u32;
+        let fault = g.index(10);
+        let (offset, expected_term, expected_bytes_read) = match fault {
+            0..=6 => (
+                default_offset,
+                Some(expected_tuple),
+                Some(wrapped.len() as u64),
+            ),
+            7 => (
+                0,
+                if prefix.is_empty() {
+                    Some(expected_tuple)
+                } else {
+                    None
+                },
+                if prefix.is_empty() {
+                    Some(wrapped.len() as u64)
+                } else {
+                    None
+                },
+            ),
+            8 => (
+                (data.len() as u32).saturating_add(g.int(0u32..=3)),
+                None,
+                None,
+            ),
+            9 => {
+                let cut = g.int(1usize..wrapped.len());
+                let kept = term_start + wrapped.len() - cut;
+                data.truncate(kept);
+                (default_offset, None, None)
+            }
+            _ => {
+                if g.bool_with(0.5) {
+                    data[term_start] = 132;
+                    (default_offset, None, None)
+                } else {
+                    let extra_len = g.int(1usize..=4);
+                    let extra = draw_bytes(g, extra_len);
+                    data.extend_from_slice(&extra);
+                    (
+                        default_offset,
+                        Some(expected_tuple),
+                        Some(wrapped.len() as u64),
+                    )
+                }
+            }
+        };
+        ExternalBinaryRootsCase {
+            data,
+            offset,
+            extra_desc,
+            expected_term,
+            expected_bytes_read,
+        }
+    })
+    .with_shrink(shrink_external_binary_roots_case)
+}
+
+/// Case for `external_term_from_const_literal` over a literal buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalConstLiteralCase {
+    pub literal: Vec<u8>,
+    pub expected_term: Option<CompareTerm>,
+    pub expect_points_into_input: bool,
+}
+
+impl ExternalConstLiteralCase {
+    pub fn size(&self) -> u64 {
+        self.literal.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn external_const_literal_case_support(case: &ExternalConstLiteralCase) -> bool {
+    case.literal.len() <= 1200
+        && case
+            .expected_term
+            .as_ref()
+            .map_or(true, |term| encode_compare_desc(term).len() <= 4096)
+}
+
+pub fn external_const_literal_case_metrics(
+    case: &ExternalConstLiteralCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("literal_len", case.literal.len() as f64),
+        (
+            "valid",
+            if case.expected_term.is_some() { 1.0 } else { 0.0 },
+        ),
+    ]
+}
+
+fn external_const_literal_trivial_case() -> ExternalConstLiteralCase {
+    ExternalConstLiteralCase {
+        literal: vec![131, 119, 3, b'f', b'o', b'o'],
+        expected_term: Some(CompareTerm::Atom(b"foo".to_vec())),
+        expect_points_into_input: false,
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_external_const_literal_case(case: &ExternalConstLiteralCase) -> Vec<ExternalConstLiteralCase> {
+    let mut out = Vec::new();
+    let minimal = external_const_literal_trivial_case();
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    if !case.literal.is_empty() {
+        out.push(ExternalConstLiteralCase {
+            literal: Vec::new(),
+            expected_term: None,
+            expect_points_into_input: false,
+        });
+    }
+    out
+}
+
+#[ephyra::generator(
+    external_const_literal_case_support,
+    metrics = external_const_literal_case_metrics
+)]
+pub fn external_const_literal_cases() -> impl Gen<Value = ExternalConstLiteralCase> {
+    (|g: &mut Source| {
+        let spec = match g.index(4) {
+            0 => {
+                let len = g.int(0usize..=96);
+                LiteralSpec::Binary(draw_bytes(g, len))
+            }
+            _ => gen_literal_spec(g, 0),
+        };
+        let mut literal = spec.encode_etf();
+        let expected_term = Some(spec.to_compare_term());
+        let expect_points = matches!(
+            spec,
+            LiteralSpec::Binary(_) | LiteralSpec::Bitstring { .. }
+        );
+        let fault = g.index(8);
+        let (expected_term, expect_points_into_input) = match fault {
+            0..=4 => (expected_term, expect_points),
+            5 => {
+                let extra_len = g.int(1usize..=4);
+                let extra = draw_bytes(g, extra_len);
+                literal.extend_from_slice(&extra);
+                (expected_term, expect_points)
+            }
+            6 => {
+                if literal.len() > 1 {
+                    let cut = g.int(1usize..=literal.len() - 1);
+                    literal.truncate(cut);
+                }
+                (None, false)
+            }
+            7 => {
+                if let Some(first) = literal.first_mut() {
+                    *first ^= 1;
+                }
+                (None, false)
+            }
+            _ => {
+                literal.clear();
+                (None, false)
+            }
+        };
+        ExternalConstLiteralCase {
+            literal,
+            expected_term,
+            expect_points_into_input,
+        }
+    })
+    .with_shrink(shrink_external_const_literal_case)
 }
 
 // ---------------------------------------------------------------------------
@@ -5854,6 +6767,10 @@ pub enum LiteralSpec {
     Int(i32),
     Atom(Vec<u8>),
     Binary(Vec<u8>),
+    Bitstring {
+        bytes: Vec<u8>,
+        trailing_bits: u8,
+    },
     Tuple(Vec<LiteralSpec>),
 }
 
@@ -5864,6 +6781,13 @@ impl LiteralSpec {
             LiteralSpec::Int(value) => CompareTerm::Int(*value as i64),
             LiteralSpec::Atom(bytes) => CompareTerm::Atom(bytes.clone()),
             LiteralSpec::Binary(bytes) => CompareTerm::Binary(bytes.clone()),
+            LiteralSpec::Bitstring {
+                bytes,
+                trailing_bits,
+            } => CompareTerm::Bitstring {
+                bytes: bytes.clone(),
+                bits: (bytes.len() - 1) * 8 + *trailing_bits as usize,
+            },
             LiteralSpec::Tuple(items) => CompareTerm::Tuple(
                 items.iter().map(LiteralSpec::to_compare_term).collect(),
             ),
@@ -5890,6 +6814,15 @@ impl LiteralSpec {
             LiteralSpec::Binary(bytes) => {
                 out.push(109);
                 out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+            LiteralSpec::Bitstring {
+                bytes,
+                trailing_bits,
+            } => {
+                out.push(77);
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.push(*trailing_bits);
                 out.extend_from_slice(bytes);
             }
             LiteralSpec::Tuple(items) => {
@@ -5934,6 +6867,20 @@ fn literal_spec_support(term: &LiteralSpec, depth: usize, total: &mut usize) -> 
                 return false;
             }
             *total += 5 + bytes.len();
+            *total <= 512
+        }
+        LiteralSpec::Bitstring {
+            bytes,
+            trailing_bits,
+        } => {
+            if bytes.is_empty()
+                || bytes.len() > 256
+                || !(1..=7).contains(trailing_bits)
+                || (bytes[bytes.len() - 1] & ((1u8 << (8 - *trailing_bits)) - 1)) != 0
+            {
+                return false;
+            }
+            *total += 6 + bytes.len();
             *total <= 512
         }
         LiteralSpec::Tuple(items) => {
@@ -6078,7 +7025,7 @@ fn shrink_module_literal_case(case: &ModuleLiteralCase) -> Vec<ModuleLiteralCase
 
 fn gen_literal_spec(g: &mut Source, depth: usize) -> LiteralSpec {
     let tuple_ok = depth < 3;
-    let choice = g.index(if tuple_ok { 6 } else { 5 });
+    let choice = g.index(if tuple_ok { 7 } else { 6 });
     match choice {
         0 => LiteralSpec::Nil,
         1 => LiteralSpec::Int(match g.index(5) {
@@ -6105,6 +7052,23 @@ fn gen_literal_spec(g: &mut Source, depth: usize) -> LiteralSpec {
         4 if tuple_ok => {
             let arity = g.int(0usize..=3);
             LiteralSpec::Tuple((0..arity).map(|_| gen_literal_spec(g, depth + 1)).collect())
+        }
+        5 => {
+            let trailing_bits = *g.pick(&[1u8, 2, 3, 7]);
+            let len = match g.index(5) {
+                0 => 1,
+                1 => g.int(1usize..=8),
+                2 => g.int(1usize..=40),
+                3 => *g.pick(&[31usize, 32, 33, 64]),
+                _ => g.int(1usize..=16),
+            };
+            let mut bytes = draw_bytes(g, len);
+            let mask = (1u8 << (8 - trailing_bits)) - 1;
+            bytes[len - 1] &= !mask;
+            LiteralSpec::Bitstring {
+                bytes,
+                trailing_bits,
+            }
         }
         _ => LiteralSpec::Int(g.int(-10i32..=10)),
     }
