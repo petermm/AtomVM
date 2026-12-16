@@ -425,6 +425,43 @@ pub mod ffi {
             function_len: usize,
             arity: u32,
         );
+        pub fn avm_shim_atom_table_new() -> *mut core::ffi::c_void;
+        pub fn avm_shim_atom_table_destroy(table: *mut core::ffi::c_void);
+        pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
+        pub fn avm_shim_atom_table_ensure_atom(
+            table: *mut core::ffi::c_void,
+            data: *const u8,
+            len: usize,
+            opts: i32,
+            result: *mut u32,
+        ) -> i32;
+        pub fn avm_shim_atom_table_ensure_atoms(
+            table: *mut core::ffi::c_void,
+            atoms: *const u8,
+            count: usize,
+            translate: *mut u32,
+            opts: i32,
+        ) -> i32;
+        pub fn avm_shim_atom_table_get_atom_string(
+            table: *mut core::ffi::c_void,
+            index: u32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_atom_table_get_ptr_and_len(
+            table: *mut core::ffi::c_void,
+            index: u32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_atom_table_cmp(table: *mut core::ffi::c_void, a: u32, b: u32) -> i32;
+        pub fn avm_shim_atom_table_is_equal(
+            table: *mut core::ffi::c_void,
+            index: u32,
+            atom_string: *const u8,
+        ) -> bool;
         pub fn avm_shim_size_align_up_pow2(n: usize, align: usize) -> usize;
         pub fn avm_shim_size_align_up(n: usize, align: usize) -> usize;
         pub fn avm_shim_size_align_down(n: usize, align: usize) -> usize;
@@ -3655,6 +3692,273 @@ pub fn atom_mfa_cases() -> impl Gen<Value = AtomMfaCase> {
         }
     })
     .with_shrink(shrink_atom_mfa_case)
+}
+
+// ---------------------------------------------------------------------------
+// atom_table.c
+// ---------------------------------------------------------------------------
+
+pub const ATOM_TABLE_NO_OPTS: i32 = 0;
+pub const ATOM_TABLE_COPY_ATOM: i32 = 1;
+pub const ATOM_TABLE_ALREADY_EXISTING: i32 = 2;
+pub const ENSURE_ATOMS_NO_OPTS: i32 = 0;
+pub const ENSURE_LONG_ENCODING: i32 = 1;
+
+const ATOM_TABLE_MAX_LEN: usize = 4095;
+const ATOM_TABLE_LONG_FORMAT_MAX_LEN: usize = 2047;
+const ATOM_TABLE_SHORT_FORMAT_MAX_LEN: usize = 255;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomTableCase {
+    pub atoms: Vec<Vec<u8>>,
+    pub copy: bool,
+}
+
+impl AtomTableCase {
+    pub fn size(&self) -> u64 {
+        self.atoms.iter().map(|a| a.len() as u64 + 1).sum()
+    }
+}
+
+#[ephyra::generator]
+pub fn atom_table_case_support(case: &AtomTableCase) -> bool {
+    case.atoms.len() <= 24 && case.atoms.iter().all(|a| a.len() <= ATOM_TABLE_MAX_LEN)
+}
+
+pub fn atom_table_case_metrics(case: &AtomTableCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("count", case.atoms.len() as f64),
+        (
+            "total_len",
+            case.atoms.iter().map(|a| a.len()).sum::<usize>() as f64,
+        ),
+        (
+            "max_len",
+            case.atoms.iter().map(|a| a.len()).max().unwrap_or(0) as f64,
+        ),
+        ("copy", if case.copy { 1.0 } else { 0.0 }),
+    ]
+}
+
+fn draw_atom_table_atom(g: &mut Source, len: usize, index: usize) -> Vec<u8> {
+    const ATOM_TABLE_BYTES: [u8; 12] = [
+        0, 1, b'a', b'Z', b'0', b'_', 0x7F, 0x80, 0xC3, 0xA9, 0xFE, 0xFF,
+    ];
+    match g.index(6) {
+        0 => vec![b'a' + (index % 26) as u8; len],
+        1 => (0..len)
+            .map(|i| (i as u8).wrapping_add(index as u8))
+            .collect(),
+        2 => (0..len).map(|_| g.int(0u8..=255)).collect(),
+        3 => (0..len)
+            .map(|_| ATOM_TABLE_BYTES[g.index(ATOM_TABLE_BYTES.len())])
+            .collect(),
+        4 => vec![0u8; len],
+        _ => (0..len).map(|i| (i as u8) ^ (index as u8)).collect(),
+    }
+}
+
+fn draw_atom_table_len(g: &mut Source, max_len: usize) -> usize {
+    if max_len == 0 {
+        return 0;
+    }
+    let edge = *g.pick(&[
+        0usize, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 257, 511, 1023, 1024,
+        1025, 2047, 4095,
+    ]);
+    match g.index(4) {
+        0 => edge.min(max_len),
+        1 => g.int(0..=max_len.min(64)),
+        2 => g.int(0..=max_len),
+        _ => g.int(0..=max_len).min(edge),
+    }
+}
+
+fn draw_atom_table_sequence(g: &mut Source, count: usize, max_len: usize) -> Vec<Vec<u8>> {
+    let mut atoms: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for i in 0..count {
+        let len = draw_atom_table_len(g, max_len);
+        let mut atom = match g.index(7) {
+            0 if !atoms.is_empty() => atoms[g.int(0..atoms.len())].clone(),
+            1 if !atoms.is_empty() => {
+                let mut base = atoms[g.int(0..atoms.len())].clone();
+                if base.len() < max_len && g.bool_with(0.5) {
+                    base.push(g.int(0u8..=255));
+                } else if !base.is_empty() {
+                    base.truncate(base.len() - 1);
+                }
+                base
+            }
+            2 if !atoms.is_empty() => {
+                let base = &atoms[g.int(0..atoms.len())];
+                let prefix_len = if base.is_empty() {
+                    0
+                } else {
+                    g.int(0..=base.len())
+                };
+                base[..prefix_len].to_vec()
+            }
+            _ => draw_atom_table_atom(g, len, i),
+        };
+        if atom.len() > max_len {
+            atom.truncate(max_len);
+        }
+        atoms.push(atom);
+    }
+    atoms
+}
+
+fn draw_atom_table_count(g: &mut Source) -> usize {
+    match g.index(5) {
+        0 => 0,
+        1 => 1,
+        2 => g.int(0usize..=4),
+        3 => g.int(0usize..=12),
+        _ => g.int(0usize..=24),
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_atom_table_case(case: &AtomTableCase) -> Vec<AtomTableCase> {
+    let mut out = Vec::new();
+    if !case.atoms.is_empty() {
+        out.push(AtomTableCase {
+            atoms: Vec::new(),
+            copy: case.copy,
+        });
+        if case.atoms.len() > 1 {
+            out.push(AtomTableCase {
+                atoms: case.atoms[..case.atoms.len() / 2].to_vec(),
+                copy: case.copy,
+            });
+            out.push(AtomTableCase {
+                atoms: case.atoms[1..].to_vec(),
+                copy: case.copy,
+            });
+        }
+        if !case.atoms[0].is_empty() {
+            let mut atoms = case.atoms.clone();
+            let half = atoms[0].len() / 2;
+            atoms[0].truncate(half);
+            out.push(AtomTableCase {
+                atoms,
+                copy: case.copy,
+            });
+        }
+        if case.copy {
+            out.push(AtomTableCase {
+                atoms: case.atoms.clone(),
+                copy: false,
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(atom_table_case_support, metrics = atom_table_case_metrics)]
+pub fn atom_table_cases() -> impl Gen<Value = AtomTableCase> {
+    (|g: &mut Source| {
+        let count = draw_atom_table_count(g);
+        let atoms = draw_atom_table_sequence(g, count, ATOM_TABLE_MAX_LEN);
+        let copy = g.bool_with(0.5);
+        AtomTableCase { atoms, copy }
+    })
+    .with_shrink(shrink_atom_table_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomBatchCase {
+    pub atoms: Vec<Vec<u8>>,
+    pub long_format: bool,
+}
+
+impl AtomBatchCase {
+    pub fn size(&self) -> u64 {
+        self.atoms.iter().map(|a| a.len() as u64 + 2).sum()
+    }
+}
+
+#[ephyra::generator]
+pub fn atom_batch_case_support(case: &AtomBatchCase) -> bool {
+    let max_len = if case.long_format {
+        ATOM_TABLE_LONG_FORMAT_MAX_LEN
+    } else {
+        ATOM_TABLE_SHORT_FORMAT_MAX_LEN
+    };
+    case.atoms.len() <= 24 && case.atoms.iter().all(|a| a.len() <= max_len)
+}
+
+pub fn atom_batch_case_metrics(case: &AtomBatchCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("count", case.atoms.len() as f64),
+        (
+            "total_len",
+            case.atoms.iter().map(|a| a.len()).sum::<usize>() as f64,
+        ),
+        (
+            "max_len",
+            case.atoms.iter().map(|a| a.len()).max().unwrap_or(0) as f64,
+        ),
+        ("long_format", if case.long_format { 1.0 } else { 0.0 }),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_atom_batch_case(case: &AtomBatchCase) -> Vec<AtomBatchCase> {
+    let mut out = Vec::new();
+    if !case.atoms.is_empty() {
+        out.push(AtomBatchCase {
+            atoms: Vec::new(),
+            long_format: case.long_format,
+        });
+        if case.atoms.len() > 1 {
+            out.push(AtomBatchCase {
+                atoms: case.atoms[..case.atoms.len() / 2].to_vec(),
+                long_format: case.long_format,
+            });
+            out.push(AtomBatchCase {
+                atoms: case.atoms[1..].to_vec(),
+                long_format: case.long_format,
+            });
+        }
+        if !case.atoms[0].is_empty() {
+            let mut atoms = case.atoms.clone();
+            let half = atoms[0].len() / 2;
+            atoms[0].truncate(half);
+            out.push(AtomBatchCase {
+                atoms,
+                long_format: case.long_format,
+            });
+        }
+        if case.long_format
+            && case
+                .atoms
+                .iter()
+                .all(|a| a.len() <= ATOM_TABLE_SHORT_FORMAT_MAX_LEN)
+        {
+            out.push(AtomBatchCase {
+                atoms: case.atoms.clone(),
+                long_format: false,
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(atom_batch_case_support, metrics = atom_batch_case_metrics)]
+pub fn atom_batch_cases() -> impl Gen<Value = AtomBatchCase> {
+    (|g: &mut Source| {
+        let long_format = g.bool_with(0.5);
+        let max_len = if long_format {
+            ATOM_TABLE_LONG_FORMAT_MAX_LEN
+        } else {
+            ATOM_TABLE_SHORT_FORMAT_MAX_LEN
+        };
+        let count = draw_atom_table_count(g);
+        let atoms = draw_atom_table_sequence(g, count, max_len);
+        AtomBatchCase { atoms, long_format }
+    })
+    .with_shrink(shrink_atom_batch_case)
 }
 
 // ---------------------------------------------------------------------------

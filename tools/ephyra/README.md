@@ -36,6 +36,10 @@ existing C test suite.
   implementations.
 - `tests/atom.rs` checks `atom_string_to_c`, `atom_are_equals` and
   `atom_write_mfa` formatting against raw-byte reference behavior.
+- `tests/atom_table.rs` checks the global atom table insertion, deduplication,
+  stable indices, lexicographic comparison, copied versus borrowed atom bytes
+  and both module atom-table encodings (one-byte lengths and the long
+  two-byte length format), including bulk rehashing.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -57,7 +61,11 @@ existing C test suite.
   overwriting existing bits, `unicode_is_valid_codepoint` excluding the
   surrogate range endpoints, signed left-shift undefined behavior in
   `term_from_int*` for negative values and a validator heap-buffer-overflow
-  on a truncated `SMALL_BIG_EXT` header.
+  on a truncated `SMALL_BIG_EXT` header. Atom table regressions cover atom
+  byte lengths above 1023 being truncated, the `atom_ref` length/lock bug,
+  duplicate atoms in a bulk insert, copied atoms being leaked at table
+  destruction and empty copied atoms staying distinguishable from an invalid
+  index.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl` and
   `tests/erlang_tests/test_binary_to_term.erl`, so `test-erlang` runs them in
