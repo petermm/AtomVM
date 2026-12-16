@@ -753,6 +753,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_scheduler_timeout_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_crypto_pbkdf2_run(
             ops: *const u8,
             ops_len: usize,
@@ -3656,6 +3663,49 @@ pub fn compare_term_refc_count(term: &CompareTerm, term_bytes: usize) -> u64 {
             .sum(),
         _ => 0,
     }
+}
+
+/// Total byte length of non-const refc binary payloads in a descriptor term
+/// on targets with the given term width.
+pub fn compare_term_refc_bytes(term: &CompareTerm, term_bytes: usize) -> u64 {
+    fn binary_bytes(len: usize, term_bytes: usize) -> u64 {
+        let refc_min = if term_bytes == 8 { 64 } else { 32 };
+        if len >= refc_min {
+            len as u64
+        } else {
+            0
+        }
+    }
+    match term {
+        CompareTerm::Binary(bytes) => binary_bytes(bytes.len(), term_bytes),
+        CompareTerm::Bitstring { bytes, .. } => binary_bytes(bytes.len(), term_bytes),
+        CompareTerm::Tuple(items) => items
+            .iter()
+            .map(|item| compare_term_refc_bytes(item, term_bytes))
+            .sum(),
+        CompareTerm::List(heads, tail) => {
+            heads
+                .iter()
+                .map(|head| compare_term_refc_bytes(head, term_bytes))
+                .sum::<u64>()
+                + compare_term_refc_bytes(tail, term_bytes)
+        }
+        CompareTerm::Map(entries) => entries
+            .iter()
+            .map(|(key, value)| {
+                compare_term_refc_bytes(key, term_bytes)
+                    + compare_term_refc_bytes(value, term_bytes)
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// Whether refc binary classification (count and total bytes) of a descriptor
+/// term is identical on 32-bit and 64-bit term targets.
+pub fn compare_term_refc_width_independent(term: &CompareTerm) -> bool {
+    compare_term_refc_count(term, 4) == compare_term_refc_count(term, 8)
+        && compare_term_refc_bytes(term, 4) == compare_term_refc_bytes(term, 8)
 }
 
 /// Heap words saved by copy GC canonicalizing empty tuples (including the
@@ -6943,10 +6993,57 @@ pub const MAILBOX_OP_LEN: u8 = 6;
 pub const MAILBOX_OP_NORMAL_LEN: u8 = 7;
 pub const MAILBOX_OP_RESET: u8 = 8;
 pub const MAILBOX_OP_FIRST: u8 = 9;
+pub const MAILBOX_OP_SEND_TERM_SIGNAL: u8 = 10;
+pub const MAILBOX_OP_SEND_IMMEDIATE_SIGNAL: u8 = 11;
+pub const MAILBOX_OP_SEND_REF_SIGNAL: u8 = 12;
+pub const MAILBOX_OP_SEND_IMMEDIATE_REF_SIGNAL: u8 = 13;
+pub const MAILBOX_OP_SEND_MONITOR_SIGNAL: u8 = 14;
+pub const MAILBOX_OP_SEND_EMPTY_SIGNAL: u8 = 15;
+pub const MAILBOX_OP_SEND_PROCESS_INFO_SIGNAL: u8 = 16;
+pub const MAILBOX_OP_PENDING: u8 = 17;
+pub const MAILBOX_OP_REQUEUE: u8 = 18;
+pub const MAILBOX_OP_DISPOSE_PENDING: u8 = 19;
+pub const MAILBOX_OP_DISPOSE_PENDING_UNSENT: u8 = 20;
+pub const MAILBOX_OP_DESTROY_MAILBOX: u8 = 21;
+pub const MAILBOX_OP_COLLECT: u8 = 22;
+pub const MAILBOX_OP_REFC_STATS: u8 = 23;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailboxSignal {
+    Term {
+        msg_type: u8,
+        term: CompareTerm,
+    },
+    Immediate {
+        msg_type: u8,
+        immediate: CompareTerm,
+    },
+    Ref {
+        msg_type: u8,
+        ref_ticks: u64,
+    },
+    ImmediateRef {
+        msg_type: u8,
+        immediate: CompareTerm,
+        ref_ticks: u64,
+    },
+    Monitor {
+        msg_type: u8,
+    },
+    Empty {
+        msg_type: u8,
+    },
+    ProcessInfo {
+        sender_pid: i32,
+        mode: u8,
+        atoms: Vec<CompareTerm>,
+    },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MailboxOp {
     Send(CompareTerm),
+    SendSignal(MailboxSignal),
     Process,
     Peek,
     Next,
@@ -6956,11 +7053,69 @@ pub enum MailboxOp {
     NormalLen,
     Reset,
     First,
+    Pending,
+    Requeue,
+    DisposePending,
+    DisposePendingUnsent,
+    DestroyMailbox,
+    Collect,
+    RefcStats,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MailboxCase {
     pub ops: Vec<MailboxOp>,
+}
+
+fn encode_mailbox_signal(signal: &MailboxSignal, out: &mut Vec<u8>) {
+    match signal {
+        MailboxSignal::Term { msg_type, term } => {
+            out.push(MAILBOX_OP_SEND_TERM_SIGNAL);
+            out.push(*msg_type);
+            encode_compare_term(term, out);
+        }
+        MailboxSignal::Immediate { msg_type, immediate } => {
+            out.push(MAILBOX_OP_SEND_IMMEDIATE_SIGNAL);
+            out.push(*msg_type);
+            encode_compare_term(immediate, out);
+        }
+        MailboxSignal::Ref { msg_type, ref_ticks } => {
+            out.push(MAILBOX_OP_SEND_REF_SIGNAL);
+            out.push(*msg_type);
+            out.extend_from_slice(&ref_ticks.to_le_bytes());
+        }
+        MailboxSignal::ImmediateRef {
+            msg_type,
+            immediate,
+            ref_ticks,
+        } => {
+            out.push(MAILBOX_OP_SEND_IMMEDIATE_REF_SIGNAL);
+            out.push(*msg_type);
+            encode_compare_term(immediate, out);
+            out.extend_from_slice(&ref_ticks.to_le_bytes());
+        }
+        MailboxSignal::Monitor { msg_type } => {
+            out.push(MAILBOX_OP_SEND_MONITOR_SIGNAL);
+            out.push(*msg_type);
+        }
+        MailboxSignal::Empty { msg_type } => {
+            out.push(MAILBOX_OP_SEND_EMPTY_SIGNAL);
+            out.push(*msg_type);
+        }
+        MailboxSignal::ProcessInfo {
+            sender_pid,
+            mode,
+            atoms,
+        } => {
+            out.push(MAILBOX_OP_SEND_PROCESS_INFO_SIGNAL);
+            out.extend_from_slice(&(*sender_pid as u32).to_le_bytes());
+            out.push(*mode);
+            out.push(atoms.len() as u8);
+            for atom in atoms {
+                encode_compare_term(atom, out);
+            }
+        }
+    }
 }
 
 pub fn encode_mailbox_ops(case: &MailboxCase) -> Vec<u8> {
@@ -6971,6 +7126,7 @@ pub fn encode_mailbox_ops(case: &MailboxCase) -> Vec<u8> {
                 out.push(MAILBOX_OP_SEND);
                 encode_compare_term(term, &mut out);
             }
+            MailboxOp::SendSignal(signal) => encode_mailbox_signal(signal, &mut out),
             MailboxOp::Process => out.push(MAILBOX_OP_PROCESS),
             MailboxOp::Peek => out.push(MAILBOX_OP_PEEK),
             MailboxOp::Next => out.push(MAILBOX_OP_NEXT),
@@ -6980,18 +7136,61 @@ pub fn encode_mailbox_ops(case: &MailboxCase) -> Vec<u8> {
             MailboxOp::NormalLen => out.push(MAILBOX_OP_NORMAL_LEN),
             MailboxOp::Reset => out.push(MAILBOX_OP_RESET),
             MailboxOp::First => out.push(MAILBOX_OP_FIRST),
+            MailboxOp::Pending => out.push(MAILBOX_OP_PENDING),
+            MailboxOp::Requeue => out.push(MAILBOX_OP_REQUEUE),
+            MailboxOp::DisposePending => out.push(MAILBOX_OP_DISPOSE_PENDING),
+            MailboxOp::DisposePendingUnsent => {
+                out.push(MAILBOX_OP_DISPOSE_PENDING_UNSENT)
+            }
+            MailboxOp::DestroyMailbox => out.push(MAILBOX_OP_DESTROY_MAILBOX),
+            MailboxOp::Collect => out.push(MAILBOX_OP_COLLECT),
+            MailboxOp::RefcStats => out.push(MAILBOX_OP_REFC_STATS),
         }
     }
     out
 }
 
+fn mailbox_signal_supported(signal: &MailboxSignal) -> bool {
+    match signal {
+        MailboxSignal::Term { msg_type, .. } => matches!(
+            *msg_type,
+            1 | 4 | 8 | 12 | 13 | 14 | 16 | 18
+        ),
+        MailboxSignal::Immediate { msg_type, .. } => *msg_type == 5,
+        MailboxSignal::Ref { msg_type, .. } => matches!(*msg_type, 6 | 7 | 15),
+        MailboxSignal::ImmediateRef { msg_type, .. } => matches!(*msg_type, 10 | 11),
+        MailboxSignal::Monitor { msg_type } => *msg_type == 9,
+        MailboxSignal::Empty { msg_type } => matches!(*msg_type, 2 | 17),
+        MailboxSignal::ProcessInfo { mode, atoms, .. } => {
+            *mode <= 1
+                && atoms.len() <= 16
+                && atoms
+                    .iter()
+                    .all(|atom| matches!(atom, CompareTerm::Atom(_)))
+        }
+    }
+}
+
 #[ephyra::generator]
 pub fn mailbox_case_support(case: &MailboxCase) -> bool {
     case.ops.len() <= 256
+        && case.ops.iter().all(|op| match op {
+            MailboxOp::SendSignal(signal) => mailbox_signal_supported(signal),
+            _ => true,
+        })
 }
 
 pub fn mailbox_case_metrics(case: &MailboxCase, _size: usize) -> Vec<(&'static str, f64)> {
-    vec![("ops", case.ops.len() as f64)]
+    vec![
+        ("ops", case.ops.len() as f64),
+        (
+            "signals",
+            case.ops
+                .iter()
+                .filter(|op| matches!(op, MailboxOp::SendSignal(_)))
+                .count() as f64,
+        ),
+    ]
 }
 
 #[ephyra::shrinker]
@@ -7004,6 +7203,68 @@ fn shrink_mailbox_case(case: &MailboxCase) -> Vec<MailboxCase> {
     candidates
 }
 
+fn gen_mailbox_immediate(g: &mut Source) -> CompareTerm {
+    match g.index(5) {
+        0 => {
+            let pool: [&[u8]; 5] = [b"", b"a", b"b", b"true", b"false"];
+            CompareTerm::Atom(pool[g.index(pool.len())].to_vec())
+        }
+        1 => CompareTerm::Int(*g.pick(&[-1i64, 0, 1, 2, 42])),
+        2 => CompareTerm::Nil,
+        3 => CompareTerm::Atom(b"badarg".to_vec()),
+        _ => CompareTerm::Int(*g.pick(&[-128i64, 127, 255])),
+    }
+}
+
+fn gen_mailbox_signal(g: &mut Source) -> MailboxSignal {
+    const TERM_TYPES: &[u8] = &[1, 4, 8, 12, 13, 14, 16, 18];
+    const REF_TYPES: &[u8] = &[6, 7, 15];
+    const IMM_REF_TYPES: &[u8] = &[10, 11];
+    const EMPTY_TYPES: &[u8] = &[2, 17];
+    const REF_TICKS: &[u64] = &[0, 1, 2, 0x0102_0304_0506_0708, u64::MAX];
+    match g.index(7) {
+        0 => MailboxSignal::Term {
+            msg_type: TERM_TYPES[g.index(TERM_TYPES.len())],
+            term: gen_compare_term(g, 0),
+        },
+        1 => MailboxSignal::Immediate {
+            msg_type: 5,
+            immediate: gen_mailbox_immediate(g),
+        },
+        2 => MailboxSignal::Ref {
+            msg_type: REF_TYPES[g.index(REF_TYPES.len())],
+            ref_ticks: REF_TICKS[g.index(REF_TICKS.len())],
+        },
+        3 => MailboxSignal::ImmediateRef {
+            msg_type: IMM_REF_TYPES[g.index(IMM_REF_TYPES.len())],
+            immediate: gen_mailbox_immediate(g),
+            ref_ticks: REF_TICKS[g.index(REF_TICKS.len())],
+        },
+        4 => MailboxSignal::Monitor { msg_type: 9 },
+        5 => MailboxSignal::Empty {
+            msg_type: EMPTY_TYPES[g.index(EMPTY_TYPES.len())],
+        },
+        _ => {
+            let atom_pool: [&[u8]; 6] = [b"a", b"b", b"status", b"memory", b"binary", b"links"];
+            let count = g.int(1usize..=3);
+            let atoms = (0..count)
+                .map(|_| CompareTerm::Atom(atom_pool[g.index(atom_pool.len())].to_vec()))
+                .collect();
+            MailboxSignal::ProcessInfo {
+                sender_pid: g.int(-1000i32..=1000),
+                mode: g.int(0u8..=1),
+                atoms,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum GenMailboxMessage {
+    Normal(CompareTerm),
+    Signal(MailboxSignal),
+}
+
 #[ephyra::generator(mailbox_case_support, metrics = mailbox_case_metrics)]
 pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
     (|g: &mut Source| {
@@ -7012,35 +7273,68 @@ pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
             1 => g.int(0usize..=6),
             _ => g.int(0usize..=48),
         };
-        // Simulate outer/inner queues and the receive cursor so removes and
-        // nexts only happen with a live cursor (removing at/past it is the
-        // only undefined-adjacent case, and next past the end is a no-op
-        // with a diagnostic we avoid in generated cases).
-        let mut outer: Vec<CompareTerm> = Vec::new();
+        let mut outer: Vec<GenMailboxMessage> = Vec::new();
         let mut inner: Vec<CompareTerm> = Vec::new();
+        let mut pending: Vec<MailboxSignal> = Vec::new();
         let mut cursor: Option<usize> = None;
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
-            match g.index(10) {
+            match g.index(20) {
                 0..=3 => {
                     let term = gen_compare_term(g, 0);
-                    outer.push(term.clone());
+                    outer.push(GenMailboxMessage::Normal(term.clone()));
                     ops.push(MailboxOp::Send(term));
                 }
-                4..=5 => {
-                    if !outer.is_empty() {
-                        // outer is in send order (oldest first), matching the
-                        // order process_outer_list restores into the inner list.
-                        let moved: Vec<CompareTerm> = outer.drain(..).collect();
-                        if cursor.is_none() {
-                            cursor = Some(inner.len());
-                        }
-                        inner.extend(moved);
-                    }
-                    ops.push(MailboxOp::Process);
+                4..=6 => {
+                    let signal = gen_mailbox_signal(g);
+                    outer.push(GenMailboxMessage::Signal(signal.clone()));
+                    ops.push(MailboxOp::SendSignal(signal));
                 }
-                6 => ops.push(MailboxOp::Peek),
-                7 => {
+                7..=8 => {
+                    if pending.is_empty() {
+                        let mut normals = Vec::new();
+                        let mut signals = Vec::new();
+                        for msg in outer.drain(..) {
+                            match msg {
+                                GenMailboxMessage::Normal(term) => normals.push(term),
+                                GenMailboxMessage::Signal(signal) => signals.push(signal),
+                            }
+                        }
+                        if !normals.is_empty() {
+                            if cursor.is_none() {
+                                cursor = Some(inner.len());
+                            }
+                            inner.extend(normals);
+                        }
+                        pending = signals;
+                        ops.push(MailboxOp::Process);
+                    } else {
+                        match g.index(4) {
+                            0 => {
+                                let mut front: Vec<GenMailboxMessage> = pending
+                                    .drain(..)
+                                    .map(GenMailboxMessage::Signal)
+                                    .collect();
+                                front.append(&mut outer);
+                                outer = front;
+                                ops.push(MailboxOp::Requeue);
+                            }
+                            1 => {
+                                pending.clear();
+                                ops.push(MailboxOp::DisposePending);
+                            }
+                            2 => {
+                                pending.clear();
+                                ops.push(MailboxOp::DisposePendingUnsent);
+                            }
+                            _ => {
+                                ops.push(MailboxOp::Pending);
+                            }
+                        }
+                    }
+                }
+                9..=10 => ops.push(MailboxOp::Peek),
+                11 => {
                     if cursor.is_some() {
                         ops.push(MailboxOp::Next);
                         let i = cursor.unwrap() + 1;
@@ -7049,7 +7343,7 @@ pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
                         ops.push(MailboxOp::HasNext);
                     }
                 }
-                8 => {
+                12 => {
                     if let Some(i) = cursor {
                         inner.remove(i);
                         cursor = (!inner.is_empty()).then_some(0);
@@ -7058,7 +7352,8 @@ pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
                         ops.push(MailboxOp::Peek);
                     }
                 }
-                _ => {
+                13 => ops.push(MailboxOp::HasNext),
+                14 => {
                     if g.bool_with(0.5) {
                         cursor = (!inner.is_empty()).then_some(0);
                         ops.push(MailboxOp::Reset);
@@ -7073,11 +7368,94 @@ pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
                         }
                     }
                 }
+                15 => ops.push(MailboxOp::Pending),
+                16 => {
+                    let mut front: Vec<GenMailboxMessage> = pending
+                        .drain(..)
+                        .map(GenMailboxMessage::Signal)
+                        .collect();
+                    front.append(&mut outer);
+                    outer = front;
+                    ops.push(MailboxOp::Requeue);
+                }
+                17 => {
+                    pending.clear();
+                    if g.bool_with(0.5) {
+                        ops.push(MailboxOp::DisposePending);
+                    } else {
+                        ops.push(MailboxOp::DisposePendingUnsent);
+                    }
+                }
+                18 => {
+                    if pending.is_empty() {
+                        outer.clear();
+                        inner.clear();
+                        cursor = None;
+                        ops.push(MailboxOp::DestroyMailbox);
+                    } else {
+                        let mut front: Vec<GenMailboxMessage> = pending
+                            .drain(..)
+                            .map(GenMailboxMessage::Signal)
+                            .collect();
+                        front.append(&mut outer);
+                        outer = front;
+                        ops.push(MailboxOp::Requeue);
+                    }
+                }
+                _ => {
+                    if g.bool_with(0.5) {
+                        ops.push(MailboxOp::Collect);
+                    } else {
+                        ops.push(MailboxOp::RefcStats);
+                    }
+                }
             }
         }
         MailboxCase { ops }
     })
     .with_shrink(shrink_mailbox_case)
+}
+
+pub fn mailbox_case_target_safe(case: &MailboxCase) -> bool {
+    for op in &case.ops {
+        match op {
+            MailboxOp::Send(term) => {
+                if !compare_term_refc_width_independent(term) {
+                    return false;
+                }
+            }
+            MailboxOp::SendSignal(signal) => match signal {
+                MailboxSignal::Term { term, .. } => {
+                    if !compare_term_refc_width_independent(term) {
+                        return false;
+                    }
+                }
+                MailboxSignal::Immediate { immediate, .. } => {
+                    if !compare_term_refc_width_independent(immediate) {
+                        return false;
+                    }
+                }
+                MailboxSignal::ImmediateRef { immediate, .. } => {
+                    if !compare_term_refc_width_independent(immediate) {
+                        return false;
+                    }
+                }
+                MailboxSignal::ProcessInfo { atoms, .. } => {
+                    if !atoms
+                        .iter()
+                        .all(compare_term_refc_width_independent)
+                    {
+                        return false;
+                    }
+                }
+                MailboxSignal::Ref { .. }
+                | MailboxSignal::Monitor { .. }
+                | MailboxSignal::Empty { .. } => {}
+            },
+            _ => {}
+        }
+    }
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -7183,6 +7561,220 @@ pub fn timer_cases() -> impl Gen<Value = TimerCase> {
         TimerCase { expiries, ops }
     })
     .with_shrink(shrink_timer_case)
+}
+
+// ---------------------------------------------------------------------------
+// scheduler timeouts
+// ---------------------------------------------------------------------------
+
+const SCHED_TIMEOUT_OP_CREATE: u8 = 0;
+const SCHED_TIMEOUT_OP_SET: u8 = 1;
+const SCHED_TIMEOUT_OP_CANCEL: u8 = 2;
+const SCHED_TIMEOUT_OP_TICK: u8 = 3;
+const SCHED_TIMEOUT_OP_FLAGS: u8 = 4;
+const SCHED_TIMEOUT_OP_TIMER_COUNT: u8 = 5;
+const SCHED_TIMEOUT_OP_TIMER_EMPTY: u8 = 6;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchedulerTimeoutOp {
+    Create,
+    SetTimeout { slot: u8, timeout_ms: i64 },
+    CancelTimeout { slot: u8 },
+    Tick { slot: u8 },
+    Flags { slot: u8 },
+    TimerCount,
+    TimerEmpty,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerTimeoutCase {
+    pub ops: Vec<SchedulerTimeoutOp>,
+}
+
+pub fn encode_scheduler_timeout_ops(case: &SchedulerTimeoutCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match *op {
+            SchedulerTimeoutOp::Create => out.push(SCHED_TIMEOUT_OP_CREATE),
+            SchedulerTimeoutOp::SetTimeout { slot, timeout_ms } => {
+                out.push(SCHED_TIMEOUT_OP_SET);
+                out.push(slot);
+                out.extend_from_slice(&(timeout_ms as u64).to_le_bytes());
+            }
+            SchedulerTimeoutOp::CancelTimeout { slot } => {
+                out.push(SCHED_TIMEOUT_OP_CANCEL);
+                out.push(slot);
+            }
+            SchedulerTimeoutOp::Tick { slot } => {
+                out.push(SCHED_TIMEOUT_OP_TICK);
+                out.push(slot);
+            }
+            SchedulerTimeoutOp::Flags { slot } => {
+                out.push(SCHED_TIMEOUT_OP_FLAGS);
+                out.push(slot);
+            }
+            SchedulerTimeoutOp::TimerCount => out.push(SCHED_TIMEOUT_OP_TIMER_COUNT),
+            SchedulerTimeoutOp::TimerEmpty => out.push(SCHED_TIMEOUT_OP_TIMER_EMPTY),
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn scheduler_timeout_case_support(case: &SchedulerTimeoutCase) -> bool {
+    if case.ops.len() > 128 {
+        return false;
+    }
+    let mut created = 0usize;
+    for op in &case.ops {
+        match *op {
+            SchedulerTimeoutOp::Create => {
+                created += 1;
+                if created > 64 {
+                    return false;
+                }
+            }
+            SchedulerTimeoutOp::SetTimeout { slot, timeout_ms } => {
+                if slot as usize >= created || timeout_ms < 0 {
+                    return false;
+                }
+            }
+            SchedulerTimeoutOp::CancelTimeout { slot }
+            | SchedulerTimeoutOp::Tick { slot }
+            | SchedulerTimeoutOp::Flags { slot } => {
+                if slot as usize >= created {
+                    return false;
+                }
+            }
+            SchedulerTimeoutOp::TimerCount | SchedulerTimeoutOp::TimerEmpty => {}
+        }
+    }
+    true
+}
+
+pub fn scheduler_timeout_case_metrics(
+    case: &SchedulerTimeoutCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_scheduler_timeout_case(
+    case: &SchedulerTimeoutCase,
+) -> Vec<SchedulerTimeoutCase> {
+    let mut out = Vec::new();
+    let empty = SchedulerTimeoutCase { ops: Vec::new() };
+    if encode_scheduler_timeout_ops(&empty).len()
+        < encode_scheduler_timeout_ops(case).len()
+    {
+        out.push(empty);
+    }
+    out
+}
+
+// Large gaps make expiry order strictly follow this ladder despite the real
+// monotonic clock's small elapsed time between set calls.
+const SCHED_TIMEOUT_LADDER: &[i64] = &[
+    0,
+    1_000_000,
+    2_000_000,
+    3_000_000,
+    4_000_000,
+    5_000_000,
+    6_000_000,
+    7_000_000,
+];
+
+#[ephyra::generator(
+    scheduler_timeout_case_support,
+    metrics = scheduler_timeout_case_metrics
+)]
+pub fn scheduler_timeout_cases() -> impl Gen<Value = SchedulerTimeoutCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(1usize..=4),
+            2 => g.int(1usize..=12),
+            3 => g.int(1usize..=32),
+            _ => g.int(1usize..=48),
+        };
+        let mut alive = 0usize;
+        let mut live: Vec<(u8, i64)> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let alive_slots: Vec<u8> = (0..alive).map(|i| i as u8).collect();
+            let non_live_slots: Vec<u8> = alive_slots
+                .iter()
+                .copied()
+                .filter(|slot| !live.iter().any(|(s, _)| s == slot))
+                .collect();
+            let available_timeouts: Vec<i64> = SCHED_TIMEOUT_LADDER
+                .iter()
+                .copied()
+                .filter(|timeout| !live.iter().any(|(_, t)| t == timeout))
+                .collect();
+            let can_set =
+                !non_live_slots.is_empty() && !available_timeouts.is_empty();
+            let choice = g.index(20);
+            if alive == 0 || (alive < 8 && choice <= 2) {
+                alive += 1;
+                ops.push(SchedulerTimeoutOp::Create);
+            } else if choice <= 7 && can_set {
+                let slot = non_live_slots[g.index(non_live_slots.len())];
+                let timeout = available_timeouts[g.index(available_timeouts.len())];
+                live.push((slot, timeout));
+                ops.push(SchedulerTimeoutOp::SetTimeout {
+                    slot,
+                    timeout_ms: timeout,
+                });
+            } else if choice <= 9 && !live.is_empty() {
+                let idx = g.index(live.len());
+                let target_timeout = live[idx].1;
+                let target_slot = live[idx].0;
+                live.retain(|(_, timeout)| *timeout > target_timeout);
+                ops.push(SchedulerTimeoutOp::Tick { slot: target_slot });
+            } else if choice <= 12 && !alive_slots.is_empty() {
+                let slot = alive_slots[g.index(alive_slots.len())];
+                live.retain(|(s, _)| *s != slot);
+                ops.push(SchedulerTimeoutOp::CancelTimeout { slot });
+            } else if choice <= 15 && !alive_slots.is_empty() {
+                let slot = alive_slots[g.index(alive_slots.len())];
+                ops.push(SchedulerTimeoutOp::Flags { slot });
+            } else if choice == 16 {
+                ops.push(SchedulerTimeoutOp::TimerCount);
+            } else if choice == 17 {
+                ops.push(SchedulerTimeoutOp::TimerEmpty);
+            } else if !live.is_empty() {
+                let idx = g.index(live.len());
+                let target_timeout = live[idx].1;
+                let target_slot = live[idx].0;
+                live.retain(|(_, timeout)| *timeout > target_timeout);
+                ops.push(SchedulerTimeoutOp::Tick { slot: target_slot });
+            } else if can_set {
+                let slot = non_live_slots[g.index(non_live_slots.len())];
+                let timeout = available_timeouts[g.index(available_timeouts.len())];
+                live.push((slot, timeout));
+                ops.push(SchedulerTimeoutOp::SetTimeout {
+                    slot,
+                    timeout_ms: timeout,
+                });
+            } else {
+                ops.push(SchedulerTimeoutOp::Flags {
+                    slot: g.int(0u8..alive as u8),
+                });
+            }
+        }
+        SchedulerTimeoutCase { ops }
+    })
+    .with_shrink(shrink_scheduler_timeout_case)
+}
+
+pub fn scheduler_timeout_case_target_safe(case: &SchedulerTimeoutCase) -> bool {
+    case.ops.iter().all(|op| match op {
+        SchedulerTimeoutOp::SetTimeout { timeout_ms, .. } => *timeout_ms >= 0,
+        _ => true,
+    })
 }
 
 // ---------------------------------------------------------------------------

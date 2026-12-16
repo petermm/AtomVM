@@ -29,7 +29,7 @@
 #include "sys.h"
 #include "utils.h"
 
-static void scheduler_timeout_callback(struct TimerListItem *it);
+void scheduler_timeout_callback(struct TimerListItem *it);
 static void scheduler_make_ready(Context *ctx);
 
 static int update_timer_list(GlobalContext *global)
@@ -430,7 +430,7 @@ void scheduler_stop_all(GlobalContext *global)
 #endif
 }
 
-static void scheduler_timeout_callback(struct TimerListItem *it)
+void scheduler_timeout_callback(struct TimerListItem *it)
 {
     Context *ctx = GET_LIST_ENTRY(it, Context, timer_list_head);
     context_update_flags(ctx, ~WaitingTimeout, WaitingTimeoutExpired);
