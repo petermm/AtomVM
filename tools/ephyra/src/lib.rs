@@ -644,6 +644,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_one_time_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -5761,6 +5768,122 @@ pub fn crypto_mac_cases() -> impl Gen<Value = CryptoMacCase> {
         CryptoMacCase { ops }
     })
     .with_shrink(shrink_crypto_mac_case)
+}
+
+// ---------------------------------------------------------------------------
+// crypto one-time cipher
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoOneTimeOp {
+    pub cipher: Vec<u8>,
+    pub has_iv: bool,
+    pub key: CompareTerm,
+    pub iv: CompareTerm,
+    pub data: CompareTerm,
+    pub encrypt: bool,
+    pub pkcs7: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoOneTimeCase {
+    pub ops: Vec<CryptoOneTimeOp>,
+}
+
+pub fn encode_crypto_one_time_ops(case: &CryptoOneTimeCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        out.extend_from_slice(&(op.cipher.len() as u16).to_le_bytes());
+        out.extend_from_slice(&op.cipher);
+        out.push(u8::from(op.has_iv));
+        encode_compare_term(&op.key, &mut out);
+        encode_compare_term(&op.iv, &mut out);
+        encode_compare_term(&op.data, &mut out);
+        out.push(u8::from(op.encrypt));
+        out.push(u8::from(op.pkcs7));
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_one_time_case_support(case: &CryptoOneTimeCase) -> bool {
+    case.ops.len() <= 64 && case.ops.iter().all(|op| op.cipher.len() <= 254)
+}
+
+pub fn crypto_one_time_case_metrics(
+    case: &CryptoOneTimeCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_one_time_case(case: &CryptoOneTimeCase) -> Vec<CryptoOneTimeCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoOneTimeCase { ops: Vec::new() };
+    if encode_crypto_one_time_ops(&empty).len() < encode_crypto_one_time_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_one_time_case_support, metrics = crypto_one_time_case_metrics)]
+pub fn crypto_one_time_cases() -> impl Gen<Value = CryptoOneTimeCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=3),
+            _ => g.int(0usize..=12),
+        };
+        let ops = (0..count)
+            .map(|_| {
+                let (cipher, key_bytes, mode): (Vec<u8>, usize, u8) = match g.index(13) {
+                    0 => (b"aes_128_ecb".to_vec(), 16, 0),
+                    1 => (b"aes_192_ecb".to_vec(), 24, 0),
+                    2 => (b"aes_256_ecb".to_vec(), 32, 0),
+                    3 => (b"aes_128_cbc".to_vec(), 16, 1),
+                    4 => (b"aes_192_cbc".to_vec(), 24, 1),
+                    5 => (b"aes_256_cbc".to_vec(), 32, 1),
+                    6 => (b"aes_128_cfb128".to_vec(), 16, 2),
+                    7 => (b"aes_256_cfb128".to_vec(), 32, 2),
+                    8 => (b"aes_128_ctr".to_vec(), 16, 3),
+                    9 => (b"aes_192_ctr".to_vec(), 24, 3),
+                    10 => (b"aes_256_ctr".to_vec(), 32, 3),
+                    11 => (b"bogus".to_vec(), 16, 0),
+                    _ => (b"aes_128_gcm".to_vec(), 16, 0),
+                };
+                let key = match g.index(5) {
+                    0 => CompareTerm::Binary(draw_bytes(g, key_bytes)),
+                    1 => CompareTerm::Binary({
+                        let len = g.int(0usize..=32);
+                        draw_bytes(g, len)
+                    }),
+                    _ => gen_iolist(g, 0),
+                };
+                let has_iv = mode != 0;
+                let iv = match g.index(5) {
+                    0 if has_iv => CompareTerm::Binary(draw_bytes(g, 16)),
+                    1 if has_iv => CompareTerm::Binary({
+                        let len = g.int(0usize..=20);
+                        draw_bytes(g, len)
+                    }),
+                    _ => CompareTerm::Binary(Vec::new()),
+                };
+                let pkcs7 = (mode <= 1) && g.bool_with(0.35);
+                CryptoOneTimeOp {
+                    cipher,
+                    has_iv,
+                    key,
+                    iv,
+                    data: gen_iolist(g, 0),
+                    encrypt: g.bool_with(0.6),
+                    pkcs7,
+                }
+            })
+            .collect();
+        CryptoOneTimeCase { ops }
+    })
+    .with_shrink(shrink_crypto_one_time_case)
 }
 
 // ---------------------------------------------------------------------------

@@ -124,6 +124,12 @@ existing C test suite.
   context) with slot terms rooted in the process dictionary, and with
   `tests/crypto_mac.rs`, which checks HMAC construction (including empty
   keys) over the same oracle.
+- `tests/crypto_one_time.rs` drives `crypto:crypto_one_time/4,5` (AES
+  ECB/CBC/CFB128/CTR) through its registered NIF against a pure-Rust AES
+  oracle (S-box derived by GF(2^8) inversion, pinned to FIPS-197 vectors),
+  modelling mbedTLS quirks: ECB only processes exactly one block, PKCS7
+  is rejected for ECB, and unaligned CBC input returns only complete
+  blocks (with padding validated only when block-aligned).
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
