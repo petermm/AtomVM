@@ -665,6 +665,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_bif_registry_has(mfa: *const u8, len: usize) -> bool;
         pub fn avm_shim_crypto_pbkdf2_run(
             ops: *const u8,
             ops_len: usize,
@@ -6999,6 +7000,126 @@ pub fn zlib_cases() -> impl Gen<Value = ZlibCase> {
         }
     })
     .with_shrink(shrink_zlib_case)
+}
+
+// ---------------------------------------------------------------------------
+// BIF registry lookup
+// ---------------------------------------------------------------------------
+
+/// The MFA names registered in `src/libAtomVM/bifs.gperf`, parsed at
+/// compile time from the same source the gperf table is generated from.
+pub fn registered_bif_names() -> &'static Vec<String> {
+    use std::sync::OnceLock;
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let text = include_str!("../../../src/libAtomVM/bifs.gperf");
+        let mut in_entries = false;
+        let mut names = Vec::new();
+        for line in text.lines() {
+            if line == "%%" {
+                in_entries = true;
+                continue;
+            }
+            if !in_entries {
+                continue;
+            }
+            let Some(comma) = line.find(',') else {
+                continue;
+            };
+            let name = line[..comma].trim();
+            if name.contains(':') {
+                names.push(name.to_string());
+            }
+        }
+        names
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BifLookupCase {
+    pub names: Vec<Vec<u8>>,
+}
+
+#[ephyra::generator]
+pub fn bif_lookup_case_support(case: &BifLookupCase) -> bool {
+    case.names.len() <= 64 && case.names.iter().all(|n| n.len() <= 600)
+}
+
+pub fn bif_lookup_case_metrics(case: &BifLookupCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("names", case.names.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_bif_lookup_case(case: &BifLookupCase) -> Vec<BifLookupCase> {
+    let mut candidates = Vec::new();
+    let empty = BifLookupCase { names: Vec::new() };
+    if !case.names.is_empty() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(bif_lookup_case_support, metrics = bif_lookup_case_metrics)]
+pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
+    (|g: &mut Source| {
+        let registered = registered_bif_names();
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            _ => g.int(0usize..=16),
+        };
+        let names = (0..count)
+            .map(|_| match g.index(5) {
+                0..=1 => {
+                    let chosen = &registered[g.int(0usize..registered.len())];
+                    chosen.as_bytes().to_vec()
+                }
+                2 => {
+                    // Mutations of a registered name: tweak the arity digit,
+                    // case, or truncate/extend.
+                    let mut bytes = registered[g.int(0usize..registered.len())]
+                        .as_bytes()
+                        .to_vec();
+                    match g.index(4) {
+                        0 => {
+                            if let Some(last) = bytes.last_mut() {
+                                *last = b'0' + ((*last - b'0') % 10 + 1) % 10;
+                            }
+                        }
+                        1 => {
+                            for b in bytes.iter_mut() {
+                                b.make_ascii_lowercase();
+                            }
+                        }
+                        2 => bytes.push(b' '),
+                        _ => {
+                            let cut = g.int(0usize..bytes.len());
+                            bytes.truncate(cut);
+                        }
+                    }
+                    bytes
+                }
+                3 => {
+                    let module =
+                        *g.pick(&[&b"erlang"[..], &b"lists"[..], &b"crypto"[..], &b""[..]]);
+                    let fun_len = g.int(0usize..=12);
+                    let fun = draw_bytes(g, fun_len);
+                    let mut name = module.to_vec();
+                    name.push(b':');
+                    name.extend_from_slice(&fun);
+                    name.push(b'/');
+                    name.extend_from_slice(g.int(0u32..=9).to_string().as_bytes());
+                    name
+                }
+                _ => {
+                    let len = g.int(0usize..=40);
+                    draw_bytes(g, len)
+                }
+            })
+            .collect();
+        BifLookupCase { names }
+    })
+    .with_shrink(shrink_bif_lookup_case)
 }
 
 // ---------------------------------------------------------------------------
