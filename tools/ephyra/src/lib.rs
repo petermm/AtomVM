@@ -500,6 +500,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_interop_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -2878,6 +2885,306 @@ pub fn dict_cases() -> impl Gen<Value = DictCase> {
         DictCase { ops }
     })
     .with_shrink(shrink_dict_case)
+}
+
+// ---------------------------------------------------------------------------
+// interop term lookups and string conversion
+// ---------------------------------------------------------------------------
+
+pub const INTEROP_OP_PROPLIST_GET: u8 = 0;
+pub const INTEROP_OP_MAP_GET: u8 = 1;
+pub const INTEROP_OP_KV_GET: u8 = 2;
+pub const INTEROP_OP_IOLIST_SIZE: u8 = 3;
+pub const INTEROP_OP_IOLIST_WRITE: u8 = 4;
+pub const INTEROP_OP_LIST_TO_STRING: u8 = 5;
+pub const INTEROP_OP_LIST_TO_UTF8_STRING: u8 = 6;
+pub const INTEROP_OP_TERM_TO_STRING: u8 = 7;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InteropOp {
+    ProplistGet {
+        list: CompareTerm,
+        key: CompareTerm,
+        default: CompareTerm,
+    },
+    MapGet {
+        map: CompareTerm,
+        key: CompareTerm,
+        default: CompareTerm,
+    },
+    KvGet {
+        kv: CompareTerm,
+        key: Vec<u8>,
+        default: CompareTerm,
+    },
+    IolistSize {
+        term: CompareTerm,
+    },
+    IolistWrite {
+        term: CompareTerm,
+    },
+    ListToString {
+        term: CompareTerm,
+    },
+    ListToUtf8String {
+        term: CompareTerm,
+    },
+    TermToString {
+        term: CompareTerm,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteropCase {
+    pub ops: Vec<InteropOp>,
+}
+
+pub fn encode_interop_ops(case: &InteropCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            InteropOp::ProplistGet { list, key, default } => {
+                out.push(INTEROP_OP_PROPLIST_GET);
+                encode_compare_term(list, &mut out);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(default, &mut out);
+            }
+            InteropOp::MapGet { map, key, default } => {
+                out.push(INTEROP_OP_MAP_GET);
+                encode_compare_term(map, &mut out);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(default, &mut out);
+            }
+            InteropOp::KvGet { kv, key, default } => {
+                out.push(INTEROP_OP_KV_GET);
+                encode_compare_term(kv, &mut out);
+                out.extend_from_slice(&(key.len() as u16).to_le_bytes());
+                out.extend_from_slice(key);
+                encode_compare_term(default, &mut out);
+            }
+            InteropOp::IolistSize { term } => {
+                out.push(INTEROP_OP_IOLIST_SIZE);
+                encode_compare_term(term, &mut out);
+            }
+            InteropOp::IolistWrite { term } => {
+                out.push(INTEROP_OP_IOLIST_WRITE);
+                encode_compare_term(term, &mut out);
+            }
+            InteropOp::ListToString { term } => {
+                out.push(INTEROP_OP_LIST_TO_STRING);
+                encode_compare_term(term, &mut out);
+            }
+            InteropOp::ListToUtf8String { term } => {
+                out.push(INTEROP_OP_LIST_TO_UTF8_STRING);
+                encode_compare_term(term, &mut out);
+            }
+            InteropOp::TermToString { term } => {
+                out.push(INTEROP_OP_TERM_TO_STRING);
+                encode_compare_term(term, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn interop_case_support(case: &InteropCase) -> bool {
+    // The generator constructs each operation's shapes by construction
+    // (immediate proplist keys, sorted map keys, proper iolist structure);
+    // the support only bounds the size so generic mutants, which may rewrite
+    // a term into another variant, stay inside it.
+    case.ops.len() <= 256
+}
+
+pub fn interop_case_metrics(case: &InteropCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_interop_case(case: &InteropCase) -> Vec<InteropCase> {
+    let mut candidates = Vec::new();
+    let empty = InteropCase { ops: Vec::new() };
+    if encode_interop_ops(&empty).len() < encode_interop_ops(case).len() {
+        candidates.push(empty);
+    }
+    if let Some(first) = case.ops.first() {
+        let single = InteropCase {
+            ops: vec![first.clone()],
+        };
+        if encode_interop_ops(&single).len() < encode_interop_ops(case).len() {
+            candidates.push(single);
+        }
+    }
+    candidates
+}
+
+fn gen_immediate_key(g: &mut Source) -> CompareTerm {
+    match g.index(4) {
+        0 => CompareTerm::Atom(
+            g.pick(&[
+                &b"a"[..],
+                &b"b"[..],
+                &b"name"[..],
+                &b"true"[..],
+                &b"undefined"[..],
+            ])
+            .to_vec(),
+        ),
+        1 => CompareTerm::Int(g.int(-1000i64..=1000)),
+        2 => CompareTerm::Atom(gen_compare_atom_bytes(g)),
+        _ => CompareTerm::Int(*g.pick(&[0i64, 1, -1, 42])),
+    }
+}
+
+fn gen_compare_atom_bytes(g: &mut Source) -> Vec<u8> {
+    match gen_compare_atom(g) {
+        CompareTerm::Atom(bytes) => bytes,
+        _ => unreachable!(),
+    }
+}
+
+fn gen_proplist(g: &mut Source) -> CompareTerm {
+    let count = g.int(0usize..=5);
+    let heads: Vec<CompareTerm> = (0..count)
+        .map(|_| match g.index(6) {
+            0..=2 => CompareTerm::Tuple(vec![gen_immediate_key(g), gen_compare_term(g, 2)]),
+            3 => gen_immediate_key(g),
+            4 => CompareTerm::Int(g.int(0i64..=255)),
+            _ => gen_compare_leaf(g),
+        })
+        .collect();
+    if heads.is_empty() {
+        return CompareTerm::Nil;
+    }
+    let tail = if g.bool_with(0.2) {
+        gen_compare_leaf(g)
+    } else {
+        CompareTerm::Nil
+    };
+    CompareTerm::List(heads, Box::new(tail))
+}
+
+fn gen_iolist(g: &mut Source, depth: usize) -> CompareTerm {
+    // The top-level term must be a binary or a list; wrap scalar leaves.
+    let term = gen_iolist_inner(g, depth);
+    match term {
+        CompareTerm::Binary(_) | CompareTerm::List(_, _) => term,
+        other => CompareTerm::List(vec![other], Box::new(CompareTerm::Nil)),
+    }
+}
+
+fn gen_iolist_inner(g: &mut Source, depth: usize) -> CompareTerm {
+    if depth >= 3 || g.bool_with(0.3) {
+        return match g.index(4) {
+            0 => CompareTerm::Binary({
+                let len = g.int(0usize..=8);
+                draw_bytes(g, len)
+            }),
+            1 => CompareTerm::Int(g.int(0u8..=255) as i64),
+            2 => CompareTerm::Int(*g.pick(&[256i64, -1, 1000])),
+            _ => CompareTerm::Atom(b"x".to_vec()),
+        };
+    }
+    let count = 1 + g.int(0usize..=3);
+    CompareTerm::List(
+        (0..count).map(|_| gen_iolist(g, depth + 1)).collect(),
+        Box::new(CompareTerm::Nil),
+    )
+}
+
+fn gen_byte_list(g: &mut Source) -> CompareTerm {
+    let count = g.int(0usize..=8);
+    let heads: Vec<CompareTerm> = (0..count)
+        .map(|_| match g.index(6) {
+            0 => CompareTerm::Int(*g.pick(&[0i64, 1, 65, 97, 255])),
+            1 => CompareTerm::Int(g.int(0i64..=255)),
+            2 => CompareTerm::Int(*g.pick(&[-1i64, 256, 1000, i64::MAX])),
+            3 => CompareTerm::Atom(b"a".to_vec()),
+            _ => CompareTerm::Binary(vec![g.int(0u8..=255)]),
+        })
+        .collect();
+    if heads.is_empty() {
+        CompareTerm::Nil
+    } else {
+        CompareTerm::List(heads, Box::new(CompareTerm::Nil))
+    }
+}
+
+fn gen_codepoint_list(g: &mut Source) -> CompareTerm {
+    let count = g.int(0usize..=8);
+    let heads: Vec<CompareTerm> = (0..count)
+        .map(|_| match g.index(7) {
+            0 => CompareTerm::Int(*g.pick(&[0i64, 65, 97, 233, 0x20AC, 0x1F600])),
+            1 => CompareTerm::Int(g.int(0i64..=0x2FFF)),
+            2 => CompareTerm::Int(*g.pick(&[-1i64, 0xD800, 0xDFFF, 0x10FFFF + 1, i64::MIN])),
+            3 => CompareTerm::Atom(b"a".to_vec()),
+            _ => CompareTerm::Int(g.int(0i64..=127)),
+        })
+        .collect();
+    if heads.is_empty() {
+        CompareTerm::Nil
+    } else {
+        CompareTerm::List(heads, Box::new(CompareTerm::Nil))
+    }
+}
+
+#[ephyra::generator(interop_case_support, metrics = interop_case_metrics)]
+pub fn interop_cases() -> impl Gen<Value = InteropCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=2),
+            2 => g.int(0usize..=6),
+            _ => g.int(0usize..=12),
+        };
+        let ops = (0..count)
+            .map(|_| match g.index(8) {
+                0 => InteropOp::ProplistGet {
+                    list: gen_proplist(g),
+                    key: gen_immediate_key(g),
+                    default: gen_compare_term(g, 1),
+                },
+                1 => InteropOp::MapGet {
+                    map: gen_compare_map(g, 0),
+                    key: gen_dict_key(g, 0),
+                    default: gen_compare_term(g, 1),
+                },
+                2 => InteropOp::KvGet {
+                    kv: match g.index(3) {
+                        0 => gen_proplist(g),
+                        1 => gen_compare_map(g, 0),
+                        _ => gen_compare_term(g, 1),
+                    },
+                    key: gen_compare_atom_bytes(g),
+                    default: gen_compare_term(g, 1),
+                },
+                3 => InteropOp::IolistSize {
+                    term: gen_iolist(g, 0),
+                },
+                4 => InteropOp::IolistWrite {
+                    term: gen_iolist(g, 0),
+                },
+                5 => InteropOp::ListToString {
+                    term: gen_byte_list(g),
+                },
+                6 => InteropOp::ListToUtf8String {
+                    term: gen_codepoint_list(g),
+                },
+                _ => InteropOp::TermToString {
+                    term: match g.index(4) {
+                        0 => CompareTerm::Binary({
+                            let len = g.int(0usize..=8);
+                            draw_bytes(g, len)
+                        }),
+                        1 => gen_iolist(g, 0),
+                        _ => gen_compare_term(g, 1),
+                    },
+                },
+            })
+            .collect();
+        InteropCase { ops }
+    })
+    .with_shrink(shrink_interop_case)
 }
 
 // ---------------------------------------------------------------------------
