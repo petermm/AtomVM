@@ -633,6 +633,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_map_run(
+            input: *const u8,
+            input_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_term_query_run(
             ops: *const u8,
             ops_len: usize,
@@ -3651,6 +3658,42 @@ pub fn compare_term_refc_count(term: &CompareTerm, term_bytes: usize) -> u64 {
     }
 }
 
+/// Heap words saved by copy GC canonicalizing empty tuples (including the
+/// implicit keys tuple of an empty map) to the global empty tuple.
+pub fn compare_term_empty_tuple_savings(term: &CompareTerm) -> u64 {
+    match term {
+        CompareTerm::Tuple(items) => {
+            if items.is_empty() {
+                1
+            } else {
+                items
+                    .iter()
+                    .map(compare_term_empty_tuple_savings)
+                    .sum()
+            }
+        }
+        CompareTerm::List(heads, tail) => {
+            heads
+                .iter()
+                .map(compare_term_empty_tuple_savings)
+                .sum::<u64>()
+                + compare_term_empty_tuple_savings(tail)
+        }
+        CompareTerm::Map(entries) => {
+            let empty_keys = if entries.is_empty() { 1 } else { 0 };
+            empty_keys
+                + entries
+                    .iter()
+                    .map(|(key, value)| {
+                        compare_term_empty_tuple_savings(key)
+                            + compare_term_empty_tuple_savings(value)
+                    })
+                    .sum::<u64>()
+        }
+        _ => 0,
+    }
+}
+
 fn compare_term_platform_independent(term: &CompareTerm) -> bool {
     match term {
         CompareTerm::Nil | CompareTerm::Atom(_) | CompareTerm::Pid(_) | CompareTerm::Port(_) => {
@@ -4044,6 +4087,656 @@ pub fn term_reuse_cases() -> impl Gen<Value = TermReuseCase> {
         }
     })
     .with_shrink(shrink_term_reuse_case)
+}
+
+// ---------------------------------------------------------------------------
+// Maps and term operations
+// ---------------------------------------------------------------------------
+
+const MAP_OP_LOOKUP: u8 = 0;
+const MAP_OP_SET_ASSOC: u8 = 1;
+const MAP_OP_SET_VALUE: u8 = 2;
+const MAP_OP_GC: u8 = 3;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MapOp {
+    Lookup {
+        slot: u8,
+        key: CompareTerm,
+        default: CompareTerm,
+    },
+    SetAssoc {
+        slot: u8,
+        pos: u8,
+        key: CompareTerm,
+        value: CompareTerm,
+    },
+    SetValue {
+        slot: u8,
+        pos: u8,
+        value: CompareTerm,
+    },
+    Gc,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MapCase {
+    pub shared_keys: bool,
+    pub keys: Vec<CompareTerm>,
+    pub values0: Vec<CompareTerm>,
+    pub values1: Vec<CompareTerm>,
+    pub ops: Vec<MapOp>,
+}
+
+impl MapCase {
+    pub fn size(&self) -> u64 {
+        let mut size = 2 + self.ops.len() as u64;
+        for term in self
+            .keys
+            .iter()
+            .chain(self.values0.iter())
+            .chain(self.values1.iter())
+        {
+            size += encode_compare_desc(term).len() as u64;
+        }
+        for op in &self.ops {
+            size += 1;
+            match op {
+                MapOp::Lookup { key, default, .. } => {
+                    size += (encode_compare_desc(key).len()
+                        + encode_compare_desc(default).len())
+                        as u64;
+                }
+                MapOp::SetAssoc { key, value, .. } => {
+                    size += (encode_compare_desc(key).len()
+                        + encode_compare_desc(value).len())
+                        as u64;
+                }
+                MapOp::SetValue { value, .. } => {
+                    size += encode_compare_desc(value).len() as u64;
+                }
+                MapOp::Gc => {}
+            }
+        }
+        size
+    }
+}
+
+fn map_keys_sorted_unique(keys: &[CompareTerm]) -> bool {
+    keys.windows(2).all(|pair| {
+        compare_term_values(&pair[0], &pair[1], true) == std::cmp::Ordering::Less
+    })
+}
+
+fn map_term_bounded(term: &CompareTerm) -> bool {
+    encode_compare_desc(term).len() <= 512
+}
+
+#[ephyra::generator]
+pub fn map_case_support(case: &MapCase) -> bool {
+    if case.keys.len() > 8
+        || case.values0.len() != case.keys.len()
+        || case.values1.len() != case.keys.len()
+        || case.ops.len() > 8
+        || case.size() > 4096
+        || !map_keys_sorted_unique(&case.keys)
+    {
+        return false;
+    }
+    for term in case
+        .keys
+        .iter()
+        .chain(case.values0.iter())
+        .chain(case.values1.iter())
+    {
+        if !map_term_bounded(term) {
+            return false;
+        }
+    }
+
+    let mut slot_keys = [case.keys.clone(), case.keys.clone()];
+    for op in &case.ops {
+        match op {
+            MapOp::Lookup {
+                slot, key, default, ..
+            } => {
+                if *slot > 1 || !map_term_bounded(key) || !map_term_bounded(default) {
+                    return false;
+                }
+            }
+            MapOp::SetValue { slot, pos, value } => {
+                if *slot > 1
+                    || *pos as usize >= case.keys.len()
+                    || !map_term_bounded(value)
+                {
+                    return false;
+                }
+            }
+            MapOp::SetAssoc {
+                slot,
+                pos,
+                key,
+                value,
+            } => {
+                if *slot > 1
+                    || *pos as usize >= case.keys.len()
+                    || !map_term_bounded(key)
+                    || !map_term_bounded(value)
+                {
+                    return false;
+                }
+                let slot_index = *slot as usize;
+                let pos_index = *pos as usize;
+                if case.shared_keys {
+                    if compare_term_values(
+                        key,
+                        &slot_keys[slot_index][pos_index],
+                        true,
+                    ) != std::cmp::Ordering::Equal
+                    {
+                        return false;
+                    }
+                } else {
+                    slot_keys[slot_index][pos_index] = key.clone();
+                    if !map_keys_sorted_unique(&slot_keys[slot_index]) {
+                        return false;
+                    }
+                }
+            }
+            MapOp::Gc => {}
+        }
+    }
+    true
+}
+
+pub fn map_case_metrics(case: &MapCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("entries", case.keys.len() as f64),
+        ("ops", case.ops.len() as f64),
+        ("shared", f64::from(case.shared_keys)),
+        (
+            "gc_ops",
+            case.ops
+                .iter()
+                .filter(|op| matches!(op, MapOp::Gc))
+                .count() as f64,
+        ),
+    ]
+}
+
+fn map_case_trivial() -> MapCase {
+    MapCase {
+        shared_keys: false,
+        keys: Vec::new(),
+        values0: Vec::new(),
+        values1: Vec::new(),
+        ops: vec![MapOp::Lookup {
+            slot: 0,
+            key: CompareTerm::Nil,
+            default: CompareTerm::Nil,
+        }],
+    }
+}
+
+#[ephyra::shrinker]
+fn shrink_map_case(case: &MapCase) -> Vec<MapCase> {
+    let mut out = Vec::new();
+    let minimal = map_case_trivial();
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    if case.ops.len() > 1 {
+        let mut shorter = case.clone();
+        shorter.ops.truncate(case.ops.len() / 2);
+        if !shorter.ops.is_empty() && shorter.size() < case.size() {
+            out.push(shorter);
+        }
+    }
+    out
+}
+
+pub fn encode_map_case(case: &MapCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(u8::from(case.shared_keys));
+    out.push(case.keys.len() as u8);
+    for i in 0..case.keys.len() {
+        encode_compare_term(&case.keys[i], &mut out);
+        encode_compare_term(&case.values0[i], &mut out);
+        encode_compare_term(&case.values1[i], &mut out);
+    }
+    out.push(case.ops.len() as u8);
+    for op in &case.ops {
+        match op {
+            MapOp::Lookup { slot, key, default } => {
+                out.push(MAP_OP_LOOKUP);
+                out.push(*slot);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(default, &mut out);
+            }
+            MapOp::SetAssoc {
+                slot,
+                pos,
+                key,
+                value,
+            } => {
+                out.push(MAP_OP_SET_ASSOC);
+                out.push(*slot);
+                out.push(*pos);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(value, &mut out);
+            }
+            MapOp::SetValue { slot, pos, value } => {
+                out.push(MAP_OP_SET_VALUE);
+                out.push(*slot);
+                out.push(*pos);
+                encode_compare_term(value, &mut out);
+            }
+            MapOp::Gc => out.push(MAP_OP_GC),
+        }
+    }
+    out
+}
+
+pub fn map_case_target_safe(case: &MapCase) -> bool {
+    let has_gc = case.ops.iter().any(|op| matches!(op, MapOp::Gc));
+    if !has_gc {
+        return true;
+    }
+    let mut terms: Vec<&CompareTerm> = Vec::new();
+    terms.extend(case.keys.iter());
+    terms.extend(case.values0.iter());
+    terms.extend(case.values1.iter());
+    for op in &case.ops {
+        match op {
+            MapOp::Lookup { key, default, .. } => {
+                terms.push(key);
+                terms.push(default);
+            }
+            MapOp::SetAssoc { key, value, .. } => {
+                terms.push(key);
+                terms.push(value);
+            }
+            MapOp::SetValue { value, .. } => terms.push(value),
+            MapOp::Gc => {}
+        }
+    }
+    terms
+        .iter()
+        .all(|term| compare_term_platform_independent(term))
+}
+
+fn gen_map_key_pool(g: &mut Source) -> Vec<CompareTerm> {
+    let mut pool = match g.index(6) {
+        0 => vec![
+            CompareTerm::Int(-2),
+            CompareTerm::Int(-1),
+            CompareTerm::Int(0),
+            CompareTerm::Int(1),
+            CompareTerm::Int(2),
+            CompareTerm::Int(42),
+        ],
+        1 => vec![
+            CompareTerm::Float((-1.5f64).to_bits()),
+            CompareTerm::Float(0.5f64.to_bits()),
+            CompareTerm::Float(1.0f64.to_bits()),
+            CompareTerm::Float(2.0f64.to_bits()),
+            CompareTerm::Float(10.0f64.to_bits()),
+        ],
+        2 => vec![
+            CompareTerm::Atom(b"".to_vec()),
+            CompareTerm::Atom(b"a".to_vec()),
+            CompareTerm::Atom(b"aa".to_vec()),
+            CompareTerm::Atom(b"b".to_vec()),
+            CompareTerm::Atom(b"z".to_vec()),
+        ],
+        3 => vec![
+            CompareTerm::Binary(Vec::new()),
+            CompareTerm::Binary(vec![0]),
+            CompareTerm::Binary(vec![1]),
+            CompareTerm::Binary(vec![1, 2]),
+            CompareTerm::Binary(vec![0; 64]),
+            CompareTerm::Bitstring {
+                bytes: vec![0b1010_0000],
+                bits: 3,
+            },
+        ],
+        4 => vec![
+            CompareTerm::Tuple(Vec::new()),
+            CompareTerm::Tuple(vec![CompareTerm::Int(0)]),
+            CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Atom(b"a".to_vec())]),
+            CompareTerm::List(vec![CompareTerm::Int(0)], Box::new(CompareTerm::Nil)),
+            CompareTerm::List(
+                vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+                Box::new(CompareTerm::Nil),
+            ),
+            CompareTerm::Map(Vec::new()),
+            CompareTerm::Map(vec![(
+                CompareTerm::Atom(b"a".to_vec()),
+                CompareTerm::Int(0),
+            )]),
+        ],
+        _ => vec![
+            CompareTerm::Int(-1),
+            CompareTerm::Int(0),
+            CompareTerm::Int(1),
+            CompareTerm::Float(0.0f64.to_bits()),
+            CompareTerm::Float(1.0f64.to_bits()),
+            CompareTerm::Atom(b"a".to_vec()),
+            CompareTerm::Atom(b"b".to_vec()),
+            CompareTerm::Tuple(vec![CompareTerm::Int(0)]),
+            CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Atom(b"a".to_vec())]),
+            CompareTerm::List(vec![CompareTerm::Int(0)], Box::new(CompareTerm::Nil)),
+            CompareTerm::Map(vec![(
+                CompareTerm::Atom(b"a".to_vec()),
+                CompareTerm::Int(0),
+            )]),
+            CompareTerm::Binary(vec![1]),
+            CompareTerm::Binary(vec![0; 64]),
+        ],
+    };
+    pool.sort_by(|a, b| compare_term_values(a, b, true));
+    pool.dedup_by(|a, b| compare_term_values(a, b, true) == std::cmp::Ordering::Equal);
+    pool
+}
+
+fn gen_map_value(g: &mut Source, depth: usize) -> CompareTerm {
+    if depth >= 2 {
+        return match g.index(7) {
+            0 => CompareTerm::Int(*g.pick(&[-2i64, -1, 0, 1, 2, 3, 42, 1000])),
+            1 => CompareTerm::Float(
+                (*g.pick(&[-1.5f64, 0.0, 0.5, 1.0, 2.0, 10.0])).to_bits(),
+            ),
+            2 => {
+                let pool: [&[u8]; 5] = [b"", b"a", b"b", b"true", b"value"];
+                CompareTerm::Atom(pool[g.index(pool.len())].to_vec())
+            }
+            3 => {
+                let len = *g.pick(&[0usize, 1, 2, 3, 4]);
+                CompareTerm::Binary(draw_bytes(g, len))
+            }
+            4 => {
+                let len = *g.pick(&[64usize, 65, 80]);
+                CompareTerm::Binary(draw_bytes(g, len))
+            }
+            5 => {
+                let len = *g.pick(&[1usize, 2, 3, 4]);
+                let trailing = *g.pick(&[1u8, 3, 5, 7]);
+                let mut bytes = draw_bytes(g, len);
+                let mask = (1u8 << (8 - trailing)) - 1;
+                bytes[len - 1] &= !mask;
+                CompareTerm::Bitstring {
+                    bytes,
+                    bits: (len - 1) * 8 + trailing as usize,
+                }
+            }
+            _ => CompareTerm::Nil,
+        };
+    }
+    match g.index(11) {
+        0 => CompareTerm::Int(*g.pick(&[-2i64, -1, 0, 1, 2, 3, 42, 1000])),
+        1 => CompareTerm::Float(
+            (*g.pick(&[-1.5f64, 0.0, 0.5, 1.0, 2.0, 10.0])).to_bits(),
+        ),
+        2 => {
+            let pool: [&[u8]; 5] = [b"", b"a", b"b", b"true", b"value"];
+            CompareTerm::Atom(pool[g.index(pool.len())].to_vec())
+        }
+        3 => {
+            let len = *g.pick(&[0usize, 1, 2, 3, 4]);
+            CompareTerm::Binary(draw_bytes(g, len))
+        }
+        4 => {
+            let len = *g.pick(&[64usize, 65, 80]);
+            CompareTerm::Binary(draw_bytes(g, len))
+        }
+        5 => {
+            let len = *g.pick(&[1usize, 2, 3, 4]);
+            let trailing = *g.pick(&[1u8, 3, 5, 7]);
+            let mut bytes = draw_bytes(g, len);
+            let mask = (1u8 << (8 - trailing)) - 1;
+            bytes[len - 1] &= !mask;
+            CompareTerm::Bitstring {
+                bytes,
+                bits: (len - 1) * 8 + trailing as usize,
+            }
+        }
+        6 => CompareTerm::Nil,
+        7 => {
+            let arity = *g.pick(&[0usize, 1, 2]);
+            CompareTerm::Tuple(
+                (0..arity)
+                    .map(|_| gen_map_value(g, depth + 1))
+                    .collect(),
+            )
+        }
+        8 => {
+            let count = *g.pick(&[1usize, 2]);
+            let heads = (0..count)
+                .map(|_| gen_map_value(g, depth + 1))
+                .collect();
+            let tail = if g.bool_with(0.25) {
+                gen_map_value(g, depth + 1)
+            } else {
+                CompareTerm::Nil
+            };
+            CompareTerm::List(heads, Box::new(tail))
+        }
+        9 => {
+            let entries = if g.bool_with(0.5) {
+                vec![(
+                    CompareTerm::Atom(b"a".to_vec()),
+                    gen_map_value(g, depth + 1),
+                )]
+            } else {
+                vec![
+                    (
+                        CompareTerm::Atom(b"a".to_vec()),
+                        gen_map_value(g, depth + 1),
+                    ),
+                    (
+                        CompareTerm::Atom(b"b".to_vec()),
+                        gen_map_value(g, depth + 1),
+                    ),
+                ]
+            };
+            CompareTerm::Map(entries)
+        }
+        10 => {
+            let entries = vec![
+                (
+                    CompareTerm::Int(0),
+                    gen_map_value(g, depth + 1),
+                ),
+                (
+                    CompareTerm::Int(1),
+                    gen_map_value(g, depth + 1),
+                ),
+            ];
+            CompareTerm::Map(entries)
+        }
+        _ => CompareTerm::Nil,
+    }
+}
+
+fn numeric_twin(term: &CompareTerm) -> Option<CompareTerm> {
+    match term {
+        CompareTerm::Int(value) if (-1000..=1000).contains(value) => {
+            Some(CompareTerm::Float((*value as f64).to_bits()))
+        }
+        CompareTerm::Float(bits) => {
+            let value = f64::from_bits(*bits);
+            if value.is_finite()
+                && value.fract() == 0.0
+                && value.abs() <= 1000.0
+            {
+                Some(CompareTerm::Int(value as i64))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn gen_map_lookup(
+    g: &mut Source,
+    slot: u8,
+    pool: &[CompareTerm],
+    state_keys: &[Vec<CompareTerm>; 2],
+) -> MapOp {
+    let keys = &state_keys[slot as usize];
+    let mut key = if !keys.is_empty() && g.bool_with(0.6) {
+        keys[g.int(0..keys.len())].clone()
+    } else {
+        pool[g.int(0..pool.len())].clone()
+    };
+    if g.bool_with(0.3) {
+        if let Some(twin) = numeric_twin(&key) {
+            key = twin;
+        }
+    }
+    let default = gen_map_value(g, 1);
+    MapOp::Lookup {
+        slot,
+        key,
+        default,
+    }
+}
+
+fn sorted_key_candidates(
+    keys: &[CompareTerm],
+    pos: usize,
+    pool: &[CompareTerm],
+) -> Vec<CompareTerm> {
+    let mut candidates = vec![keys[pos].clone()];
+    for key in pool {
+        let mut next = keys.to_vec();
+        next[pos] = key.clone();
+        if map_keys_sorted_unique(&next)
+            && !candidates.iter().any(|existing| {
+                compare_term_values(existing, key, true) == std::cmp::Ordering::Equal
+            })
+        {
+            candidates.push(key.clone());
+        }
+    }
+    candidates
+}
+
+#[ephyra::generator(map_case_support, metrics = map_case_metrics)]
+pub fn map_cases() -> impl Gen<Value = MapCase> {
+    (|g: &mut Source| {
+        let shared_keys = g.bool_with(0.4);
+        let pool = gen_map_key_pool(g);
+        let max_count = pool.len().min(5);
+        let count = match g.index(4) {
+            0 => 0,
+            1 => 1,
+            2 => g.int(0usize..=max_count),
+            _ => max_count,
+        };
+        let start = if count == 0 {
+            0
+        } else {
+            g.int(0usize..=pool.len() - count)
+        };
+        let keys = pool[start..start + count].to_vec();
+        let mut values0 = Vec::with_capacity(count);
+        let mut values1 = Vec::with_capacity(count);
+        for _ in 0..count {
+            let value0 = gen_map_value(g, 0);
+            let value1 = if g.bool_with(0.3) {
+                numeric_twin(&value0).unwrap_or_else(|| gen_map_value(g, 0))
+            } else {
+                gen_map_value(g, 0)
+            };
+            values0.push(value0);
+            values1.push(value1);
+        }
+        let mut state_keys = [keys.clone(), keys.clone()];
+        let mut state_values = [values0.clone(), values1.clone()];
+        let op_count = match g.index(4) {
+            0 => 1,
+            1 => g.int(1usize..=2),
+            2 => g.int(1usize..=4),
+            _ => g.int(1usize..=5),
+        };
+        let mut ops = Vec::with_capacity(op_count);
+        for _ in 0..op_count {
+            let choice = g.index(12);
+            if count == 0 {
+                if choice < 3 {
+                    ops.push(MapOp::Gc);
+                } else {
+                    let slot = g.int(0u8..=1);
+                    ops.push(gen_map_lookup(g, slot, &pool, &state_keys));
+                }
+                continue;
+            }
+            match choice {
+                0..=2 => ops.push(MapOp::Gc),
+                3..=5 => {
+                    let slot = g.int(0u8..=1);
+                    ops.push(gen_map_lookup(g, slot, &pool, &state_keys));
+                }
+                6..=8 => {
+                    let slot = g.int(0u8..=1);
+                    let pos = g.int(0usize..count) as u8;
+                    let value = if g.bool_with(0.3) {
+                        let other = &state_values[(1 - slot) as usize][pos as usize];
+                        numeric_twin(other).unwrap_or_else(|| gen_map_value(g, 1))
+                    } else {
+                        gen_map_value(g, 1)
+                    };
+                    state_values[slot as usize][pos as usize] = value.clone();
+                    ops.push(MapOp::SetValue { slot, pos, value });
+                }
+                _ => {
+                    let slot = g.int(0u8..=1);
+                    let pos = g.int(0usize..count) as u8;
+                    let key = if shared_keys {
+                        state_keys[slot as usize][pos as usize].clone()
+                    } else {
+                        let candidates = sorted_key_candidates(
+                            &state_keys[slot as usize],
+                            pos as usize,
+                            &pool,
+                        );
+                        let index = if g.bool_with(0.5) {
+                            0
+                        } else {
+                            g.int(0..candidates.len())
+                        };
+                        candidates[index].clone()
+                    };
+                    let value = if g.bool_with(0.3) {
+                        let other = &state_values[(1 - slot) as usize][pos as usize];
+                        numeric_twin(other).unwrap_or_else(|| gen_map_value(g, 1))
+                    } else {
+                        gen_map_value(g, 1)
+                    };
+                    if !shared_keys {
+                        state_keys[slot as usize][pos as usize] = key.clone();
+                    }
+                    state_values[slot as usize][pos as usize] = value.clone();
+                    ops.push(MapOp::SetAssoc {
+                        slot,
+                        pos,
+                        key,
+                        value,
+                    });
+                }
+            }
+        }
+        MapCase {
+            shared_keys,
+            keys,
+            values0,
+            values1,
+            ops,
+        }
+    })
+    .with_shrink(shrink_map_case)
 }
 
 // ---------------------------------------------------------------------------

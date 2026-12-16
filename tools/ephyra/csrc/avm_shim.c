@@ -3555,6 +3555,336 @@ bool avm_shim_term_reuse_binary_run(const uint8_t *input, size_t input_len,
     return ok;
 }
 
+// Map representation, lookup, update and shared-keys operations. Input:
+//   shared_keys u8, entry_count u8,
+//   entry_count * (key desc, value0 desc, value1 desc),
+//   op_count u8,
+//   ops:
+//     0 lookup:    slot u8, key desc, default desc
+//     1 set_assoc: slot u8, pos u8, key desc, value desc
+//     2 set_value: slot u8, pos u8, value desc
+//     3 gc:        (no payload)
+// Map 0 is allocated with its own keys tuple. Map 1 either shares map 0's
+// keys tuple (shared_keys != 0) or allocates a second keys tuple; values are
+// always independent terms.
+//
+// Output starts with (keys_shared u8, map0 desc, map1 desc), then one record
+// per operation:
+//   lookup: pos i64le, assoc_valid u8, [assoc value desc],
+//           default result desc, is_map_key u8 (1 true, 0 false, 2 other),
+//           bif_get_valid u8, [bif get value desc], map_size i64le
+//   set_assoc/set_value: keys_shared u8, map0 desc, map1 desc
+//   gc: status u8, memory_size u64le, free_space u64le, keys_shared u8,
+//       map0 desc, map1 desc
+#define AVM_SHIM_MAP_MAX_ENTRIES 16
+#define AVM_SHIM_MAP_MAX_OPS 16
+#define AVM_SHIM_MAP_OP_LOOKUP 0
+#define AVM_SHIM_MAP_OP_SET_ASSOC 1
+#define AVM_SHIM_MAP_OP_SET_VALUE 2
+#define AVM_SHIM_MAP_OP_GC 3
+
+struct AvmShimMapSpan
+{
+    const uint8_t *data;
+    size_t len;
+};
+
+struct AvmShimMapEntry
+{
+    struct AvmShimMapSpan key;
+    struct AvmShimMapSpan value0;
+    struct AvmShimMapSpan value1;
+};
+
+struct AvmShimMapOp
+{
+    uint8_t kind;
+    uint8_t slot;
+    uint8_t pos;
+    struct AvmShimMapSpan a;
+    struct AvmShimMapSpan b;
+};
+
+static bool avm_shim_map_take_span(const uint8_t **p, const uint8_t *end,
+    struct AvmShimMapSpan *span, size_t *bound_sum)
+{
+    if (*p >= end) {
+        return false;
+    }
+    const uint8_t *start = *p;
+    const uint8_t *scan = start;
+    size_t bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &bound, true) || scan == start) {
+        return false;
+    }
+    if (bound > SIZE_MAX - *bound_sum) {
+        return false;
+    }
+    *bound_sum += bound;
+    span->data = start;
+    span->len = (size_t) (scan - start);
+    *p = scan;
+    return true;
+}
+
+static term avm_shim_map_build_span(
+    struct AvmShimMapSpan span, Heap *heap, GlobalContext *glb)
+{
+    const uint8_t *p = span.data;
+    const uint8_t *end = span.data + span.len;
+    term t = avm_shim_build_external_desc(&p, end, heap, glb, 0);
+    if (UNLIKELY(term_is_invalid_term(t) || p != end)) {
+        return term_invalid_term();
+    }
+    return t;
+}
+
+static uint8_t avm_shim_map_keys_shared(term map0, term map1)
+{
+    return term_get_map_keys(map0) == term_get_map_keys(map1) ? 1 : 0;
+}
+
+bool avm_shim_map_run(const uint8_t *input, size_t input_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(input) || input_len == 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *p = input;
+    const uint8_t *end = input + input_len;
+    uint8_t shared_keys;
+    uint8_t entry_count;
+    if (!avm_shim_take_u8(&p, end, &shared_keys) || shared_keys > 1
+        || !avm_shim_take_u8(&p, end, &entry_count)
+        || entry_count > AVM_SHIM_MAP_MAX_ENTRIES) {
+        return false;
+    }
+    struct AvmShimMapEntry entries[AVM_SHIM_MAP_MAX_ENTRIES];
+    size_t total_bound = 0;
+    for (uint8_t i = 0; i < entry_count; i++) {
+        if (!avm_shim_map_take_span(&p, end, &entries[i].key, &total_bound)
+            || !avm_shim_map_take_span(&p, end, &entries[i].value0, &total_bound)
+            || !avm_shim_map_take_span(&p, end, &entries[i].value1, &total_bound)) {
+            return false;
+        }
+    }
+    uint8_t op_count;
+    if (!avm_shim_take_u8(&p, end, &op_count) || op_count > AVM_SHIM_MAP_MAX_OPS) {
+        return false;
+    }
+    struct AvmShimMapOp ops[AVM_SHIM_MAP_MAX_OPS];
+    for (uint8_t i = 0; i < op_count; i++) {
+        struct AvmShimMapOp *op = &ops[i];
+        memset(op, 0, sizeof(*op));
+        if (!avm_shim_take_u8(&p, end, &op->kind) || op->kind > AVM_SHIM_MAP_OP_GC) {
+            return false;
+        }
+        switch (op->kind) {
+            case AVM_SHIM_MAP_OP_LOOKUP:
+                if (!avm_shim_take_u8(&p, end, &op->slot) || op->slot > 1
+                    || !avm_shim_map_take_span(&p, end, &op->a, &total_bound)
+                    || !avm_shim_map_take_span(&p, end, &op->b, &total_bound)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_MAP_OP_SET_ASSOC:
+                if (!avm_shim_take_u8(&p, end, &op->slot) || op->slot > 1
+                    || !avm_shim_take_u8(&p, end, &op->pos) || op->pos >= entry_count
+                    || !avm_shim_map_take_span(&p, end, &op->a, &total_bound)
+                    || !avm_shim_map_take_span(&p, end, &op->b, &total_bound)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_MAP_OP_SET_VALUE:
+                if (!avm_shim_take_u8(&p, end, &op->slot) || op->slot > 1
+                    || !avm_shim_take_u8(&p, end, &op->pos) || op->pos >= entry_count
+                    || !avm_shim_map_take_span(&p, end, &op->a, &total_bound)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_MAP_OP_GC:
+                break;
+        }
+    }
+    if (p != end) {
+        return false;
+    }
+    if (total_bound > (AVM_SHIM_MAX_TERM_HEAP_TERMS - 1024) / 2) {
+        return false;
+    }
+    size_t heap_words = total_bound * 2 + 512 + (size_t) entry_count * 8;
+    if (heap_words > AVM_SHIM_MAX_TERM_HEAP_TERMS) {
+        return false;
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    memory_destroy_heap(&ctx->heap, glb);
+    if (UNLIKELY(memory_init_heap(&ctx->heap, heap_words) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->e = ctx->heap.heap_end;
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+
+    bool ok = true;
+    term map0 = term_alloc_map(entry_count, &ctx->heap);
+    for (uint8_t i = 0; ok && i < entry_count; i++) {
+        term key = avm_shim_map_build_span(entries[i].key, &ctx->heap, glb);
+        term value = avm_shim_map_build_span(entries[i].value0, &ctx->heap, glb);
+        if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(value))) {
+            ok = false;
+            break;
+        }
+        term_set_map_assoc(map0, i, key, value);
+    }
+    term map1 = term_invalid_term();
+    if (ok) {
+        if (shared_keys) {
+            map1 = term_alloc_map_maybe_shared(
+                entry_count, term_get_map_keys(map0), &ctx->heap);
+            for (uint8_t i = 0; ok && i < entry_count; i++) {
+                term value = avm_shim_map_build_span(entries[i].value1, &ctx->heap, glb);
+                if (UNLIKELY(term_is_invalid_term(value))) {
+                    ok = false;
+                    break;
+                }
+                term_set_map_assoc(map1, i, term_get_map_key(map0, i), value);
+            }
+        } else {
+            map1 = term_alloc_map(entry_count, &ctx->heap);
+            for (uint8_t i = 0; ok && i < entry_count; i++) {
+                term key = avm_shim_map_build_span(entries[i].key, &ctx->heap, glb);
+                term value = avm_shim_map_build_span(entries[i].value1, &ctx->heap, glb);
+                if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(value))) {
+                    ok = false;
+                    break;
+                }
+                term_set_map_assoc(map1, i, key, value);
+            }
+        }
+    }
+    if (UNLIKELY(!ok || ctx->heap.heap_ptr > ctx->heap.heap_end)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    ok = avm_shim_desc_write_u8(&writer, avm_shim_map_keys_shared(map0, map1))
+        && avm_shim_write_term_desc(&writer, map0, glb, 0)
+        && avm_shim_write_term_desc(&writer, map1, glb, 0);
+
+    for (uint8_t opi = 0; ok && opi < op_count; opi++) {
+        const struct AvmShimMapOp *op = &ops[opi];
+        term map = op->slot ? map1 : map0;
+        switch (op->kind) {
+            case AVM_SHIM_MAP_OP_LOOKUP: {
+                term key = avm_shim_map_build_span(op->a, &ctx->heap, glb);
+                term default_value = avm_shim_map_build_span(op->b, &ctx->heap, glb);
+                if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(default_value))) {
+                    ok = false;
+                    break;
+                }
+                int pos = term_find_map_pos(map, key, glb);
+                term assoc = term_get_map_assoc(map, key, glb);
+                term def_result = term_get_map_assoc_default(map, key, default_value, glb);
+                term is_key = bif_erlang_is_map_key_2(ctx, 1, key, map);
+                term bif_get = bif_erlang_map_get_2(ctx, 1, key, map);
+                term size_term = bif_erlang_map_size_1(ctx, 1, 0, map);
+                uint8_t is_key_out = is_key == TRUE_ATOM ? 1 : (is_key == FALSE_ATOM ? 0 : 2);
+                bool assoc_valid = !term_is_invalid_term(assoc);
+                bool bif_get_valid = !term_is_invalid_term(bif_get);
+                int64_t size_out = term_is_int(size_term) ? (int64_t) term_to_int(size_term) : -1;
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) (int64_t) pos)
+                    && avm_shim_desc_write_u8(&writer, assoc_valid ? 1 : 0);
+                if (ok && assoc_valid) {
+                    ok = avm_shim_write_term_desc(&writer, assoc, glb, 0);
+                }
+                ok = ok && avm_shim_write_term_desc(&writer, def_result, glb, 0)
+                    && avm_shim_desc_write_u8(&writer, is_key_out)
+                    && avm_shim_desc_write_u8(&writer, bif_get_valid ? 1 : 0);
+                if (ok && bif_get_valid) {
+                    ok = avm_shim_write_term_desc(&writer, bif_get, glb, 0);
+                }
+                ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) size_out);
+                break;
+            }
+            case AVM_SHIM_MAP_OP_SET_ASSOC: {
+                term key = avm_shim_map_build_span(op->a, &ctx->heap, glb);
+                term value = avm_shim_map_build_span(op->b, &ctx->heap, glb);
+                if (UNLIKELY(term_is_invalid_term(key) || term_is_invalid_term(value))) {
+                    ok = false;
+                    break;
+                }
+                term_set_map_assoc(map, op->pos, key, value);
+                ok = avm_shim_desc_write_u8(&writer, avm_shim_map_keys_shared(map0, map1))
+                    && avm_shim_write_term_desc(&writer, map0, glb, 0)
+                    && avm_shim_write_term_desc(&writer, map1, glb, 0);
+                break;
+            }
+            case AVM_SHIM_MAP_OP_SET_VALUE: {
+                term value = avm_shim_map_build_span(op->a, &ctx->heap, glb);
+                if (UNLIKELY(term_is_invalid_term(value))) {
+                    ok = false;
+                    break;
+                }
+                term_set_map_value(map, op->pos, value);
+                ok = avm_shim_desc_write_u8(&writer, avm_shim_map_keys_shared(map0, map1))
+                    && avm_shim_write_term_desc(&writer, map0, glb, 0)
+                    && avm_shim_write_term_desc(&writer, map1, glb, 0);
+                break;
+            }
+            case AVM_SHIM_MAP_OP_GC: {
+                term roots[2] = { map0, map1 };
+                enum MemoryGCResult res = memory_ensure_free_with_roots(
+                    ctx, 0, 2, roots, MEMORY_FORCE_SHRINK);
+                map0 = roots[0];
+                map1 = roots[1];
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res)
+                    && avm_shim_desc_write_u64le(
+                        &writer, (uint64_t) memory_heap_memory_size(&ctx->heap))
+                    && avm_shim_desc_write_u64le(
+                        &writer, (uint64_t) context_avail_free_memory(ctx))
+                    && avm_shim_desc_write_u8(&writer, avm_shim_map_keys_shared(map0, map1))
+                    && avm_shim_write_term_desc(&writer, map0, glb, 0)
+                    && avm_shim_write_term_desc(&writer, map1, glb, 0);
+                if (ok && opi + 1 < op_count) {
+                    size_t reserve = total_bound * 2 + 512;
+                    if (reserve > AVM_SHIM_MAX_TERM_HEAP_TERMS) {
+                        reserve = AVM_SHIM_MAX_TERM_HEAP_TERMS;
+                    }
+                    term next_roots[2] = { map0, map1 };
+                    if (UNLIKELY(memory_ensure_free_with_roots(ctx, reserve, 2, next_roots,
+                                     MEMORY_NO_GC)
+                            != MEMORY_GC_OK)) {
+                        ok = false;
+                        break;
+                    }
+                    map0 = next_roots[0];
+                    map1 = next_roots[1];
+                }
+                break;
+            }
+        }
+    }
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 // Term predicate/conversion queries over descriptor-built terms. The stream
 // is a sequence of (opcode, descriptor) pairs. Predicate opcodes 0..34
 // append one status byte; 35 (list_length) appends two u64le words

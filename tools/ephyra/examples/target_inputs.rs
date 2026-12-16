@@ -696,6 +696,16 @@ fn main() {
             one(e)
         });
         idx += 1; add("term_reuse", v);
+
+        let v = gen_inputs(idx, 20, map_cases(), |c| {
+            if !map_case_target_safe(c) {
+                return Vec::new();
+            }
+            let mut e = Enc::default();
+            e.bytes(&encode_map_case(c));
+            one(e)
+        });
+        idx += 1; add("map", v);
     }
 
     // bif registry
