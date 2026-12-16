@@ -44,7 +44,7 @@ static inline bool unicode_is_valid_codepoint(uint32_t codepoint)
 {
     // 0x110000 - 0x1FFFFF are not valid codepoints
     // 0xD800 - 0xDFFF are surrogates
-    return (codepoint < 0x110000) && !((codepoint > 0xD800) && (codepoint < 0xDFFF));
+    return (codepoint < 0x110000) && !((codepoint >= 0xD800) && (codepoint <= 0xDFFF));
 }
 
 /**

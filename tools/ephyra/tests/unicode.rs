@@ -1,7 +1,7 @@
 //! Properties for `src/libAtomVM/unicode.c` compared with Rust's UTF-8
 //! implementation.
 
-use atomvm_ephyra::{ffi, utf8_cases, Utf8Case, Utf8DecodeResult};
+use atomvm_ephyra::{codepoint_cases, ffi, utf8_cases, CodepointCase, Utf8Case, Utf8DecodeResult};
 
 fn expected_decode(input: &[u8]) -> Option<(Utf8DecodeResult, u32, usize)> {
     if input.is_empty() {
@@ -20,6 +20,13 @@ fn expected_decode(input: &[u8]) -> Option<(Utf8DecodeResult, u32, usize)> {
         Err(err) if err.error_len().is_none() => Some((Utf8DecodeResult::Incomplete, 0, 0)),
         Err(_) => Some((Utf8DecodeResult::Fail, 0, 0)),
     }
+}
+
+#[ephyra::test(gen = codepoint_cases())]
+fn unicode_is_valid_codepoint_matches_reference(case: CodepointCase) {
+    let expected = case.codepoint < 0x110000 && !(0xD800..=0xDFFF).contains(&case.codepoint);
+    let actual = unsafe { ffi::avm_shim_unicode_is_valid_codepoint(case.codepoint) };
+    assert_eq!(actual, expected, "codepoint={:#x}", case.codepoint);
 }
 
 #[ephyra::test(gen = utf8_cases())]

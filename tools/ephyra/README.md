@@ -21,13 +21,15 @@ existing C test suite.
   against a bit-at-a-time reference with guard bytes; it also checks
   `bitstring_insert_any_integer`/`bitstring_extract_any_integer` and the
   UTF-8/16/32 encode/decode helpers across endianness, signedness and bit
-  offset boundaries. It also checks the static-inline integer fast paths and
-  term-backed UTF insert/match helpers, bigint field insertion/extraction and
-  float extraction/insertion using temporary heap binaries in the shim, plus
-  the flags-to-intn options mapping.
+  offset boundaries. It also checks the UTF-8/UTF-16 size wrappers, the
+  static-inline integer fast paths and term-backed UTF insert/match helpers,
+  bigint field insertion/extraction, float extraction/insertion and
+  `bitstring_slice` (including heap-size reservation checks) using temporary
+  heap binaries in the shim, plus the flags-to-intn options mapping.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
-  `unicode_is_valid_utf8_buf` and the UTF-8 buffer helpers against Rust's
-  `std::str::from_utf8` and simple reference implementations.
+  `unicode_is_valid_utf8_buf`, `unicode_is_valid_codepoint` and the UTF-8
+  buffer helpers against Rust's `std::str::from_utf8` and simple reference
+  implementations.
 - `tests/atom.rs` checks `atom_string_to_c`, `atom_are_equals` and
   `atom_write_mfa` formatting against raw-byte reference behavior.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
@@ -47,8 +49,9 @@ existing C test suite.
   UTF-32 decoding and `divmnu16`, out-of-bounds reads in `intn_subu` and
   zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
   `intn_bsr` edge cases, `INT64_MIN` parsing without negation overflow,
-  `intn_is_uint64` accepting short magnitudes and unaligned bit writes
-  overwriting existing bits.
+  `intn_is_uint64` accepting short magnitudes, unaligned bit writes
+  overwriting existing bits and `unicode_is_valid_codepoint` excluding the
+  surrogate range endpoints.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`, so `test-erlang`
   runs them in CI without the Ephyra toolchain.
