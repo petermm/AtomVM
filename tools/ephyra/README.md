@@ -279,6 +279,47 @@ Do not combine `--features coverage` with
 clang 21 runtime use incompatible record layouts and cannot share one binary.
 `build.rs` rejects that combination.
 
+## Embedded target replay
+
+`sim/` replays a deterministic subset of the Ephyra suites on embedded target
+firmware, catching platform differences that a 64-bit host build cannot see
+(32-bit term layout, refc binary thresholds, libc `calloc(0)` behavior, float
+conversion shims, and so on).
+
+Generate the expected-output corpus from the repository root:
+
+```sh
+python3 tools/ephyra/sim/generate_corpus.py
+```
+
+This runs the `target_inputs` Rust example through the shim, compiles the
+shared C replay runner on the host with the same AtomVM libraries, and writes
+an ignored `tools/ephyra/sim/out/ephyra_corpus.c` containing the expected
+outputs.
+
+Build either target firmware with `AVM_EPHYRA_TARGET_REPLAY=ON`:
+
+```sh
+# Raspberry Pi Pico (rp2040js)
+cd src/platforms/rp2
+cmake -B build -DAVM_EPHYRA_TARGET_REPLAY=ON
+cmake --build build --target rp2_tests --parallel
+cd tests
+npx tsx run-tests.ts ../build/tests/rp2_tests.uf2 \
+  ../build/tests/test_erl_sources/rp2_test_modules.uf2
+
+# ESP32 (esp32sim), with your usual IDF configuration
+cd src/platforms/esp32/test
+idf.py -B build -DIDF_TARGET=esp32 \
+  -DAVM_EPHYRA_TARGET_REPLAY=ON build
+```
+
+Run the resulting firmware in the simulator. Replay mode prints
+`EPHYRA_RESULT PASS ...` followed by `EPHYRA OK` (or `FAIL` with the first
+differing case) and skips the Unity tests. Pass
+`-DAVM_EPHYRA_TARGET_CORPUS=/path/to/ephyra_corpus.c` to use a corpus
+generated elsewhere.
+
 ## Adding a target
 
 1. Add a plain-data wrapper to `csrc/avm_shim.c` (and a matching declaration
