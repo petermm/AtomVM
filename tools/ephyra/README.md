@@ -135,6 +135,11 @@ existing C test suite.
   generate/sign/verify round trip across shim runs. The descriptor
   builder now accepts binaries of 64+ bytes (refc-backed) so public keys
   can travel as descriptor terms.
+- `tests/crypto_compute_key.rs` drives ECDH `compute_key/4` over keys
+  generated in-run, checking shared-secret symmetry
+  ((A priv, B pub) == (B priv, A pub)), field-size lengths, and failures
+  for type/curve mismatches, with slot terms rooted in the process
+  dictionary.
 - `tests/crypto_one_time.rs` drives `crypto:crypto_one_time/4,5` (AES
   ECB/CBC/CFB128/CTR) through its registered NIF against a pure-Rust AES
   oracle (S-box derived by GF(2^8) inversion, pinned to FIPS-197 vectors),
