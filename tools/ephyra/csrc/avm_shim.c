@@ -46,6 +46,7 @@
 #include "interop.h"
 #include "intn.h"
 #include "list.h"
+#include "mailbox.h"
 #include "memory.h"
 #include "refc_binary.h"
 #include "tempstack.h"
@@ -3226,6 +3227,139 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     // Delete any tables still alive so teardown leaves nothing behind.
     for (size_t i = 0; i < table_count; i++) {
         ets_delete_table(avm_shim_ets_slot_term(table_names, table_ticks, table_named, i, &heap), ctx);
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Mailbox operations against a fresh process context owned by the shim.
+//   0 send:    term descriptor
+//   1 process: move outer list into the inner list (result: signals-null byte)
+//   2 peek:    has byte + term descriptor (nil when empty)
+//   3 next:    advance the receive cursor
+//   4 remove:  remove the message at the cursor and reset it
+//   5 has_next: byte
+//   6 len:     u64le mailbox_len
+//   7 normal_len: u64le mailbox_normal_message_len
+//   8 reset:   reset the receive cursor
+//   9 first:   has byte + term descriptor (nil when empty)
+#define AVM_SHIM_MAILBOX_SEND 0
+#define AVM_SHIM_MAILBOX_PROCESS 1
+#define AVM_SHIM_MAILBOX_PEEK 2
+#define AVM_SHIM_MAILBOX_NEXT 3
+#define AVM_SHIM_MAILBOX_REMOVE 4
+#define AVM_SHIM_MAILBOX_HAS_NEXT 5
+#define AVM_SHIM_MAILBOX_LEN 6
+#define AVM_SHIM_MAILBOX_NORMAL_LEN 7
+#define AVM_SHIM_MAILBOX_RESET 8
+#define AVM_SHIM_MAILBOX_FIRST 9
+
+bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        if (opcode > AVM_SHIM_MAILBOX_FIRST) {
+            return false;
+        }
+        if (opcode == AVM_SHIM_MAILBOX_SEND
+            && !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_MAILBOX_SEND: {
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send(ctx, t);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_PROCESS: {
+                MailboxMessage *signals = mailbox_process_outer_list_native(&ctx->mailbox);
+                ok = avm_shim_desc_write_u8(&writer, IS_NULL_PTR(signals) ? 1 : 0);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_PEEK: {
+                term out_term = term_nil();
+                bool has = mailbox_peek(ctx, &out_term);
+                ok = avm_shim_desc_write_u8(&writer, has ? 1 : 0)
+                    && avm_shim_write_term_desc(&writer, out_term, glb, 0);
+                break;
+            }
+            case AVM_SHIM_MAILBOX_NEXT:
+                mailbox_next(&ctx->mailbox);
+                break;
+            case AVM_SHIM_MAILBOX_REMOVE:
+                mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+                break;
+            case AVM_SHIM_MAILBOX_HAS_NEXT:
+                ok = avm_shim_desc_write_u8(
+                    &writer, mailbox_has_next(&ctx->mailbox) ? 1 : 0);
+                break;
+            case AVM_SHIM_MAILBOX_LEN:
+                ok = avm_shim_desc_write_u64le(
+                    &writer, (uint64_t) mailbox_len(&ctx->mailbox));
+                break;
+            case AVM_SHIM_MAILBOX_NORMAL_LEN:
+                ok = avm_shim_desc_write_u64le(
+                    &writer, (uint64_t) mailbox_normal_message_len(&ctx->mailbox));
+                break;
+            case AVM_SHIM_MAILBOX_RESET:
+                mailbox_reset(&ctx->mailbox);
+                break;
+            case AVM_SHIM_MAILBOX_FIRST: {
+                Message *msg = mailbox_first(&ctx->mailbox);
+                term out_term = IS_NULL_PTR(msg) ? term_nil() : msg->message;
+                ok = avm_shim_desc_write_u8(&writer, IS_NULL_PTR(msg) ? 0 : 1)
+                    && avm_shim_write_term_desc(&writer, out_term, glb, 0);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
     }
     free(heap.root);
     context_destroy(ctx);

@@ -601,6 +601,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_mailbox_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -4411,6 +4418,157 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
         EtsCase { ops }
     })
     .with_shrink(shrink_ets_case)
+}
+
+// ---------------------------------------------------------------------------
+// mailbox
+// ---------------------------------------------------------------------------
+
+pub const MAILBOX_OP_SEND: u8 = 0;
+pub const MAILBOX_OP_PROCESS: u8 = 1;
+pub const MAILBOX_OP_PEEK: u8 = 2;
+pub const MAILBOX_OP_NEXT: u8 = 3;
+pub const MAILBOX_OP_REMOVE: u8 = 4;
+pub const MAILBOX_OP_HAS_NEXT: u8 = 5;
+pub const MAILBOX_OP_LEN: u8 = 6;
+pub const MAILBOX_OP_NORMAL_LEN: u8 = 7;
+pub const MAILBOX_OP_RESET: u8 = 8;
+pub const MAILBOX_OP_FIRST: u8 = 9;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MailboxOp {
+    Send(CompareTerm),
+    Process,
+    Peek,
+    Next,
+    Remove,
+    HasNext,
+    Len,
+    NormalLen,
+    Reset,
+    First,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxCase {
+    pub ops: Vec<MailboxOp>,
+}
+
+pub fn encode_mailbox_ops(case: &MailboxCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            MailboxOp::Send(term) => {
+                out.push(MAILBOX_OP_SEND);
+                encode_compare_term(term, &mut out);
+            }
+            MailboxOp::Process => out.push(MAILBOX_OP_PROCESS),
+            MailboxOp::Peek => out.push(MAILBOX_OP_PEEK),
+            MailboxOp::Next => out.push(MAILBOX_OP_NEXT),
+            MailboxOp::Remove => out.push(MAILBOX_OP_REMOVE),
+            MailboxOp::HasNext => out.push(MAILBOX_OP_HAS_NEXT),
+            MailboxOp::Len => out.push(MAILBOX_OP_LEN),
+            MailboxOp::NormalLen => out.push(MAILBOX_OP_NORMAL_LEN),
+            MailboxOp::Reset => out.push(MAILBOX_OP_RESET),
+            MailboxOp::First => out.push(MAILBOX_OP_FIRST),
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn mailbox_case_support(case: &MailboxCase) -> bool {
+    case.ops.len() <= 256
+}
+
+pub fn mailbox_case_metrics(case: &MailboxCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_mailbox_case(case: &MailboxCase) -> Vec<MailboxCase> {
+    let mut candidates = Vec::new();
+    let empty = MailboxCase { ops: Vec::new() };
+    if encode_mailbox_ops(&empty).len() < encode_mailbox_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(mailbox_case_support, metrics = mailbox_case_metrics)]
+pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=6),
+            _ => g.int(0usize..=48),
+        };
+        // Simulate outer/inner queues and the receive cursor so removes and
+        // nexts only happen with a live cursor (removing at/past it is the
+        // only undefined-adjacent case, and next past the end is a no-op
+        // with a diagnostic we avoid in generated cases).
+        let mut outer: Vec<CompareTerm> = Vec::new();
+        let mut inner: Vec<CompareTerm> = Vec::new();
+        let mut cursor: Option<usize> = None;
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            match g.index(10) {
+                0..=3 => {
+                    let term = gen_compare_term(g, 0);
+                    outer.push(term.clone());
+                    ops.push(MailboxOp::Send(term));
+                }
+                4..=5 => {
+                    if !outer.is_empty() {
+                        // outer is in send order (oldest first), matching the
+                        // order process_outer_list restores into the inner list.
+                        let moved: Vec<CompareTerm> = outer.drain(..).collect();
+                        if cursor.is_none() {
+                            cursor = Some(inner.len());
+                        }
+                        inner.extend(moved);
+                    }
+                    ops.push(MailboxOp::Process);
+                }
+                6 => ops.push(MailboxOp::Peek),
+                7 => {
+                    if cursor.is_some() {
+                        ops.push(MailboxOp::Next);
+                        let i = cursor.unwrap() + 1;
+                        cursor = (i < inner.len()).then_some(i);
+                    } else {
+                        ops.push(MailboxOp::HasNext);
+                    }
+                }
+                8 => {
+                    if let Some(i) = cursor {
+                        inner.remove(i);
+                        cursor = (!inner.is_empty()).then_some(0);
+                        ops.push(MailboxOp::Remove);
+                    } else {
+                        ops.push(MailboxOp::Peek);
+                    }
+                }
+                _ => {
+                    if g.bool_with(0.5) {
+                        cursor = (!inner.is_empty()).then_some(0);
+                        ops.push(MailboxOp::Reset);
+                    } else {
+                        ops.push(match g.index(3) {
+                            0 => MailboxOp::Len,
+                            1 => MailboxOp::NormalLen,
+                            _ => MailboxOp::First,
+                        });
+                        if matches!(ops.last(), Some(MailboxOp::First)) {
+                            cursor = (!inner.is_empty()).then_some(0);
+                        }
+                    }
+                }
+            }
+        }
+        MailboxCase { ops }
+    })
+    .with_shrink(shrink_mailbox_case)
 }
 
 // ---------------------------------------------------------------------------
