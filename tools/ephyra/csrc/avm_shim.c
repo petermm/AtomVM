@@ -51,6 +51,7 @@
 #include "refc_binary.h"
 #include "tempstack.h"
 #include "term.h"
+#include "timer_list.h"
 #include "unicode.h"
 #include "unlocalized.h"
 #include "utils.h"
@@ -3235,6 +3236,131 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
         *out_len = writer.pos;
     }
     return ok;
+}
+
+struct AvmShimTimerItem
+{
+    struct TimerListItem base;
+    uint32_t id;
+    struct AvmShimTimerSession *session;
+};
+
+struct AvmShimTimerSession
+{
+    struct TimerList list;
+    struct AvmShimTimerItem *items;
+    uint32_t item_count;
+    uint64_t *fired;
+    size_t fired_len;
+    size_t fired_cap;
+    int64_t reenter_on;
+    uint32_t reenter_insert;
+    bool reentered;
+};
+
+static void avm_shim_timer_callback(struct TimerListItem *item)
+{
+    struct AvmShimTimerItem *wrapped = GET_LIST_ENTRY(item, struct AvmShimTimerItem, base);
+    struct AvmShimTimerSession *session = wrapped->session;
+    if (session->fired_len < session->fired_cap) {
+        session->fired[session->fired_len++] = wrapped->id;
+    }
+    if (!session->reentered && session->reenter_on == (int64_t) wrapped->id) {
+        session->reentered = true;
+        timer_list_insert(&session->list, &session->items[session->reenter_insert].base);
+    }
+}
+
+void *avm_shim_timer_list_new(const uint64_t *expiries, uint32_t item_count)
+{
+    struct AvmShimTimerSession *session = malloc(sizeof(struct AvmShimTimerSession));
+    if (IS_NULL_PTR(session)) {
+        return NULL;
+    }
+    session->items = calloc(item_count == 0 ? 1 : item_count, sizeof(struct AvmShimTimerItem));
+    session->fired = malloc((item_count + 1) * sizeof(uint64_t));
+    if (IS_NULL_PTR(session->items) || IS_NULL_PTR(session->fired)) {
+        free(session->items);
+        free(session->fired);
+        free(session);
+        return NULL;
+    }
+    timer_list_init(&session->list);
+    session->item_count = item_count;
+    session->fired_len = 0;
+    session->fired_cap = item_count + 1;
+    session->reenter_on = -1;
+    session->reenter_insert = 0;
+    session->reentered = false;
+    for (uint32_t i = 0; i < item_count; i++) {
+        session->items[i].id = i;
+        session->items[i].session = session;
+        timer_list_item_init(&session->items[i].base, expiries[i]);
+    }
+    return session;
+}
+
+void avm_shim_timer_list_destroy(void *handle)
+{
+    if (!IS_NULL_PTR(handle)) {
+        struct AvmShimTimerSession *session = (struct AvmShimTimerSession *) handle;
+        free(session->items);
+        free(session->fired);
+        free(session);
+    }
+}
+
+static struct AvmShimTimerSession *avm_shim_timer_session(void *handle)
+{
+    return (struct AvmShimTimerSession *) handle;
+}
+
+void avm_shim_timer_insert(void *handle, uint32_t item)
+{
+    struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
+    timer_list_insert(&session->list, &session->items[item].base);
+}
+
+void avm_shim_timer_remove(void *handle, uint32_t item)
+{
+    struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
+    timer_list_remove(&session->list, &session->items[item].base);
+}
+
+void avm_shim_timer_next(void *handle, uint64_t now)
+{
+    struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
+    session->fired_len = 0;
+    timer_list_next(&session->list, now, avm_shim_timer_callback);
+}
+
+uint32_t avm_shim_timer_take_fired(void *handle, uint64_t *out, uint32_t cap)
+{
+    struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
+    uint32_t n = (uint32_t) session->fired_len;
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(out, session->fired, n * sizeof(uint64_t));
+    return (uint32_t) session->fired_len;
+}
+
+int32_t avm_shim_timer_count(void *handle)
+{
+    return timer_list_timers_count(&avm_shim_timer_session(handle)->list);
+}
+
+bool avm_shim_timer_is_empty(void *handle)
+{
+    return timer_list_is_empty(&avm_shim_timer_session(handle)->list);
+}
+
+void avm_shim_timer_set_reenter(void *handle, int64_t on_id, uint32_t insert_id)
+{
+    struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
+    session->reenter_on = on_id;
+    session->reenter_insert = insert_id;
+    session->reentered = false;
 }
 
 // Mailbox operations against a fresh process context owned by the shim.
