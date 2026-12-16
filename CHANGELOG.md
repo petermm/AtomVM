@@ -85,7 +85,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   overflow the caller's buffer for long module atoms; module imports whose MFA string
   does not fit now stay unresolved instead of aborting the load
 - Fixed the BEAM/IFF scanner reading past the end of header-only or truncated files, and
-  looping forever on chunk sizes that wrap the scan advance
+  looping forever on chunk sizes that wrap the scan advance; chunk headers are now read
+  byte-wise so buffers without 4-byte alignment are handled safely
+- Fixed loading modules with no labels, imports or literals on targets where `calloc(0)`
+  returns `NULL` (such as ESP32/newlib)
+- Fixed float32 bitstring extraction and construction losing or mis-rounding subnormal values
+  on targets whose float conversion shims flush denormals (such as RP2040)
 - Fixed `socket:connect/2` (and so `ssl:connect` and `gen_tcp:connect` with
   `{inet_backend, socket}`) blocking the scheduler
   with BSD sockets (ESP32, generic_unix) while the peer did not answer: the connect is now

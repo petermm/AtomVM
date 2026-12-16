@@ -24,12 +24,15 @@ existing C test suite.
   offset boundaries. It also checks the UTF-8/UTF-16 size wrappers, the
   static-inline integer fast paths and term-backed UTF insert/match helpers,
   bigint field insertion/extraction, float extraction/insertion and
-  `bitstring_slice` (including heap-size reservation checks) using temporary
-  heap binaries in the shim, plus the flags-to-intn options mapping.
+  `bitstring_slice` (including heap-size reservation checks and refc-backed
+  results) using temporary heap binaries in the shim (with a temporary global
+  context when the binary is refc-backed on 32-bit term targets), plus the
+  flags-to-intn options mapping.
 - `tests/external_term.rs` checks external-term serialization,
   validation and deserialization round trips for integers, bigints, floats,
   binaries, bitstrings, tuples, lists, maps and strings, including malformed
-  and truncated buffer rejection.
+  and truncated buffer rejection and refc-backed binaries around both 32-bit
+  and 64-bit `REFC_BINARY_MIN` thresholds.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf`, `unicode_is_valid_codepoint` and the UTF-8
   buffer helpers against Rust's `std::str::from_utf8` and simple reference
@@ -57,8 +60,8 @@ existing C test suite.
   from small pools so same-bucket chains and in-place updates dominate.
 - `tests/iff.rs` checks the BEAM IFF scanner (`iff_is_valid_beam` and
   `scan_iff`) against a chunk-list model for generated well-formed files, and
-  pins truncated trailing headers, header-only files and chunk sizes that
-  run past the end of the file or wrap the advance arithmetic.
+  pins truncated trailing headers, header-only files, misaligned buffers and
+  chunk sizes that run past the end of the file or wrap the advance arithmetic.
 - `tests/dictionary.rs` replays generated put/get/erase sequences against
   the process dictionary under exact term-comparison key semantics (`1` and
   `1.0` are different keys; `-0.0`/`0.0` collide), returning old values
@@ -173,7 +176,8 @@ existing C test suite.
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
-  the module name, local atoms, imports, and export label searches.
+  the module name, local atoms, imports, and export label searches, including
+  modules with empty import, export and label tables.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -193,17 +197,19 @@ existing C test suite.
   zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
   `intn_bsr` edge cases, `INT64_MIN` parsing without negation overflow,
   `intn_is_uint64` accepting short magnitudes, unaligned bit writes
-  overwriting existing bits, `unicode_is_valid_codepoint` excluding the
+  overwriting existing bits, float32 subnormal bit conversions,
+  `unicode_is_valid_codepoint` excluding the
   surrogate range endpoints, signed left-shift undefined behavior in
   `term_from_int*` for negative values and a validator heap-buffer-overflow
   on a truncated `SMALL_BIG_EXT` header. Atom table regressions cover atom
   byte lengths above 1023 being truncated, the `atom_ref` length/lock bug,
   duplicate atoms in a bulk insert, copied atoms being leaked at table
   destruction and empty copied atoms staying distinguishable from an invalid
-  index. IFF regressions cover a header-only BEAM being read past the buffer
-  and a wrapping chunk size looping forever. Module-load regressions cover a
-  null dereference on unresolved imports and long MFA names overflowing or
-  aborting the load. The term comparison regression
+  index. IFF regressions cover a header-only BEAM being read past the buffer,
+  misaligned chunk headers and a wrapping chunk size looping forever.
+  Module-load regressions cover a null dereference on unresolved imports,
+  long MFA names overflowing or aborting the load and empty tables on targets
+  where `calloc(0)` returns `NULL`. The term comparison regression
   covers improper list tails comparing against nil by term order rather than
   a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
