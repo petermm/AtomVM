@@ -117,7 +117,11 @@ existing C test suite.
   NIF over generated iolist data and algorithm atoms, checking digests
   against a pure-Rust MD5/SHA-1/SHA-2 oracle (constants derived exactly
   from the prime fractional parts and pinned to FIPS vectors) and `badarg`
-  exceptions for invalid iolists and unknown algorithms.
+  exceptions for invalid iolists and unknown algorithms. The oracle lives
+  in `src/lib.rs` and is shared with `tests/crypto_stream.rs`, which
+  drives the streaming `hash_init`/`hash_update`/`hash_final` API and
+  checks clone semantics (updates and finals do not mutate the source
+  context) with slot terms rooted in the process dictionary.
 - `tests/module_load.rs` generates minimal loadable BEAM modules (atoms
   table in short or long encoding, import/export tables, and a code chunk
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
