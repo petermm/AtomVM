@@ -51,6 +51,18 @@ fn run_ops(case: &EtsCase) -> Vec<EtsResult> {
         let code = out[pos];
         pos += 1;
         let result = match op {
+            EtsOp::LookupElement { .. } => {
+                let (term, consumed) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("result term must parse");
+                pos += consumed;
+                if code == 1 {
+                    EtsResult::WithRet(ETS_OK, term)
+                } else {
+                    // The shim reports only success/failure here; failure
+                    // codes collapse to the BadEntry sentinel in the model.
+                    EtsResult::WithRet(4, term)
+                }
+            }
             EtsOp::Create { .. }
             | EtsOp::Lookup { .. }
             | EtsOp::Take { .. }
@@ -261,6 +273,11 @@ fn ets_matches_model(case: EtsCase) {
             } => {
                 let table = &mut tables[*slot as usize];
                 let expected = update_counter_expected(table, key, counter_op, default.as_ref());
+                assert_result_eq(result, &expected, op, &case);
+            }
+            EtsOp::LookupElement { slot, key, index } => {
+                let table = &tables[*slot as usize];
+                let expected = lookup_element_expected(table, key, index);
                 assert_result_eq(result, &expected, op, &case);
             }
             EtsOp::DeleteTable { slot } => {
@@ -483,6 +500,40 @@ fn update_counter_expected(
         _ => return EtsResult::WithRet(4, CompareTerm::Nil),
     };
     replace_entry(table, key, items);
+    EtsResult::WithRet(ETS_OK, ret)
+}
+
+fn lookup_element_expected(
+    table: &TableModel,
+    key: &CompareTerm,
+    index_term: &CompareTerm,
+) -> EtsResult {
+    let fail = EtsResult::WithRet(4, CompareTerm::Nil);
+    let Some(pos) = immediate_int(index_term) else {
+        return fail;
+    };
+    if pos < 1 || !table.alive {
+        return fail;
+    }
+    let idx = (pos - 1) as usize;
+    let matched: Vec<&CompareTerm> = matching(table, key);
+    if matched.is_empty() {
+        return fail;
+    }
+    let mut elements = Vec::new();
+    for entry in &matched {
+        match entry {
+            CompareTerm::Tuple(items) if idx < items.len() => {
+                elements.push(items[idx].clone());
+            }
+            _ => return fail,
+        }
+    }
+    let ret = if matches!(table.table_type, 2 | 3) {
+        as_list(elements)
+    } else {
+        elements.into_iter().next().unwrap()
+    };
     EtsResult::WithRet(ETS_OK, ret)
 }
 
