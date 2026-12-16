@@ -608,6 +608,26 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_timer_list_new(
+            expiries: *const u64,
+            item_count: u32,
+        ) -> *mut core::ffi::c_void;
+        pub fn avm_shim_timer_list_destroy(handle: *mut core::ffi::c_void);
+        pub fn avm_shim_timer_insert(handle: *mut core::ffi::c_void, item: u32);
+        pub fn avm_shim_timer_remove(handle: *mut core::ffi::c_void, item: u32);
+        pub fn avm_shim_timer_next(handle: *mut core::ffi::c_void, now: u64);
+        pub fn avm_shim_timer_take_fired(
+            handle: *mut core::ffi::c_void,
+            out: *mut u64,
+            cap: u32,
+        ) -> u32;
+        pub fn avm_shim_timer_count(handle: *mut core::ffi::c_void) -> i32;
+        pub fn avm_shim_timer_is_empty(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_timer_set_reenter(
+            handle: *mut core::ffi::c_void,
+            on_id: i64,
+            insert_id: u32,
+        );
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -4569,6 +4589,111 @@ pub fn mailbox_cases() -> impl Gen<Value = MailboxCase> {
         MailboxCase { ops }
     })
     .with_shrink(shrink_mailbox_case)
+}
+
+// ---------------------------------------------------------------------------
+// timer list
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerOp {
+    Insert(u32),
+    Remove(u32),
+    Next(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TimerCase {
+    pub expiries: Vec<u64>,
+    pub ops: Vec<TimerOp>,
+}
+
+#[ephyra::generator]
+pub fn timer_case_support(case: &TimerCase) -> bool {
+    case.expiries.len() <= 64 && case.ops.len() <= 256
+}
+
+pub fn timer_case_metrics(case: &TimerCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_timer_case(case: &TimerCase) -> Vec<TimerCase> {
+    let mut candidates = Vec::new();
+    let empty = TimerCase {
+        expiries: case.expiries.clone(),
+        ops: Vec::new(),
+    };
+    if !case.ops.is_empty() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(timer_case_support, metrics = timer_case_metrics)]
+pub fn timer_cases() -> impl Gen<Value = TimerCase> {
+    (|g: &mut Source| {
+        let item_count = match g.index(5) {
+            0 => 0,
+            1 => 1,
+            2 => g.int(1usize..=8),
+            _ => g.int(1usize..=24),
+        };
+        let expiries: Vec<u64> = (0..item_count)
+            .map(|_| match g.index(6) {
+                0 => 0,
+                1 => *g.pick(&[1u64, 2, 5, 10]),
+                2 => g.int(0u64..=20),
+                3 => g.int(0u64..=1000),
+                _ => g.int(0u64..=u64::MAX),
+            })
+            .collect();
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=8),
+            _ => g.int(0usize..=64),
+        };
+        // Simulate membership (insertion-ordered live list) so inserts only
+        // target dead items and removes may target any item.
+        let mut live: Vec<u32> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            match g.index(6) {
+                0..=2 => {
+                    let dead: Vec<u32> = (0..item_count as u32)
+                        .filter(|i| !live.contains(i))
+                        .collect();
+                    if dead.is_empty() {
+                        ops.push(TimerOp::Next(g.int(0u64..=20)));
+                    } else {
+                        let item = dead[g.int(0usize..dead.len())];
+                        live.push(item);
+                        ops.push(TimerOp::Insert(item));
+                    }
+                }
+                3 => {
+                    if item_count == 0 {
+                        ops.push(TimerOp::Next(0));
+                    } else {
+                        let item = g.int(0u32..item_count as u32);
+                        live.retain(|&i| i != item);
+                        ops.push(TimerOp::Remove(item));
+                    }
+                }
+                _ => {
+                    let now = match g.index(4) {
+                        0 => g.int(0u64..=20),
+                        1 => g.int(0u64..=1000),
+                        _ => *g.pick(&[0u64, 1, 5, 10, u64::MAX]),
+                    };
+                    live.retain(|&i| expiries[i as usize] > now);
+                    ops.push(TimerOp::Next(now));
+                }
+            }
+        }
+        TimerCase { expiries, ops }
+    })
+    .with_shrink(shrink_timer_case)
 }
 
 // ---------------------------------------------------------------------------

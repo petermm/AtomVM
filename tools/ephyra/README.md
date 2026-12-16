@@ -104,6 +104,10 @@ existing C test suite.
   first/length sequences against a process mailbox under a real
   `Context`, modelling the LIFO outer list, FIFO inner list, and receive
   cursor (including processing more mail while the cursor is exhausted).
+- `tests/timer_list.rs` replays generated insert/remove/next sequences
+  against `TimerList` and an insertion-ordered model, checking fired sets
+  in list order, counts and emptiness, plus reentrant insertion from the
+  firing callback.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
