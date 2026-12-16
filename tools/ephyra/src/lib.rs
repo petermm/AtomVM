@@ -491,6 +491,8 @@ pub mod ffi {
             default_value: usize,
         ) -> usize;
         pub fn avm_shim_valueshashtable_has_key(table: *mut core::ffi::c_void, key: usize) -> i32;
+        pub fn avm_shim_iff_is_valid_beam(buf: *const u8, len: usize) -> bool;
+        pub fn avm_shim_scan_iff(buf: *const u8, size: i32, offsets: *mut usize, sizes: *mut usize);
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -2572,6 +2574,123 @@ pub fn values_hash_cases() -> impl Gen<Value = ValuesHashCase> {
         }
     })
     .with_shrink(shrink_values_hash_case)
+}
+
+// ---------------------------------------------------------------------------
+// BEAM IFF scanning
+// ---------------------------------------------------------------------------
+
+/// One chunk of a generated BEAM file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IffChunk {
+    pub name: [u8; 4],
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IffCase {
+    pub chunks: Vec<IffChunk>,
+}
+
+pub fn iff_align4(size: usize) -> usize {
+    size.div_ceil(4) * 4
+}
+
+/// Encodes a BEAM file: `FOR1`, big-endian total size minus 8, `BEAM`, then
+/// chunks of name, big-endian payload size, payload and zero padding to a
+/// four-byte multiple.
+pub fn encode_beam(case: &IffCase) -> Vec<u8> {
+    let total: usize = 12
+        + case
+            .chunks
+            .iter()
+            .map(|chunk| 8 + iff_align4(chunk.data.len()))
+            .sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(b"FOR1");
+    out.extend_from_slice(&((total - 8) as u32).to_be_bytes());
+    out.extend_from_slice(b"BEAM");
+    for chunk in &case.chunks {
+        out.extend_from_slice(&chunk.name);
+        out.extend_from_slice(&(chunk.data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&chunk.data);
+        let padded = iff_align4(chunk.data.len());
+        out.resize(out.len() + (padded - chunk.data.len()), 0);
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn iff_case_support(case: &IffCase) -> bool {
+    case.chunks.len() <= 16 && case.chunks.iter().all(|chunk| chunk.data.len() <= 256)
+}
+
+pub fn iff_case_metrics(case: &IffCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("chunks", case.chunks.len() as f64),
+        ("beam_len", encode_beam(case).len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_iff_case(case: &IffCase) -> Vec<IffCase> {
+    let mut candidates = Vec::new();
+    let empty = IffCase { chunks: Vec::new() };
+    if encode_beam(&empty).len() < encode_beam(case).len() {
+        candidates.push(empty);
+    }
+    if let Some(first) = case.chunks.first() {
+        let single = IffCase {
+            chunks: vec![first.clone()],
+        };
+        if encode_beam(&single).len() < encode_beam(case).len() {
+            candidates.push(single);
+        }
+    }
+    candidates
+}
+
+#[ephyra::generator(iff_case_support, metrics = iff_case_metrics)]
+pub fn iff_cases() -> impl Gen<Value = IffCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => 1,
+            2 => g.int(0usize..=4),
+            _ => g.int(0usize..=8),
+        };
+        let chunks = (0..count)
+            .map(|_| {
+                let name = match g.index(8) {
+                    0 => *b"AtU8",
+                    1 => *b"Code",
+                    2 => *g.pick(&[*b"ExpT", *b"LocT", *b"ImpT", *b"FunT"]),
+                    3 => *g.pick(&[*b"LitT", *b"LitU", *b"StrT", *b"Line"]),
+                    4 => *g.pick(&[*b"avmN", *b"Type"]),
+                    5 => *b"Xyz1",
+                    6 => *b"FOR1",
+                    _ => [
+                        g.int(0u8..=255),
+                        g.int(0u8..=255),
+                        g.int(0u8..=255),
+                        g.int(0u8..=255),
+                    ],
+                };
+                let data_len = match g.index(5) {
+                    0 => 0,
+                    1 => g.int(0usize..=8),
+                    2 => g.int(0usize..=32),
+                    _ => g.int(0usize..=128),
+                };
+                IffChunk {
+                    name,
+                    data: draw_bytes(g, data_len),
+                }
+            })
+            .collect();
+        IffCase { chunks }
+    })
+    .with_shrink(shrink_iff_case)
 }
 
 // ---------------------------------------------------------------------------

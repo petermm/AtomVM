@@ -55,6 +55,10 @@ existing C test suite.
 - `tests/valueshashtable.rs` replays generated insert/get/has-key operation
   sequences against `valueshashtable` and a hash-map model, with keys drawn
   from small pools so same-bucket chains and in-place updates dominate.
+- `tests/iff.rs` checks the BEAM IFF scanner (`iff_is_valid_beam` and
+  `scan_iff`) against a chunk-list model for generated well-formed files, and
+  pins truncated trailing headers, header-only files and chunk sizes that
+  run past the end of the file or wrap the advance arithmetic.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -80,8 +84,10 @@ existing C test suite.
   byte lengths above 1023 being truncated, the `atom_ref` length/lock bug,
   duplicate atoms in a bulk insert, copied atoms being leaked at table
   destruction and empty copied atoms staying distinguishable from an invalid
-  index. The term comparison regression covers improper list tails comparing
-  against nil by term order rather than a synthetic bottom term.
+  index. IFF regressions cover a header-only BEAM being read past the buffer
+  and a wrapping chunk size looping forever. The term comparison regression
+  covers improper list tails comparing against nil by term order rather than
+  a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`,
   `tests/erlang_tests/test_binary_to_term.erl` and
