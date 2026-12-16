@@ -5972,12 +5972,16 @@ pub fn crypto_aead_cases() -> impl Gen<Value = CryptoAeadCase> {
         };
         let ops = (0..count)
             .map(|_| {
-                let (cipher, key_bytes): (Vec<u8>, usize) = match g.index(6) {
+                let (cipher, key_bytes): (Vec<u8>, usize) = match g.index(9) {
                     0 => (b"aes_128_gcm".to_vec(), 16),
                     1 => (b"aes_192_gcm".to_vec(), 24),
                     2 => (b"aes_256_gcm".to_vec(), 32),
                     3 => (b"aes_128_gcm".to_vec(), 16),
-                    _ => (b"bogus".to_vec(), 16),
+                    4 => (b"aes_128_ccm".to_vec(), 16),
+                    5 => (b"aes_256_ccm".to_vec(), 32),
+                    6 => (b"chacha20_poly1305".to_vec(), 32),
+                    7 => (b"bogus".to_vec(), 16),
+                    _ => (b"aes_128_gcm".to_vec(), 16),
                 };
                 let key = match g.index(5) {
                     0 => CompareTerm::Binary(draw_bytes(g, key_bytes)),
