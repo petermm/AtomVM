@@ -3,12 +3,13 @@
 //! Each test pins a minimal input that previously triggered undefined
 //! behaviour, an out-of-bounds access, or an incorrect result in
 //! `src/libAtomVM/atom_table.c`, `src/libAtomVM/bitstring.c`,
-//! `src/libAtomVM/external_term.c`, `src/libAtomVM/intn.c`,
-//! `src/libAtomVM/term.c`, `src/libAtomVM/term.h` or
+//! `src/libAtomVM/external_term.c`, `src/libAtomVM/iff.c`,
+//! `src/libAtomVM/intn.c`, `src/libAtomVM/term.c`, `src/libAtomVM/term.h` or
 //! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{
-    encode_compare_desc, ffi, CompareTerm, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
+    encode_beam, encode_compare_desc, ffi, CompareTerm, IffCase, IffChunk,
+    BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
 };
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -814,4 +815,49 @@ fn term_compare_improper_list_tails_compare_against_nil() {
     );
     assert_eq!(global.compare(&improper, &proper, false), LESS);
     assert_eq!(global.compare(&proper, &improper, false), GREATER);
+}
+
+// ---------------------------------------------------------------------------
+// iff.c
+// ---------------------------------------------------------------------------
+
+fn scan_iff_tables(buf: &[u8]) -> ([usize; 12], [usize; 12]) {
+    let mut offsets = [usize::MAX; 12];
+    let mut sizes = [usize::MAX; 12];
+    unsafe {
+        ffi::avm_shim_scan_iff(
+            buf.as_ptr(),
+            buf.len() as i32,
+            offsets.as_mut_ptr(),
+            sizes.as_mut_ptr(),
+        )
+    };
+    (offsets, sizes)
+}
+
+#[test]
+fn scan_iff_header_only_beam_does_not_read_past_buffer() {
+    // The scan loop used to be a do-while that read a chunk header at offset
+    // 12 unconditionally, reading past a header-only (zero-chunk) BEAM.
+    let beam = encode_beam(&IffCase { chunks: Vec::new() });
+    let boxed: Box<[u8]> = beam.into_boxed_slice();
+    let (offsets, sizes) = scan_iff_tables(&boxed);
+    assert_eq!(offsets, [0; 12]);
+    assert_eq!(sizes, [0; 12]);
+}
+
+#[test]
+fn scan_iff_wrapping_chunk_size_does_not_loop_forever() {
+    // A chunk size whose +8 wraps in 32 bits used to make the scan advance by
+    // (almost) nothing and rescan the same header forever.
+    let mut beam = encode_beam(&IffCase {
+        chunks: vec![IffChunk {
+            name: *b"AtU8",
+            data: vec![1, 2, 3, 4],
+        }],
+    });
+    beam[12 + 4..12 + 8].copy_from_slice(&0xFFFF_FFF8u32.to_be_bytes());
+    let (offsets, sizes) = scan_iff_tables(&beam);
+    assert_eq!(offsets[0], 12);
+    assert_eq!(sizes[0], 0xFFFF_FFF8);
 }

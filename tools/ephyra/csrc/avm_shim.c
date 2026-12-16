@@ -39,6 +39,7 @@
 #include "external_term.h"
 #include "float_utils.h"
 #include "globalcontext.h"
+#include "iff.h"
 #include "intn.h"
 #include "memory.h"
 #include "term.h"
@@ -929,6 +930,19 @@ uintptr_t avm_shim_valueshashtable_get_value(
 int32_t avm_shim_valueshashtable_has_key(struct ValuesHashTable *table, uintptr_t key)
 {
     return valueshashtable_has_key(table, key);
+}
+
+bool avm_shim_iff_is_valid_beam(const uint8_t *buf, size_t len)
+{
+    if (IS_NULL_PTR(buf) || len < 4) {
+        return false;
+    }
+    return iff_is_valid_beam(buf);
+}
+
+void avm_shim_scan_iff(const uint8_t *buf, int32_t size, uintptr_t *offsets, uintptr_t *sizes)
+{
+    scan_iff(buf, (int) size, (unsigned long *) offsets, (unsigned long *) sizes);
 }
 
 size_t avm_shim_atom_table_count(struct AtomTable *table)
