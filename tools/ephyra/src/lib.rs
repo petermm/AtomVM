@@ -478,6 +478,19 @@ pub mod ffi {
         );
         pub fn avm_shim_atom_table_new() -> *mut core::ffi::c_void;
         pub fn avm_shim_atom_table_destroy(table: *mut core::ffi::c_void);
+        pub fn avm_shim_valueshashtable_new() -> *mut core::ffi::c_void;
+        pub fn avm_shim_valueshashtable_destroy(table: *mut core::ffi::c_void);
+        pub fn avm_shim_valueshashtable_insert(
+            table: *mut core::ffi::c_void,
+            key: usize,
+            value: usize,
+        ) -> i32;
+        pub fn avm_shim_valueshashtable_get_value(
+            table: *mut core::ffi::c_void,
+            key: usize,
+            default_value: usize,
+        ) -> usize;
+        pub fn avm_shim_valueshashtable_has_key(table: *mut core::ffi::c_void, key: usize) -> i32;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -2451,6 +2464,113 @@ pub fn avmpack_cases() -> impl Gen<Value = AvmPackCase> {
         }
     })
     .with_shrink(shrink_avmpack_case)
+}
+
+// ---------------------------------------------------------------------------
+// values hash table
+// ---------------------------------------------------------------------------
+
+/// One operation on a `ValuesHashTable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValuesHashOp {
+    Insert { key: usize, value: usize },
+    Get { key: usize },
+    Has { key: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValuesHashCase {
+    pub ops: Vec<ValuesHashOp>,
+    pub default_value: usize,
+}
+
+impl ValuesHashCase {
+    pub fn size(&self) -> u64 {
+        self.ops.len() as u64 * 2
+    }
+}
+
+#[ephyra::generator]
+pub fn values_hash_case_support(case: &ValuesHashCase) -> bool {
+    case.ops.len() <= 512
+}
+
+pub fn values_hash_case_metrics(case: &ValuesHashCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_values_hash_case(case: &ValuesHashCase) -> Vec<ValuesHashCase> {
+    let mut candidates = Vec::new();
+    let empty = ValuesHashCase {
+        ops: Vec::new(),
+        default_value: 0,
+    };
+    if empty.size() < case.size() {
+        candidates.push(empty);
+    }
+    if let Some(first) = case.ops.first() {
+        let single = ValuesHashCase {
+            ops: vec![*first],
+            default_value: case.default_value,
+        };
+        if single.size() < case.size() {
+            candidates.push(single);
+        }
+    }
+    candidates
+}
+
+fn gen_values_hash_key(g: &mut Source) -> usize {
+    match g.index(7) {
+        0 => g.int(0usize..=16),
+        1 => g.int(0usize..=4) * 8,
+        2 => *g.pick(&[0usize, 1, 7, 8, 9, 0xABCDEF01, 0xBBCDEF01, 0xCAFEBABE]),
+        3 => usize::MAX - g.int(0usize..=16),
+        4 => g.int(0usize..=256),
+        _ => draw_u64(g) as usize,
+    }
+}
+
+fn gen_values_hash_value(g: &mut Source) -> usize {
+    match g.index(6) {
+        0 => 0,
+        1 => *g.pick(&[1usize, 42, 0x12345678, usize::MAX]),
+        2 => g.int(0usize..=256),
+        _ => draw_u64(g) as usize,
+    }
+}
+
+#[ephyra::generator(values_hash_case_support, metrics = values_hash_case_metrics)]
+pub fn values_hash_cases() -> impl Gen<Value = ValuesHashCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=8),
+            2 => g.int(0usize..=32),
+            3 => g.int(0usize..=64),
+            _ => g.int(0usize..=256),
+        };
+        let ops = (0..count)
+            .map(|_| match g.index(10) {
+                0..=5 => ValuesHashOp::Insert {
+                    key: gen_values_hash_key(g),
+                    value: gen_values_hash_value(g),
+                },
+                6..=7 => ValuesHashOp::Get {
+                    key: gen_values_hash_key(g),
+                },
+                _ => ValuesHashOp::Has {
+                    key: gen_values_hash_key(g),
+                },
+            })
+            .collect();
+        ValuesHashCase {
+            ops,
+            default_value: gen_values_hash_value(g),
+        }
+    })
+    .with_shrink(shrink_values_hash_case)
 }
 
 // ---------------------------------------------------------------------------
