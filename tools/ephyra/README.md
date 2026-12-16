@@ -22,8 +22,8 @@ existing C test suite.
   `bitstring_insert_any_integer`/`bitstring_extract_any_integer` and the
   UTF-8/16/32 encode/decode helpers across endianness, signedness and bit
   offset boundaries. It also checks the static-inline integer fast paths and
-  term-backed UTF insert/match helpers using temporary heap binaries in the
-  shim.
+  term-backed UTF insert/match helpers and float extraction/insertion using
+  temporary heap binaries in the shim, plus the flags-to-intn options mapping.
 - `tests/unicode.rs` checks `unicode_utf8_decode`,
   `unicode_is_valid_utf8_buf` and the UTF-8 buffer helpers against Rust's
   `std::str::from_utf8` and simple reference implementations.
@@ -45,8 +45,9 @@ existing C test suite.
   found and fixed while adding these properties: signed-shift overflow in
   UTF-32 decoding and `divmnu16`, out-of-bounds reads in `intn_subu` and
   zero-input shifts, `intn_bnot`/bitwise sign-extension bugs, `intn_bsl`/
-  `intn_bsr` edge cases, `INT64_MIN` parsing without negation overflow, and
-  `intn_is_uint64` accepting short magnitudes.
+  `intn_bsr` edge cases, `INT64_MIN` parsing without negation overflow,
+  `intn_is_uint64` accepting short magnitudes and unaligned bit writes
+  overwriting existing bits.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`, so `test-erlang`
   runs them in CI without the Ephyra toolchain.

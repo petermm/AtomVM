@@ -150,8 +150,9 @@ fn copy_bits_incomplete_bytes_matches_reference_and_keeps_guards(case: CopyBitsC
 // ---------------------------------------------------------------------------
 
 use atomvm_ephyra::{
-    codepoint_cases, encoded_bytes_cases, integer_field_cases, CodepointCase, EncodedBytesCase,
-    IntegerFieldCase,
+    codepoint_cases, encoded_bytes_cases, float_field_extract_cases, float_field_insert_cases,
+    half_insert_cases, integer_field_cases, CodepointCase, EncodedBytesCase, FloatFieldExtractCase,
+    FloatFieldInsertCase, HalfInsertCase, IntegerFieldCase,
 };
 
 const BIG_ENDIAN: u32 = 0;
@@ -821,6 +822,205 @@ fn unit_source(src: &[u8], offset: usize) -> Vec<u8> {
     let mut buf = vec![0u8; avail];
     reference_copy_bits_from(&mut buf, src, offset, avail * 8);
     buf
+}
+
+fn reference_write_integer(
+    initial: &[u8],
+    offset: usize,
+    value: i64,
+    n: usize,
+    flags: u32,
+) -> Vec<u8> {
+    let mut dst = initial.to_vec();
+    for (i, bit) in reference_field_bits(value, n, flags)
+        .into_iter()
+        .enumerate()
+    {
+        let bit_pos = offset + i;
+        let mask = 1u8 << (7 - (bit_pos % 8));
+        if bit {
+            dst[bit_pos / 8] |= mask;
+        } else {
+            dst[bit_pos / 8] &= !mask;
+        }
+    }
+    dst
+}
+
+fn reference_f16_to_f64(raw: u16) -> Option<f64> {
+    let exp = (raw >> 10) & 0x1F;
+    if exp == 0x1F {
+        return None;
+    }
+    let sign = if raw & 0x8000 != 0 { -1.0f64 } else { 1.0f64 };
+    let mantissa = (raw & 0x3FF) as f64;
+    let value = if exp == 0 {
+        mantissa * 2.0f64.powi(-24)
+    } else {
+        (1.0 + mantissa / 1024.0) * 2.0f64.powi(exp as i32 - 15)
+    };
+    Some(sign * value)
+}
+
+fn reference_extract_float_field(
+    bytes: &[u8],
+    offset: usize,
+    width: u32,
+    flags: u32,
+) -> Option<f64> {
+    let raw = reference_extract_any_integer(bytes, offset, width as usize, flags);
+    match width {
+        16 => reference_f16_to_f64(raw as u16),
+        32 => {
+            let value = f32::from_bits(raw as u32);
+            if value.is_finite() {
+                Some(value as f64)
+            } else {
+                None
+            }
+        }
+        64 => {
+            let value = f64::from_bits(raw);
+            if value.is_finite() {
+                Some(value)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[ephyra::test(gen = float_field_extract_cases())]
+fn bitstring_extract_float_matches_reference(case: FloatFieldExtractCase) {
+    let mut out = 123.25f64;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_extract_float(
+            case.width as i32,
+            case.bytes.as_ptr(),
+            case.bytes.len(),
+            case.offset,
+            case.width as i32,
+            case.flags as i32,
+            &mut out,
+        )
+    };
+    match reference_extract_float_field(&case.bytes, case.offset, case.width, case.flags) {
+        Some(expected) => {
+            assert!(
+                ok,
+                "bytes={:?} offset={} width={} flags={}",
+                case.bytes, case.offset, case.width, case.flags
+            );
+            assert_eq!(
+                out.to_bits(),
+                expected.to_bits(),
+                "bytes={:?} offset={} width={} flags={}",
+                case.bytes,
+                case.offset,
+                case.width,
+                case.flags
+            );
+        }
+        None => assert!(
+            !ok,
+            "bytes={:?} offset={} width={} flags={}",
+            case.bytes, case.offset, case.width, case.flags
+        ),
+    }
+}
+
+#[ephyra::test(gen = float_field_insert_cases())]
+fn bitstring_insert_float_matches_reference(case: FloatFieldInsertCase) {
+    let value = f64::from_bits(case.bits);
+    let field_bits = if case.width == 32 {
+        (value as f32).to_bits() as u64
+    } else {
+        case.bits
+    };
+    let expected = reference_write_integer(
+        &case.initial,
+        case.offset,
+        field_bits as i64,
+        case.width as usize,
+        case.flags,
+    );
+    let mut out = guarded(&case.initial);
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_float(
+            case.width as i32,
+            case.initial.as_ptr(),
+            case.initial.len(),
+            case.offset,
+            value,
+            case.flags as i32,
+            out.as_mut_ptr().add(PAD),
+        )
+    };
+    assert!(
+        ok,
+        "bits={:#018x} offset={} width={} flags={}",
+        case.bits, case.offset, case.width, case.flags
+    );
+    assert_eq!(
+        out,
+        guarded(&expected),
+        "bits={:#018x} offset={} width={} flags={}",
+        case.bits,
+        case.offset,
+        case.width,
+        case.flags
+    );
+}
+
+#[ephyra::test(gen = half_insert_cases())]
+fn bitstring_insert_f16_exact_half_roundtrips(case: HalfInsertCase) {
+    let value = reference_f16_to_f64(case.raw).unwrap();
+    let expected =
+        reference_write_integer(&case.initial, case.offset, case.raw as i64, 16, case.flags);
+    let mut out = guarded(&case.initial);
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_float(
+            16,
+            case.initial.as_ptr(),
+            case.initial.len(),
+            case.offset,
+            value,
+            case.flags as i32,
+            out.as_mut_ptr().add(PAD),
+        )
+    };
+    assert!(
+        ok,
+        "raw={:#06x} offset={} flags={}",
+        case.raw, case.offset, case.flags
+    );
+    assert_eq!(
+        out,
+        guarded(&expected),
+        "raw={:#06x} offset={} flags={}",
+        case.raw,
+        case.offset,
+        case.flags
+    );
+}
+
+#[test]
+fn bitstring_flags_to_intn_opts_matches_reference() {
+    for flags in 0..=0x1Fu32 {
+        let mut expected = 0u32;
+        if flags & LITTLE_ENDIAN != 0 {
+            expected |= 2;
+        }
+        if flags & SIGNED != 0 {
+            expected |= 1;
+        }
+        if cfg!(target_endian = "little") && flags & NATIVE_ENDIAN != 0 {
+            expected |= 2;
+        }
+        let actual = unsafe { ffi::avm_shim_bitstring_flags_to_intn_opts(flags as i32) };
+        assert_eq!(actual, expected as i32, "flags={flags:#x}");
+    }
 }
 
 fn reference_match_utf8(bytes: &[u8]) -> Option<(u32, usize)> {
