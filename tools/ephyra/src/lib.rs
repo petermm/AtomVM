@@ -493,6 +493,13 @@ pub mod ffi {
         pub fn avm_shim_valueshashtable_has_key(table: *mut core::ffi::c_void, key: usize) -> i32;
         pub fn avm_shim_iff_is_valid_beam(buf: *const u8, len: usize) -> bool;
         pub fn avm_shim_scan_iff(buf: *const u8, size: i32, offsets: *mut usize, sizes: *mut usize);
+        pub fn avm_shim_dictionary_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -1721,6 +1728,14 @@ pub fn parse_compare_desc(bytes: &[u8]) -> Option<CompareTerm> {
     }
 }
 
+/// Parses one descriptor from the front of `bytes`, returning it together
+/// with the number of bytes consumed.
+pub fn parse_compare_desc_prefix(bytes: &[u8]) -> Option<(CompareTerm, usize)> {
+    let mut pos = 0;
+    let term = parse_compare_term_at(bytes, &mut pos, 0)?;
+    Some((term, pos))
+}
+
 /// Encodes a term in the descriptor format consumed by the comparison shim.
 pub fn encode_compare_desc(term: &CompareTerm) -> Vec<u8> {
     let mut out = Vec::new();
@@ -2691,6 +2706,179 @@ pub fn iff_cases() -> impl Gen<Value = IffCase> {
         IffCase { chunks }
     })
     .with_shrink(shrink_iff_case)
+}
+
+// ---------------------------------------------------------------------------
+// process dictionary
+// ---------------------------------------------------------------------------
+
+pub const DICT_OP_PUT: u8 = 0;
+pub const DICT_OP_GET: u8 = 1;
+pub const DICT_OP_ERASE: u8 = 2;
+
+/// One operation against the term dictionary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictOp {
+    Put {
+        key: CompareTerm,
+        value: CompareTerm,
+    },
+    Get {
+        key: CompareTerm,
+    },
+    Erase {
+        key: CompareTerm,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DictCase {
+    pub ops: Vec<DictOp>,
+}
+
+/// Encodes dictionary operations as opcode bytes followed by key (and value)
+/// descriptors.
+pub fn encode_dict_ops(case: &DictCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            DictOp::Put { key, value } => {
+                out.push(DICT_OP_PUT);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(value, &mut out);
+            }
+            DictOp::Get { key } => {
+                out.push(DICT_OP_GET);
+                encode_compare_term(key, &mut out);
+            }
+            DictOp::Erase { key } => {
+                out.push(DICT_OP_ERASE);
+                encode_compare_term(key, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn dict_key_ok(term: &CompareTerm, depth: usize) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    match term {
+        CompareTerm::Map(_) => false,
+        CompareTerm::Tuple(items) => items.iter().all(|item| dict_key_ok(item, depth + 1)),
+        CompareTerm::List(heads, tail) => {
+            heads.iter().all(|head| dict_key_ok(head, depth + 1)) && dict_key_ok(tail, depth + 1)
+        }
+        _ => true,
+    }
+}
+
+#[ephyra::generator]
+pub fn dict_case_support(case: &DictCase) -> bool {
+    case.ops.len() <= 256
+        && case.ops.iter().all(|op| match op {
+            DictOp::Put { key, .. } => dict_key_ok(key, 0),
+            DictOp::Get { key } => dict_key_ok(key, 0),
+            DictOp::Erase { key } => dict_key_ok(key, 0),
+        })
+}
+
+pub fn dict_case_metrics(case: &DictCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_dict_case(case: &DictCase) -> Vec<DictCase> {
+    let mut candidates = Vec::new();
+    let empty = DictCase { ops: Vec::new() };
+    if encode_dict_ops(&empty).len() < encode_dict_ops(case).len() {
+        candidates.push(empty);
+    }
+    let minimal = DictCase {
+        ops: vec![
+            DictOp::Put {
+                key: CompareTerm::Int(0),
+                value: CompareTerm::Int(0),
+            },
+            DictOp::Get {
+                key: CompareTerm::Int(0),
+            },
+        ],
+    };
+    if encode_dict_ops(&minimal).len() < encode_dict_ops(case).len() {
+        candidates.push(minimal);
+    }
+    candidates
+}
+
+fn gen_dict_key(g: &mut Source, depth: usize) -> CompareTerm {
+    if depth >= 3 {
+        return gen_compare_leaf(g);
+    }
+    match g.index(10) {
+        0..=6 => gen_compare_leaf(g),
+        7 => {
+            let arity = g.int(0usize..=3);
+            CompareTerm::Tuple((0..arity).map(|_| gen_dict_key(g, depth + 1)).collect())
+        }
+        8 => {
+            let count = 1 + g.int(0usize..=3);
+            let heads = (0..count).map(|_| gen_dict_key(g, depth + 1)).collect();
+            let tail = if g.bool_with(0.75) {
+                CompareTerm::Nil
+            } else {
+                gen_dict_key(g, depth + 1)
+            };
+            CompareTerm::List(heads, Box::new(tail))
+        }
+        _ => gen_compare_leaf(g),
+    }
+}
+
+#[ephyra::generator(dict_case_support, metrics = dict_case_metrics)]
+pub fn dict_cases() -> impl Gen<Value = DictCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            2 => g.int(0usize..=16),
+            3 => g.int(0usize..=48),
+            _ => g.int(0usize..=128),
+        };
+        // Simulate the dictionary so later operations often reuse live keys.
+        let mut live: Vec<CompareTerm> = Vec::new();
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = if !live.is_empty() && g.bool_with(0.55) {
+                let i = g.int(0usize..live.len());
+                live[i].clone()
+            } else {
+                gen_dict_key(g, 0)
+            };
+            match g.index(10) {
+                0..=4 => {
+                    let value = gen_compare_term(g, 0);
+                    if !live
+                        .iter()
+                        .any(|k| compare_term_values(k, &key, true) == std::cmp::Ordering::Equal)
+                    {
+                        live.push(key.clone());
+                    }
+                    ops.push(DictOp::Put { key, value });
+                }
+                5..=7 => ops.push(DictOp::Get { key }),
+                _ => {
+                    live.retain(|k| {
+                        compare_term_values(k, &key, true) != std::cmp::Ordering::Equal
+                    });
+                    ops.push(DictOp::Erase { key });
+                }
+            }
+        }
+        DictCase { ops }
+    })
+    .with_shrink(shrink_dict_case)
 }
 
 // ---------------------------------------------------------------------------
