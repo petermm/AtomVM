@@ -123,8 +123,11 @@ existing C test suite.
   checks clone semantics (updates and finals do not mutate the source
   context) with slot terms rooted in the process dictionary, and with
   `tests/crypto_mac.rs`, which checks HMAC construction (including empty
-  keys) over the same oracle, and `tests/crypto_pbkdf2.rs`, which checks
-  PBKDF2-HMAC derivation (including mbedTLS treating 0 iterations as 1).
+  keys) over the same oracle, `tests/crypto_pbkdf2.rs`, which checks
+  PBKDF2-HMAC derivation (including mbedTLS treating 0 iterations as 1),
+  and `tests/crypto_mac_stream.rs`, which drives the streaming
+  `mac_init`/`mac_update`/`mac_final`/`mac_finalN` API over HMAC and CMAC
+  (RFC 4493 oracle) with slot terms rooted in the process dictionary.
 - `tests/crypto_one_time.rs` drives `crypto:crypto_one_time/4,5` (AES
   ECB/CBC/CFB128/CTR) through its registered NIF against a pure-Rust AES
   oracle (S-box derived by GF(2^8) inversion, pinned to FIPS-197 vectors),
