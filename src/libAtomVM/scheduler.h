@@ -111,6 +111,15 @@ void scheduler_set_timeout(Context *ctx, avm_int64_t timeout);
 void scheduler_cancel_timeout(Context *ctx);
 
 /**
+ * @brief Runs one expired context timer callback.
+ *
+ * @details Exposed for deterministic scheduler timer tests; normal scheduling
+ * reaches this through update_timer_list.
+ * @param it the expired TimerListItem embedded in a Context.
+ */
+void scheduler_timeout_callback(struct TimerListItem *it);
+
+/**
  * @brief Entry point for schedulers.
  *
  * @param glb the global context.
