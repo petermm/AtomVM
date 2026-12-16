@@ -48,63 +48,85 @@ void scan_iff(const void *iff_binary, int buf_size, unsigned long *offsets, unsi
     memset(offsets, 0, sizeof(unsigned long) * MAX_OFFS);
     memset(sizes, 0, sizeof(unsigned long) * MAX_SIZES);
 
-    int current_pos = 12;
-
-    uint32_t iff_size = READ_32_UNALIGNED(data + 4);
-    int file_size = iff_size;
-    if (UNLIKELY(buf_size < file_size)) {
-        fprintf(stderr, "error: buffer holding IFF is smaller than IFF size: %i\n", buf_size);
+    if (UNLIKELY(buf_size < 12)) {
+        fprintf(stderr, "error: buffer holding IFF is smaller than IFF header: %i\n", buf_size);
         // TODO: return error instead of crashing
         AVM_ABORT();
     }
 
-    do {
+    uint32_t iff_size = READ_32_UNALIGNED(data + 4);
+    if (UNLIKELY((uint32_t) buf_size < iff_size)) {
+        fprintf(stderr, "error: buffer holding IFF is smaller than IFF size: %i\n", buf_size);
+        // TODO: return error instead of crashing
+        AVM_ABORT();
+    }
+    // iff_size is the file size minus the 8-byte FOR1/size prefix, and the
+    // check above bounds it by buf_size, so the cast cannot overflow.
+    int file_size = (int) iff_size;
+    // The chunk region ends at iff_size + 8, clamped to the actual buffer
+    // (a size field claiming up to 8 bytes more than the buffer holds is
+    // tolerated by the check above).
+    int64_t scan_limit_wide = (int64_t) file_size + 8;
+    int scan_limit = scan_limit_wide > buf_size ? buf_size : (int) scan_limit_wide;
+
+    int current_pos = 12;
+    // A chunk header needs 8 bytes, so an empty file, a truncated trailing
+    // header, or a header landing exactly at the end must stop the scan
+    // instead of reading past the buffer.
+    while (current_pos + 8 <= scan_limit) {
         struct IFFRecord *current_record = (struct IFFRecord *) (data + current_pos);
+        uint32_t chunk_size = ENDIAN_SWAP_32(current_record->size);
 
         if (!memcmp(current_record->name, "AtU8", 4)) {
             offsets[AT8U] = current_pos;
-            sizes[AT8U] = ENDIAN_SWAP_32(current_record->size);
+            sizes[AT8U] = chunk_size;
 
         } else if (!memcmp(current_record->name, "Code", 4)) {
             offsets[CODE] = current_pos;
-            sizes[CODE] = ENDIAN_SWAP_32(current_record->size);
+            sizes[CODE] = chunk_size;
 
         } else if (!memcmp(current_record->name, "ExpT", 4)) {
             offsets[EXPT] = current_pos;
-            sizes[EXPT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[EXPT] = chunk_size;
 
         } else if (!memcmp(current_record->name, "LocT", 4)) {
             offsets[LOCT] = current_pos;
-            sizes[LOCT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[LOCT] = chunk_size;
 
         } else if (!memcmp(current_record->name, "LitT", 4)) {
             offsets[LITT] = current_pos;
-            sizes[LITT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[LITT] = chunk_size;
 
         } else if (!memcmp(current_record->name, "LitU", 4)) {
             offsets[LITU] = current_pos;
-            sizes[LITU] = ENDIAN_SWAP_32(current_record->size);
+            sizes[LITU] = chunk_size;
 
         } else if (!memcmp(current_record->name, "ImpT", 4)) {
             offsets[IMPT] = current_pos;
-            sizes[IMPT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[IMPT] = chunk_size;
         } else if (!memcmp(current_record->name, "FunT", 4)) {
             offsets[FUNT] = current_pos;
-            sizes[FUNT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[FUNT] = chunk_size;
         } else if (!memcmp(current_record->name, "StrT", 4)) {
             offsets[STRT] = current_pos;
-            sizes[STRT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[STRT] = chunk_size;
         } else if (!memcmp(current_record->name, "Line", 4)) {
             offsets[LINT] = current_pos;
-            sizes[LINT] = ENDIAN_SWAP_32(current_record->size);
+            sizes[LINT] = chunk_size;
         } else if (!memcmp(current_record->name, "avmN", 4)) {
             offsets[AVMN] = current_pos;
-            sizes[AVMN] = ENDIAN_SWAP_32(current_record->size);
+            sizes[AVMN] = chunk_size;
         } else if (!memcmp(current_record->name, "Type", 4)) {
             offsets[TYPE] = current_pos;
-            sizes[TYPE] = ENDIAN_SWAP_32(current_record->size);
+            sizes[TYPE] = chunk_size;
         }
 
-        current_pos += iff_align(ENDIAN_SWAP_32(current_record->size) + 8);
-    } while (current_pos < file_size);
+        // A chunk claiming more than the rest of the file ends the scan:
+        // following its size could overflow the advance arithmetic and wrap
+        // back into the buffer (looping forever).
+        if (UNLIKELY(chunk_size > (uint32_t) (scan_limit - current_pos - 8))) {
+            break;
+        }
+        current_pos += (int) iff_align(chunk_size + 8);
+    }
 }
