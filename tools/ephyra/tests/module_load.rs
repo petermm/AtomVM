@@ -4,7 +4,10 @@
 //! int_call_end. Loading must succeed and report back the module name, the
 //! local atoms in order, the imports, and export label searches.
 
-use atomvm_ephyra::{beam_cases, encode_module_beam, ffi, BeamCase};
+use atomvm_ephyra::{
+    beam_cases, encode_module_beam, encode_module_beam_with_line, ffi, module_line_cases, BeamCase,
+    ModuleLineCase,
+};
 use std::ffi::c_void;
 
 struct Global(*mut c_void);
@@ -31,7 +34,10 @@ struct Loaded {
 }
 
 fn load(case: &BeamCase) -> Option<Loaded> {
-    let beam = encode_module_beam(case);
+    load_beam(&encode_module_beam(case))
+}
+
+fn load_beam(beam: &[u8]) -> Option<Loaded> {
     let global = Global::new();
     let mut out = vec![0u8; 1 << 16];
     let mut out_len = usize::MAX;
@@ -121,6 +127,14 @@ fn module_load_matches_model(case: BeamCase) {
             .unwrap_or(0);
         assert_eq!(loaded.labels[i], expected, "export {i} case={case:?}");
     }
+}
+
+#[ephyra::test(gen = module_line_cases())]
+fn module_load_handles_line_chunks_safely(case: ModuleLineCase) {
+    let beam = encode_module_beam_with_line(&case.chunk);
+    let loaded = load_beam(&beam)
+        .unwrap_or_else(|| panic!("valid module with Line chunk must load: {case:?}"));
+    assert_eq!(loaded.name, b"m".to_vec(), "case={case:?}");
 }
 
 #[test]

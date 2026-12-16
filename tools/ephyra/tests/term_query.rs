@@ -15,7 +15,7 @@ use atomvm_ephyra::{
     TQ_IS_LOCAL_PID, TQ_IS_LOCAL_PID_OR_PORT, TQ_IS_LOCAL_PORT, TQ_IS_LOCAL_REFERENCE, TQ_IS_MAP,
     TQ_IS_NEG_BOXED_INTEGER, TQ_IS_NEG_INT, TQ_IS_NIL, TQ_IS_NONEMPTY_LIST, TQ_IS_NON_NEG_INT,
     TQ_IS_PID, TQ_IS_PORT, TQ_IS_POS_BOXED_INTEGER, TQ_IS_POS_INT, TQ_IS_REFERENCE,
-    TQ_IS_SUB_BINARY, TQ_IS_TUPLE, TQ_IS_UINT8,
+    TQ_IS_REFC_BINARY, TQ_IS_SUB_BINARY, TQ_IS_TUPLE, TQ_IS_UINT8,
 };
 
 const IMMEDIATE_MIN: i64 = -(1i64 << 59);
@@ -115,11 +115,13 @@ fn predicate(kind: u8, term: &CompareTerm) -> bool {
                 TQ_IS_LOCAL_PORT | TQ_IS_PORT | TQ_IS_LOCAL_PID_OR_PORT
             )
         }
-        CompareTerm::Binary(_) => {
-            matches!(
-                kind,
-                TQ_IS_BITSTRING | TQ_IS_BINARY | TQ_IS_HEAP_BINARY | TQ_IS_BOXED
-            )
+        CompareTerm::Binary(bytes) => {
+            let term_bytes = std::mem::size_of::<usize>();
+            let refc_min = if term_bytes == 8 { 64 } else { 32 };
+            let heap_binary = bytes.len() < refc_min;
+            matches!(kind, TQ_IS_BITSTRING | TQ_IS_BINARY | TQ_IS_BOXED)
+                || (kind == TQ_IS_HEAP_BINARY && heap_binary)
+                || (kind == TQ_IS_REFC_BINARY && !heap_binary)
         }
         CompareTerm::Bitstring { .. } => {
             matches!(kind, TQ_IS_BITSTRING | TQ_IS_SUB_BINARY | TQ_IS_BOXED)

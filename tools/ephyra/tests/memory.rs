@@ -38,9 +38,15 @@ fn run_memory(term: &CompareTerm) -> (CompareTerm, u64, CompareTerm) {
 }
 
 fn binary_estimate(len: usize) -> u64 {
-    // Heap binary: header word plus a size word and the data words
-    // (data_in_terms(len) = ceil(len/8) + 1 on 64-bit, plus the header).
-    ((len + 7) / 8 + 2) as u64
+    let term_bytes = std::mem::size_of::<usize>();
+    let refc_min = if term_bytes == 8 { 64 } else { 32 };
+    if len >= refc_min {
+        // Refc binary: six boxed words in the heap plus malloc'd data.
+        6
+    } else {
+        // Heap binary: header plus ceil(len/term_bytes) + 1 data words.
+        ((len + term_bytes - 1) / term_bytes + 2) as u64
+    }
 }
 
 fn estimate_model(term: &CompareTerm) -> u64 {
@@ -120,6 +126,15 @@ fn memory_estimate_known_terms() {
         ),
         (CompareTerm::Binary(vec![]), binary_estimate(0)),
         (CompareTerm::Binary(vec![0u8; 8]), binary_estimate(8)),
+        (CompareTerm::Binary(vec![0u8; 64]), 6),
+        (CompareTerm::Binary(vec![0u8; 1024]), 6),
+        (
+            CompareTerm::Bitstring {
+                bytes: vec![0u8; 64],
+                bits: 64 * 8 - 3,
+            },
+            10,
+        ),
         (
             CompareTerm::Map(vec![(
                 CompareTerm::Atom(b"a".to_vec()),

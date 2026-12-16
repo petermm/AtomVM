@@ -92,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   byte-wise so buffers without 4-byte alignment are handled safely
 - Fixed loading modules with no labels, imports or literals on targets where `calloc(0)`
   returns `NULL` (such as ESP32/newlib)
+- Fixed the BEAM `Line` chunk validator reading past the end of a truncated line-ref
+  table or extended location tag
 - Fixed float32 bitstring extraction and construction losing or mis-rounding subnormal values
   on targets whose float conversion shims flush denormals (such as RP2040)
 - Fixed `socket:connect/2` (and so `ssl:connect` and `gen_tcp:connect` with
