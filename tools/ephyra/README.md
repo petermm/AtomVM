@@ -73,6 +73,10 @@ existing C test suite.
   `TempStack` and a vector model, checking LIFO order and emptiness after
   every operation, with capacities clustered around the inline-buffer
   boundary where the stack splices between its inline and heap buffers.
+- `tests/list.rs` replays generated prepend/append/remove/insert-after/
+  insert-before sequences over a fixed node pool against the intrusive
+  list helpers and a vector model, walking the list in both directions
+  (next and prev links) after every operation.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
