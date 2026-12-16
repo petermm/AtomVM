@@ -651,6 +651,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_pbkdf2_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_crypto_aead_run(
             ops: *const u8,
             ops_len: usize,
@@ -6200,6 +6207,148 @@ pub fn aes_decrypt_block(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
     }
     add_round_key(&mut state, &words, 0);
     state
+}
+
+// HMAC construction over the hash oracle above, shared by the mac and pbkdf2 suites.
+pub fn oracle_hash(algo: &[u8], data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    // (digest, block size)
+    match algo {
+        b"md5" => Some((md5(data).to_vec(), 64)),
+        b"sha" => Some((sha1(data).to_vec(), 64)),
+        b"sha224" => Some((sha256_with_iv(data, &SHA224_IV)[..28].to_vec(), 64)),
+        b"sha256" => Some((sha256_with_iv(data, &SHA256_IV).to_vec(), 64)),
+        b"sha384" => Some((sha512_with_iv(data, &SHA384_IV)[..48].to_vec(), 128)),
+        b"sha512" => Some((sha512_with_iv(data, &SHA512_IV).to_vec(), 128)),
+        _ => None,
+    }
+}
+
+pub fn oracle_hmac(algo: &[u8], key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
+    let (_, block_size) = oracle_hash(algo, b"")?;
+    let mut key_block = vec![0u8; block_size];
+    if key.len() > block_size {
+        let hashed = oracle_hash(algo, key)?.0;
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let ipad: Vec<u8> = key_block.iter().map(|b| b ^ 0x36).collect();
+    let opad: Vec<u8> = key_block.iter().map(|b| b ^ 0x5c).collect();
+    let mut inner: Vec<u8> = ipad;
+    inner.extend_from_slice(data);
+    let inner_digest = oracle_hash(algo, &inner)?.0;
+    let mut outer = opad;
+    outer.extend_from_slice(&inner_digest);
+    oracle_hash(algo, &outer).map(|(digest, _)| digest)
+}
+
+// ---------------------------------------------------------------------------
+// crypto pbkdf2
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoPbkdf2Op {
+    pub digest: Vec<u8>,
+    pub password: CompareTerm,
+    pub salt: CompareTerm,
+    pub iterations: CompareTerm,
+    pub key_len: CompareTerm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoPbkdf2Case {
+    pub ops: Vec<CryptoPbkdf2Op>,
+}
+
+pub fn encode_crypto_pbkdf2_ops(case: &CryptoPbkdf2Case) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        out.extend_from_slice(&(op.digest.len() as u16).to_le_bytes());
+        out.extend_from_slice(&op.digest);
+        encode_compare_term(&op.password, &mut out);
+        encode_compare_term(&op.salt, &mut out);
+        encode_compare_term(&op.iterations, &mut out);
+        encode_compare_term(&op.key_len, &mut out);
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_pbkdf2_case_support(case: &CryptoPbkdf2Case) -> bool {
+    case.ops.len() <= 64 && case.ops.iter().all(|op| op.digest.len() <= 254)
+}
+
+pub fn crypto_pbkdf2_case_metrics(
+    case: &CryptoPbkdf2Case,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_pbkdf2_case(case: &CryptoPbkdf2Case) -> Vec<CryptoPbkdf2Case> {
+    let mut candidates = Vec::new();
+    let empty = CryptoPbkdf2Case { ops: Vec::new() };
+    if encode_crypto_pbkdf2_ops(&empty).len() < encode_crypto_pbkdf2_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_pbkdf2_case_support, metrics = crypto_pbkdf2_case_metrics)]
+pub fn crypto_pbkdf2_cases() -> impl Gen<Value = CryptoPbkdf2Case> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=3),
+            _ => g.int(0usize..=12),
+        };
+        let ops = (0..count)
+            .map(|_| {
+                let digest = match g.index(8) {
+                    0 => b"sha".to_vec(),
+                    1 => b"sha224".to_vec(),
+                    2 => b"sha256".to_vec(),
+                    3 => b"sha384".to_vec(),
+                    4 => b"sha512".to_vec(),
+                    5 => b"md5".to_vec(),
+                    6 => b"bogus".to_vec(),
+                    _ => b"sha999".to_vec(),
+                };
+                let iterations = match g.index(6) {
+                    0 => CompareTerm::Int(*g.pick(&[1i64, 2, 3, 100])),
+                    1 => CompareTerm::Int(g.int(1i64..=50)),
+                    2 => CompareTerm::Int(0),
+                    3 => CompareTerm::Int(-1),
+                    4 => CompareTerm::Int(1i64 << 40),
+                    _ => match gen_compare_leaf(g) {
+                        CompareTerm::Int(v) if v > 100_000 => CompareTerm::Int(2),
+                        other => other,
+                    },
+                };
+                let key_len = match g.index(6) {
+                    0 => CompareTerm::Int(*g.pick(&[16i64, 20, 32, 64])),
+                    1 => CompareTerm::Int(g.int(1i64..=64)),
+                    2 => CompareTerm::Int(0),
+                    3 => CompareTerm::Int(-5),
+                    4 => CompareTerm::Int(i64::MAX),
+                    _ => match gen_compare_leaf(g) {
+                        CompareTerm::Int(v) if v > 4096 => CompareTerm::Int(20),
+                        other => other,
+                    },
+                };
+                CryptoPbkdf2Op {
+                    digest,
+                    password: gen_iolist(g, 0),
+                    salt: gen_iolist(g, 0),
+                    iterations,
+                    key_len,
+                }
+            })
+            .collect();
+        CryptoPbkdf2Case { ops }
+    })
+    .with_shrink(shrink_crypto_pbkdf2_case)
 }
 
 // ---------------------------------------------------------------------------
