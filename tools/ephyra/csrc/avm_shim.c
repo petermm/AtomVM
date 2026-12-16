@@ -1546,7 +1546,7 @@ static bool avm_shim_external_desc_heap_bound(
         }
         case AVM_SHIM_DESC_BINARY: {
             uint16_t len;
-            if (!avm_shim_take_u16le(p, end, &len) || len >= REFC_BINARY_MIN
+            if (!avm_shim_take_u16le(p, end, &len)
                 || *p > end || (size_t) (end - *p) < len) {
                 return false;
             }
@@ -1702,13 +1702,13 @@ static term avm_shim_build_external_desc(
         }
         case AVM_SHIM_DESC_BINARY: {
             uint16_t len;
-            if (!avm_shim_take_u16le(p, end, &len) || len >= REFC_BINARY_MIN
+            if (!avm_shim_take_u16le(p, end, &len)
                 || *p > end || (size_t) (end - *p) < len) {
                 return term_invalid_term();
             }
             const uint8_t *data = *p;
             *p += len;
-            return term_from_literal_binary(data, len, heap, NULL);
+            return term_from_literal_binary(data, len, heap, glb);
         }
         case AVM_SHIM_DESC_BITSTRING: {
             uint8_t trailing;
@@ -4877,6 +4877,337 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
                 ok = avm_shim_desc_write_u8(&writer, 1)
                     && avm_shim_desc_write_u64le(&writer, (uint64_t) mac_len)
                     && avm_shim_desc_write(&writer, term_binary_data(ret), mac_len);
+            }
+        }
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// ECDSA key generation/sign/verify operations. The stream is a sequence of:
+//   0 genkey: curve atom (u16le length + bytes)        -> ok byte (slot per success)
+//   1 sign:   slot u8, hash atom (u16le len + bytes), data descriptor
+//             -> ok byte + (u64le len + DER signature bytes | exception descriptor)
+//   2 verify: slot u8, hash atom, data descriptor, signature (u16le len + bytes)
+//             -> ok byte + result descriptor (true/false atom) on success,
+//                exception descriptor on failure
+// Slots hold the {priv, pub} tuple terms returned by generate_key, rooted
+// in the process dictionary under synthetic atom keys; the curve atom is
+// stored alongside under a companion key.
+#define AVM_SHIM_ECDSA_GENKEY 0
+#define AVM_SHIM_ECDSA_SIGN 1
+#define AVM_SHIM_ECDSA_VERIFY 2
+
+static term avm_shim_ecdsa_slot_key(GlobalContext *glb, const char *prefix, size_t slot)
+{
+    char name[48];
+    int len = snprintf(name, sizeof(name), "$ephyra_%s_%zu", prefix, slot);
+    return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
+}
+
+static bool avm_shim_ecdsa_store_slot(Context *ctx, size_t slot, term keys, term curve)
+{
+    term old;
+    term keys_key = avm_shim_ecdsa_slot_key(ctx->global, "priv", slot);
+    term curve_key = avm_shim_ecdsa_slot_key(ctx->global, "curve", slot);
+    return !term_is_invalid_term(keys_key) && !term_is_invalid_term(curve_key)
+        && dictionary_put(&ctx->dictionary, keys_key, keys, &old, ctx->global) == DictionaryOk
+        && dictionary_put(&ctx->dictionary, curve_key, curve, &old, ctx->global) == DictionaryOk;
+}
+
+static bool avm_shim_ecdsa_load_slot(Context *ctx, size_t slot, term *keys, term *curve)
+{
+    term keys_key = avm_shim_ecdsa_slot_key(ctx->global, "priv", slot);
+    term curve_key = avm_shim_ecdsa_slot_key(ctx->global, "curve", slot);
+    return !term_is_invalid_term(keys_key) && !term_is_invalid_term(curve_key)
+        && dictionary_get(&ctx->dictionary, keys_key, keys, ctx->global) == DictionaryOk
+        && dictionary_get(&ctx->dictionary, curve_key, curve, ctx->global) == DictionaryOk;
+}
+
+static term avm_shim_ecdsa_key_list(Heap *heap, term key_binary, term curve)
+{
+    term pair_list = term_list_prepend(curve, term_nil(), heap);
+    return term_list_prepend(key_binary, pair_list, heap);
+}
+
+bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        switch (opcode) {
+            case AVM_SHIM_ECDSA_GENKEY: {
+                uint16_t len;
+                if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                    || (size_t) (end - scan) < len) {
+                    return false;
+                }
+                scan += len;
+                break;
+            }
+            case 3:
+            case 4: {
+                uint16_t len;
+                if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                    || (size_t) (end - scan) < len) {
+                    return false;
+                }
+                scan += len;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                if (opcode == 4) {
+                    if (!avm_shim_take_u16le(&scan, end, &len)
+                        || (size_t) (end - scan) < len) {
+                        return false;
+                    }
+                    scan += len;
+                }
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            }
+            case AVM_SHIM_ECDSA_SIGN:
+            case AVM_SHIM_ECDSA_VERIFY: {
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                uint16_t len;
+                if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                    || (size_t) (end - scan) < len) {
+                    return false;
+                }
+                scan += len;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                if (opcode == AVM_SHIM_ECDSA_VERIFY) {
+                    if (!avm_shim_take_u16le(&scan, end, &len)
+                        || (size_t) (end - scan) < len) {
+                        return false;
+                    }
+                    scan += len;
+                }
+                break;
+            }
+            default:
+                return false;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *genkey_nif = otp_crypto_nif_get_nif("crypto:generate_key/2");
+    const struct Nif *sign_nif = otp_crypto_nif_get_nif("crypto:sign/4");
+    const struct Nif *verify_nif = otp_crypto_nif_get_nif("crypto:verify/5");
+    if (IS_NULL_PTR(genkey_nif) || IS_NULL_PTR(sign_nif) || IS_NULL_PTR(verify_nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 64 * op_count + 4096) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    size_t slot_count = 0;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        if (opcode == AVM_SHIM_ECDSA_GENKEY) {
+            uint16_t len;
+            if (!avm_shim_take_u16le(&p, end, &len) || len > 254
+                || (size_t) (end - p) < len) {
+                ok = false;
+                break;
+            }
+            term curve = globalcontext_insert_atom_maybe_copy(glb, p, len, true);
+            p += len;
+            if (UNLIKELY(term_is_invalid_term(curve))) {
+                ok = false;
+                break;
+            }
+            term curve_param = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) "ecdh", 4, true);
+            term argv[2] = { curve_param, curve };
+            ctx->exception_reason = term_invalid_term();
+            term ret = genkey_nif->nif_ptr(ctx, 2, argv);
+            ctx->exception_reason = term_invalid_term();
+            bool success = !term_is_invalid_term(ret);
+            if (success) {
+                if (slot_count >= 255
+                    || !avm_shim_ecdsa_store_slot(ctx, slot_count, ret, curve)) {
+                    ok = false;
+                    break;
+                }
+                slot_count++;
+            } else {
+                ret = term_nil();
+            }
+            ok = avm_shim_desc_write_u8(&writer, success ? 1 : 0)
+                && avm_shim_write_term_desc(&writer, ret, glb, 0);
+        } else if (opcode == 3 || opcode == 4) {
+            uint16_t hash_len;
+            if (!avm_shim_take_u16le(&p, end, &hash_len) || hash_len > 254
+                || (size_t) (end - p) < hash_len) {
+                ok = false;
+                break;
+            }
+            term hash = globalcontext_insert_atom_maybe_copy(glb, p, hash_len, true);
+            p += hash_len;
+            term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(hash) || term_is_invalid_term(data))) {
+                ok = false;
+                break;
+            }
+            term ecdsa_atom = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) "ecdsa", 5, true);
+            if (opcode == 3) {
+                term key_list = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(key_list) || term_is_invalid_term(ecdsa_atom))) {
+                    ok = false;
+                    break;
+                }
+                term argv[4] = { ecdsa_atom, hash, data, key_list };
+                ctx->exception_reason = term_invalid_term();
+                term ret = sign_nif->nif_ptr(ctx, 4, argv);
+                if (term_is_invalid_term(ret)) {
+                    term reason = ctx->exception_reason;
+                    ctx->exception_reason = term_invalid_term();
+                    ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, reason, glb, 0);
+                } else {
+                    ctx->exception_reason = term_invalid_term();
+                    size_t sig_len = term_binary_size(ret);
+                    ok = avm_shim_desc_write_u8(&writer, 1)
+                        && avm_shim_desc_write_u64le(&writer, (uint64_t) sig_len)
+                        && avm_shim_desc_write(&writer, term_binary_data(ret), sig_len);
+                }
+            } else {
+                uint16_t sig_len;
+                if (!avm_shim_take_u16le(&p, end, &sig_len)
+                    || (size_t) (end - p) < sig_len) {
+                    ok = false;
+                    break;
+                }
+                term sig = term_from_literal_binary(p, sig_len, &heap, glb);
+                p += sig_len;
+                term key_list = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(sig) || term_is_invalid_term(key_list)
+                        || term_is_invalid_term(ecdsa_atom))) {
+                    ok = false;
+                    break;
+                }
+                term argv[5] = { ecdsa_atom, hash, data, sig, key_list };
+                ctx->exception_reason = term_invalid_term();
+                term ret = verify_nif->nif_ptr(ctx, 5, argv);
+                if (term_is_invalid_term(ret)) {
+                    term reason = ctx->exception_reason;
+                    ctx->exception_reason = term_invalid_term();
+                    ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, reason, glb, 0);
+                } else {
+                    ctx->exception_reason = term_invalid_term();
+                    ok = avm_shim_desc_write_u8(&writer, 1)
+                        && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                }
+            }
+        } else {
+            uint8_t slot = *p++;
+            uint16_t hash_len;
+            if (!avm_shim_take_u16le(&p, end, &hash_len) || hash_len > 254
+                || (size_t) (end - p) < hash_len) {
+                ok = false;
+                break;
+            }
+            term hash = globalcontext_insert_atom_maybe_copy(glb, p, hash_len, true);
+            p += hash_len;
+            term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            term keys;
+            term curve;
+            if (UNLIKELY(term_is_invalid_term(hash) || term_is_invalid_term(data)
+                    || slot >= slot_count
+                    || !avm_shim_ecdsa_load_slot(ctx, slot, &keys, &curve))) {
+                ok = false;
+                break;
+            }
+            term ecdsa_atom = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) "ecdsa", 5, true);
+            if (UNLIKELY(term_is_invalid_term(ecdsa_atom))) {
+                ok = false;
+                break;
+            }
+            if (opcode == AVM_SHIM_ECDSA_SIGN) {
+                // generate_key returns {Pub, Priv}.
+                term priv = term_get_tuple_element(keys, 1);
+                term key_list = avm_shim_ecdsa_key_list(&heap, priv, curve);
+                term argv[4] = { ecdsa_atom, hash, data, key_list };
+                ctx->exception_reason = term_invalid_term();
+                term ret = sign_nif->nif_ptr(ctx, 4, argv);
+                if (term_is_invalid_term(ret)) {
+                    term reason = ctx->exception_reason;
+                    ctx->exception_reason = term_invalid_term();
+                    ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, reason, glb, 0);
+                } else {
+                    ctx->exception_reason = term_invalid_term();
+                    size_t sig_len = term_binary_size(ret);
+                    ok = avm_shim_desc_write_u8(&writer, 1)
+                        && avm_shim_desc_write_u64le(&writer, (uint64_t) sig_len)
+                        && avm_shim_desc_write(&writer, term_binary_data(ret), sig_len);
+                }
+            } else {
+                uint16_t sig_len;
+                if (!avm_shim_take_u16le(&p, end, &sig_len)
+                    || (size_t) (end - p) < sig_len) {
+                    ok = false;
+                    break;
+                }
+                term sig = term_from_literal_binary(p, sig_len, &heap, glb);
+                p += sig_len;
+                term pub = term_get_tuple_element(keys, 0);
+                term key_list = avm_shim_ecdsa_key_list(&heap, pub, curve);
+                term argv[5] = { ecdsa_atom, hash, data, sig, key_list };
+                ctx->exception_reason = term_invalid_term();
+                term ret = verify_nif->nif_ptr(ctx, 5, argv);
+                if (term_is_invalid_term(ret)) {
+                    term reason = ctx->exception_reason;
+                    ctx->exception_reason = term_invalid_term();
+                    ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, reason, glb, 0);
+                } else {
+                    ctx->exception_reason = term_invalid_term();
+                    ok = avm_shim_desc_write_u8(&writer, 1)
+                        && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                }
             }
         }
     }
