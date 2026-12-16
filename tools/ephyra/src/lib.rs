@@ -205,6 +205,17 @@ pub mod ffi {
             required_stack: *mut usize,
             bytes_read: *mut usize,
         ) -> bool;
+        pub fn avm_shim_global_new() -> *mut core::ffi::c_void;
+        pub fn avm_shim_global_destroy(glb: *mut core::ffi::c_void);
+        pub fn avm_shim_term_compare_desc(
+            glb: *mut core::ffi::c_void,
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+            exact: bool,
+            result: *mut i32,
+        ) -> bool;
         pub fn avm_shim_intn_cmpu(a: *const u32, a_len: usize, b: *const u32, b_len: usize) -> i32;
         pub fn avm_shim_intn_cmp(
             a: *const u32,
@@ -1304,6 +1315,874 @@ pub fn raw_external_cases() -> impl Gen<Value = RawExternalCase> {
         RawExternalCase { bytes }
     })
     .with_shrink(shrink_raw_external_case)
+}
+
+// ---------------------------------------------------------------------------
+// term comparison
+// ---------------------------------------------------------------------------
+
+const COMPARE_DESC_ATOM: u8 = 9;
+const COMPARE_DESC_REF: u8 = 10;
+const COMPARE_DESC_PID: u8 = 11;
+const COMPARE_DESC_PORT: u8 = 12;
+
+/// A term model that mirrors the ordering implemented by `term_compare`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompareTerm {
+    Nil,
+    Int(i64),
+    Float(u64),
+    Atom(Vec<u8>),
+    Ref(u64),
+    Pid(u32),
+    Port(u32),
+    Binary(Vec<u8>),
+    Bitstring { bytes: Vec<u8>, bits: usize },
+    Tuple(Vec<CompareTerm>),
+    List(Vec<CompareTerm>, Box<CompareTerm>),
+    Map(Vec<(CompareTerm, CompareTerm)>),
+}
+
+impl CompareTerm {
+    fn type_rank(&self) -> u8 {
+        match self {
+            CompareTerm::Int(_) => 1,
+            CompareTerm::Float(_) => 2,
+            CompareTerm::Atom(_) => 3,
+            CompareTerm::Ref(_) => 4,
+            CompareTerm::Port(_) => 6,
+            CompareTerm::Pid(_) => 7,
+            CompareTerm::Tuple(_) => 8,
+            CompareTerm::Map(_) => 9,
+            CompareTerm::Nil => 10,
+            CompareTerm::List(_, _) => 11,
+            CompareTerm::Binary(_) | CompareTerm::Bitstring { .. } => 12,
+        }
+    }
+
+    fn is_numeric(&self) -> bool {
+        matches!(self, CompareTerm::Int(_) | CompareTerm::Float(_))
+    }
+}
+
+/// Ordering of two finite float bit patterns, matching `term_compare` (where
+/// `-0.0` and `0.0` compare equal).
+fn compare_float_bits(a: u64, b: u64) -> std::cmp::Ordering {
+    let a = f64::from_bits(a);
+    let b = f64::from_bits(b);
+    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn compare_as_float(t: &CompareTerm) -> f64 {
+    match t {
+        CompareTerm::Int(value) => *value as f64,
+        CompareTerm::Float(bits) => f64::from_bits(*bits),
+        _ => unreachable!("not a numeric term"),
+    }
+}
+
+fn compare_bits(a: &[u8], a_bits: usize, b: &[u8], b_bits: usize) -> std::cmp::Ordering {
+    let common = a_bits.min(b_bits);
+    for bit in 0..common {
+        let a_byte = a.get(bit / 8).copied().unwrap_or(0);
+        let b_byte = b.get(bit / 8).copied().unwrap_or(0);
+        let a_bit = (a_byte >> (7 - bit % 8)) & 1;
+        let b_bit = (b_byte >> (7 - bit % 8)) & 1;
+        if a_bit != b_bit {
+            return a_bit.cmp(&b_bit);
+        }
+    }
+    a_bits.cmp(&b_bits)
+}
+
+// List tails are compared like any other term. `nil` has its own slot in the
+// type order (between maps and lists), so a proper-list prefix sorts below the
+// longer list ("a" < "ab") while an improper tail compares against `nil` by
+// term order ([1, 2 | 3] < [1, 2] because numbers sort below nil).
+fn compare_list_tail(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std::cmp::Ordering {
+    compare_term_values(a, b, exact)
+}
+
+fn compare_cons(
+    a_heads: &[CompareTerm],
+    a_tail: &CompareTerm,
+    b_heads: &[CompareTerm],
+    b_tail: &CompareTerm,
+    exact: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let common = a_heads.len().min(b_heads.len());
+    for i in 0..common {
+        let ordering = compare_term_values(&a_heads[i], &b_heads[i], exact);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    if a_heads.len() > common {
+        let rest = CompareTerm::List(a_heads[common..].to_vec(), Box::new(a_tail.clone()));
+        return compare_list_tail(&rest, b_tail, exact);
+    }
+    if b_heads.len() > common {
+        let rest = CompareTerm::List(b_heads[common..].to_vec(), Box::new(b_tail.clone()));
+        return compare_list_tail(a_tail, &rest, exact);
+    }
+    compare_list_tail(a_tail, b_tail, exact)
+}
+
+fn compare_map_entries(
+    a: &[(CompareTerm, CompareTerm)],
+    b: &[(CompareTerm, CompareTerm)],
+    exact: bool,
+) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let ordering = a.len().cmp(&b.len());
+    if ordering != Ordering::Equal {
+        return ordering;
+    }
+    for ((a_key, a_value), (b_key, b_value)) in a.iter().zip(b.iter()) {
+        // Map keys are always compared with exact semantics.
+        let ordering = compare_term_values(a_key, b_key, true);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        let ordering = compare_term_values(a_value, b_value, exact);
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Reference ordering for `term_compare` on the subset of terms that the
+/// descriptor format can build.
+pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if a.is_numeric() && b.is_numeric() {
+        match (a, b) {
+            (CompareTerm::Int(a), CompareTerm::Int(b)) => return a.cmp(b),
+            (CompareTerm::Float(a), CompareTerm::Float(b)) => return compare_float_bits(*a, *b),
+            _ if !exact => {
+                return compare_as_float(a)
+                    .partial_cmp(&compare_as_float(b))
+                    .unwrap_or(Ordering::Equal)
+            }
+            _ => {}
+        }
+    }
+
+    let rank_a = a.type_rank();
+    let rank_b = b.type_rank();
+    if rank_a != rank_b {
+        return rank_a.cmp(&rank_b);
+    }
+
+    match (a, b) {
+        (CompareTerm::Nil, CompareTerm::Nil) => Ordering::Equal,
+        (CompareTerm::Int(a), CompareTerm::Int(b)) => a.cmp(b),
+        (CompareTerm::Float(a), CompareTerm::Float(b)) => compare_float_bits(*a, *b),
+        (CompareTerm::Atom(a), CompareTerm::Atom(b)) => a.cmp(b),
+        // Reference words are compared from the last word to the first (Erlang
+        // treats them as little-endian limbs), so the low 32 bits of local ref
+        // ticks are the most significant half.
+        (CompareTerm::Ref(a), CompareTerm::Ref(b)) => {
+            let a_low = *a as u32;
+            let b_low = *b as u32;
+            a_low.cmp(&b_low).then_with(|| (*a >> 32).cmp(&(*b >> 32)))
+        }
+        (CompareTerm::Pid(a), CompareTerm::Pid(b)) => a.cmp(b),
+        (CompareTerm::Port(a), CompareTerm::Port(b)) => a.cmp(b),
+        (CompareTerm::Binary(a), CompareTerm::Binary(b)) => {
+            compare_bits(a, a.len() * 8, b, b.len() * 8)
+        }
+        (
+            CompareTerm::Bitstring {
+                bytes: a,
+                bits: a_bits,
+            },
+            CompareTerm::Bitstring {
+                bytes: b,
+                bits: b_bits,
+            },
+        ) => compare_bits(a, *a_bits, b, *b_bits),
+        (
+            CompareTerm::Binary(a),
+            CompareTerm::Bitstring {
+                bytes: b,
+                bits: b_bits,
+            },
+        ) => compare_bits(a, a.len() * 8, b, *b_bits),
+        (
+            CompareTerm::Bitstring {
+                bytes: a,
+                bits: a_bits,
+            },
+            CompareTerm::Binary(b),
+        ) => compare_bits(a, *a_bits, b, b.len() * 8),
+        (CompareTerm::Tuple(a), CompareTerm::Tuple(b)) => {
+            let ordering = a.len().cmp(&b.len());
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+            for (a, b) in a.iter().zip(b.iter()) {
+                let ordering = compare_term_values(a, b, exact);
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            Ordering::Equal
+        }
+        (CompareTerm::List(a_heads, a_tail), CompareTerm::List(b_heads, b_tail)) => {
+            compare_cons(a_heads, a_tail, b_heads, b_tail, exact)
+        }
+        (CompareTerm::Map(a), CompareTerm::Map(b)) => compare_map_entries(a, b, exact),
+        _ => unreachable!("same-rank terms of different shape"),
+    }
+}
+
+fn read_compare_u16(bytes: &[u8], pos: &mut usize) -> Option<u16> {
+    let slice = bytes.get(*pos..*pos + 2)?;
+    *pos += 2;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_compare_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let slice = bytes.get(*pos..*pos + 8)?;
+    *pos += 8;
+    Some(u64::from_le_bytes(slice.try_into().ok()?))
+}
+
+fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<CompareTerm> {
+    if depth > 8 {
+        return None;
+    }
+    let tag = *bytes.get(*pos)?;
+    *pos += 1;
+    match tag {
+        EXT_DESC_NIL => Some(CompareTerm::Nil),
+        EXT_DESC_INT => Some(CompareTerm::Int(read_compare_u64(bytes, pos)? as i64)),
+        EXT_DESC_FLOAT => {
+            let bits = read_compare_u64(bytes, pos)?;
+            if !f64::from_bits(bits).is_finite() {
+                return None;
+            }
+            Some(CompareTerm::Float(bits))
+        }
+        EXT_DESC_BINARY => {
+            let len = read_compare_u16(bytes, pos)? as usize;
+            if len >= 64 {
+                return None;
+            }
+            let data = bytes.get(*pos..*pos + len)?.to_vec();
+            *pos += len;
+            Some(CompareTerm::Binary(data))
+        }
+        EXT_DESC_BITSTRING => {
+            let trailing = *bytes.get(*pos)? as usize;
+            *pos += 1;
+            let len = read_compare_u16(bytes, pos)? as usize;
+            if !(1..=7).contains(&trailing) || len == 0 || len >= 64 {
+                return None;
+            }
+            let data = bytes.get(*pos..*pos + len)?.to_vec();
+            *pos += len;
+            Some(CompareTerm::Bitstring {
+                bytes: data,
+                bits: (len - 1) * 8 + trailing,
+            })
+        }
+        EXT_DESC_TUPLE => {
+            let arity = read_compare_u16(bytes, pos)? as usize;
+            if arity > 1024 {
+                return None;
+            }
+            let mut items = Vec::with_capacity(arity);
+            for _ in 0..arity {
+                items.push(parse_compare_term_at(bytes, pos, depth + 1)?);
+            }
+            Some(CompareTerm::Tuple(items))
+        }
+        EXT_DESC_LIST => {
+            let count = read_compare_u16(bytes, pos)? as usize;
+            if count == 0 || count > 256 {
+                return None;
+            }
+            let mut heads = Vec::with_capacity(count);
+            for _ in 0..count {
+                heads.push(parse_compare_term_at(bytes, pos, depth + 1)?);
+            }
+            let tail = parse_compare_term_at(bytes, pos, depth + 1)?;
+            Some(CompareTerm::List(heads, Box::new(tail)))
+        }
+        EXT_DESC_MAP => {
+            let count = *bytes.get(*pos)? as usize;
+            *pos += 1;
+            if count > 32 {
+                return None;
+            }
+            let mut entries = Vec::with_capacity(count);
+            for _ in 0..count {
+                let key = parse_compare_term_at(bytes, pos, depth + 1)?;
+                let value = parse_compare_term_at(bytes, pos, depth + 1)?;
+                entries.push((key, value));
+            }
+            Some(CompareTerm::Map(entries))
+        }
+        COMPARE_DESC_ATOM => {
+            let len = read_compare_u16(bytes, pos)? as usize;
+            if len > 4095 {
+                return None;
+            }
+            let data = bytes.get(*pos..*pos + len)?.to_vec();
+            *pos += len;
+            Some(CompareTerm::Atom(data))
+        }
+        COMPARE_DESC_REF => Some(CompareTerm::Ref(read_compare_u64(bytes, pos)?)),
+        COMPARE_DESC_PID => {
+            let id = read_compare_u64(bytes, pos)?;
+            if id > 0x0FFF_FFFF {
+                return None;
+            }
+            Some(CompareTerm::Pid(id as u32))
+        }
+        COMPARE_DESC_PORT => {
+            let id = read_compare_u64(bytes, pos)?;
+            if id > 0x0FFF_FFFF {
+                return None;
+            }
+            Some(CompareTerm::Port(id as u32))
+        }
+        _ => None,
+    }
+}
+
+/// Parses a descriptor produced by [`encode_compare_desc`].
+pub fn parse_compare_desc(bytes: &[u8]) -> Option<CompareTerm> {
+    let mut pos = 0;
+    let term = parse_compare_term_at(bytes, &mut pos, 0)?;
+    if pos == bytes.len() {
+        Some(term)
+    } else {
+        None
+    }
+}
+
+/// Encodes a term in the descriptor format consumed by the comparison shim.
+pub fn encode_compare_desc(term: &CompareTerm) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_compare_term(term, &mut out);
+    out
+}
+
+fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
+    match term {
+        CompareTerm::Nil => out.push(EXT_DESC_NIL),
+        CompareTerm::Int(value) => {
+            out.push(EXT_DESC_INT);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        CompareTerm::Float(bits) => {
+            out.push(EXT_DESC_FLOAT);
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        CompareTerm::Binary(bytes) => {
+            debug_assert!(bytes.len() < 64);
+            out.push(EXT_DESC_BINARY);
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        CompareTerm::Bitstring { bytes, bits } => {
+            let trailing = bits % 8;
+            debug_assert!(trailing != 0 && !bytes.is_empty() && bytes.len() < 64);
+            out.push(EXT_DESC_BITSTRING);
+            out.push(trailing as u8);
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        CompareTerm::Tuple(items) => {
+            debug_assert!(items.len() <= 1024);
+            out.push(EXT_DESC_TUPLE);
+            out.extend_from_slice(&(items.len() as u16).to_le_bytes());
+            for item in items {
+                encode_compare_term(item, out);
+            }
+        }
+        CompareTerm::List(heads, tail) => {
+            debug_assert!(!heads.is_empty() && heads.len() <= 256);
+            out.push(EXT_DESC_LIST);
+            out.extend_from_slice(&(heads.len() as u16).to_le_bytes());
+            for head in heads {
+                encode_compare_term(head, out);
+            }
+            encode_compare_term(tail, out);
+        }
+        CompareTerm::Map(entries) => {
+            debug_assert!(entries.len() <= 32);
+            out.push(EXT_DESC_MAP);
+            out.push(entries.len() as u8);
+            for (key, value) in entries {
+                encode_compare_term(key, out);
+                encode_compare_term(value, out);
+            }
+        }
+        CompareTerm::Atom(bytes) => {
+            debug_assert!(bytes.len() <= 4095);
+            out.push(COMPARE_DESC_ATOM);
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        CompareTerm::Ref(ticks) => {
+            out.push(COMPARE_DESC_REF);
+            out.extend_from_slice(&ticks.to_le_bytes());
+        }
+        CompareTerm::Pid(id) => {
+            debug_assert!(*id <= 0x0FFF_FFFF);
+            out.push(COMPARE_DESC_PID);
+            out.extend_from_slice(&(*id as u64).to_le_bytes());
+        }
+        CompareTerm::Port(id) => {
+            debug_assert!(*id <= 0x0FFF_FFFF);
+            out.push(COMPARE_DESC_PORT);
+            out.extend_from_slice(&(*id as u64).to_le_bytes());
+        }
+    }
+}
+
+fn gen_compare_atom(g: &mut Source) -> CompareTerm {
+    let bytes = match g.index(5) {
+        0 => b"".to_vec(),
+        1 => (*g.pick(&[
+            &b"a"[..],
+            &b"b"[..],
+            &b"aa"[..],
+            &b"ab"[..],
+            &b"true"[..],
+            &b"false"[..],
+        ]))
+        .to_vec(),
+        2 => {
+            let len = g.int(0usize..=4);
+            draw_bytes(g, len)
+        }
+        _ => {
+            let len = g.int(0usize..=16);
+            draw_bytes(g, len)
+        }
+    };
+    CompareTerm::Atom(bytes)
+}
+
+fn gen_compare_leaf(g: &mut Source) -> CompareTerm {
+    match g.index(9) {
+        0 => {
+            let value = match g.index(6) {
+                0 => *g.pick(&[
+                    0i64,
+                    1,
+                    -1,
+                    127,
+                    128,
+                    -128,
+                    -129,
+                    (1i64 << 60) - 1,
+                    -(1i64 << 60),
+                    1i64 << 60,
+                    -(1i64 << 60) - 1,
+                    i64::MAX,
+                    i64::MIN,
+                ]),
+                1 => g.int(-1000i64..=1000),
+                2 => g.int(i32::MIN as i64..=i32::MAX as i64),
+                3 => *g.pick(&[i64::MIN, i64::MAX, -(1i64 << 60), (1i64 << 60) - 1]),
+                _ => draw_u64(g) as i64,
+            };
+            CompareTerm::Int(value)
+        }
+        1 => {
+            let bits = match g.index(5) {
+                0 => *g.pick(&[
+                    0.0f64.to_bits(),
+                    (-0.0f64).to_bits(),
+                    0.5f64.to_bits(),
+                    1.0f64.to_bits(),
+                    (-1.5f64).to_bits(),
+                    1e300f64.to_bits(),
+                    (-1e300f64).to_bits(),
+                    f64::MIN_POSITIVE.to_bits(),
+                ]),
+                1 => ((g.int(-100_000i32..=100_000) as f64) / 100.0).to_bits(),
+                _ => draw_finite_float_bits(g),
+            };
+            CompareTerm::Float(bits)
+        }
+        2 => gen_compare_atom(g),
+        3 => CompareTerm::Ref(draw_u64(g)),
+        4 => CompareTerm::Pid(g.int(0u32..=0x0FFF_FFFF)),
+        5 => CompareTerm::Port(g.int(0u32..=0x0FFF_FFFF)),
+        6 => {
+            let len = match g.index(4) {
+                0 => 0,
+                1 => g.int(0usize..=8),
+                2 => g.int(0usize..=32),
+                _ => *g.pick(&[0usize, 1, 2, 7, 8, 16, 31, 63]),
+            };
+            CompareTerm::Binary(draw_bytes(g, len))
+        }
+        _ => {
+            let (len, trailing) = match g.index(4) {
+                0 => (1, *g.pick(&[1usize, 2, 7])),
+                1 => (g.int(1usize..=8), g.int(1usize..=7)),
+                2 => (g.int(1usize..=32), g.int(1usize..=7)),
+                _ => (*g.pick(&[1usize, 2, 8, 16, 63]), *g.pick(&[1usize, 3, 7])),
+            };
+            CompareTerm::Bitstring {
+                bytes: draw_bytes(g, len),
+                bits: (len - 1) * 8 + trailing,
+            }
+        }
+    }
+}
+
+fn gen_compare_map(g: &mut Source, depth: usize) -> CompareTerm {
+    let count = g.int(0usize..=3);
+    let mut keys: Vec<CompareTerm> = match g.index(5) {
+        0 => {
+            let base = *g.pick(&[-2i64, 0, 1, 1000, i64::MAX - 8]);
+            (0..count)
+                .map(|i| CompareTerm::Int(base + i as i64))
+                .collect()
+        }
+        1 => {
+            let base = *g.pick(&[0.0f64, 0.5, 1.0, -1.5]);
+            (0..count)
+                .map(|i| CompareTerm::Float((base + i as f64).to_bits()))
+                .collect()
+        }
+        2 => {
+            let pool: [&[u8]; 6] = [b"", b"a", b"aa", b"ab", b"b", b"hello"];
+            (0..count)
+                .map(|i| CompareTerm::Atom(pool[i].to_vec()))
+                .collect()
+        }
+        3 => {
+            let mut pool = vec![
+                CompareTerm::Int(-1),
+                CompareTerm::Int(0),
+                CompareTerm::Int(1),
+                CompareTerm::Float(0.0f64.to_bits()),
+                CompareTerm::Float(1.0f64.to_bits()),
+                CompareTerm::Atom(b"a".to_vec()),
+                CompareTerm::Atom(b"b".to_vec()),
+            ];
+            pool.truncate(count);
+            pool
+        }
+        _ => {
+            let pool = vec![
+                CompareTerm::Int(-1),
+                CompareTerm::Float(0.0f64.to_bits()),
+                CompareTerm::Atom(b"a".to_vec()),
+                CompareTerm::Ref(0x0123_4567_89AB_CDEF),
+                CompareTerm::Port(1),
+                CompareTerm::Pid(2),
+                CompareTerm::Tuple(vec![CompareTerm::Int(0)]),
+                CompareTerm::Map(vec![]),
+                CompareTerm::List(vec![CompareTerm::Int(0)], Box::new(CompareTerm::Nil)),
+                CompareTerm::Binary(vec![0]),
+            ];
+            if count == 0 {
+                Vec::new()
+            } else {
+                let start = g.int(0usize..=pool.len() - count);
+                pool[start..start + count].to_vec()
+            }
+        }
+    };
+    keys.truncate(count);
+    let entries = keys
+        .into_iter()
+        .map(|key| {
+            let value = gen_compare_term(g, depth + 1);
+            (key, value)
+        })
+        .collect();
+    CompareTerm::Map(entries)
+}
+
+fn gen_compare_term(g: &mut Source, depth: usize) -> CompareTerm {
+    if depth >= 3 || g.bool_with(0.45) {
+        return gen_compare_leaf(g);
+    }
+    match g.index(5) {
+        0 => {
+            let arity = match g.index(4) {
+                0 => 0,
+                1 => g.int(0usize..=4),
+                _ => *g.pick(&[0usize, 1, 2, 3]),
+            };
+            CompareTerm::Tuple((0..arity).map(|_| gen_compare_term(g, depth + 1)).collect())
+        }
+        1 => {
+            let count = 1 + g.int(0usize..=3);
+            let heads = (0..count).map(|_| gen_compare_term(g, depth + 1)).collect();
+            let tail = if g.bool_with(0.7) {
+                CompareTerm::Nil
+            } else {
+                gen_compare_term(g, depth + 1)
+            };
+            CompareTerm::List(heads, Box::new(tail))
+        }
+        2 => gen_compare_map(g, depth),
+        _ => gen_compare_leaf(g),
+    }
+}
+
+fn perturb_compare_leaf(g: &mut Source, term: &CompareTerm) -> CompareTerm {
+    match term {
+        CompareTerm::Int(value) => CompareTerm::Int(match g.index(6) {
+            0 => value.wrapping_add(1),
+            1 => value.wrapping_sub(1),
+            2 => 0,
+            3 => i64::MAX,
+            4 => i64::MIN,
+            _ => g.int(i64::MIN..=i64::MAX),
+        }),
+        CompareTerm::Float(bits) => {
+            let value = f64::from_bits(*bits);
+            CompareTerm::Float(match g.index(5) {
+                0 => *bits,
+                1 => (value + 1.0).to_bits(),
+                2 => (value - 1.0).to_bits(),
+                3 => 0.0f64.to_bits(),
+                _ => draw_finite_float_bits(g),
+            })
+        }
+        CompareTerm::Atom(bytes) => {
+            let mut bytes = bytes.clone();
+            match g.index(4) {
+                0 => {
+                    if !bytes.is_empty() {
+                        bytes.pop();
+                    }
+                }
+                1 => {
+                    if bytes.len() < 4095 {
+                        bytes.push(g.int(1u8..=255));
+                    }
+                }
+                2 => {
+                    if !bytes.is_empty() {
+                        let i = g.int(0usize..bytes.len());
+                        bytes[i] ^= g.int(1u8..=255);
+                    }
+                }
+                _ => {}
+            }
+            CompareTerm::Atom(bytes)
+        }
+        CompareTerm::Ref(ticks) => CompareTerm::Ref(match g.index(3) {
+            0 => ticks.wrapping_add(1),
+            1 => ticks.wrapping_sub(1),
+            _ => draw_u64(g),
+        }),
+        CompareTerm::Pid(id) => CompareTerm::Pid(match g.index(3) {
+            0 => id.wrapping_add(1) & 0x0FFF_FFFF,
+            1 => id.wrapping_sub(1) & 0x0FFF_FFFF,
+            _ => g.int(0u32..=0x0FFF_FFFF),
+        }),
+        CompareTerm::Port(id) => CompareTerm::Port(match g.index(3) {
+            0 => id.wrapping_add(1) & 0x0FFF_FFFF,
+            1 => id.wrapping_sub(1) & 0x0FFF_FFFF,
+            _ => g.int(0u32..=0x0FFF_FFFF),
+        }),
+        CompareTerm::Binary(bytes) => {
+            let mut bytes = bytes.clone();
+            match g.index(4) {
+                0 => {
+                    if !bytes.is_empty() {
+                        let i = g.int(0usize..bytes.len());
+                        bytes[i] ^= 1 << g.int(0u8..=7);
+                    }
+                }
+                1 => {
+                    if bytes.len() < 63 {
+                        bytes.push(g.int(0u8..=255));
+                    }
+                }
+                2 => {
+                    bytes.pop();
+                }
+                _ => {}
+            }
+            CompareTerm::Binary(bytes)
+        }
+        CompareTerm::Bitstring { bytes, bits } => {
+            let mut bytes = bytes.clone();
+            let mut bits = *bits;
+            match g.index(4) {
+                0 => {
+                    if !bytes.is_empty() {
+                        let i = g.int(0usize..bytes.len());
+                        bytes[i] ^= 1 << g.int(0u8..=7);
+                    }
+                }
+                1 => {
+                    if let Some(last) = bytes.last_mut() {
+                        *last ^= 1 << g.int(0u8..=7);
+                    }
+                }
+                2 => {
+                    if bits > 9 {
+                        bits -= 8;
+                        bytes.pop();
+                    }
+                }
+                _ => {
+                    if bits + 8 <= 503 {
+                        bits += 8;
+                        bytes.push(g.int(0u8..=255));
+                    }
+                }
+            }
+            CompareTerm::Bitstring { bytes, bits }
+        }
+        _ => term.clone(),
+    }
+}
+
+fn mutate_compare_term(g: &mut Source, term: &CompareTerm) -> CompareTerm {
+    if g.bool_with(0.4) {
+        return gen_compare_term(g, 0);
+    }
+    match term {
+        CompareTerm::Tuple(items) => {
+            let mut items = items.clone();
+            match g.index(3) {
+                0 if !items.is_empty() => {
+                    let i = g.int(0usize..items.len());
+                    items[i] = mutate_compare_term(g, &items[i]);
+                }
+                1 if items.len() < 4 => items.push(gen_compare_leaf(g)),
+                2 if !items.is_empty() => {
+                    items.pop();
+                }
+                _ => {}
+            }
+            CompareTerm::Tuple(items)
+        }
+        CompareTerm::List(heads, tail) => {
+            let mut heads = heads.clone();
+            let mut tail = (**tail).clone();
+            match g.index(3) {
+                0 if !heads.is_empty() => {
+                    let i = g.int(0usize..heads.len());
+                    heads[i] = mutate_compare_term(g, &heads[i]);
+                }
+                1 if heads.len() < 4 => heads.push(gen_compare_leaf(g)),
+                _ if heads.len() > 1 => {
+                    heads.pop();
+                }
+                _ => tail = mutate_compare_term(g, &tail),
+            }
+            CompareTerm::List(heads, Box::new(tail))
+        }
+        CompareTerm::Map(entries) => {
+            let mut entries = entries.clone();
+            if entries.is_empty() {
+                return gen_compare_leaf(g);
+            }
+            match g.index(3) {
+                0 => {
+                    let i = g.int(0usize..entries.len());
+                    entries[i].1 = mutate_compare_term(g, &entries[i].1);
+                }
+                1 if entries.len() > 1 => {
+                    entries.pop();
+                }
+                _ => {}
+            }
+            CompareTerm::Map(entries)
+        }
+        _ => perturb_compare_leaf(g, term),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermCompareCase {
+    pub a: Vec<u8>,
+    pub b: Vec<u8>,
+}
+
+impl TermCompareCase {
+    pub fn size(&self) -> u64 {
+        (self.a.len() + self.b.len()) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn term_compare_case_support(case: &TermCompareCase) -> bool {
+    case.a.len() <= 4096
+        && case.b.len() <= 4096
+        && parse_compare_desc(&case.a).is_some()
+        && parse_compare_desc(&case.b).is_some()
+}
+
+pub fn term_compare_case_metrics(case: &TermCompareCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("a_len", case.a.len() as f64),
+        ("b_len", case.b.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_term_compare_case(case: &TermCompareCase) -> Vec<TermCompareCase> {
+    let mut out = Vec::new();
+    let candidates = [
+        (CompareTerm::Nil, CompareTerm::Nil),
+        (CompareTerm::Int(0), CompareTerm::Int(0)),
+        (CompareTerm::Int(0), CompareTerm::Int(1)),
+        (CompareTerm::Int(0), CompareTerm::Float(0.0f64.to_bits())),
+        (
+            CompareTerm::List(vec![CompareTerm::Int(0)], Box::new(CompareTerm::Nil)),
+            CompareTerm::Nil,
+        ),
+    ];
+    for (a, b) in candidates {
+        let mut a_desc = Vec::new();
+        let mut b_desc = Vec::new();
+        encode_compare_term(&a, &mut a_desc);
+        encode_compare_term(&b, &mut b_desc);
+        if a_desc.len() + b_desc.len() < case.a.len() + case.b.len() {
+            out.push(TermCompareCase {
+                a: a_desc,
+                b: b_desc,
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(
+    term_compare_case_support,
+    metrics = term_compare_case_metrics
+)]
+pub fn term_compare_cases() -> impl Gen<Value = TermCompareCase> {
+    (|g: &mut Source| {
+        let a = gen_compare_term(g, 0);
+        let b = match g.index(4) {
+            0 => a.clone(),
+            1 | 2 => mutate_compare_term(g, &a),
+            _ => gen_compare_term(g, 0),
+        };
+        let mut a_desc = Vec::new();
+        let mut b_desc = Vec::new();
+        encode_compare_term(&a, &mut a_desc);
+        encode_compare_term(&b, &mut b_desc);
+        TermCompareCase {
+            a: a_desc,
+            b: b_desc,
+        }
+    })
+    .with_shrink(shrink_term_compare_case)
 }
 
 // ---------------------------------------------------------------------------
