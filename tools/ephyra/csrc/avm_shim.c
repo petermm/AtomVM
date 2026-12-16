@@ -36,6 +36,7 @@
 #include "bitstring.h"
 #include "float_utils.h"
 #include "intn.h"
+#include "memory.h"
 #include "unicode.h"
 #include "unlocalized.h"
 #include "utils.h"
@@ -75,6 +76,215 @@ bool avm_shim_bitstring_insert_any_integer(
 {
     return bitstring_insert_any_integer(
         dst, (avm_int_t) offset, (avm_int64_t) value, n, (enum BitstringFlags) bs_flags);
+}
+
+// Heap binaries below REFC_BINARY_MIN do not touch the global context, so the
+// shim can build temporary binaries on a stack heap without exposing term
+// internals to Rust.
+#define AVM_SHIM_STACK_HEAP_TERMS 64
+
+static term avm_shim_make_binary(
+    const uint8_t *data, size_t size, Heap *heap, HeapFragment *root)
+{
+    memory_init_heap_root_fragment(heap, root, AVM_SHIM_STACK_HEAP_TERMS);
+    term bin = term_create_empty_binary(size, heap, NULL);
+    if (!term_is_invalid_term(bin) && size != 0) {
+        memcpy((uint8_t *) term_binary_data(bin), data, size);
+    }
+    return bin;
+}
+
+bool avm_shim_bitstring_extract_integer(const uint8_t *src, size_t src_size, size_t offset,
+    size_t n, int32_t bs_flags, uint64_t *out)
+{
+    if (src_size >= REFC_BINARY_MIN || offset > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(src, src_size, &heap, (HeapFragment *) &root);
+    union maybe_unsigned_int64 result;
+    bool ok = bitstring_extract_integer(
+        bin, offset, (avm_int_t) n, (enum BitstringFlags) bs_flags, &result);
+    if (ok) {
+        *out = result.u;
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_insert_integer(const uint8_t *initial, size_t binary_size,
+    size_t offset, int64_t value, size_t n, int32_t bs_flags, uint8_t *out)
+{
+    if (binary_size >= REFC_BINARY_MIN) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(initial, binary_size, &heap, (HeapFragment *) &root);
+    bool ok = bitstring_insert_integer(
+        bin, offset, (avm_int64_t) value, n, (enum BitstringFlags) bs_flags);
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_insert_utf8(const uint8_t *initial, size_t binary_size, size_t offset,
+    uint32_t c, size_t *out_size, uint8_t *out)
+{
+    if (binary_size >= REFC_BINARY_MIN) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(initial, binary_size, &heap, (HeapFragment *) &root);
+    bool ok = bitstring_insert_utf8(bin, offset, c, out_size);
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_insert_utf16(const uint8_t *initial, size_t binary_size, size_t offset,
+    uint32_t c, int32_t bs_flags, size_t *out_size, uint8_t *out)
+{
+    if (binary_size >= REFC_BINARY_MIN) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(initial, binary_size, &heap, (HeapFragment *) &root);
+    bool ok = bitstring_insert_utf16(
+        bin, offset, c, (enum BitstringFlags) bs_flags, out_size);
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_insert_utf32(const uint8_t *initial, size_t binary_size, size_t offset,
+    uint32_t c, int32_t bs_flags, uint8_t *out)
+{
+    if (binary_size >= REFC_BINARY_MIN) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(initial, binary_size, &heap, (HeapFragment *) &root);
+    bool ok = bitstring_insert_utf32(bin, offset, c, (enum BitstringFlags) bs_flags);
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    return ok;
+}
+
+bool avm_shim_bitstring_match_utf8(const uint8_t *src, size_t src_size, size_t offset,
+    uint32_t *c, size_t *out_size)
+{
+    if (src_size >= REFC_BINARY_MIN || offset > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(src, src_size, &heap, (HeapFragment *) &root);
+    return bitstring_match_utf8(bin, offset, c, out_size);
+}
+
+bool avm_shim_bitstring_match_utf16(const uint8_t *src, size_t src_size, size_t offset,
+    int32_t *c, size_t *out_size, int32_t bs_flags)
+{
+    if (src_size >= REFC_BINARY_MIN || offset > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(src, src_size, &heap, (HeapFragment *) &root);
+    return bitstring_match_utf16(
+        bin, offset, c, out_size, (enum BitstringFlags) bs_flags);
+}
+
+bool avm_shim_bitstring_match_utf32(const uint8_t *src, size_t src_size, size_t offset,
+    int32_t *c, int32_t bs_flags)
+{
+    if (src_size >= REFC_BINARY_MIN || offset > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } root;
+    Heap heap;
+    term bin = avm_shim_make_binary(src, src_size, &heap, (HeapFragment *) &root);
+    return bitstring_match_utf32(bin, offset, c, (enum BitstringFlags) bs_flags);
 }
 
 bool avm_shim_bitstring_utf8_encode(uint32_t c, uint8_t *buf, size_t *out_size)
