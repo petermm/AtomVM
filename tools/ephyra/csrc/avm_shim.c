@@ -3954,6 +3954,205 @@ bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     return ok;
 }
 
+// Streaming crypto hash operations (crypto:hash_init/1, hash_update/2,
+// hash_final/1). The stream is a sequence of:
+//   0 init:   algorithm atom (u16le length + bytes) -> ok byte (slot per success)
+//   1 update: slot u8 + data descriptor             -> ok byte (new slot per success)
+//   2 final:  slot u8                               -> ok byte; on success a
+//             u64le length + digest bytes, on failure the exception term descriptor
+// Slots hold the resource data pointers returned by the NIFs; a fresh
+// resource term is rebuilt on the context heap for every use because
+// stored terms may move under GC.
+#define AVM_SHIM_CRYPTO_STREAM_INIT 0
+#define AVM_SHIM_CRYPTO_STREAM_UPDATE 1
+#define AVM_SHIM_CRYPTO_STREAM_FINAL 2
+
+// Slot terms are rooted in the process dictionary under synthetic atom
+// keys, so GCs triggered inside later NIF calls keep them (and their
+// resources) alive and up to date.
+static term avm_shim_crypto_stream_slot_key(GlobalContext *glb, size_t slot)
+{
+    char name[32];
+    int len = snprintf(name, sizeof(name), "$ephyra_slot_%zu", slot);
+    return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
+}
+
+static bool avm_shim_crypto_stream_store_slot(Context *ctx, size_t slot, term slot_term)
+{
+    term key = avm_shim_crypto_stream_slot_key(ctx->global, slot);
+    term old;
+    return !term_is_invalid_term(key)
+        && dictionary_put(&ctx->dictionary, key, slot_term, &old, ctx->global) == DictionaryOk;
+}
+
+static term avm_shim_crypto_stream_load_slot(Context *ctx, size_t slot)
+{
+    term key = avm_shim_crypto_stream_slot_key(ctx->global, slot);
+    term value = term_invalid_term();
+    if (term_is_invalid_term(key)
+        || dictionary_get(&ctx->dictionary, key, &value, ctx->global) != DictionaryOk) {
+        return term_invalid_term();
+    }
+    return value;
+}
+
+bool avm_shim_crypto_stream_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        switch (opcode) {
+            case AVM_SHIM_CRYPTO_STREAM_INIT: {
+                uint16_t algo_len;
+                if (!avm_shim_take_u16le(&scan, end, &algo_len) || algo_len > 254
+                    || (size_t) (end - scan) < algo_len) {
+                    return false;
+                }
+                scan += algo_len;
+                break;
+            }
+            case AVM_SHIM_CRYPTO_STREAM_UPDATE:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_CRYPTO_STREAM_FINAL:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                break;
+            default:
+                return false;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *init_nif = otp_crypto_nif_get_nif("crypto:hash_init/1");
+    const struct Nif *update_nif = otp_crypto_nif_get_nif("crypto:hash_update/2");
+    const struct Nif *final_nif = otp_crypto_nif_get_nif("crypto:hash_final/1");
+    if (IS_NULL_PTR(init_nif) || IS_NULL_PTR(update_nif) || IS_NULL_PTR(final_nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 4096) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    size_t slot_count = 0;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        if (opcode == AVM_SHIM_CRYPTO_STREAM_INIT) {
+            uint16_t algo_len;
+            if (!avm_shim_take_u16le(&p, end, &algo_len) || algo_len > 254
+                || (size_t) (end - p) < algo_len) {
+                ok = false;
+                break;
+            }
+            term algo = globalcontext_insert_atom_maybe_copy(glb, p, algo_len, true);
+            p += algo_len;
+            if (UNLIKELY(term_is_invalid_term(algo))) {
+                ok = false;
+                break;
+            }
+            term argv[1] = { algo };
+            ctx->exception_reason = term_invalid_term();
+            term ret = init_nif->nif_ptr(ctx, 1, argv);
+            ctx->exception_reason = term_invalid_term();
+            bool success = !term_is_invalid_term(ret);
+            if (success) {
+                if (slot_count >= 255 || !avm_shim_crypto_stream_store_slot(ctx, slot_count, ret)) {
+                    ok = false;
+                    break;
+                }
+                slot_count++;
+            }
+            ok = avm_shim_desc_write_u8(&writer, success ? 1 : 0);
+        } else if (opcode == AVM_SHIM_CRYPTO_STREAM_UPDATE) {
+            uint8_t slot = *p++;
+            term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            term state = avm_shim_crypto_stream_load_slot(ctx, slot);
+            if (UNLIKELY(term_is_invalid_term(data) || term_is_invalid_term(state))) {
+                ok = false;
+                break;
+            }
+            term argv[2] = { state, data };
+            ctx->exception_reason = term_invalid_term();
+            term ret = update_nif->nif_ptr(ctx, 2, argv);
+            ctx->exception_reason = term_invalid_term();
+            bool success = !term_is_invalid_term(ret);
+            if (success) {
+                if (slot_count >= 255 || !avm_shim_crypto_stream_store_slot(ctx, slot_count, ret)) {
+                    ok = false;
+                    break;
+                }
+                slot_count++;
+            }
+            ok = avm_shim_desc_write_u8(&writer, success ? 1 : 0);
+        } else if (opcode == AVM_SHIM_CRYPTO_STREAM_FINAL) {
+            uint8_t slot = *p++;
+            term state = avm_shim_crypto_stream_load_slot(ctx, slot);
+            if (slot >= slot_count || term_is_invalid_term(state)) {
+                ok = false;
+                break;
+            }
+            term argv[1] = { state };
+            ctx->exception_reason = term_invalid_term();
+            term ret = final_nif->nif_ptr(ctx, 1, argv);
+            if (term_is_invalid_term(ret)) {
+                term reason = ctx->exception_reason;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            } else {
+                ctx->exception_reason = term_invalid_term();
+                size_t digest_len = term_binary_size(ret);
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) digest_len)
+                    && avm_shim_desc_write(&writer, term_binary_data(ret), digest_len);
+            }
+        } else {
+            ok = false;
+        }
+    }
+    free(heap.root);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
     size_t *required_heap, size_t *required_stack, size_t *bytes_read)
 {
