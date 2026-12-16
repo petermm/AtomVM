@@ -95,11 +95,14 @@ existing C test suite.
   `term_conv_to_float`, `term_to_int64` and `term_get_tuple_arity` against
   a model over descriptor terms.
 - `tests/ets.rs` replays generated create/insert/insert_new/lookup/member/
-  take/delete/delete_object/delete_table sequences against ETS tables of
+  take/delete/delete_object/delete_table/update_element/update_counter
+  sequences against ETS tables of
   all four types under a real `GlobalContext`/`Context`, with a model for
   set replacement, bag duplicate suppression, duplicate bags, exact-key
-  matching, lookup ordering, and BadAccess on deleted tables. Named slots
-  resolve by name, so the generator never reuses a named table's name.
+  matching, lookup ordering, BadAccess on deleted tables, set-only
+  update defaults, and immediate-integer spec/counter validation. Named
+  slots resolve by name, so the generator never reuses a named table's
+  name.
 - `tests/mailbox.rs` replays generated send/process/peek/next/remove/reset/
   first/length sequences against a process mailbox under a real
   `Context`, modelling the LIFO outer list, FIFO inner list, and receive
