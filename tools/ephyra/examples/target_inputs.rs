@@ -675,6 +675,29 @@ fn main() {
         idx += 1; add("external_const_literal", v);
     }
 
+    // GC and term_reuse_binary
+    {
+        let v = gen_inputs(idx, 20, gc_cases(), |c| {
+            if !gc_case_target_safe(c) {
+                return Vec::new();
+            }
+            let mut e = Enc::default();
+            e.bytes(&encode_gc_case(c));
+            one(e)
+        });
+        idx += 1; add("gc", v);
+
+        let v = gen_inputs(idx, 25, term_reuse_cases(), |c| {
+            if !term_reuse_case_target_safe(c) {
+                return Vec::new();
+            }
+            let mut e = Enc::default();
+            e.bytes(&encode_term_reuse_case(c));
+            one(e)
+        });
+        idx += 1; add("term_reuse", v);
+    }
+
     // bif registry
     {
         let v = gen_inputs(idx, 20, bif_lookup_cases(), |c| {

@@ -1449,6 +1449,18 @@ static bool avm_shim_take_u16le(const uint8_t **p, const uint8_t *end, uint16_t 
     return true;
 }
 
+static bool avm_shim_take_u32le(const uint8_t **p, const uint8_t *end, uint32_t *out)
+{
+    if (*p > end || (size_t) (end - *p) < 4) {
+        return false;
+    }
+    const uint8_t *b = *p;
+    *out = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16)
+        | ((uint32_t) b[3] << 24);
+    *p += 4;
+    return true;
+}
+
 static bool avm_shim_take_u64le(const uint8_t **p, const uint8_t *end, uint64_t *out)
 {
     if (*p > end || (size_t) (end - *p) < 8) {
@@ -3174,6 +3186,368 @@ bool avm_shim_memory_copy_run(const uint8_t *desc, size_t desc_len, uint8_t *out
     if (!IS_NULL_PTR(heap2.root)) {
         memory_destroy_heap(&heap2, glb);
     }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+static uint32_t avm_shim_count_heap_fragments(const Heap *heap)
+{
+    uint32_t count = 0;
+    const HeapFragment *fragment = heap->root;
+    while (fragment) {
+        count++;
+        fragment = fragment->next;
+    }
+    return count;
+}
+
+static uint64_t avm_shim_count_refc_binaries(GlobalContext *glb)
+{
+    uint64_t count = 0;
+    struct ListHead *head = synclist_nolock(&glb->refc_binaries);
+    struct ListHead *item;
+    LIST_FOR_EACH (item, head) {
+        count++;
+    }
+    return count;
+}
+
+#define AVM_SHIM_GC_MAX_ROOTS 8
+#define AVM_SHIM_GC_MAX_GARBAGE 8
+#define AVM_SHIM_GC_MAX_OPS 8
+
+struct AvmShimGcOp
+{
+    uint8_t mode;
+    uint64_t size;
+};
+
+// Drives memory_ensure_free_with_roots over a descriptor-built root set and
+// unrooted garbage terms. Input:
+//   strategy u8, flags u8 (bit0 has_min, bit1 has_max),
+//   min_heap_size u64le, max_heap_size u64le,
+//   root_count u32le, root descriptors as bytes (u32le len + bytes),
+//   garbage_count u32le, garbage descriptors as bytes,
+//   op_count u32le, ops as (mode u8, size u64le).
+// Output:
+//   initial: memory_size u64le, free_space u64le, fragment_count u64le,
+//            refc_count u64le
+//   per op: status u8, memory_size u64le, free_space u64le,
+//           fragment_count u64le, refc_count u64le,
+//           root descriptors after the op.
+bool avm_shim_memory_gc_run(const uint8_t *input, size_t input_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(input) || input_len == 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *p = input;
+    const uint8_t *end = input + input_len;
+    uint8_t strategy;
+    uint8_t flags;
+    uint64_t min_heap_size;
+    uint64_t max_heap_size;
+    if (!avm_shim_take_u8(&p, end, &strategy) || strategy > FibonacciHeapGrowth
+        || !avm_shim_take_u8(&p, end, &flags) || !avm_shim_take_u64le(&p, end, &min_heap_size)
+        || !avm_shim_take_u64le(&p, end, &max_heap_size)) {
+        return false;
+    }
+    uint32_t root_count;
+    if (!avm_shim_take_u32le(&p, end, &root_count) || root_count > AVM_SHIM_GC_MAX_ROOTS) {
+        return false;
+    }
+    const uint8_t *root_data[AVM_SHIM_GC_MAX_ROOTS];
+    size_t root_lens[AVM_SHIM_GC_MAX_ROOTS];
+    size_t total_bound = 0;
+    for (uint32_t i = 0; i < root_count; i++) {
+        uint32_t len;
+        if (!avm_shim_take_u32le(&p, end, &len) || len == 0
+            || (size_t) (end - p) < len) {
+            return false;
+        }
+        root_data[i] = p;
+        root_lens[i] = len;
+        p += len;
+        const uint8_t *scan = root_data[i];
+        const uint8_t *scan_end = root_data[i] + root_lens[i];
+        size_t bound = 0;
+        if (!avm_shim_external_desc_heap_bound(&scan, scan_end, 0, &bound, true)
+            || scan != scan_end) {
+            return false;
+        }
+        if (bound > total_bound + 65536) {
+            return false;
+        }
+        total_bound += bound;
+    }
+    uint32_t garbage_count;
+    if (!avm_shim_take_u32le(&p, end, &garbage_count) || garbage_count > AVM_SHIM_GC_MAX_GARBAGE) {
+        return false;
+    }
+    const uint8_t *garbage_data[AVM_SHIM_GC_MAX_GARBAGE];
+    size_t garbage_lens[AVM_SHIM_GC_MAX_GARBAGE];
+    for (uint32_t i = 0; i < garbage_count; i++) {
+        uint32_t len;
+        if (!avm_shim_take_u32le(&p, end, &len) || len == 0
+            || (size_t) (end - p) < len) {
+            return false;
+        }
+        garbage_data[i] = p;
+        garbage_lens[i] = len;
+        p += len;
+        const uint8_t *scan = garbage_data[i];
+        const uint8_t *scan_end = garbage_data[i] + garbage_lens[i];
+        size_t bound = 0;
+        if (!avm_shim_external_desc_heap_bound(&scan, scan_end, 0, &bound, true)
+            || scan != scan_end) {
+            return false;
+        }
+        if (bound > total_bound + 65536) {
+            return false;
+        }
+        total_bound += bound;
+    }
+    uint32_t op_count;
+    if (!avm_shim_take_u32le(&p, end, &op_count) || op_count > AVM_SHIM_GC_MAX_OPS) {
+        return false;
+    }
+    struct AvmShimGcOp ops[AVM_SHIM_GC_MAX_OPS];
+    for (uint32_t i = 0; i < op_count; i++) {
+        if (!avm_shim_take_u8(&p, end, &ops[i].mode) || ops[i].mode > MEMORY_NO_GC
+            || !avm_shim_take_u64le(&p, end, &ops[i].size) || ops[i].size > (uint64_t) SIZE_MAX) {
+            return false;
+        }
+    }
+    if (p != end) {
+        return false;
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    memory_destroy_heap(&ctx->heap, glb);
+    size_t initial_capacity = total_bound + 16;
+    if (initial_capacity == 0) {
+        initial_capacity = 1;
+    }
+    if (UNLIKELY(memory_init_heap(&ctx->heap, initial_capacity) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->e = ctx->heap.heap_end;
+    ctx->heap_growth_strategy = (enum HeapGrowthStrategy) strategy;
+    ctx->has_min_heap_size = (flags & 1) ? 1 : 0;
+    ctx->min_heap_size = (size_t) min_heap_size;
+    ctx->has_max_heap_size = (flags & 2) ? 1 : 0;
+    ctx->max_heap_size = (size_t) max_heap_size;
+
+    term roots[AVM_SHIM_GC_MAX_ROOTS];
+    for (uint32_t i = 0; i < root_count; i++) {
+        const uint8_t *rp = root_data[i];
+        roots[i] = avm_shim_build_external_desc(
+            &rp, root_data[i] + root_lens[i], &ctx->heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(roots[i]) || rp != root_data[i] + root_lens[i]
+                || ctx->heap.heap_ptr > ctx->heap.heap_end)) {
+            context_destroy(ctx);
+            globalcontext_destroy(glb);
+            return false;
+        }
+    }
+    for (uint32_t i = 0; i < garbage_count; i++) {
+        const uint8_t *gp = garbage_data[i];
+        term garbage = avm_shim_build_external_desc(
+            &gp, garbage_data[i] + garbage_lens[i], &ctx->heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(garbage) || gp != garbage_data[i] + garbage_lens[i]
+                || ctx->heap.heap_ptr > ctx->heap.heap_end)) {
+            context_destroy(ctx);
+            globalcontext_destroy(glb);
+            return false;
+        }
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u64le(&writer, (uint64_t) memory_heap_memory_size(&ctx->heap))
+        && avm_shim_desc_write_u64le(&writer, (uint64_t) context_avail_free_memory(ctx))
+        && avm_shim_desc_write_u64le(&writer, avm_shim_count_heap_fragments(&ctx->heap))
+        && avm_shim_desc_write_u64le(&writer, avm_shim_count_refc_binaries(glb));
+    for (uint32_t opi = 0; ok && opi < op_count; opi++) {
+        enum MemoryGCResult res = memory_ensure_free_with_roots(ctx, (size_t) ops[opi].size,
+            root_count, roots, (enum MemoryAllocMode) ops[opi].mode);
+        ok = avm_shim_desc_write_u8(&writer, (uint8_t) res)
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) memory_heap_memory_size(&ctx->heap))
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) context_avail_free_memory(ctx))
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) avm_shim_count_heap_fragments(&ctx->heap))
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) avm_shim_count_refc_binaries(glb));
+        for (uint32_t i = 0; ok && i < root_count; i++) {
+            ok = avm_shim_write_term_desc(&writer, roots[i], glb, 0);
+        }
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Exercises term_reuse_binary on a generated source binary. Input:
+//   kind u8 (0 auto, 1 explicit refc, 2 const, 3 sub over auto,
+//            4 sub over refc, 5 sub over const),
+//   alias_refcount_gt1 u8, trailing_bits u8 (0..7),
+//   src_len u32le, data bytes (src_len), new_size u64le.
+// Output:
+//   result_valid u8
+//   if valid:
+//     result descriptor, has_alias u8, [alias descriptor],
+//     result_is_refc u8, result_is_const u8, result_reused u8
+bool avm_shim_term_reuse_binary_run(const uint8_t *input, size_t input_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(input) || input_len == 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *p = input;
+    const uint8_t *end = input + input_len;
+    uint8_t kind;
+    uint8_t alias_refcount;
+    uint8_t trailing_bits;
+    uint32_t src_len;
+    uint64_t new_size_u64;
+    if (!avm_shim_take_u8(&p, end, &kind) || kind > 5
+        || !avm_shim_take_u8(&p, end, &alias_refcount)
+        || !avm_shim_take_u8(&p, end, &trailing_bits) || trailing_bits > 7
+        || !avm_shim_take_u32le(&p, end, &src_len) || (size_t) (end - p) < src_len) {
+        return false;
+    }
+    const uint8_t *data = p;
+    p += src_len;
+    if (!avm_shim_take_u64le(&p, end, &new_size_u64) || p != end
+        || src_len > 65536 || (trailing_bits != 0 && src_len == 0)) {
+        return false;
+    }
+    if (new_size_u64 > (uint64_t) SIZE_MAX) {
+        if (out_cap < 1) {
+            return false;
+        }
+        out[0] = 0;
+        *out_len = 1;
+        return true;
+    }
+    size_t new_size = (size_t) new_size_u64;
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    size_t src_words = (size_t) src_len + 256;
+    size_t result_words = new_size <= 65536
+        ? term_binary_heap_size(new_size) + 64
+        : 256;
+    Heap src_heap;
+    Heap result_heap;
+    Heap alias_heap;
+    memset(&alias_heap, 0, sizeof(alias_heap));
+    bool src_ok = memory_init_heap(&src_heap, src_words) == MEMORY_GC_OK;
+    bool result_ok = src_ok && memory_init_heap(&result_heap, result_words) == MEMORY_GC_OK;
+    if (!result_ok) {
+        if (src_ok) {
+            memory_destroy_heap(&src_heap, glb);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    term src = term_invalid_term();
+    switch (kind) {
+        case 0:
+            src = term_from_literal_binary(data, src_len, &src_heap, glb);
+            break;
+        case 1:
+            src = term_alloc_refc_binary(src_len, false, &src_heap, glb);
+            if (!term_is_invalid_term(src) && src_len > 0) {
+                memcpy((void *) term_binary_data(src), data, src_len);
+            }
+            break;
+        case 2:
+            src = term_from_const_binary(data, src_len, &src_heap, glb);
+            break;
+        default: {
+            term parent = term_invalid_term();
+            if (kind == 3) {
+                parent = term_from_literal_binary(data, src_len, &src_heap, glb);
+            } else if (kind == 4) {
+                parent = term_alloc_refc_binary(src_len, false, &src_heap, glb);
+                if (!term_is_invalid_term(parent) && src_len > 0) {
+                    memcpy((void *) term_binary_data(parent), data, src_len);
+                }
+            } else {
+                parent = term_from_const_binary(data, src_len, &src_heap, glb);
+            }
+            if (!term_is_invalid_term(parent)) {
+                size_t sub_len = src_len - (trailing_bits != 0 ? 1 : 0);
+                src = term_alloc_sub_binary_bits(parent, 0, sub_len, trailing_bits, &src_heap);
+            }
+            break;
+        }
+    }
+    if (UNLIKELY(term_is_invalid_term(src) || src_heap.heap_ptr > src_heap.heap_end)) {
+        memory_destroy_heap(&result_heap, glb);
+        memory_destroy_heap(&src_heap, glb);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term alias = term_invalid_term();
+    if (alias_refcount) {
+        size_t alias_words = src_words + 64;
+        if (UNLIKELY(memory_init_heap(&alias_heap, alias_words) != MEMORY_GC_OK)) {
+            memory_destroy_heap(&result_heap, glb);
+            memory_destroy_heap(&src_heap, glb);
+            globalcontext_destroy(glb);
+            return false;
+        }
+        alias = memory_copy_term_tree(&alias_heap, src);
+        if (UNLIKELY(term_is_invalid_term(alias) || alias_heap.heap_ptr > alias_heap.heap_end)) {
+            memory_destroy_heap(&alias_heap, glb);
+            memory_destroy_heap(&result_heap, glb);
+            memory_destroy_heap(&src_heap, glb);
+            globalcontext_destroy(glb);
+            return false;
+        }
+    }
+    term parent = term_is_sub_binary(src) ? term_get_sub_binary_ref(src) : src;
+    term result = term_reuse_binary(src, new_size, &result_heap, glb);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, term_is_invalid_term(result) ? 0 : 1);
+    if (ok && !term_is_invalid_term(result)) {
+        ok = avm_shim_write_term_desc(&writer, result, glb, 0)
+            && avm_shim_desc_write_u8(&writer, alias_refcount ? 1 : 0);
+        if (ok && alias_refcount) {
+            ok = avm_shim_write_term_desc(&writer, alias, glb, 0);
+        }
+        if (ok) {
+            bool is_refc = term_is_refc_binary(result);
+            bool is_const = is_refc && term_refc_binary_is_const(result);
+            bool reused = result == parent;
+            ok = avm_shim_desc_write_u8(&writer, is_refc ? 1 : 0)
+                && avm_shim_desc_write_u8(&writer, is_const ? 1 : 0)
+                && avm_shim_desc_write_u8(&writer, reused ? 1 : 0);
+        }
+    }
+    if (!IS_NULL_PTR(alias_heap.root)) {
+        memory_destroy_heap(&alias_heap, glb);
+    }
+    memory_destroy_heap(&result_heap, glb);
+    memory_destroy_heap(&src_heap, glb);
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;

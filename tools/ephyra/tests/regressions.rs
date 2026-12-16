@@ -10,9 +10,10 @@
 
 use atomvm_ephyra::{
     encode_beam, encode_compare_desc, encode_literal_chunk_payload, encode_literal_table,
-    encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_line, ffi,
-    parse_compare_desc_prefix, BeamCase, CompareTerm, IffCase, IffChunk, LiteralChunkKind,
-    LiteralSpec, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
+    encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_line,
+    encode_term_reuse_case, ffi, parse_compare_desc_prefix, BeamCase, CompareTerm, IffCase,
+    IffChunk, LiteralChunkKind, LiteralSpec, TermReuseCase, BUF_TO_INT64_REJECT_SIGN,
+    INTN_NEGATIVE, INTN_POSITIVE,
 };
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -1213,6 +1214,32 @@ fn external_term_safe_long_export_atoms_do_not_abort() {
     assert_eq!(out[pos], 0, "no atoms may be created");
     pos += 1;
     assert_eq!(pos, out.len());
+}
+
+#[test]
+fn term_reuse_binary_rejects_size_overflow() {
+    // A refc binary reused with an oversized target size wrapped
+    // sizeof(RefcBinary) + size and then grew a negative memset length.
+    let input = encode_term_reuse_case(&TermReuseCase {
+        kind: 1,
+        alias_refcount_gt1: false,
+        trailing_bits: 0,
+        data: vec![1, 2, 3, 4],
+        new_size: u64::MAX,
+    });
+    let mut out = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_term_reuse_binary_run(
+            input.as_ptr(),
+            input.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "term reuse shim failed");
+    assert_eq!(&out[..out_len], &[0]);
 }
 
 #[test]
