@@ -139,6 +139,21 @@ fn module_load_minimal() {
 }
 
 #[test]
+fn module_load_zero_imports_exports_and_labels() {
+    let case = BeamCase {
+        atoms: vec![b"empty".to_vec()],
+        long_format: false,
+        imports: vec![],
+        exports: vec![],
+    };
+    let loaded = load(&case).expect("module with empty import/export/label tables loads");
+    assert_eq!(loaded.name, b"empty".to_vec());
+    assert_eq!(loaded.atoms, case.atoms);
+    assert!(loaded.imports.is_empty());
+    assert!(loaded.labels.is_empty());
+}
+
+#[test]
 fn module_load_long_atom_encoding() {
     let long_atom = vec![b'x'; 300];
     let case = BeamCase {
