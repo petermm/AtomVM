@@ -4,7 +4,8 @@
 //! behaviour, an out-of-bounds access, or an incorrect result in
 //! `src/libAtomVM/atom_table.c`, `src/libAtomVM/bitstring.c`,
 //! `src/libAtomVM/external_term.c`, `src/libAtomVM/iff.c`,
-//! `src/libAtomVM/intn.c`, `src/libAtomVM/term.c`, `src/libAtomVM/term.h` or
+//! `src/libAtomVM/intn.c`, `src/libAtomVM/memory.c`,
+//! `src/libAtomVM/term.c`, `src/libAtomVM/term.h` or
 //! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{
@@ -860,4 +861,30 @@ fn scan_iff_wrapping_chunk_size_does_not_loop_forever() {
     let (offsets, sizes) = scan_iff_tables(&beam);
     assert_eq!(offsets[0], 12);
     assert_eq!(sizes[0], 0xFFFF_FFF8);
+}
+
+// ---------------------------------------------------------------------------
+// memory.c
+// ---------------------------------------------------------------------------
+
+#[test]
+fn memory_estimate_usage_counts_empty_tuple() {
+    // The empty tuple is a boxed arity-0 tuple and counts its header word.
+    let desc = encode_compare_desc(&CompareTerm::Tuple(vec![]));
+    let mut out = vec![0u8; 1024];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_memory_copy_run(
+            desc.as_ptr(),
+            desc.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok);
+    // Original descriptor is the 3-byte empty-tuple encoding.
+    assert_eq!(&out[..3], &desc[..]);
+    let estimate = u64::from_le_bytes(out[3..11].try_into().unwrap());
+    assert_eq!(estimate, 1);
 }

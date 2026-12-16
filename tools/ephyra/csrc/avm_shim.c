@@ -2739,6 +2739,72 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     return ok;
 }
 
+// Builds a term from a descriptor, serializes it back, estimates its memory
+// usage, deep-copies it to a second heap with memory_copy_term_tree, scribbles
+// over the source heap storage, and serializes the copy. Output stream:
+// original descriptor, u64le estimate, copied descriptor.
+bool avm_shim_memory_copy_run(const uint8_t *desc, size_t desc_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = desc + desc_len;
+    const uint8_t *scan = desc;
+    size_t heap_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true) || scan != end) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap1;
+    size_t words1 = heap_bound == 0 ? 1 : heap_bound;
+    if (UNLIKELY(memory_init_heap(&heap1, words1) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const uint8_t *p = desc;
+    term t = avm_shim_build_external_desc(&p, end, &heap1, glb, 0);
+    if (UNLIKELY(term_is_invalid_term(t) || p != end)) {
+        free(heap1.root);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_write_term_desc(&writer, t, glb, 0);
+    unsigned long estimate = 0;
+    Heap heap2;
+    memset(&heap2, 0, sizeof(heap2));
+    term copied = term_invalid_term();
+    if (ok) {
+        estimate = memory_estimate_usage(t);
+        ok = avm_shim_desc_write_u64le(&writer, (uint64_t) estimate);
+    }
+    if (ok && UNLIKELY(memory_init_heap(&heap2, words1 * 2 + 1024) != MEMORY_GC_OK)) {
+        ok = false;
+    }
+    if (ok) {
+        copied = memory_copy_term_tree(&heap2, t);
+        // Scribble over the source storage: the copy must be independent.
+        memset(heap1.heap_start, 0xA5, (size_t) (heap1.heap_end - heap1.heap_start) * sizeof(term));
+        ok = !term_is_invalid_term(copied)
+            && avm_shim_write_term_desc(&writer, copied, glb, 0);
+    }
+    free(heap1.root);
+    if (!IS_NULL_PTR(heap2.root)) {
+        free(heap2.root);
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 bool avm_shim_external_validate_raw(const uint8_t *buf, size_t len,
     size_t *required_heap, size_t *required_stack, size_t *bytes_read)
 {
