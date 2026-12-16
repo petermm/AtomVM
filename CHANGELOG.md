@@ -94,6 +94,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `NULL` (such as ESP32/newlib)
 - Fixed the BEAM `Line` chunk validator reading past the end of a truncated line-ref
   table or extended location tag
+- Fixed out-of-bounds reads when loading or querying modules with truncated or malformed
+  `LitU`/`LitT` literal tables or `Type` chunks, including negative/out-of-range literal and
+  type indices and zero-sized literal entries; malformed literal tables and BEAM chunks whose
+  declared size extends past the file are now rejected. Also fixed `Type` bitstring entries with
+  unit 256 decoding as unit 0
 - Fixed float32 bitstring extraction and construction losing or mis-rounding subnormal values
   on targets whose float conversion shims flush denormals (such as RP2040)
 - Fixed `socket:connect/2` (and so `ssl:connect` and `gen_tcp:connect` with

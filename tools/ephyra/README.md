@@ -179,7 +179,13 @@ existing C test suite.
   ending in int_call_end) and checks `module_new_from_iff_binary` reports
   the module name, local atoms, imports, and export label searches, including
   modules with empty import, export and label tables and valid, truncated or
-  corrupted `Line` chunks.
+  corrupted `Line` chunks. It also checks `module_get_type_by_index` against
+  a model for generated V3/V4 and malformed `Type` chunks (all type patterns,
+  bounds, units, truncation and negative/out-of-range indices),
+  `module_load_literal` for `LitU` and compressed/uncompressed `LitT` tables
+  (valid terms, zero literals, truncation, bad counts/sizes, compressed-size
+  mismatches and invalid indices), and `module_find_line` over generated
+  `Code`/`Line` pairs with multiple line refs, filenames and offsets.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
@@ -211,16 +217,19 @@ existing C test suite.
   misaligned chunk headers and a wrapping chunk size looping forever.
   Module-load regressions cover a null dereference on unresolved imports,
   long MFA names overflowing or aborting the load, empty tables on targets
-  where `calloc(0)` returns `NULL` and a truncated `Line` line-ref table
-  reading past its chunk. The term comparison regression
-  covers improper list tails comparing against nil by term order rather than
-  a synthetic bottom term.
+  where `calloc(0)` returns `NULL`, a truncated `Line` line-ref table
+  reading past its chunk, truncated or oversized `Type` and `LitU`/`LitT`
+  chunks, negative or out-of-range type and literal indices, zero-sized
+  literal entries and chunk sizes extending past the end of the BEAM. The
+  term comparison regression covers improper list tails comparing against nil
+  by term order rather than a synthetic bottom term.
   The same user-visible cases are covered in AtomVM's pure Erlang test
   harness by `tests/erlang_tests/test_intn_regressions.erl`,
   `tests/erlang_tests/test_binary_to_term.erl`,
   `tests/erlang_tests/test_improper_cmp.erl`,
-  `tests/erlang_tests/test_flat_size_empty_tuple.erl` and
-  `tests/erlang_tests/test_code_load_bad_line.erl`, so `test-erlang` runs
+  `tests/erlang_tests/test_flat_size_empty_tuple.erl`,
+  `tests/erlang_tests/test_code_load_bad_line.erl` and
+  `tests/erlang_tests/test_code_load_bad_lit.erl`, so `test-erlang` runs
   them in CI without the Ephyra toolchain.
 - `tests/coverage.rs` is an optional smoke test (under the `coverage`
   feature) showing Ephyra reading AtomVM's C counters in-process.

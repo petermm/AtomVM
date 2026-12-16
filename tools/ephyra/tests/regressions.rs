@@ -9,9 +9,10 @@
 //! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{
-    encode_beam, encode_compare_desc, encode_module_beam, encode_module_beam_with_line, ffi,
-    BeamCase, CompareTerm, IffCase, IffChunk, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE,
-    INTN_POSITIVE,
+    encode_beam, encode_compare_desc, encode_literal_chunk_payload, encode_literal_table,
+    encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_line, ffi,
+    parse_compare_desc_prefix, BeamCase, CompareTerm, IffCase, IffChunk, LiteralChunkKind,
+    LiteralSpec, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE,
 };
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -1015,4 +1016,188 @@ fn module_line_table_truncated_line_refs_does_not_read_past_chunk() {
     };
     unsafe { ffi::avm_shim_global_destroy(glb) };
     assert!(ok, "module load shim failed");
+}
+
+fn run_module_literal_beam(beam: &[u8], indices: &[i32]) -> Vec<u8> {
+    let mut out = vec![0u8; 8192];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_literal_run(
+            beam.as_ptr(),
+            beam.len(),
+            indices.as_ptr(),
+            indices.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module literal shim failed");
+    out.truncate(out_len);
+    out
+}
+
+fn run_module_type_beam(beam: &[u8], indices: &[i32]) -> Vec<Option<CompareTerm>> {
+    let mut out = vec![0u8; 8192];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_type_run(
+            beam.as_ptr(),
+            beam.len(),
+            indices.as_ptr(),
+            indices.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module type shim failed");
+    out.truncate(out_len);
+    assert_eq!(out[0], 1, "module must load");
+    let mut pos = 1usize;
+    let mut results = Vec::new();
+    for _ in indices {
+        let present = out[pos];
+        pos += 1;
+        if present == 0 {
+            results.push(None);
+        } else {
+            assert_eq!(present, 1);
+            let (term, used) = parse_compare_desc_prefix(&out[pos..]).expect("valid descriptor");
+            pos += used;
+            results.push(Some(term));
+        }
+    }
+    assert_eq!(pos, out.len());
+    results
+}
+
+#[test]
+fn module_type_truncated_chunk_and_negative_index_are_safe() {
+    let any = CompareTerm::Atom(b"any".to_vec());
+    for chunk in [vec![], vec![0, 0, 0, 3, 0, 0, 0, 1]] {
+        let beam = encode_module_beam_with_chunks(vec![IffChunk {
+            name: *b"Type",
+            data: chunk,
+        }])
+        .into_boxed_slice();
+        let results = run_module_type_beam(&beam, &[0, -1]);
+        assert_eq!(results, vec![Some(any.clone()), Some(any.clone())]);
+    }
+
+    // A valid one-entry Type chunk: only index 0 is t_atom; negative indices
+    // used to fall through the unsigned bounds check and read entry 0.
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"Type",
+        data: vec![0, 0, 0, 3, 0, 0, 0, 1, 0x00, 0x01],
+    }])
+    .into_boxed_slice();
+    let results = run_module_type_beam(&beam, &[0, -1, 1, i32::MIN]);
+    assert_eq!(
+        results,
+        vec![
+            Some(CompareTerm::Atom(b"t_atom".to_vec())),
+            Some(any.clone()),
+            Some(any.clone()),
+            Some(any),
+        ]
+    );
+
+    // V4 bitstring type with unit encoded as 255 (meaning 256) used to wrap
+    // in a uint8_t and decode as unit 0.
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"Type",
+        data: vec![0, 0, 0, 4, 0, 0, 0, 1, 0x80, 0x02, 0xFF],
+    }])
+    .into_boxed_slice();
+    let results = run_module_type_beam(&beam, &[0]);
+    assert_eq!(
+        results,
+        vec![Some(CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"t_bs_matchable".to_vec()),
+            CompareTerm::Int(256),
+        ]))]
+    );
+}
+
+#[test]
+fn module_literal_truncated_or_bad_table_fails_load() {
+    let cases: Vec<(&[u8; 4], Vec<u8>)> = vec![
+        // LitU count = 1, but no entry size follows.
+        (b"LitU", vec![0, 0, 0, 1]),
+        // LitU count = 1, entry size = 100, but no entry data follows.
+        (b"LitU", vec![0, 0, 0, 1, 0, 0, 0, 100]),
+        // LitT shorter than its 4-byte uncompressed-size header.
+        (b"LitT", vec![0, 0]),
+        // Uncompressed LitT header with no literal table.
+        (b"LitT", vec![0, 0, 0, 0]),
+    ];
+    for (name, data) in cases {
+        let beam = encode_module_beam_with_chunks(vec![IffChunk {
+            name: *name,
+            data,
+        }])
+        .into_boxed_slice();
+        let out = run_module_literal_beam(&beam, &[0]);
+        assert_eq!(out, vec![0], "chunk={:?}", name);
+    }
+}
+
+#[test]
+fn module_literal_zero_size_entry_and_invalid_indices_are_safe() {
+    // An entry with size 0 is in bounds for the table, but there is no term
+    // byte to read. Invalid indices must not index literals_table either.
+    let table = encode_literal_table(&[Vec::new()]);
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitU",
+        data: table,
+    }])
+    .into_boxed_slice();
+    let out = run_module_literal_beam(&beam, &[-1, 0, 1, i32::MIN, i32::MAX]);
+    assert_eq!(out[0], 1, "table itself is structurally valid");
+    assert_eq!(&out[1..9], &1u64.to_le_bytes());
+    assert_eq!(&out[9..], &[0u8; 5]);
+}
+
+#[test]
+fn module_lit_t_compressed_literal_loads() {
+    let entry = LiteralSpec::Atom(b"ok".to_vec());
+    let table = encode_literal_table(&[entry.encode_etf()]);
+    let payload = encode_literal_chunk_payload(LiteralChunkKind::LitTCompressed, &table);
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitT",
+        data: payload,
+    }])
+    .into_boxed_slice();
+    let out = run_module_literal_beam(&beam, &[0]);
+    assert_eq!(out[0], 1, "compressed LitT must load");
+    assert_eq!(&out[1..9], &1u64.to_le_bytes());
+    assert_eq!(out[9], 1);
+    let (term, used) = parse_compare_desc_prefix(&out[10..]).unwrap();
+    assert_eq!(used, out.len() - 10);
+    assert_eq!(term, CompareTerm::Atom(b"ok".to_vec()));
+}
+
+#[test]
+fn module_rejects_chunk_size_past_end_of_binary() {
+    let mut beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitU",
+        data: vec![0, 0, 0, 1],
+    }]);
+    let mut pos = 12usize;
+    let mut lit_pos = None;
+    while pos + 8 <= beam.len() {
+        let size = u32::from_be_bytes(beam[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if &beam[pos..pos + 4] == b"LitU" {
+            lit_pos = Some(pos);
+            break;
+        }
+        pos += ((size + 8 + 3) / 4) * 4;
+    }
+    let pos = lit_pos.expect("LitU chunk");
+    let oversized = (beam.len() - pos) as u32 + 1;
+    beam[pos + 4..pos + 8].copy_from_slice(&oversized.to_be_bytes());
+    let beam = beam.into_boxed_slice();
+    let out = run_module_literal_beam(&beam, &[0]);
+    assert_eq!(out, vec![0]);
 }

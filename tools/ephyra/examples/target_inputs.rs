@@ -591,11 +591,54 @@ fn main() {
 
     // module load
     {
-        let v = gen_inputs(idx, 25, beam_cases(), |c| {
+        let mut v = gen_inputs(idx, 20, beam_cases(), |c| {
             let beam = encode_module_beam(c);
             let mut e = Enc::default(); e.bytes(&beam); one(e)
         });
+        idx += 1;
+        v.extend(gen_inputs(idx, 20, module_line_cases(), |c| {
+            let beam = encode_module_beam_with_line(&c.chunk);
+            let mut e = Enc::default(); e.bytes(&beam); one(e)
+        }));
         idx += 1; add("module_load", v);
+    }
+
+    // module parser queries
+    {
+        let v = gen_inputs(idx, 25, module_type_cases(), |c| {
+            let beam = encode_module_beam_with_type(c.chunk.as_deref());
+            let mut e = Enc::default();
+            e.bytes(&beam);
+            e.u32(c.queries.len() as u32);
+            for &q in &c.queries { e.i32(q); }
+            one(e)
+        });
+        idx += 1; add("module_type", v);
+
+        let v = gen_inputs(idx, 25, module_literal_cases(), |c| {
+            // Embedded target replay builds may omit zlib; valid compressed
+            // LitT chunks are covered on the host Ephyra build instead.
+            if c.kind == LiteralChunkKind::LitTCompressed && c.expected_terms.is_some() {
+                return Vec::new();
+            }
+            let beam = encode_module_beam_with_literal(c);
+            let mut e = Enc::default();
+            e.bytes(&beam);
+            e.u32(c.queries.len() as u32);
+            for &q in &c.queries { e.i32(q); }
+            one(e)
+        });
+        idx += 1; add("module_literal", v);
+
+        let v = gen_inputs(idx, 25, module_line_lookup_cases(), |c| {
+            let beam = encode_module_beam_with_line_lookup(c);
+            let mut e = Enc::default();
+            e.bytes(&beam);
+            e.u32(c.queries.len() as u32);
+            for &q in &c.queries { e.u32(q); }
+            one(e)
+        });
+        idx += 1; add("module_line", v);
     }
 
     // bif registry

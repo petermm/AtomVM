@@ -616,6 +616,33 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_module_type_run(
+            beam: *const u8,
+            beam_len: usize,
+            indices: *const i32,
+            indices_count: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_module_literal_run(
+            beam: *const u8,
+            beam_len: usize,
+            indices: *const i32,
+            indices_count: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_module_line_run(
+            beam: *const u8,
+            beam_len: usize,
+            offsets: *const u32,
+            offsets_count: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_resource_run(
             ops: *const u8,
             ops_len: usize,
@@ -5302,6 +5329,391 @@ pub fn module_line_cases() -> impl Gen<Value = ModuleLineCase> {
     .with_shrink(shrink_module_line_case)
 }
 
+/// Encodes the same minimal module as [`encode_module_beam`] with module name
+/// `m`, empty import/export tables, one int_call_end instruction, and any
+/// extra chunks appended in order.
+pub fn encode_module_beam_with_chunks(extra_chunks: Vec<IffChunk>) -> Vec<u8> {
+    let atoms_data = vec![0, 0, 0, 1, 1, b'm'];
+    let mut code_data = vec![0u8; 20];
+    code_data.push(3);
+    let imports_data = 0u32.to_be_bytes().to_vec();
+    let exports_data = 0u32.to_be_bytes().to_vec();
+    let mut chunks = vec![
+        IffChunk {
+            name: *b"AtU8",
+            data: atoms_data,
+        },
+        IffChunk {
+            name: *b"Code",
+            data: code_data,
+        },
+        IffChunk {
+            name: *b"ImpT",
+            data: imports_data,
+        },
+        IffChunk {
+            name: *b"ExpT",
+            data: exports_data,
+        },
+    ];
+    chunks.extend(extra_chunks);
+    encode_beam(&IffCase { chunks })
+}
+
+fn read_be_u16(bytes: &[u8], pos: usize) -> Option<u16> {
+    let slice = bytes.get(pos..pos + 2)?;
+    Some(u16::from_be_bytes([slice[0], slice[1]]))
+}
+
+fn read_be_u32(bytes: &[u8], pos: usize) -> Option<u32> {
+    let slice = bytes.get(pos..pos + 4)?;
+    Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_be_i64(bytes: &[u8], pos: usize) -> Option<i64> {
+    let slice = bytes.get(pos..pos + 8)?;
+    Some(i64::from_be_bytes(slice.try_into().ok()?))
+}
+
+// ---------------------------------------------------------------------------
+// BEAM Type chunk parsing
+// ---------------------------------------------------------------------------
+
+/// Arbitrary or truncated BEAM `Type` chunk payloads and `Type` indices to
+/// query with `module_get_type_by_index`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleTypeCase {
+    pub chunk: Option<Vec<u8>>,
+    pub queries: Vec<i32>,
+}
+
+impl ModuleTypeCase {
+    pub fn size(&self) -> u64 {
+        (self.chunk.as_ref().map_or(0, Vec::len) + self.queries.len() * 4) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn module_type_case_support(case: &ModuleTypeCase) -> bool {
+    case.chunk.as_ref().map_or(true, |chunk| chunk.len() <= 1024)
+        && !case.queries.is_empty()
+        && case.queries.len() <= 32
+}
+
+pub fn module_type_case_metrics(case: &ModuleTypeCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("chunk_len", case.chunk.as_ref().map_or(0, Vec::len) as f64),
+        ("queries", case.queries.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_type_case(case: &ModuleTypeCase) -> Vec<ModuleTypeCase> {
+    let mut out = Vec::new();
+    if let Some(chunk) = &case.chunk {
+        if !chunk.is_empty() {
+            let cut = chunk.len() / 2;
+            let shortened = chunk[..cut].to_vec();
+            if shortened.len() < chunk.len() {
+                out.push(ModuleTypeCase {
+                    chunk: Some(shortened),
+                    queries: case.queries.clone(),
+                });
+            }
+        }
+        out.push(ModuleTypeCase {
+            chunk: None,
+            queries: case.queries.clone(),
+        });
+    }
+    if case.queries.len() > 1 {
+        out.push(ModuleTypeCase {
+            chunk: case.chunk.clone(),
+            queries: case.queries[..case.queries.len() / 2].to_vec(),
+        });
+    }
+    out
+}
+
+fn gen_type_pattern(g: &mut Source, is_v4: bool) -> u16 {
+    let bit_count = if is_v4 { 13u32 } else { 12u32 };
+    let mask_limit = 1u32 << bit_count;
+    match g.index(6) {
+        0 => 0,
+        1 => 1u16 << g.int(0u32..bit_count),
+        2 => *g.pick(&[
+            (1 << 0) as u16,
+            (1 << 1) as u16,
+            (1 << 2) as u16,
+            (1 << 3) as u16,
+            (1 << 4) as u16,
+            (1 << 5) as u16,
+            (1 << 6) as u16,
+            (1 << 7) as u16,
+            (1 << 8) as u16,
+            (1 << 9) as u16,
+            (1 << 10) as u16,
+            (1 << 11) as u16,
+            (1 << 12) as u16,
+            (1 << 3 | 1 << 5) as u16,
+            (1 << 2 | 1 << 7) as u16,
+        ]),
+        3 => (mask_limit - 1) as u16,
+        4 => g.int(0u32..mask_limit) as u16,
+        5 => g.int(0u32..32) as u16,
+        _ => (1u32 << g.int(0u32..bit_count)) as u16,
+    }
+}
+
+fn gen_type_bound(g: &mut Source) -> i64 {
+    match g.index(7) {
+        0 => 0,
+        1 => -1,
+        2 => i64::MIN,
+        3 => i64::MAX,
+        4 => g.int(-1000i64..=1000),
+        5 => g.int(-(1i64 << 40)..=(1i64 << 40)),
+        _ => draw_u64(g) as i64,
+    }
+}
+
+#[ephyra::generator(module_type_case_support, metrics = module_type_case_metrics)]
+pub fn module_type_cases() -> impl Gen<Value = ModuleTypeCase> {
+    (|g: &mut Source| {
+        if g.index(10) == 0 {
+            let mut queries = vec![-1i32, 0, i32::MIN, i32::MAX];
+            for _ in 0..g.int(0usize..=4) {
+                queries.push(g.int(-3i32..=8));
+            }
+            return ModuleTypeCase {
+                chunk: None,
+                queries,
+            };
+        }
+        let version = match g.index(6) {
+            0 | 1 => 3u32,
+            2 | 3 => 4u32,
+            4 => g.int(0u32..=8),
+            _ => *g.pick(&[0u32, 2, 5, u32::MAX]),
+        };
+        let is_v4 = version == 4;
+        let (lower_flag, upper_flag, unit_flag) = if is_v4 {
+            (1u16 << 13, 1u16 << 14, 1u16 << 15)
+        } else {
+            (1u16 << 12, 1u16 << 13, 1u16 << 14)
+        };
+        let entry_count = g.int(0usize..=6);
+        let mut entries = Vec::new();
+        for _ in 0..entry_count {
+            let pattern = gen_type_pattern(g, is_v4);
+            let mut bits = pattern;
+            if g.bool_with(0.35) {
+                bits |= lower_flag;
+            }
+            if g.bool_with(0.35) {
+                bits |= upper_flag;
+            }
+            if g.bool_with(0.35) {
+                bits |= unit_flag;
+            }
+            if !is_v4 && g.bool_with(0.1) {
+                bits |= 1u16 << 15;
+            }
+            entries.extend_from_slice(&bits.to_be_bytes());
+            if bits & lower_flag != 0 {
+                entries.extend_from_slice(&gen_type_bound(g).to_be_bytes());
+            }
+            if bits & upper_flag != 0 {
+                entries.extend_from_slice(&gen_type_bound(g).to_be_bytes());
+            }
+            if bits & unit_flag != 0 {
+                entries.push(g.int(0u8..=255));
+            }
+        }
+        let declared_count = match g.index(8) {
+            0..=5 => entry_count as u32,
+            6 => *g.pick(&[0u32, 1, entry_count as u32 + 1, 0x8000_0000]),
+            _ => g.int(0u32..=12),
+        };
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&version.to_be_bytes());
+        chunk.extend_from_slice(&declared_count.to_be_bytes());
+        chunk.extend_from_slice(&entries);
+        match g.index(8) {
+            0 if !chunk.is_empty() => {
+                let cut = g.int(0usize..=chunk.len());
+                chunk.truncate(cut);
+            }
+            1 if !chunk.is_empty() => {
+                let pos = g.int(0usize..chunk.len());
+                chunk[pos] ^= g.int(1u8..=255);
+            }
+            _ => {}
+        }
+        let mut queries = vec![
+            -1,
+            0,
+            i32::MIN,
+            i32::MAX,
+            entry_count as i32,
+            entry_count as i32 + 1,
+        ];
+        if entry_count > 0 {
+            queries.push(entry_count as i32 - 1);
+        }
+        for _ in 0..g.int(0usize..=5) {
+            queries.push(g.int(-4i32..=12));
+        }
+        ModuleTypeCase {
+            chunk: Some(chunk),
+            queries,
+        }
+    })
+    .with_shrink(shrink_module_type_case)
+}
+
+fn type_atom(name: &[u8]) -> CompareTerm {
+    CompareTerm::Atom(name.to_vec())
+}
+
+/// Reference model for `module_get_type_by_index` over a raw Type chunk
+/// payload, mirroring the bounds handling of the C parser.
+pub fn module_type_expected(chunk: Option<&[u8]>, type_index: i32) -> CompareTerm {
+    let any = type_atom(b"any");
+    let Some(bytes) = chunk else {
+        return any;
+    };
+    if bytes.len() < 8 || type_index < 0 {
+        return any;
+    }
+    let Some(version) = read_be_u32(bytes, 0) else {
+        return any;
+    };
+    let Some(count) = read_be_u32(bytes, 4) else {
+        return any;
+    };
+    if version != 3 && version != 4 {
+        return any;
+    }
+    if (type_index as u32) >= count {
+        return any;
+    }
+    let (lower_flag, upper_flag, unit_flag, bits_mask): (u16, u16, u16, u16) = if version == 4 {
+        (1 << 13, 1 << 14, 1 << 15, 0x1FFF)
+    } else {
+        (1 << 12, 1 << 13, 1 << 14, 0x0FFF)
+    };
+    let target = type_index as usize;
+    let mut pos = 8usize;
+    let mut type_bits = 0u16;
+    for i in 0..=target {
+        let Some(bits) = read_be_u16(bytes, pos) else {
+            return any;
+        };
+        type_bits = bits;
+        pos += 2;
+        let mut extra = 0usize;
+        if bits & lower_flag != 0 {
+            extra += 8;
+        }
+        if bits & upper_flag != 0 {
+            extra += 8;
+        }
+        if bits & unit_flag != 0 {
+            extra += 1;
+        }
+        if bytes.len() - pos < extra {
+            return any;
+        }
+        if i == target {
+            break;
+        }
+        pos += extra;
+    }
+    let has_lower = type_bits & lower_flag != 0;
+    let has_upper = type_bits & upper_flag != 0;
+    let has_unit = type_bits & unit_flag != 0;
+    let mut lower = None;
+    let mut upper = None;
+    let mut unit = 1i64;
+    if has_lower {
+        let Some(value) = read_be_i64(bytes, pos) else {
+            return any;
+        };
+        lower = Some(value);
+        pos += 8;
+    }
+    if has_upper {
+        let Some(value) = read_be_i64(bytes, pos) else {
+            return any;
+        };
+        upper = Some(value);
+        pos += 8;
+    }
+    if has_unit {
+        let Some(&stored) = bytes.get(pos) else {
+            return any;
+        };
+        unit = stored as i64 + 1;
+    }
+    let pattern = type_bits & bits_mask;
+    match pattern {
+        p if p == (1 << 0) => type_atom(b"t_atom"),
+        p if p == (1 << 1) => CompareTerm::Tuple(vec![
+            type_atom(b"t_bs_matchable"),
+            CompareTerm::Int(unit),
+        ]),
+        p if p == (1 << 2) => type_atom(b"t_cons"),
+        p if p == (1 << 3) => type_atom(b"t_float"),
+        p if p == (1 << 4) => type_atom(b"t_fun"),
+        p if p == ((1 << 3) | (1 << 5)) => {
+            if has_lower || has_upper {
+                number_bounds_type(b"t_number", lower, upper)
+            } else {
+                type_atom(b"t_number")
+            }
+        }
+        p if p == (1 << 5) => {
+            if has_lower || has_upper {
+                number_bounds_type(b"t_integer", lower, upper)
+            } else {
+                type_atom(b"t_integer")
+            }
+        }
+        p if p == (1 << 6) => type_atom(b"t_map"),
+        p if p == (1 << 7) => type_atom(b"nil"),
+        p if p == ((1 << 7) | (1 << 2)) => type_atom(b"t_list"),
+        p if p == (1 << 8) => type_atom(b"pid"),
+        p if p == (1 << 9) => type_atom(b"port"),
+        p if p == (1 << 10) => type_atom(b"reference"),
+        p if p == (1 << 11) => type_atom(b"t_tuple"),
+        p if p == (1 << 12) => type_atom(b"t_record"),
+        _ => any,
+    }
+}
+
+fn number_bounds_type(name: &[u8], lower: Option<i64>, upper: Option<i64>) -> CompareTerm {
+    let lower = lower.map(CompareTerm::Int).unwrap_or_else(|| type_atom(b"-inf"));
+    let upper = upper.map(CompareTerm::Int).unwrap_or_else(|| type_atom(b"+inf"));
+    CompareTerm::Tuple(vec![
+        type_atom(name),
+        CompareTerm::Tuple(vec![lower, upper]),
+    ])
+}
+
+/// Encodes a minimal module with an optional Type chunk payload.
+pub fn encode_module_beam_with_type(chunk: Option<&[u8]>) -> Vec<u8> {
+    let chunks = chunk
+        .map(|data| {
+            vec![IffChunk {
+                name: *b"Type",
+                data: data.to_vec(),
+            }]
+        })
+        .unwrap_or_default();
+    encode_module_beam_with_chunks(chunks)
+}
+
 #[ephyra::generator]
 pub fn beam_case_support(case: &BeamCase) -> bool {
     !case.atoms.is_empty()
@@ -5428,6 +5840,710 @@ pub fn beam_cases() -> impl Gen<Value = BeamCase> {
         }
     })
     .with_shrink(shrink_beam_case)
+}
+
+// ---------------------------------------------------------------------------
+// BEAM literal tables (LitU / LitT)
+// ---------------------------------------------------------------------------
+
+/// A simple term that can be encoded as an external term literal entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LiteralSpec {
+    Nil,
+    Int(i32),
+    Atom(Vec<u8>),
+    Binary(Vec<u8>),
+    Tuple(Vec<LiteralSpec>),
+}
+
+impl LiteralSpec {
+    pub fn to_compare_term(&self) -> CompareTerm {
+        match self {
+            LiteralSpec::Nil => CompareTerm::Nil,
+            LiteralSpec::Int(value) => CompareTerm::Int(*value as i64),
+            LiteralSpec::Atom(bytes) => CompareTerm::Atom(bytes.clone()),
+            LiteralSpec::Binary(bytes) => CompareTerm::Binary(bytes.clone()),
+            LiteralSpec::Tuple(items) => CompareTerm::Tuple(
+                items.iter().map(LiteralSpec::to_compare_term).collect(),
+            ),
+        }
+    }
+
+    fn encode_etf_body(&self, out: &mut Vec<u8>) {
+        match self {
+            LiteralSpec::Nil => out.push(106),
+            LiteralSpec::Int(value) => {
+                if (0..=255).contains(value) {
+                    out.push(97);
+                    out.push(*value as u8);
+                } else {
+                    out.push(98);
+                    out.extend_from_slice(&value.to_be_bytes());
+                }
+            }
+            LiteralSpec::Atom(bytes) => {
+                out.push(119);
+                out.push(bytes.len() as u8);
+                out.extend_from_slice(bytes);
+            }
+            LiteralSpec::Binary(bytes) => {
+                out.push(109);
+                out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                out.extend_from_slice(bytes);
+            }
+            LiteralSpec::Tuple(items) => {
+                out.push(104);
+                out.push(items.len() as u8);
+                for item in items {
+                    item.encode_etf_body(out);
+                }
+            }
+        }
+    }
+
+    pub fn encode_etf(&self) -> Vec<u8> {
+        let mut out = vec![131];
+        self.encode_etf_body(&mut out);
+        out
+    }
+}
+
+fn literal_spec_support(term: &LiteralSpec, depth: usize, total: &mut usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match term {
+        LiteralSpec::Nil => {
+            *total += 1;
+            *total <= 512
+        }
+        LiteralSpec::Int(_) => {
+            *total += 5;
+            *total <= 512
+        }
+        LiteralSpec::Atom(bytes) => {
+            if bytes.is_empty() || bytes.len() > 64 || !bytes.iter().all(u8::is_ascii) {
+                return false;
+            }
+            *total += 2 + bytes.len();
+            *total <= 512
+        }
+        LiteralSpec::Binary(bytes) => {
+            if bytes.len() > 256 {
+                return false;
+            }
+            *total += 5 + bytes.len();
+            *total <= 512
+        }
+        LiteralSpec::Tuple(items) => {
+            if items.len() > 4 {
+                return false;
+            }
+            *total += 2;
+            if *total > 512 {
+                return false;
+            }
+            items
+                .iter()
+                .all(|item| literal_spec_support(item, depth + 1, total))
+        }
+    }
+}
+
+fn zlib_stored_compress(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let chunks: Vec<&[u8]> = data.chunks(65535).collect();
+    if chunks.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        for (index, chunk) in chunks.iter().enumerate() {
+            let final_block = index + 1 == chunks.len();
+            out.push(if final_block { 0x01 } else { 0x00 });
+            let len = chunk.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralChunkKind {
+    LitU,
+    LitTUncompressed,
+    LitTCompressed,
+}
+
+pub fn encode_literal_table(entries: &[Vec<u8>]) -> Vec<u8> {
+    let mut table = (entries.len() as u32).to_be_bytes().to_vec();
+    for entry in entries {
+        table.extend_from_slice(&(entry.len() as u32).to_be_bytes());
+        table.extend_from_slice(entry);
+    }
+    table
+}
+
+pub fn encode_literal_chunk_payload(kind: LiteralChunkKind, table: &[u8]) -> Vec<u8> {
+    match kind {
+        LiteralChunkKind::LitU => table.to_vec(),
+        LiteralChunkKind::LitTUncompressed => {
+            let mut payload = 0u32.to_be_bytes().to_vec();
+            payload.extend_from_slice(table);
+            payload
+        }
+        LiteralChunkKind::LitTCompressed => {
+            let mut payload = (table.len() as u32).to_be_bytes().to_vec();
+            payload.extend_from_slice(&zlib_stored_compress(table));
+            payload
+        }
+    }
+}
+
+/// Arbitrary literal chunk payloads and `module_load_literal` queries.
+/// `expected_terms` is `None` when loading the module must fail, or the
+/// literal table prefix/list that must load when it succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleLiteralCase {
+    pub kind: LiteralChunkKind,
+    pub payload: Vec<u8>,
+    pub expected_terms: Option<Vec<LiteralSpec>>,
+    pub queries: Vec<i32>,
+}
+
+impl ModuleLiteralCase {
+    pub fn size(&self) -> u64 {
+        (self.payload.len()
+            + self.expected_terms.as_ref().map_or(0, |v| v.len() * 8)
+            + self.queries.len() * 4) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn module_literal_case_support(case: &ModuleLiteralCase) -> bool {
+    case.payload.len() <= 1024
+        && !case.queries.is_empty()
+        && case.queries.len() <= 32
+        && case.expected_terms.as_ref().map_or(true, |terms| {
+            terms.len() <= 8
+                && terms.iter().all(|term| {
+                    let mut size = 0;
+                    literal_spec_support(term, 0, &mut size)
+                })
+        })
+}
+
+pub fn module_literal_case_metrics(case: &ModuleLiteralCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("payload_len", case.payload.len() as f64),
+        (
+            "terms",
+            case.expected_terms.as_ref().map_or(0, Vec::len) as f64,
+        ),
+        ("loads", if case.expected_terms.is_some() { 1.0 } else { 0.0 }),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_literal_case(case: &ModuleLiteralCase) -> Vec<ModuleLiteralCase> {
+    let mut out = Vec::new();
+    if case.queries.len() > 1 {
+        out.push(ModuleLiteralCase {
+            kind: case.kind,
+            payload: case.payload.clone(),
+            expected_terms: case.expected_terms.clone(),
+            queries: case.queries[..case.queries.len() / 2].to_vec(),
+        });
+    }
+    let empty_table = encode_literal_table(&[]);
+    let minimal = ModuleLiteralCase {
+        kind: case.kind,
+        payload: encode_literal_chunk_payload(case.kind, &empty_table),
+        expected_terms: Some(Vec::new()),
+        queries: vec![0, -1, 1],
+    };
+    if minimal.size() < case.size() {
+        out.push(minimal);
+    }
+    out
+}
+
+fn gen_literal_spec(g: &mut Source, depth: usize) -> LiteralSpec {
+    let tuple_ok = depth < 3;
+    let choice = g.index(if tuple_ok { 6 } else { 5 });
+    match choice {
+        0 => LiteralSpec::Nil,
+        1 => LiteralSpec::Int(match g.index(5) {
+            0 => g.int(0i32..=255),
+            1 => g.int(-1000i32..=1000),
+            2 => *g.pick(&[i32::MIN, -1, 0, 255, 256, i32::MAX]),
+            3 => g.int(-100_000i32..=100_000),
+            _ => draw_u64(g) as u32 as i32,
+        }),
+        2 => {
+            let len = g.int(1usize..=12);
+            LiteralSpec::Atom((0..len).map(|_| g.int(b'a'..=b'z')).collect())
+        }
+        3 => {
+            let len = match g.index(5) {
+                0 => 0,
+                1 => g.int(0usize..=16),
+                2 => g.int(0usize..=96),
+                3 => *g.pick(&[31usize, 32, 33, 64]),
+                _ => g.int(0usize..=32),
+            };
+            LiteralSpec::Binary(draw_bytes(g, len))
+        }
+        4 if tuple_ok => {
+            let arity = g.int(0usize..=3);
+            LiteralSpec::Tuple((0..arity).map(|_| gen_literal_spec(g, depth + 1)).collect())
+        }
+        _ => LiteralSpec::Int(g.int(-10i32..=10)),
+    }
+}
+
+fn compressed_size_mismatch(g: &mut Source, payload: &mut [u8], required: u32) {
+    let bad = if g.bool_with(0.5) {
+        required.wrapping_add(1)
+    } else if required > 1 {
+        required - 1
+    } else {
+        required.wrapping_add(2)
+    };
+    let bad = if bad == 0 || bad == required {
+        required.wrapping_add(3)
+    } else {
+        bad
+    };
+    payload[0..4].copy_from_slice(&bad.to_be_bytes());
+}
+
+#[ephyra::generator(module_literal_case_support, metrics = module_literal_case_metrics)]
+pub fn module_literal_cases() -> impl Gen<Value = ModuleLiteralCase> {
+    (|g: &mut Source| {
+        let kind = match g.index(3) {
+            0 => LiteralChunkKind::LitU,
+            1 => LiteralChunkKind::LitTUncompressed,
+            _ => LiteralChunkKind::LitTCompressed,
+        };
+        let term_count = g.int(0usize..=5);
+        let terms: Vec<LiteralSpec> = (0..term_count)
+            .map(|_| gen_literal_spec(g, 0))
+            .collect();
+        let entries: Vec<Vec<u8>> = terms.iter().map(LiteralSpec::encode_etf).collect();
+        let table = encode_literal_table(&entries);
+        let base_payload = encode_literal_chunk_payload(kind, &table);
+        let mut payload = base_payload.clone();
+        let mut expected_terms = Some(terms.clone());
+        let table_start = match kind {
+            LiteralChunkKind::LitU => 0usize,
+            LiteralChunkKind::LitTUncompressed => 4usize,
+            LiteralChunkKind::LitTCompressed => 0usize,
+        };
+        match g.index(10) {
+            0..=5 => {}
+            6 => {
+                let cut = g.int(0usize..=payload.len());
+                let base_len = payload.len();
+                payload.truncate(cut);
+                if cut < base_len {
+                    expected_terms = None;
+                }
+            }
+            7 => {
+                match kind {
+                    LiteralChunkKind::LitU | LiteralChunkKind::LitTUncompressed => {
+                        let actual = terms.len() as u32;
+                        let mut bad = match g.index(4) {
+                            0 => actual.saturating_sub(1),
+                            1 => actual.wrapping_add(1),
+                            2 => 0xFFFF_FFFF,
+                            _ => 0,
+                        };
+                        if bad == actual {
+                            bad = bad.wrapping_add(1);
+                        }
+                        payload[table_start..table_start + 4]
+                            .copy_from_slice(&bad.to_be_bytes());
+                    }
+                    LiteralChunkKind::LitTCompressed => {
+                        compressed_size_mismatch(g, &mut payload, table.len() as u32);
+                    }
+                }
+                expected_terms = None;
+            }
+            8 => {
+                if kind == LiteralChunkKind::LitTCompressed {
+                    compressed_size_mismatch(g, &mut payload, table.len() as u32);
+                    expected_terms = None;
+                } else if !entries.is_empty() {
+                    let index = g.int(0usize..entries.len());
+                    let mut offset = table_start + 4;
+                    for entry in &entries[..index] {
+                        offset += 4 + entry.len();
+                    }
+                    let original = entries[index].len() as u32;
+                    let bad = if g.bool_with(0.5) {
+                        original.wrapping_add(1)
+                    } else if original > 0 {
+                        original - 1
+                    } else {
+                        1
+                    };
+                    payload[offset..offset + 4].copy_from_slice(&bad.to_be_bytes());
+                    expected_terms = None;
+                } else if kind == LiteralChunkKind::LitTUncompressed {
+                    payload[0..4].copy_from_slice(&1u32.to_be_bytes());
+                    expected_terms = None;
+                } else {
+                    payload[0..4].copy_from_slice(&1u32.to_be_bytes());
+                    expected_terms = None;
+                }
+            }
+            _ => {
+                match kind {
+                    LiteralChunkKind::LitTUncompressed => {
+                        payload[0..4].copy_from_slice(&1u32.to_be_bytes());
+                    }
+                    LiteralChunkKind::LitTCompressed => {
+                        compressed_size_mismatch(g, &mut payload, table.len() as u32);
+                    }
+                    LiteralChunkKind::LitU => {
+                        payload.push(g.int(1u8..=255));
+                    }
+                }
+                expected_terms = None;
+            }
+        }
+        let n = terms.len() as i32;
+        let mut queries = vec![-1, 0, i32::MIN, i32::MAX, n, n + 1];
+        if n > 0 {
+            queries.push(n - 1);
+        }
+        for _ in 0..g.int(0usize..=4) {
+            queries.push(g.int(-3i32..=10));
+        }
+        ModuleLiteralCase {
+            kind,
+            payload,
+            expected_terms,
+            queries,
+        }
+    })
+    .with_shrink(shrink_module_literal_case)
+}
+
+/// Encodes a minimal module with the generated LitU or LitT chunk.
+pub fn encode_module_beam_with_literal(case: &ModuleLiteralCase) -> Vec<u8> {
+    let name = match case.kind {
+        LiteralChunkKind::LitU => *b"LitU",
+        LiteralChunkKind::LitTUncompressed | LiteralChunkKind::LitTCompressed => *b"LitT",
+    };
+    encode_module_beam_with_chunks(vec![IffChunk {
+        name,
+        data: case.payload.clone(),
+    }])
+}
+
+// ---------------------------------------------------------------------------
+// BEAM line lookup (module_find_line)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleLineEntry {
+    pub line: u32,
+    pub location_ix: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleLineLookupCase {
+    pub line_chunk: Vec<u8>,
+    pub code_data: Vec<u8>,
+    pub queries: Vec<u32>,
+    pub refs: Vec<ModuleLineEntry>,
+    pub file_names: Vec<Vec<u8>>,
+    pub code_refs: Vec<(u32, u32)>,
+}
+
+impl ModuleLineLookupCase {
+    pub fn size(&self) -> u64 {
+        (self.line_chunk.len()
+            + self.code_data.len()
+            + self.queries.len() * 4
+            + self.code_refs.len() * 8) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn module_line_lookup_case_support(case: &ModuleLineLookupCase) -> bool {
+    case.line_chunk.len() <= 2048
+        && case.code_data.len() <= 2048
+        && !case.queries.is_empty()
+        && case.queries.len() <= 32
+        && case.refs.len() <= 16
+        && case.file_names.len() <= 8
+        && case.file_names.iter().all(|name| name.len() <= 16)
+        && case.code_refs.len() <= 32
+        && case.refs.iter().all(|entry| entry.location_ix as usize <= case.file_names.len())
+        && case.code_refs.iter().all(|&(offset, _)| offset < u32::MAX)
+}
+
+pub fn module_line_lookup_case_metrics(
+    case: &ModuleLineLookupCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("line_chunk_len", case.line_chunk.len() as f64),
+        ("code_len", case.code_data.len() as f64),
+        ("queries", case.queries.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_line_lookup_case(case: &ModuleLineLookupCase) -> Vec<ModuleLineLookupCase> {
+    let mut out = Vec::new();
+    if case.queries.len() > 1 {
+        out.push(ModuleLineLookupCase {
+            line_chunk: case.line_chunk.clone(),
+            code_data: case.code_data.clone(),
+            queries: case.queries[..case.queries.len() / 2].to_vec(),
+            refs: case.refs.clone(),
+            file_names: case.file_names.clone(),
+            code_refs: case.code_refs.clone(),
+        });
+    }
+    out
+}
+
+fn push_code_literal(out: &mut Vec<u8>, value: u32) {
+    if value <= 15 {
+        out.push((value as u8) << 4);
+    } else if value <= 0x7FF {
+        out.push(((((value >> 8) & 0x7) as u8) << 5) | 0x08);
+        out.push(value as u8);
+    } else {
+        let (sz, bytes) = if value <= 0xFFFF {
+            (2usize, value.to_be_bytes()[2..].to_vec())
+        } else if value <= 0xFF_FFFF {
+            (3usize, value.to_be_bytes()[1..].to_vec())
+        } else {
+            (4usize, value.to_be_bytes().to_vec())
+        };
+        out.push((((sz - 2) as u8) << 5) | 0x18);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+fn push_line_location_tag(out: &mut Vec<u8>, location_ix: u16, prefer_large: bool) {
+    if location_ix <= 15 && !prefer_large {
+        out.push((((location_ix as u8) << 4) & 0xF0) | 2);
+    } else {
+        out.push(((((location_ix >> 8) & 0x7) as u8) << 5) | 0x0A);
+        out.push((location_ix & 0xFF) as u8);
+    }
+}
+
+#[ephyra::generator(
+    module_line_lookup_case_support,
+    metrics = module_line_lookup_case_metrics
+)]
+pub fn module_line_lookup_cases() -> impl Gen<Value = ModuleLineLookupCase> {
+    (|g: &mut Source| {
+        let file_count = g.int(0usize..=4);
+        let file_names: Vec<Vec<u8>> = (0..file_count)
+            .map(|_| {
+                let len = g.int(0usize..=12);
+                (0..len).map(|_| g.int(b'a'..=b'z')).collect()
+            })
+            .collect();
+        let ref_count = g.int(0usize..=6);
+        let mut line_chunk = Vec::new();
+        line_chunk.extend_from_slice(&0u32.to_be_bytes());
+        line_chunk.extend_from_slice(&g.int(0u32..=255).to_be_bytes());
+        line_chunk.extend_from_slice(&g.int(0u32..=64).to_be_bytes());
+        line_chunk.extend_from_slice(&(ref_count as u32).to_be_bytes());
+        line_chunk.extend_from_slice(&(file_count as u32).to_be_bytes());
+        let mut refs = Vec::new();
+        let mut location_ix = 0u16;
+        for _ in 0..ref_count {
+            if file_count > 0 && g.bool_with(0.45) {
+                location_ix = g.int(0u32..=file_count as u32) as u16;
+                push_line_location_tag(&mut line_chunk, location_ix, g.bool_with(0.35));
+            }
+            let line = match g.index(5) {
+                0 => g.int(0u32..=15),
+                1 => g.int(0u32..=0x7FF),
+                2 => g.int(0u32..=0xFFFF),
+                3 => g.int(0u32..=0xFF_FFFF),
+                _ => draw_u64(g) as u32,
+            };
+            let mut encoded = Vec::new();
+            push_compact_line_ref(&mut encoded, line);
+            line_chunk.extend_from_slice(&encoded);
+            refs.push(ModuleLineEntry { line, location_ix });
+        }
+        for name in &file_names {
+            line_chunk.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            line_chunk.extend_from_slice(name);
+        }
+
+        let instruction_count = g.int(0usize..=6);
+        let mut code = Vec::new();
+        let mut code_refs = Vec::new();
+        for _ in 0..instruction_count {
+            let line_ref = match g.index(7) {
+                0 => 0u32,
+                1..=3 => {
+                    if ref_count > 0 {
+                        g.int(1u32..=ref_count as u32)
+                    } else {
+                        0
+                    }
+                }
+                4 => *g.pick(&[0x800u32, 0x1_0000, 0x100_0000, 0xFFFF_FFFF]),
+                5 => g.int(0u32..=ref_count as u32 + 2),
+                _ => {
+                    if ref_count > 0 {
+                        g.int(1u32..=ref_count as u32)
+                    } else {
+                        g.int(0u32..=2)
+                    }
+                }
+            };
+            code.push(153); // OP_LINE
+            let operand_offset = code.len() as u32;
+            push_code_literal(&mut code, line_ref);
+            if line_ref != 0 {
+                code_refs.push((operand_offset, line_ref));
+            }
+        }
+        code.push(3); // OP_INT_CALL_END
+        let mut code_data = vec![0u8; 20];
+        code_data.extend_from_slice(&code);
+
+        let mut queries = vec![0u32];
+        for &(offset, _) in &code_refs {
+            queries.push(offset);
+            queries.push(offset.saturating_sub(1));
+            queries.push(offset.saturating_add(1));
+            queries.push(offset.saturating_add(2));
+        }
+        queries.push(code.len() as u32);
+        queries.push(code.len() as u32 + 1);
+        for _ in 0..g.int(0usize..=3) {
+            queries.push(g.int(0u32..=code.len() as u32 + 4));
+        }
+        queries.sort_unstable();
+        queries.dedup();
+        if queries.len() > 32 {
+            queries.truncate(32);
+        }
+        ModuleLineLookupCase {
+            line_chunk,
+            code_data,
+            queries,
+            refs,
+            file_names,
+            code_refs,
+        }
+    })
+    .with_shrink(shrink_module_line_lookup_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleLineLookupResult {
+    pub found: bool,
+    pub line: u32,
+    pub filename: Vec<u8>,
+}
+
+/// Reference model for `module_find_line` over a generated line-lookup case.
+pub fn module_line_lookup_expected(
+    case: &ModuleLineLookupCase,
+    offset: u32,
+) -> ModuleLineLookupResult {
+    let not_found = ModuleLineLookupResult {
+        found: false,
+        line: 0,
+        filename: Vec::new(),
+    };
+    if case.code_refs.is_empty() {
+        return not_found;
+    }
+    let lookup = |line_ref: u32| -> ModuleLineLookupResult {
+        if line_ref == 0 || line_ref > case.refs.len() as u32 {
+            return not_found.clone();
+        }
+        let entry = &case.refs[(line_ref - 1) as usize];
+        let filename = if entry.location_ix == 0 {
+            Vec::new()
+        } else {
+            case.file_names
+                .get((entry.location_ix - 1) as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        ModuleLineLookupResult {
+            found: true,
+            line: entry.line,
+            filename,
+        }
+    };
+    let mut prev_line_ref = None;
+    for &(ref_offset, line_ref) in &case.code_refs {
+        if offset == ref_offset {
+            return lookup(line_ref);
+        }
+        if offset < ref_offset {
+            return match prev_line_ref {
+                Some(prev) => lookup(prev),
+                None => not_found,
+            };
+        }
+        prev_line_ref = Some(line_ref);
+    }
+    match prev_line_ref {
+        Some(prev) => lookup(prev),
+        None => not_found,
+    }
+}
+
+/// Encodes a minimal module with generated Code and Line chunks.
+pub fn encode_module_beam_with_line_lookup(case: &ModuleLineLookupCase) -> Vec<u8> {
+    let atoms_data = vec![0, 0, 0, 1, 1, b'm'];
+    let imports_data = 0u32.to_be_bytes().to_vec();
+    let exports_data = 0u32.to_be_bytes().to_vec();
+    encode_beam(&IffCase {
+        chunks: vec![
+            IffChunk {
+                name: *b"AtU8",
+                data: atoms_data,
+            },
+            IffChunk {
+                name: *b"Code",
+                data: case.code_data.clone(),
+            },
+            IffChunk {
+                name: *b"ImpT",
+                data: imports_data,
+            },
+            IffChunk {
+                name: *b"ExpT",
+                data: exports_data,
+            },
+            IffChunk {
+                name: *b"Line",
+                data: case.line_chunk.clone(),
+            },
+        ],
+    })
 }
 
 // ---------------------------------------------------------------------------

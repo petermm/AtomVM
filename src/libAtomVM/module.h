@@ -135,10 +135,13 @@ struct Module
     const uint8_t **labels;
 
     void *literals_data;
+    size_t literals_data_size;
 
     struct LiteralEntry *literals_table;
+    size_t literals_count;
 
     void *types_data;
+    size_t types_data_size;
 
     atom_index_t *local_atoms_to_global_table;
 

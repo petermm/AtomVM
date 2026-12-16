@@ -158,7 +158,7 @@ term external_term_from_binary_with_roots(Context *ctx, size_t binary_ix, size_t
 term external_term_from_const_literal(const void *external_term, size_t size, Context *ctx)
 {
     const uint8_t *external_term_buf = external_term;
-    if (UNLIKELY(external_term_buf[0] != EXTERNAL_TERM_TAG)) {
+    if (UNLIKELY(size == 0 || external_term_buf[0] != EXTERNAL_TERM_TAG)) {
         return term_invalid_term();
     }
     size_t eterm_size;

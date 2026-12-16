@@ -39,6 +39,7 @@
 #include "utils.h"
 
 #include <assert.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -94,11 +95,12 @@
         return;                                  \
     }
 
-static bool module_are_literals_compressed(const uint8_t *litT);
+static bool module_are_literals_compressed(const uint8_t *litT, size_t size);
 #ifdef WITH_ZLIB
-static void *module_uncompress_literals(const uint8_t *litT, int size);
+static void *module_uncompress_literals(const uint8_t *litT, size_t size, uint32_t uncompressed_size);
 #endif
-static struct LiteralEntry *module_build_literals_table(const void *literalsBuf);
+static bool module_build_literals_table(const void *literals_buf, size_t literals_len,
+    struct LiteralEntry **out_table, size_t *out_count);
 #ifndef AVM_NO_EMU
 static void module_add_label(Module *mod, int index, const uint8_t *ptr);
 #endif
@@ -1116,6 +1118,24 @@ static void module_add_label(Module *mod, int index, const uint8_t *ptr)
 }
 #endif
 
+static bool module_chunks_within_binary(const unsigned long *offsets, const unsigned long *sizes, unsigned long binary_size)
+{
+    for (int i = 0; i < MAX_OFFS; i++) {
+        if (offsets[i] == 0) {
+            continue;
+        }
+        if (offsets[i] > binary_size
+            || binary_size - offsets[i] < IFF_SECTION_HEADER_SIZE) {
+            return false;
+        }
+        unsigned long available = binary_size - offsets[i] - IFF_SECTION_HEADER_SIZE;
+        if (sizes[i] > available) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary, unsigned long size)
 {
     uint8_t *beam_file = (void *) iff_binary;
@@ -1123,6 +1143,10 @@ Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary
     unsigned long offsets[MAX_OFFS];
     unsigned long sizes[MAX_SIZES];
     scan_iff(beam_file, size, offsets, sizes);
+    if (UNLIKELY(!module_chunks_within_binary(offsets, sizes, size))) {
+        fprintf(stderr, "Error: BEAM chunk extends past end of binary: %s:%i.\n", __FILE__, __LINE__);
+        return NULL;
+    }
 
     Module *mod = malloc(sizeof(Module));
     if (IS_NULL_PTR(mod)) {
@@ -1235,17 +1259,27 @@ Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary
     module_parse_line_table(mod, beam_file + offsets[LINT] + 8, sizes[LINT]);
 
     if (offsets[LITT]) {
-        if (!module_are_literals_compressed(beam_file + offsets[LITT])) {
+        const uint8_t *litT = beam_file + offsets[LITT];
+        size_t litT_size = sizes[LITT];
+        if (litT_size < LITT_HEADER_SIZE - IFF_SECTION_HEADER_SIZE) {
+            fprintf(stderr, "Error: Invalid LitT chunk size: %zu.\n", litT_size);
+            module_destroy(mod);
+            return NULL;
+        }
+        if (!module_are_literals_compressed(litT, litT_size)) {
             mod->literals_data = beam_file + offsets[LITT] + LITT_HEADER_SIZE;
+            mod->literals_data_size = litT_size - (LITT_HEADER_SIZE - IFF_SECTION_HEADER_SIZE);
             mod->free_literals_data = 0;
 
         } else {
 #ifdef WITH_ZLIB
-            mod->literals_data = module_uncompress_literals(beam_file + offsets[LITT], sizes[LITT]);
+            uint32_t uncompressed_size = READ_32_UNALIGNED(litT + LITT_UNCOMPRESSED_SIZE_OFFSET);
+            mod->literals_data = module_uncompress_literals(litT, litT_size, uncompressed_size);
             if (IS_NULL_PTR(mod->literals_data)) {
                 module_destroy(mod);
                 return NULL;
             }
+            mod->literals_data_size = uncompressed_size;
             mod->free_literals_data = 1;
 #else
             fprintf(stderr, "Error: zlib required to uncompress literals.\n");
@@ -1254,23 +1288,38 @@ Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary
 #endif
         }
 
-        mod->literals_table = module_build_literals_table(mod->literals_data);
+        if (UNLIKELY(!module_build_literals_table(mod->literals_data, mod->literals_data_size,
+                &mod->literals_table, &mod->literals_count))) {
+            fprintf(stderr, "Error: Invalid literals table.\n");
+            module_destroy(mod);
+            return NULL;
+        }
 
     } else if (offsets[LITU]) {
         mod->literals_data = beam_file + offsets[LITU] + IFF_SECTION_HEADER_SIZE;
-        mod->literals_table = module_build_literals_table(mod->literals_data);
+        mod->literals_data_size = sizes[LITU];
         mod->free_literals_data = 0;
+        if (UNLIKELY(!module_build_literals_table(mod->literals_data, mod->literals_data_size,
+                &mod->literals_table, &mod->literals_count))) {
+            fprintf(stderr, "Error: Invalid literals table.\n");
+            module_destroy(mod);
+            return NULL;
+        }
 
     } else {
         mod->literals_data = NULL;
+        mod->literals_data_size = 0;
         mod->literals_table = NULL;
+        mod->literals_count = 0;
         mod->free_literals_data = 0;
     }
 
     if (offsets[TYPE]) {
         mod->types_data = beam_file + offsets[TYPE] + IFF_SECTION_HEADER_SIZE;
+        mod->types_data_size = sizes[TYPE];
     } else {
         mod->types_data = NULL;
+        mod->types_data_size = 0;
     }
 
 #ifndef AVM_NO_JIT
@@ -1348,16 +1397,22 @@ COLD_FUNC void module_destroy(Module *module)
     free(module);
 }
 
-static bool module_are_literals_compressed(const uint8_t *litT)
+static bool module_are_literals_compressed(const uint8_t *litT, size_t size)
 {
+    if (UNLIKELY(size < LITT_HEADER_SIZE - IFF_SECTION_HEADER_SIZE)) {
+        return false;
+    }
     uint32_t required_buf_size = READ_32_UNALIGNED(litT + LITT_UNCOMPRESSED_SIZE_OFFSET);
     return (required_buf_size != 0);
 }
 
 #ifdef WITH_ZLIB
-static void *module_uncompress_literals(const uint8_t *litT, int size)
+static void *module_uncompress_literals(const uint8_t *litT, size_t size, uint32_t required_buf_size)
 {
-    unsigned int required_buf_size = READ_32_UNALIGNED(litT + LITT_UNCOMPRESSED_SIZE_OFFSET);
+    size_t compressed_size = size - (LITT_HEADER_SIZE - IFF_SECTION_HEADER_SIZE);
+    if (UNLIKELY(required_buf_size == 0 || compressed_size > UINT_MAX)) {
+        return NULL;
+    }
 
     uint8_t *outBuf = malloc(required_buf_size);
     if (IS_NULL_PTR(outBuf)) {
@@ -1366,10 +1421,11 @@ static void *module_uncompress_literals(const uint8_t *litT, int size)
     }
 
     z_stream infstream;
+    memset(&infstream, 0, sizeof(infstream));
     infstream.zalloc = Z_NULL;
     infstream.zfree = Z_NULL;
     infstream.opaque = Z_NULL;
-    infstream.avail_in = (uInt) (size - IFF_SECTION_HEADER_SIZE);
+    infstream.avail_in = (uInt) compressed_size;
     infstream.next_in = (Bytef *) (litT + LITT_HEADER_SIZE);
     infstream.avail_out = (uInt) required_buf_size;
     infstream.next_out = (Bytef *) outBuf;
@@ -1377,44 +1433,77 @@ static void *module_uncompress_literals(const uint8_t *litT, int size)
     int ret = inflateInit(&infstream);
     if (ret != Z_OK) {
         fprintf(stderr, "Failed inflateInit\n");
+        free(outBuf);
         return NULL;
     }
-    ret = inflate(&infstream, Z_NO_FLUSH);
-    if (ret != Z_OK) {
-        fprintf(stderr, "Failed inflate\n");
-        return NULL;
-    }
+    ret = inflate(&infstream, Z_FINISH);
+    bool ok = ret == Z_STREAM_END && infstream.total_out == required_buf_size;
     inflateEnd(&infstream);
+    if (!ok) {
+        fprintf(stderr, "Failed inflate\n");
+        free(outBuf);
+        return NULL;
+    }
 
     return outBuf;
 }
 #endif
 
-static struct LiteralEntry *module_build_literals_table(const void *literalsBuf)
+static bool module_build_literals_table(const void *literals_buf, size_t literals_len,
+    struct LiteralEntry **out_table, size_t *out_count)
 {
-    uint32_t terms_count = READ_32_UNALIGNED(literalsBuf);
+    *out_table = NULL;
+    *out_count = 0;
+    if (literals_len < sizeof(uint32_t)) {
+        return false;
+    }
 
-    const uint8_t *pos = (const uint8_t *) literalsBuf + sizeof(uint32_t);
+    const uint8_t *buf = (const uint8_t *) literals_buf;
+    uint32_t terms_count = READ_32_UNALIGNED(buf);
+    size_t remaining = literals_len - sizeof(uint32_t);
+    if ((size_t) terms_count > remaining / sizeof(uint32_t)) {
+        return false;
+    }
 
     size_t literals_alloc_count = terms_count == 0 ? 1 : (size_t) terms_count;
     struct LiteralEntry *literals_table = calloc(literals_alloc_count, sizeof(struct LiteralEntry));
     if (IS_NULL_PTR(literals_table)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        return NULL;
+        return false;
     }
+
+    size_t pos = sizeof(uint32_t);
     for (uint32_t i = 0; i < terms_count; i++) {
-        uint32_t term_size = READ_32_UNALIGNED(pos);
+        if (literals_len - pos < sizeof(uint32_t)) {
+            free(literals_table);
+            return false;
+        }
+        uint32_t term_size = READ_32_UNALIGNED(buf + pos);
+        pos += sizeof(uint32_t);
+        if ((size_t) term_size > literals_len - pos) {
+            free(literals_table);
+            return false;
+        }
         literals_table[i].size = term_size;
-        literals_table[i].data = pos + sizeof(uint32_t);
+        literals_table[i].data = buf + pos;
 
-        pos += term_size + sizeof(uint32_t);
+        pos += term_size;
+    }
+    if (pos != literals_len) {
+        free(literals_table);
+        return false;
     }
 
-    return literals_table;
+    *out_table = literals_table;
+    *out_count = terms_count;
+    return true;
 }
 
 term module_load_literal(Module *mod, int index, Context *ctx)
 {
+    if (IS_NULL_PTR(mod->literals_table) || index < 0 || (size_t) index >= mod->literals_count) {
+        return term_invalid_term();
+    }
     term t = external_term_from_const_literal(mod->literals_table[index].data, mod->literals_table[index].size, ctx);
     if (UNLIKELY(term_is_invalid_term(t))) {
         fprintf(stderr, "Either OOM or invalid term while reading literals_table[%i] from module\n", index);
@@ -1424,8 +1513,8 @@ term module_load_literal(Module *mod, int index, Context *ctx)
 
 term module_get_type_by_index(const Module *mod, int type_index, Context *ctx)
 {
-    if (IS_NULL_PTR(mod->types_data)) {
-        // No Type chunk available, return 'any'
+    if (IS_NULL_PTR(mod->types_data) || mod->types_data_size < 8 || type_index < 0) {
+        // No Type chunk available, malformed header, or invalid index
         return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
     }
 
@@ -1441,7 +1530,7 @@ term module_get_type_by_index(const Module *mod, int type_index, Context *ctx)
     }
 
     // Check bounds
-    if (type_index >= (int) count) {
+    if ((uint32_t) type_index >= count) {
         return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
     }
 
@@ -1463,33 +1552,41 @@ term module_get_type_by_index(const Module *mod, int type_index, Context *ctx)
 
     // Skip to type data
     const uint8_t *type_entries = types_data + 8;
+    const uint8_t *end = types_data + mod->types_data_size;
     const uint8_t *pos = type_entries;
 
-    // Skip to the requested type index
-    for (int i = 0; i < type_index; i++) {
-        uint16_t type_bits = READ_16_UNALIGNED(pos);
+    uint16_t type_bits = 0;
+    uint32_t target_index = (uint32_t) type_index;
+    for (uint32_t i = 0; i <= target_index; i++) {
+        if ((size_t) (end - pos) < 2) {
+            return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
+        }
+        type_bits = READ_16_UNALIGNED(pos);
         pos += 2;
 
-        // Skip extra data if present
+        size_t extra_size = 0;
         if (type_bits & has_lower_bound_mask) {
-            pos += 8;
+            extra_size += 8;
         }
         if (type_bits & has_upper_bound_mask) {
-            pos += 8;
+            extra_size += 8;
         }
         if (type_bits & has_unit_mask) {
-            pos += 1;
+            extra_size += 1;
         }
+        if ((size_t) (end - pos) < extra_size) {
+            return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
+        }
+        if (i == target_index) {
+            break;
+        }
+        pos += extra_size;
     }
-
-    // Read the target type
-    uint16_t type_bits = READ_16_UNALIGNED(pos);
-    pos += 2;
 
     // Parse extra data for bounds and unit
     int64_t lower_bound = INT64_MIN;
     int64_t upper_bound = INT64_MAX;
-    uint8_t unit = 1;
+    uint16_t unit = 1;
     bool has_lower = false;
     bool has_upper = false;
 
@@ -1828,7 +1925,7 @@ static bool module_check_locations(Module *mod, const uint8_t *data, size_t len)
     return true;
 }
 
-static bool module_get_line_ref(Module *mod, uint16_t line_ref, uint32_t *out_line, uint16_t *out_location)
+static bool module_get_line_ref(Module *mod, uint32_t line_ref, uint32_t *out_line, uint16_t *out_location)
 {
     // First is undefined
     if (line_ref == 0) {
@@ -2014,7 +2111,7 @@ void module_insert_line_ref_offset(Module *mod, struct ListHead *line_refs, uint
     list_append(line_refs, &ref_offset->head);
 }
 
-static bool module_find_line_ref(Module *mod, uint16_t line_ref, uint32_t *line, size_t *filename_len, const uint8_t **filename)
+static bool module_find_line_ref(Module *mod, uint32_t line_ref, uint32_t *line, size_t *filename_len, const uint8_t **filename)
 {
     uint16_t location_ix;
     if (UNLIKELY(!module_get_line_ref(mod, line_ref, line, &location_ix))) {
