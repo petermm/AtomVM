@@ -2,7 +2,8 @@
 //!
 //! Each test pins a minimal input that previously triggered undefined
 //! behaviour, an out-of-bounds access, or an incorrect result in
-//! `src/libAtomVM/bitstring.c` or `src/libAtomVM/intn.c`.
+//! `src/libAtomVM/bitstring.c`, `src/libAtomVM/intn.c` or
+//! `src/libAtomVM/unicode.h`.
 
 use atomvm_ephyra::{ffi, BUF_TO_INT64_REJECT_SIGN, INTN_NEGATIVE, INTN_POSITIVE};
 
@@ -494,6 +495,22 @@ fn intn_is_uint64_accepts_short_magnitudes() {
     assert!(unsafe { ffi::avm_shim_intn_is_uint64(full.as_ptr(), 2) });
     let wide = [0u32, 0, 1];
     assert!(!unsafe { ffi::avm_shim_intn_is_uint64(wide.as_ptr(), 3) });
+}
+
+#[test]
+fn unicode_is_valid_codepoint_rejects_entire_surrogate_range() {
+    for cp in [0u32, 0xD7FF, 0xE000, 0x10FFFF] {
+        assert!(
+            unsafe { ffi::avm_shim_unicode_is_valid_codepoint(cp) },
+            "codepoint={cp:#x}"
+        );
+    }
+    for cp in [0xD800u32, 0xDBFF, 0xDC00, 0xDFFF, 0x110000] {
+        assert!(
+            !unsafe { ffi::avm_shim_unicode_is_valid_codepoint(cp) },
+            "codepoint={cp:#x}"
+        );
+    }
 }
 
 #[test]

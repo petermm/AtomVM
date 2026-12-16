@@ -152,8 +152,9 @@ fn copy_bits_incomplete_bytes_matches_reference_and_keeps_guards(case: CopyBitsC
 use atomvm_ephyra::{
     bigint_field_extract_cases, bigint_field_insert_cases, codepoint_cases, encoded_bytes_cases,
     float_field_extract_cases, float_field_insert_cases, half_insert_cases, integer_field_cases,
-    BigintFieldExtractCase, BigintFieldInsertCase, CodepointCase, EncodedBytesCase,
-    FloatFieldExtractCase, FloatFieldInsertCase, HalfInsertCase, IntegerFieldCase, INTN_NEGATIVE,
+    slice_cases, BigintFieldExtractCase, BigintFieldInsertCase, CodepointCase, EncodedBytesCase,
+    FloatFieldExtractCase, FloatFieldInsertCase, HalfInsertCase, IntegerFieldCase, SliceCase,
+    INTN_NEGATIVE,
 };
 
 const BIG_ENDIAN: u32 = 0;
@@ -440,14 +441,18 @@ fn bitstring_utf8_encode_matches_rust(case: CodepointCase) {
     let ok_size_only = unsafe {
         ffi::avm_shim_bitstring_utf8_encode(case.codepoint, std::ptr::null_mut(), &mut size_only)
     };
+    let mut utf8_size = usize::MAX;
+    let ok_utf8_size = unsafe { ffi::avm_shim_bitstring_utf8_size(case.codepoint, &mut utf8_size) };
     match char::from_u32(case.codepoint) {
         Some(ch) => {
             assert!(ok);
             assert!(ok_size_only);
+            assert!(ok_utf8_size);
             let mut expected = [0u8; 4];
             let encoded = ch.encode_utf8(&mut expected);
             assert_eq!(out_size, encoded.len());
             assert_eq!(size_only, encoded.len());
+            assert_eq!(utf8_size, encoded.len());
             assert_eq!(&buf[..encoded.len()], encoded.as_bytes());
             assert!(buf[encoded.len()..].iter().all(|&b| b == 0xA5));
             assert!(size_only_buf.iter().all(|&b| b == 0x5A));
@@ -458,6 +463,8 @@ fn bitstring_utf8_encode_matches_rust(case: CodepointCase) {
             assert!(buf.iter().all(|&b| b == 0xA5));
             assert!(!ok_size_only);
             assert_eq!(size_only, usize::MAX);
+            assert!(!ok_utf8_size);
+            assert_eq!(utf8_size, usize::MAX);
             assert!(size_only_buf.iter().all(|&b| b == 0x5A));
         }
     }
@@ -484,20 +491,27 @@ fn bitstring_utf16_encode_matches_reference(case: CodepointCase) {
             &mut size_only,
         )
     };
+    let mut utf16_size = usize::MAX;
+    let ok_utf16_size =
+        unsafe { ffi::avm_shim_bitstring_utf16_size(case.codepoint, &mut utf16_size) };
     match reference_utf16_encode(case.codepoint, case.flags) {
         Some(expected) => {
             assert!(ok);
             assert!(ok_size_only);
+            assert!(ok_utf16_size);
             assert_eq!(out_size, expected.len());
             assert_eq!(size_only, expected.len());
+            assert_eq!(utf16_size, expected.len());
             assert_eq!(&buf[..expected.len()], expected.as_slice());
             assert!(buf[expected.len()..].iter().all(|&b| b == 0xA5));
         }
         None => {
             assert!(!ok);
             assert!(!ok_size_only);
+            assert!(!ok_utf16_size);
             assert_eq!(out_size, usize::MAX);
             assert_eq!(size_only, usize::MAX);
+            assert_eq!(utf16_size, usize::MAX);
             assert!(buf.iter().all(|&b| b == 0xA5));
         }
     }
@@ -823,6 +837,73 @@ fn unit_source(src: &[u8], offset: usize) -> Vec<u8> {
     let mut buf = vec![0u8; avail];
     reference_copy_bits_from(&mut buf, src, offset, avail * 8);
     buf
+}
+
+#[ephyra::test(gen = slice_cases())]
+fn bitstring_slice_matches_reference_case(case: SliceCase) {
+    let mut expected = vec![0u8; bits_to_bytes(case.len_bits)];
+    for i in 0..case.len_bits {
+        let src_bit = case.offset + i;
+        if case.bytes[src_bit / 8] & (1u8 << (7 - (src_bit % 8))) != 0 {
+            expected[i / 8] |= 1u8 << (7 - (i % 8));
+        }
+    }
+    let mut out = vec![0xAAu8; 40];
+    let mut out_size = usize::MAX;
+    let mut out_bit_size = usize::MAX;
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_slice(
+            case.bytes.as_ptr(),
+            case.bytes.len(),
+            case.bit_len,
+            case.offset,
+            case.len_bits,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_size,
+            &mut out_bit_size,
+        )
+    };
+    assert!(
+        ok,
+        "bit_len={} offset={} len_bits={} bytes={:?}",
+        case.bit_len, case.offset, case.len_bits, case.bytes
+    );
+    assert_eq!(
+        out_bit_size, case.len_bits,
+        "bit_len={} offset={} len_bits={}",
+        case.bit_len, case.offset, case.len_bits
+    );
+    assert_eq!(
+        out_size,
+        expected.len(),
+        "bit_len={} offset={} len_bits={}",
+        case.bit_len,
+        case.offset,
+        case.len_bits
+    );
+    let mut actual = out[..out_size].to_vec();
+    let mut expected = expected;
+    let trailing = case.len_bits % 8;
+    if trailing != 0 {
+        // Bits past the bitstring's bit length in its trailing byte are
+        // padding and may retain parent binary bits when the slice is shared.
+        let mask = 0xFFu8 << (8 - trailing);
+        *actual.last_mut().unwrap() &= mask;
+        *expected.last_mut().unwrap() &= mask;
+    }
+    assert_eq!(
+        actual, expected,
+        "bit_len={} offset={} len_bits={} bytes={:?}",
+        case.bit_len, case.offset, case.len_bits, case.bytes
+    );
+    assert!(
+        out[out_size..].iter().all(|&b| b == 0xAA),
+        "bit_len={} offset={} len_bits={}",
+        case.bit_len,
+        case.offset,
+        case.len_bits
+    );
 }
 
 fn reference_write_integer(

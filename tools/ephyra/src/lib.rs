@@ -167,6 +167,19 @@ pub mod ffi {
             c: *mut i32,
             bs_flags: i32,
         ) -> bool;
+        pub fn avm_shim_bitstring_utf8_size(c: u32, out_size: *mut usize) -> bool;
+        pub fn avm_shim_bitstring_utf16_size(c: u32, out_size: *mut usize) -> bool;
+        pub fn avm_shim_bitstring_slice(
+            src: *const u8,
+            src_size: usize,
+            src_bit_len: usize,
+            offset: usize,
+            len_bits: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_size: *mut usize,
+            out_bit_size: *mut usize,
+        ) -> bool;
         pub fn avm_shim_unicode_utf8_decode(
             buf: *const u8,
             len: usize,
@@ -177,6 +190,7 @@ pub mod ffi {
         pub fn avm_shim_unicode_buf_utf8_len(buf: *const u8, len: usize) -> usize;
         pub fn avm_shim_unicode_buf_is_ascii(buf: *const u8, len: usize) -> bool;
         pub fn avm_shim_unicode_latin1_buf_size_as_utf8(buf: *const u8, len: usize) -> usize;
+        pub fn avm_shim_unicode_is_valid_codepoint(codepoint: u32) -> bool;
         pub fn avm_shim_intn_cmpu(a: *const u32, a_len: usize, b: *const u32, b_len: usize) -> i32;
         pub fn avm_shim_intn_cmp(
             a: *const u32,
@@ -425,10 +439,13 @@ pub fn bits_to_bytes(bits: usize) -> usize {
 }
 
 fn draw_edge_usize(g: &mut Source, max: usize) -> usize {
+    if max == 0 {
+        return 0;
+    }
     if g.bool_with(0.5) {
         g.int(0usize..=max)
     } else {
-        let edges = [0, 1, max.saturating_sub(1), max];
+        let edges = [0, 1, max - 1, max];
         edges[g.index(edges.len())]
     }
 }
@@ -641,6 +658,140 @@ pub fn copy_bits_from_cases() -> impl Gen<Value = CopyBitsFromCase> {
         }
     })
     .with_shrink(shrink_copy_bits_from_case)
+}
+
+// ---------------------------------------------------------------------------
+// bitstring_slice
+// ---------------------------------------------------------------------------
+
+/// Input bitstring and requested slice for `bitstring_slice`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceCase {
+    pub bytes: Vec<u8>,
+    pub bit_len: usize,
+    pub offset: usize,
+    pub len_bits: usize,
+}
+
+impl SliceCase {
+    pub fn size(&self) -> u64 {
+        (self.bytes.len() + self.offset + self.len_bits) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn slice_case_support(case: &SliceCase) -> bool {
+    case.bytes.len() == bits_to_bytes(case.bit_len)
+        && case.bytes.len() <= 32
+        && case.offset <= case.bit_len
+        && case.len_bits <= case.bit_len - case.offset
+}
+
+pub fn slice_case_metrics(case: &SliceCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("bit_len", case.bit_len as f64),
+        ("offset", case.offset as f64),
+        ("len_bits", case.len_bits as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_slice_case(case: &SliceCase) -> Vec<SliceCase> {
+    let mut out = Vec::new();
+    if case.offset != 0 {
+        out.push(SliceCase {
+            offset: 0,
+            ..case.clone()
+        });
+        if case.offset / 2 != 0 {
+            out.push(SliceCase {
+                offset: case.offset / 2,
+                ..case.clone()
+            });
+        }
+    }
+    if case.len_bits != 0 {
+        out.push(SliceCase {
+            len_bits: 0,
+            ..case.clone()
+        });
+        if case.len_bits > 1 {
+            out.push(SliceCase {
+                len_bits: case.len_bits / 2,
+                ..case.clone()
+            });
+        }
+    }
+    let min_bit_len = case.offset + case.len_bits;
+    if case.bit_len > min_bit_len {
+        let new_bit_len = min_bit_len.max(case.bit_len / 2);
+        if new_bit_len < case.bit_len {
+            out.push(SliceCase {
+                bytes: case.bytes[..bits_to_bytes(new_bit_len)].to_vec(),
+                bit_len: new_bit_len,
+                offset: case.offset,
+                len_bits: case.len_bits,
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(slice_case_support, metrics = slice_case_metrics)]
+pub fn slice_cases() -> impl Gen<Value = SliceCase> {
+    (|g: &mut Source| {
+        let capacity = match g.index(4) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            2 => g.int(0usize..=32),
+            _ => *g.pick(&[0usize, 1, 2, 15, 16, 17, 31, 32]),
+        };
+        let max_bits = capacity * 8;
+        let bit_len = match g.index(4) {
+            0 => max_bits,
+            1 => {
+                let lose = *g.pick(&[0usize, 1, 7, 8]);
+                max_bits.saturating_sub(lose)
+            }
+            2 => g.int(0usize..=max_bits),
+            _ => {
+                let picked = *g.pick(&[0usize, 1, 7, 8, 9, 63, 64, 127, 128, 129, 255]);
+                picked.min(max_bits)
+            }
+        };
+        let byte_len = bits_to_bytes(bit_len);
+        let bytes = draw_bytes(g, byte_len);
+        let offset = if bit_len == 0 {
+            0
+        } else {
+            match g.index(4) {
+                0 => 0,
+                1 => {
+                    let picked = *g.pick(&[0usize, 1, 7, 8, 9, 15, 16, 24, 31, 32]);
+                    picked.min(bit_len)
+                }
+                2 => g.int(0usize..=bit_len),
+                _ => draw_edge_usize(g, bit_len),
+            }
+        };
+        let max_len = bit_len - offset;
+        let len_bits = match g.index(4) {
+            0 => max_len,
+            1 => g.int(0usize..=max_len),
+            2 => {
+                let picked = *g.pick(&[0usize, 1, 7, 8, 9, 127, 128, 129, 135, 136, 137]);
+                picked.min(max_len)
+            }
+            _ => draw_edge_usize(g, max_len),
+        };
+        SliceCase {
+            bytes,
+            bit_len,
+            offset,
+            len_bits,
+        }
+    })
+    .with_shrink(shrink_slice_case)
 }
 
 // ---------------------------------------------------------------------------

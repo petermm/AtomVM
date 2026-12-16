@@ -447,6 +447,77 @@ bool avm_shim_bitstring_utf32_decode(
     return bitstring_utf32_decode(buf, len, c, (enum BitstringFlags) bs_flags);
 }
 
+bool avm_shim_bitstring_utf8_size(uint32_t c, size_t *out_size)
+{
+    return bitstring_utf8_size(c, out_size);
+}
+
+bool avm_shim_bitstring_utf16_size(uint32_t c, size_t *out_size)
+{
+    return bitstring_utf16_size(c, out_size);
+}
+
+bool avm_shim_bitstring_slice(const uint8_t *src, size_t src_size, size_t src_bit_len,
+    size_t offset, size_t len_bits, uint8_t *out, size_t out_cap, size_t *out_size,
+    size_t *out_bit_size)
+{
+    if (src_size >= REFC_BINARY_MIN || src_bit_len > src_size * 8) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } src_root;
+    Heap src_heap;
+    term base = avm_shim_make_binary(src, src_size, &src_heap, (HeapFragment *) &src_root);
+    term bs_bin = base;
+    if (src_bit_len != src_size * 8) {
+        bs_bin = term_alloc_sub_binary_bits(
+            base, 0, src_bit_len / 8, (uint8_t) (src_bit_len % 8), &src_heap);
+    }
+
+    size_t heap_words = bitstring_slice_heap_size(bs_bin, offset, len_bits);
+    if (heap_words > AVM_SHIM_STACK_HEAP_TERMS) {
+        return false;
+    }
+    struct
+    {
+        HeapFragment *next;
+        union
+        {
+            term mso_list;
+            term *heap_end;
+        };
+        term storage[AVM_SHIM_STACK_HEAP_TERMS];
+    } dst_root;
+    Heap dst_heap;
+    memory_init_heap_root_fragment(&dst_heap, (HeapFragment *) &dst_root, heap_words);
+    term result = bitstring_slice(bs_bin, offset, len_bits, &dst_heap, NULL);
+    if (term_is_invalid_term(result)) {
+        return false;
+    }
+    if (dst_heap.heap_ptr > dst_heap.heap_end) {
+        return false;
+    }
+    size_t bit_size = term_bit_size(result);
+    size_t byte_size = (bit_size + 7) / 8;
+    if (byte_size > out_cap) {
+        return false;
+    }
+    if (byte_size != 0) {
+        memcpy(out, term_binary_data(result), byte_size);
+    }
+    *out_size = byte_size;
+    *out_bit_size = bit_size;
+    return true;
+}
+
 int32_t avm_shim_unicode_utf8_decode(
     const uint8_t *buf, size_t len, uint32_t *c, size_t *out_size)
 {
@@ -471,6 +542,11 @@ bool avm_shim_unicode_buf_is_ascii(const uint8_t *buf, size_t len)
 size_t avm_shim_unicode_latin1_buf_size_as_utf8(const uint8_t *buf, size_t len)
 {
     return unicode_latin1_buf_size_as_utf8(buf, len);
+}
+
+bool avm_shim_unicode_is_valid_codepoint(uint32_t codepoint)
+{
+    return unicode_is_valid_codepoint(codepoint);
 }
 
 int avm_shim_intn_cmpu(
