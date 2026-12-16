@@ -641,6 +641,40 @@ fn main() {
         idx += 1; add("module_line", v);
     }
 
+    // external-term safe mode and full entrypoints
+    {
+        let v = gen_inputs(idx, 25, external_safe_cases(), |c| {
+            let mut e = Enc::default();
+            e.bytes(&c.body);
+            e.u8(u8::from(c.safe));
+            one(e)
+        });
+        idx += 1; add("external_safe", v);
+
+        let v = gen_inputs(idx, 25, external_binary_roots_cases(), |c| {
+            let mut e = Enc::default();
+            e.bytes(&c.data);
+            e.u32(c.offset);
+            e.bytes(&c.extra_desc);
+            one(e)
+        });
+        idx += 1; add("external_binary_roots", v);
+
+        let v = gen_inputs(idx, 20, external_term_cases(), |c| {
+            let mut e = Enc::default();
+            e.bytes(&c.desc);
+            one(e)
+        });
+        idx += 1; add("external_to_binary", v);
+
+        let v = gen_inputs(idx, 25, external_const_literal_cases(), |c| {
+            let mut e = Enc::default();
+            e.bytes(&c.literal);
+            one(e)
+        });
+        idx += 1; add("external_const_literal", v);
+    }
+
     // bif registry
     {
         let v = gen_inputs(idx, 20, bif_lookup_cases(), |c| {

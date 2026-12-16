@@ -1,7 +1,10 @@
 //! Properties for `src/libAtomVM/external_term.c` serialization and validation.
 
 use atomvm_ephyra::{
-    external_term_cases, ffi, raw_external_cases, ExternalTermCase, RawExternalCase,
+    external_binary_roots_cases, external_const_literal_cases, external_safe_cases,
+    external_term_cases, ffi, parse_compare_desc, parse_compare_desc_prefix, raw_external_cases,
+    CompareTerm, ExternalBinaryRootsCase, ExternalConstLiteralCase, ExternalSafeCase,
+    ExternalTermCase, RawExternalCase,
 };
 
 const OUT_CAP: usize = 16384;
@@ -108,6 +111,302 @@ fn external_term_validation_handles_arbitrary_bytes(case: RawExternalCase) {
     if case.bytes.is_empty() {
         assert!(!valid);
     }
+}
+
+fn read_u64le(bytes: &[u8], pos: &mut usize) -> u64 {
+    let value = u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    value
+}
+
+struct SafeRun {
+    validate_ok: bool,
+    bytes_read: u64,
+    descriptor: Option<Option<CompareTerm>>,
+    atoms_changed: bool,
+}
+
+fn run_safe(body: &[u8], safe: bool) -> SafeRun {
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_external_safe_run(
+            body.as_ptr(),
+            body.len(),
+            safe,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "external safe shim failed: body={body:?} safe={safe}");
+    out.truncate(out_len);
+    let mut pos = 0usize;
+    let validate_ok = out[pos] != 0;
+    pos += 1;
+    let mut bytes_read = 0;
+    let mut descriptor = None;
+    if validate_ok {
+        bytes_read = read_u64le(&out, &mut pos);
+        assert_eq!(out[pos], 1, "required_stack must be nonzero");
+        pos += 1;
+        let has_desc = out[pos] != 0;
+        pos += 1;
+        if has_desc {
+            let (term, used) = parse_compare_desc_prefix(&out[pos..])
+                .unwrap_or_else(|| panic!("invalid decoded descriptor: body={body:?}"));
+            pos += used;
+            descriptor = Some(Some(term));
+        } else {
+            descriptor = Some(None);
+        }
+    }
+    let atoms_changed = out[pos] != 0;
+    pos += 1;
+    assert_eq!(pos, out.len(), "trailing shim output: {out:?}");
+    SafeRun {
+        validate_ok,
+        bytes_read,
+        descriptor,
+        atoms_changed,
+    }
+}
+
+#[ephyra::test(gen = external_safe_cases())]
+fn external_term_safe_mode_matches_model(case: ExternalSafeCase) {
+    let run = run_safe(&case.body, case.safe);
+    assert_eq!(
+        run.validate_ok, case.expect_validate_ok,
+        "case={case:?} run_validate={}",
+        run.validate_ok
+    );
+    assert_eq!(run.atoms_changed, case.expect_atoms_changed, "case={case:?}");
+    if run.validate_ok {
+        assert_eq!(run.bytes_read, case.body.len() as u64, "case={case:?}");
+        if case.expect_decode_ok {
+            assert_eq!(
+                run.descriptor,
+                Some(Some(case.expected_term.clone().expect("expected term"))),
+                "case={case:?}"
+            );
+        } else {
+            assert_eq!(run.descriptor, Some(None), "case={case:?}");
+        }
+    } else {
+        assert!(!case.expect_decode_ok, "case={case:?}");
+        assert_eq!(run.descriptor, None, "case={case:?}");
+    }
+}
+
+#[ephyra::test(gen = raw_external_cases())]
+fn external_term_safe_arbitrary_bytes_are_safe(case: RawExternalCase) {
+    for safe in [false, true] {
+        let mut out = vec![0u8; 1 << 16];
+        let mut out_len = 0usize;
+        let ok = unsafe {
+            ffi::avm_shim_external_safe_run(
+                case.bytes.as_ptr(),
+                case.bytes.len(),
+                safe,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        };
+        assert!(ok, "case={:?} safe={safe}", case.bytes);
+        out.truncate(out_len);
+        let validate_ok = out[0] != 0;
+        if !validate_ok {
+            assert_eq!(out, vec![0, 0], "case={:?} safe={safe}", case.bytes);
+        } else {
+            assert!(out.len() >= 12, "case={:?} safe={safe}", case.bytes);
+            let bytes_read = u64::from_le_bytes(out[1..9].try_into().unwrap());
+            assert!(bytes_read <= case.bytes.len() as u64);
+            assert_eq!(out[9], 1);
+            let has_desc = out[10] != 0;
+            if !has_desc {
+                assert_eq!(out.len(), 12);
+            } else {
+                assert!(out.len() > 12);
+            }
+            assert!(out[out.len() - 1] <= 1);
+        }
+    }
+}
+
+struct BinaryRootsRun {
+    valid: bool,
+    bytes_read: u64,
+    result: Option<CompareTerm>,
+    root0: CompareTerm,
+    root1: CompareTerm,
+    root0_changed: bool,
+    root1_changed: bool,
+}
+
+fn run_binary_roots(case: &ExternalBinaryRootsCase) -> BinaryRootsRun {
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_external_binary_roots_run(
+            case.data.as_ptr(),
+            case.data.len(),
+            case.offset,
+            case.extra_desc.as_ptr(),
+            case.extra_desc.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "binary roots shim failed: {case:?}");
+    out.truncate(out_len);
+    let mut pos = 0usize;
+    let valid = out[pos] != 0;
+    pos += 1;
+    let bytes_read = read_u64le(&out, &mut pos);
+    let mut result = None;
+    if valid {
+        let (term, used) = parse_compare_desc_prefix(&out[pos..])
+            .unwrap_or_else(|| panic!("invalid result descriptor: {case:?}"));
+        pos += used;
+        result = Some(term);
+    }
+    let (root0, used) = parse_compare_desc_prefix(&out[pos..]).expect("root0 descriptor");
+    pos += used;
+    let (root1, used) = parse_compare_desc_prefix(&out[pos..]).expect("root1 descriptor");
+    pos += used;
+    let root0_changed = out[pos] != 0;
+    let root1_changed = out[pos + 1] != 0;
+    pos += 2;
+    assert_eq!(pos, out.len(), "trailing shim output");
+    BinaryRootsRun {
+        valid,
+        bytes_read,
+        result,
+        root0,
+        root1,
+        root0_changed,
+        root1_changed,
+    }
+}
+
+#[ephyra::test(gen = external_binary_roots_cases())]
+fn external_term_from_binary_with_roots_matches_model(case: ExternalBinaryRootsCase) {
+    let run = run_binary_roots(&case);
+    let expected_extra = parse_compare_desc(&case.extra_desc).expect("valid extra desc");
+    assert_eq!(run.root0, CompareTerm::Binary(case.data.clone()));
+    assert_eq!(run.root1, expected_extra);
+    match &case.expected_term {
+        Some(expected) => {
+            assert!(run.valid, "valid binary term must decode: {case:?}");
+            assert_eq!(run.result.as_ref(), Some(expected), "case={case:?}");
+            assert_eq!(
+                run.bytes_read,
+                case.expected_bytes_read.unwrap(),
+                "case={case:?}"
+            );
+            assert!(
+                run.root0_changed && run.root1_changed,
+                "GC must relocate roots: {case:?}"
+            );
+        }
+        None => {
+            assert!(!run.valid, "invalid case must fail: {case:?}");
+            assert_eq!(run.result, None);
+            assert_eq!(run.bytes_read, u64::MAX, "case={case:?}");
+        }
+    }
+}
+
+struct ConstLiteralRun {
+    valid: bool,
+    term: Option<CompareTerm>,
+    points_into_input: bool,
+}
+
+fn run_const_literal(literal: &[u8]) -> ConstLiteralRun {
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_external_const_literal_run(
+            literal.as_ptr(),
+            literal.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "const literal shim failed: literal={literal:?}");
+    out.truncate(out_len);
+    let mut pos = 0usize;
+    let valid = out[pos] != 0;
+    pos += 1;
+    if !valid {
+        assert_eq!(pos, out.len());
+        return ConstLiteralRun {
+            valid: false,
+            term: None,
+            points_into_input: false,
+        };
+    }
+    let (term, used) = parse_compare_desc_prefix(&out[pos..])
+        .unwrap_or_else(|| panic!("invalid const literal descriptor: {literal:?}"));
+    pos += used;
+    let points_into_input = out[pos] != 0;
+    pos += 1;
+    assert_eq!(pos, out.len(), "trailing shim output");
+    ConstLiteralRun {
+        valid: true,
+        term: Some(term),
+        points_into_input,
+    }
+}
+
+#[ephyra::test(gen = external_const_literal_cases())]
+fn external_term_from_const_literal_matches_model(case: ExternalConstLiteralCase) {
+    let run = run_const_literal(&case.literal);
+    match &case.expected_term {
+        Some(expected) => {
+            assert!(run.valid, "valid literal must decode: {case:?}");
+            assert_eq!(run.term.as_ref(), Some(expected), "case={case:?}");
+            assert_eq!(
+                run.points_into_input, case.expect_points_into_input,
+                "case={case:?}"
+            );
+        }
+        None => {
+            assert!(!run.valid, "malformed literal must fail: {case:?}");
+            assert_eq!(run.term, None);
+        }
+    }
+}
+
+#[ephyra::test(gen = external_term_cases())]
+fn external_term_to_binary_matches_raw_serializer(case: ExternalTermCase) {
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_external_to_binary_run(
+            case.desc.as_ptr(),
+            case.desc.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "to-binary shim failed: desc={:?}", case.desc);
+    out.truncate(out_len);
+    assert_eq!(out[0], 1, "term_to_binary must succeed: {:?}", case.desc);
+    let mut pos = 1usize;
+    let size = read_u64le(&out, &mut pos) as usize;
+    let bytes = &out[pos..pos + size];
+    pos += size;
+    assert_eq!(pos, out.len(), "trailing shim output");
+    let raw = roundtrip_desc(&case.desc);
+    let mut expected = vec![131];
+    expected.extend_from_slice(&raw);
+    assert_eq!(bytes, expected.as_slice(), "desc={:?}", case.desc);
 }
 
 #[test]

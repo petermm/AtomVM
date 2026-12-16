@@ -1279,7 +1279,28 @@ test_safe_option() ->
     DecodedPid2 = binary_to_term(PidWithFreshNode2, [safe]),
     true = is_pid(DecodedPid2),
 
+    % EXPORT_EXT with existing 255-byte module and function atoms: the MFA
+    % string does not fit the small lookup buffer, but [safe] must reject it
+    % as unresolved instead of aborting the VM.
+    LongModBin = atom_to_binary(erlang, utf8),
+    LongModLen = byte_size(LongModBin),
+    LongFun = long_atom($f, 255),
+    LongFunBin = atom_to_binary(LongFun, utf8),
+    LongFunLen = byte_size(LongFunBin),
+    LongMfaBin =
+        <<131, 113, 119, LongModLen, LongModBin/binary, 119, LongFunLen, LongFunBin/binary,
+            97, 1>>,
+    ok = expect_badarg(fun() -> binary_to_term(LongMfaBin, [safe]) end),
+
     ok.
+
+long_atom(Char, Len) ->
+    long_atom(Char, Len, []).
+
+long_atom(_Char, 0, Acc) ->
+    list_to_atom(Acc);
+long_atom(Char, Len, Acc) ->
+    long_atom(Char, Len - 1, [Char | Acc]).
 
 test_invalid_export_fun_encoding() ->
     ModuleSelfBin = atom_to_binary(?MODULE, utf8),

@@ -94,6 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns `NULL` (such as ESP32/newlib)
 - Fixed the BEAM `Line` chunk validator reading past the end of a truncated line-ref
   table or extended location tag
+- Fixed `binary_to_term/2` with `safe` aborting the VM when decoding an `EXPORT_EXT` whose
+  existing module or function atom names are too long for the MFA lookup buffer; it now rejects
+  the unresolved export with `badarg`
 - Fixed out-of-bounds reads when loading or querying modules with truncated or malformed
   `LitU`/`LitT` literal tables or `Type` chunks, including negative/out-of-range literal and
   type indices and zero-sized literal entries; malformed literal tables and BEAM chunks whose
