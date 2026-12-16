@@ -1668,6 +1668,96 @@ static bool suite_module_load(Reader *r, Writer *w)
     return wok;
 }
 
+static bool suite_module_type(Reader *r, Writer *w)
+{
+    const uint8_t *beam;
+    size_t beam_len;
+    uint32_t indices_count;
+    if (!rd_bytes(r, &beam, &beam_len) || !rd_u32(r, &indices_count)
+        || indices_count > 64) {
+        return false;
+    }
+    int32_t indices[64];
+    for (uint32_t i = 0; i < indices_count; i++) {
+        if (!rd_i32(r, &indices[i])) {
+            return false;
+        }
+    }
+    uint8_t *out = malloc(8192);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_module_type_run(
+        beam, beam_len, indices, indices_count, out, 8192, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 8192) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_module_literal(Reader *r, Writer *w)
+{
+    const uint8_t *beam;
+    size_t beam_len;
+    uint32_t indices_count;
+    if (!rd_bytes(r, &beam, &beam_len) || !rd_u32(r, &indices_count)
+        || indices_count > 64) {
+        return false;
+    }
+    int32_t indices[64];
+    for (uint32_t i = 0; i < indices_count; i++) {
+        if (!rd_i32(r, &indices[i])) {
+            return false;
+        }
+    }
+    uint8_t *out = malloc(8192);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_module_literal_run(
+        beam, beam_len, indices, indices_count, out, 8192, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 8192) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
+static bool suite_module_line(Reader *r, Writer *w)
+{
+    const uint8_t *beam;
+    size_t beam_len;
+    uint32_t offsets_count;
+    if (!rd_bytes(r, &beam, &beam_len) || !rd_u32(r, &offsets_count)
+        || offsets_count > 64) {
+        return false;
+    }
+    uint32_t offsets[64];
+    for (uint32_t i = 0; i < offsets_count; i++) {
+        if (!rd_u32(r, &offsets[i])) {
+            return false;
+        }
+    }
+    uint8_t *out = malloc(8192);
+    if (IS_NULL_PTR(out)) {
+        return false;
+    }
+    size_t out_len = SIZE_MAX;
+    bool ok = avm_shim_module_line_run(
+        beam, beam_len, offsets, offsets_count, out, 8192, &out_len);
+    bool wok = wr_u8(w, ok ? 1 : 0);
+    if (ok && out_len <= 8192) {
+        wok = wok && wr_sizet(w, out_len) && wr_raw(w, out, out_len);
+    }
+    free(out);
+    return wok;
+}
+
 static bool suite_bif_registry(Reader *r, Writer *w)
 {
     const uint8_t *name;
@@ -1737,6 +1827,9 @@ static const Suite SUITES[] = {
     { "atom_table", suite_atom_table },
     { "atom_table_batch", suite_atom_table_batch },
     { "module_load", suite_module_load },
+    { "module_type", suite_module_type },
+    { "module_literal", suite_module_literal },
+    { "module_line", suite_module_line },
     { "bif_registry", suite_bif_registry },
 };
 

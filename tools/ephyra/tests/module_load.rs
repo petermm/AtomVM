@@ -5,8 +5,12 @@
 //! local atoms in order, the imports, and export label searches.
 
 use atomvm_ephyra::{
-    beam_cases, encode_module_beam, encode_module_beam_with_line, ffi, module_line_cases, BeamCase,
-    ModuleLineCase,
+    beam_cases, encode_module_beam, encode_module_beam_with_line,
+    encode_module_beam_with_line_lookup, encode_module_beam_with_literal,
+    encode_module_beam_with_type, ffi, module_line_cases, module_line_lookup_cases,
+    module_line_lookup_expected, module_literal_cases, module_type_cases, module_type_expected,
+    parse_compare_desc_prefix, BeamCase, CompareTerm, ModuleLineCase, ModuleLineEntry,
+    ModuleLineLookupCase, ModuleLiteralCase, ModuleTypeCase,
 };
 use std::ffi::c_void;
 
@@ -135,6 +139,290 @@ fn module_load_handles_line_chunks_safely(case: ModuleLineCase) {
     let loaded = load_beam(&beam)
         .unwrap_or_else(|| panic!("valid module with Line chunk must load: {case:?}"));
     assert_eq!(loaded.name, b"m".to_vec(), "case={case:?}");
+}
+
+fn run_type_queries(case: &ModuleTypeCase) -> Vec<Option<CompareTerm>> {
+    let beam = encode_module_beam_with_type(case.chunk.as_deref());
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_type_run(
+            beam.as_ptr(),
+            beam.len(),
+            case.queries.as_ptr(),
+            case.queries.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module type shim failed: {case:?}");
+    out.truncate(out_len);
+    assert_eq!(out[0], 1, "module with Type chunk must load: {case:?}");
+    let mut pos = 1usize;
+    let mut results = Vec::new();
+    for _ in &case.queries {
+        let present = out[pos];
+        pos += 1;
+        if present == 0 {
+            results.push(None);
+        } else {
+            assert_eq!(present, 1);
+            let (term, used) = parse_compare_desc_prefix(&out[pos..])
+                .unwrap_or_else(|| panic!("invalid type term descriptor: {case:?}"));
+            pos += used;
+            results.push(Some(term));
+        }
+    }
+    assert_eq!(pos, out.len(), "trailing shim output: {case:?}");
+    results
+}
+
+#[ephyra::test(gen = module_type_cases())]
+fn module_type_queries_match_model(case: ModuleTypeCase) {
+    let results = run_type_queries(&case);
+    assert_eq!(results.len(), case.queries.len());
+    for (i, &index) in case.queries.iter().enumerate() {
+        let expected = module_type_expected(case.chunk.as_deref(), index);
+        assert_eq!(
+            results[i].as_ref(),
+            Some(&expected),
+            "query={index} case={case:?}"
+        );
+    }
+}
+
+struct LiteralRun {
+    loaded: bool,
+    count: usize,
+    results: Vec<Option<CompareTerm>>,
+}
+
+fn run_literals(case: &ModuleLiteralCase) -> LiteralRun {
+    let beam = encode_module_beam_with_literal(case);
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_literal_run(
+            beam.as_ptr(),
+            beam.len(),
+            case.queries.as_ptr(),
+            case.queries.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module literal shim failed: {case:?}");
+    out.truncate(out_len);
+    if out[0] == 0 {
+        return LiteralRun {
+            loaded: false,
+            count: 0,
+            results: Vec::new(),
+        };
+    }
+    assert_eq!(out[0], 1, "case={case:?}");
+    let mut pos = 1usize;
+    let count = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+    pos += 8;
+    let mut results = Vec::new();
+    for _ in &case.queries {
+        let present = out[pos];
+        pos += 1;
+        match present {
+            0 => results.push(None),
+            1 => {
+                let (term, used) = parse_compare_desc_prefix(&out[pos..])
+                    .unwrap_or_else(|| panic!("invalid literal term descriptor: {case:?}"));
+                pos += used;
+                results.push(Some(term));
+            }
+            other => panic!("invalid presence byte {other}: {case:?}"),
+        }
+    }
+    assert_eq!(pos, out.len(), "trailing shim output: {case:?}");
+    LiteralRun {
+        loaded: true,
+        count,
+        results,
+    }
+}
+
+#[ephyra::test(gen = module_literal_cases())]
+fn module_literals_match_model(case: ModuleLiteralCase) {
+    let run = run_literals(&case);
+    let Some(terms) = &case.expected_terms else {
+        assert!(!run.loaded, "malformed literal chunk must fail: {case:?}");
+        return;
+    };
+    assert!(run.loaded, "valid literal chunk must load: {case:?}");
+    assert_eq!(run.count, terms.len(), "case={case:?}");
+    for (i, &index) in case.queries.iter().enumerate() {
+        let expected = if index >= 0 && (index as usize) < terms.len() {
+            Some(terms[index as usize].to_compare_term())
+        } else {
+            None
+        };
+        assert_eq!(run.results[i], expected, "query={index} case={case:?}");
+    }
+}
+
+struct LineRun {
+    loaded: bool,
+    has_line_chunk: bool,
+    results: Vec<Option<(u64, Vec<u8>)>>,
+}
+
+fn run_line_queries(case: &ModuleLineLookupCase) -> LineRun {
+    let beam = encode_module_beam_with_line_lookup(case);
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_line_run(
+            beam.as_ptr(),
+            beam.len(),
+            case.queries.as_ptr(),
+            case.queries.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module line shim failed: {case:?}");
+    out.truncate(out_len);
+    if out[0] == 0 {
+        return LineRun {
+            loaded: false,
+            has_line_chunk: false,
+            results: Vec::new(),
+        };
+    }
+    assert_eq!(out[0], 1, "case={case:?}");
+    let has_line_chunk = out[1] != 0;
+    let mut pos = 2usize;
+    let mut results = Vec::new();
+    for _ in &case.queries {
+        let found = out[pos];
+        pos += 1;
+        if found == 0 {
+            results.push(None);
+        } else {
+            assert_eq!(found, 1);
+            let line = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap());
+            pos += 8;
+            let filename_len =
+                u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+            pos += 8;
+            let filename = out[pos..pos + filename_len].to_vec();
+            pos += filename_len;
+            results.push(Some((line, filename)));
+        }
+    }
+    assert_eq!(pos, out.len(), "trailing shim output: {case:?}");
+    LineRun {
+        loaded: true,
+        has_line_chunk,
+        results,
+    }
+}
+
+#[ephyra::test(gen = module_line_lookup_cases())]
+fn module_line_lookup_matches_model(case: ModuleLineLookupCase) {
+    let run = run_line_queries(&case);
+    assert!(run.loaded, "valid Line module must load: {case:?}");
+    assert!(run.has_line_chunk, "valid Line chunk must be visible: {case:?}");
+    for (i, &offset) in case.queries.iter().enumerate() {
+        let expected = module_line_lookup_expected(&case, offset);
+        match (&run.results[i], expected.found) {
+            (None, false) => {}
+            (Some((line, filename)), true) => {
+                assert_eq!(*line, expected.line as u64, "offset={offset} case={case:?}");
+                assert_eq!(
+                    *filename, expected.filename,
+                    "offset={offset} case={case:?}"
+                );
+            }
+            (actual, found) => panic!(
+                "line lookup mismatch offset={offset} found={found} actual={actual:?} case={case:?}"
+            ),
+        }
+    }
+}
+
+#[test]
+fn module_line_lookup_known_offsets() {
+    // Code: OP_LINE(1) at offset 0 (operand at 1), OP_LINE(2) at offset 2
+    // (operand at 3), then int_call_end.
+    let mut code_data = vec![0u8; 20];
+    code_data.extend_from_slice(&[153, 0x10, 153, 0x20, 3]);
+    // Line refs: line 10 with location 0, then line 5 with location 1.
+    let mut line_chunk = Vec::new();
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&2u32.to_be_bytes());
+    line_chunk.extend_from_slice(&1u32.to_be_bytes());
+    line_chunk.extend_from_slice(&[0xA1, 0x12, 0x51]);
+    line_chunk.extend_from_slice(&5u16.to_be_bytes());
+    line_chunk.extend_from_slice(b"a.erl");
+    let case = ModuleLineLookupCase {
+        line_chunk,
+        code_data,
+        queries: vec![0, 1, 2, 3, 4, 5, 100],
+        refs: vec![
+            ModuleLineEntry {
+                line: 10,
+                location_ix: 0,
+            },
+            ModuleLineEntry {
+                line: 5,
+                location_ix: 1,
+            },
+        ],
+        file_names: vec![b"a.erl".to_vec()],
+        code_refs: vec![(1, 1), (3, 2)],
+    };
+    let run = run_line_queries(&case);
+    assert!(run.loaded && run.has_line_chunk);
+    let expected = [
+        None,
+        Some((10u64, Vec::new())),
+        Some((10u64, Vec::new())),
+        Some((5u64, b"a.erl".to_vec())),
+        Some((5u64, b"a.erl".to_vec())),
+        Some((5u64, b"a.erl".to_vec())),
+        Some((5u64, b"a.erl".to_vec())),
+    ];
+    assert_eq!(run.results, expected);
+}
+
+#[test]
+fn module_line_lookup_out_of_range_ref_returns_not_found() {
+    let mut code_data = vec![0u8; 20];
+    // OP_LINE with line_ref 2, but the Line chunk contains only one ref.
+    code_data.extend_from_slice(&[153, 0x20, 3]);
+    let mut line_chunk = Vec::new();
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&1u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&[0xA1]);
+    let case = ModuleLineLookupCase {
+        line_chunk,
+        code_data,
+        queries: vec![1, 2],
+        refs: vec![ModuleLineEntry {
+            line: 10,
+            location_ix: 0,
+        }],
+        file_names: Vec::new(),
+        code_refs: vec![(1, 2)],
+    };
+    let run = run_line_queries(&case);
+    assert!(run.loaded && run.has_line_chunk);
+    assert_eq!(run.results, vec![None, None]);
 }
 
 #[test]

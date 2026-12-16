@@ -3654,6 +3654,184 @@ bool avm_shim_module_load(void *glb_ptr, const uint8_t *beam, size_t len,
     return ok;
 }
 
+static bool avm_shim_module_query_open(const uint8_t *beam, size_t beam_len,
+    GlobalContext **glb_out, Context **ctx_out, Module **mod_out)
+{
+    *glb_out = NULL;
+    *ctx_out = NULL;
+    *mod_out = NULL;
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    *glb_out = glb;
+    *ctx_out = ctx;
+    *mod_out = mod;
+    return true;
+}
+
+static void avm_shim_module_query_close(GlobalContext *glb, Context *ctx, Module *mod)
+{
+    if (!IS_NULL_PTR(mod)) {
+        module_destroy(mod);
+    }
+    if (!IS_NULL_PTR(ctx)) {
+        context_destroy(ctx);
+    }
+    if (!IS_NULL_PTR(glb)) {
+        globalcontext_destroy(glb);
+    }
+}
+
+// Loads a BEAM binary, queries module_get_type_by_index for every index in
+// the input array, and writes: a load success byte, then one term descriptor
+// per query. A failed module load writes a single 0 byte.
+bool avm_shim_module_type_run(const uint8_t *beam, size_t beam_len,
+    const int32_t *indices, size_t indices_count, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || (indices_count > 0 && IS_NULL_PTR(indices)) || indices_count > 256) {
+        return false;
+    }
+    GlobalContext *glb;
+    Context *ctx;
+    Module *mod;
+    if (!avm_shim_module_query_open(beam, beam_len, &glb, &ctx, &mod)) {
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    if (IS_NULL_PTR(mod)) {
+        bool ok = avm_shim_desc_write_u8(&writer, 0);
+        avm_shim_module_query_close(glb, ctx, NULL);
+        if (ok) {
+            *out_len = writer.pos;
+        }
+        return ok;
+    }
+
+    bool ok = avm_shim_desc_write_u8(&writer, 1);
+    for (size_t i = 0; ok && i < indices_count; i++) {
+        term result = module_get_type_by_index(mod, indices[i], ctx);
+        if (UNLIKELY(term_is_invalid_term(result))) {
+            ok = avm_shim_desc_write_u8(&writer, 0);
+        } else {
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_write_term_desc(&writer, result, glb, 0);
+        }
+    }
+    avm_shim_module_query_close(glb, ctx, mod);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Loads a BEAM binary, queries module_load_literal for every index in the
+// input array, and writes: a load success byte, the module literal count as
+// u64le, then for each query a present byte (1/0) and, when present, a term
+// descriptor. A failed module load writes a single 0 byte.
+bool avm_shim_module_literal_run(const uint8_t *beam, size_t beam_len,
+    const int32_t *indices, size_t indices_count, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || (indices_count > 0 && IS_NULL_PTR(indices)) || indices_count > 256) {
+        return false;
+    }
+    GlobalContext *glb;
+    Context *ctx;
+    Module *mod;
+    if (!avm_shim_module_query_open(beam, beam_len, &glb, &ctx, &mod)) {
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    if (IS_NULL_PTR(mod)) {
+        bool ok = avm_shim_desc_write_u8(&writer, 0);
+        avm_shim_module_query_close(glb, ctx, NULL);
+        if (ok) {
+            *out_len = writer.pos;
+        }
+        return ok;
+    }
+
+    bool ok = avm_shim_desc_write_u8(&writer, 1)
+        && avm_shim_desc_write_u64le(&writer, (uint64_t) mod->literals_count);
+    for (size_t i = 0; ok && i < indices_count; i++) {
+        term result = module_load_literal(mod, indices[i], ctx);
+        if (term_is_invalid_term(result)) {
+            ok = avm_shim_desc_write_u8(&writer, 0);
+        } else {
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_write_term_desc(&writer, result, glb, 0);
+        }
+    }
+    avm_shim_module_query_close(glb, ctx, mod);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Loads a BEAM binary, queries module_find_line for every offset in the input
+// array, and writes: a load success byte, a line-chunk-present byte, then for
+// each query a found byte and, when found, line u64le, filename length u64le
+// and filename bytes. A failed module load writes a single 0 byte.
+bool avm_shim_module_line_run(const uint8_t *beam, size_t beam_len,
+    const uint32_t *offsets, size_t offsets_count, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || (offsets_count > 0 && IS_NULL_PTR(offsets)) || offsets_count > 256) {
+        return false;
+    }
+    GlobalContext *glb;
+    Context *ctx;
+    Module *mod;
+    if (!avm_shim_module_query_open(beam, beam_len, &glb, &ctx, &mod)) {
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    if (IS_NULL_PTR(mod)) {
+        bool ok = avm_shim_desc_write_u8(&writer, 0);
+        avm_shim_module_query_close(glb, ctx, NULL);
+        if (ok) {
+            *out_len = writer.pos;
+        }
+        return ok;
+    }
+
+    bool ok = avm_shim_desc_write_u8(&writer, 1)
+        && avm_shim_desc_write_u8(&writer, module_has_line_chunk(mod) ? 1 : 0);
+    for (size_t i = 0; ok && i < offsets_count; i++) {
+        uint32_t line;
+        size_t filename_len;
+        const uint8_t *filename;
+        bool found = module_find_line(mod, (size_t) offsets[i], &line, &filename_len, &filename);
+        ok = avm_shim_desc_write_u8(&writer, found ? 1 : 0);
+        if (ok && found) {
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) line)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) filename_len)
+                && (filename_len == 0
+                    || avm_shim_desc_write(&writer, filename, filename_len));
+        }
+    }
+    avm_shim_module_query_close(glb, ctx, mod);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 // NIF resource lifecycle operations. The stream is a sequence of:
 //   0 alloc:       size u32le          -> ok byte (slot assigned in order)
 //   1 keep:        slot u8             -> u64le result (1)
