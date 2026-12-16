@@ -587,6 +587,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_term_query_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -3870,6 +3877,167 @@ pub fn refc_cases() -> impl Gen<Value = RefcCase> {
         RefcCase { size, ops }
     })
     .with_shrink(shrink_refc_case)
+}
+
+// ---------------------------------------------------------------------------
+// term predicates and conversions
+// ---------------------------------------------------------------------------
+
+pub const TQ_IS_ATOM: u8 = 0;
+pub const TQ_IS_NIL: u8 = 1;
+pub const TQ_IS_NONEMPTY_LIST: u8 = 2;
+pub const TQ_IS_LIST: u8 = 3;
+pub const TQ_IS_BOXED: u8 = 4;
+pub const TQ_IS_BITSTRING: u8 = 5;
+pub const TQ_IS_BINARY: u8 = 6;
+pub const TQ_IS_REFC_BINARY: u8 = 7;
+pub const TQ_IS_HEAP_BINARY: u8 = 8;
+pub const TQ_IS_SUB_BINARY: u8 = 9;
+pub const TQ_IS_INT: u8 = 10;
+pub const TQ_IS_INTEGER: u8 = 11;
+pub const TQ_IS_BOXED_INTEGER: u8 = 12;
+pub const TQ_IS_ANY_INTEGER: u8 = 13;
+pub const TQ_IS_INT32: u8 = 14;
+pub const TQ_IS_INT64: u8 = 15;
+pub const TQ_IS_UINT8: u8 = 16;
+pub const TQ_IS_NON_NEG_INT: u8 = 17;
+pub const TQ_IS_POS_INT: u8 = 18;
+pub const TQ_IS_NEG_INT: u8 = 19;
+pub const TQ_IS_POS_BOXED_INTEGER: u8 = 20;
+pub const TQ_IS_NEG_BOXED_INTEGER: u8 = 21;
+pub const TQ_IS_LOCAL_PID: u8 = 22;
+pub const TQ_IS_PID: u8 = 23;
+pub const TQ_IS_LOCAL_PORT: u8 = 24;
+pub const TQ_IS_PORT: u8 = 25;
+pub const TQ_IS_LOCAL_PID_OR_PORT: u8 = 26;
+pub const TQ_IS_TUPLE: u8 = 27;
+pub const TQ_IS_LOCAL_REFERENCE: u8 = 28;
+pub const TQ_IS_REFERENCE: u8 = 29;
+pub const TQ_IS_FUNCTION: u8 = 30;
+pub const TQ_IS_FLOAT: u8 = 31;
+pub const TQ_IS_CATCH_LABEL: u8 = 32;
+pub const TQ_IS_EXTERNAL: u8 = 33;
+pub const TQ_IS_MAP: u8 = 34;
+pub const TQ_LIST_LENGTH: u8 = 35;
+pub const TQ_CONV_TO_FLOAT: u8 = 36;
+pub const TQ_TO_INT64: u8 = 37;
+pub const TQ_TUPLE_ARITY: u8 = 38;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermQueryOp {
+    Predicate { kind: u8, term: CompareTerm },
+    ListLength { term: CompareTerm },
+    ConvToFloat { term: CompareTerm },
+    ToInt64 { term: CompareTerm },
+    TupleArity { term: CompareTerm },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TermQueryCase {
+    pub ops: Vec<TermQueryOp>,
+}
+
+pub fn encode_term_query_ops(case: &TermQueryCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            TermQueryOp::Predicate { kind, term } => {
+                out.push(*kind);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::ListLength { term } => {
+                out.push(TQ_LIST_LENGTH);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::ConvToFloat { term } => {
+                out.push(TQ_CONV_TO_FLOAT);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::ToInt64 { term } => {
+                out.push(TQ_TO_INT64);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::TupleArity { term } => {
+                out.push(TQ_TUPLE_ARITY);
+                encode_compare_term(term, &mut out);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn term_query_case_support(case: &TermQueryCase) -> bool {
+    case.ops.len() <= 256
+        && case.ops.iter().all(|op| match op {
+            TermQueryOp::Predicate { kind, .. } => *kind <= TQ_IS_MAP,
+            TermQueryOp::ListLength { .. } => true,
+            TermQueryOp::ConvToFloat { term } => {
+                matches!(term, CompareTerm::Int(_) | CompareTerm::Float(_))
+            }
+            TermQueryOp::ToInt64 { term } => matches!(term, CompareTerm::Int(_)),
+            TermQueryOp::TupleArity { term } => matches!(term, CompareTerm::Tuple(_)),
+        })
+}
+
+pub fn term_query_case_metrics(case: &TermQueryCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_term_query_case(case: &TermQueryCase) -> Vec<TermQueryCase> {
+    let mut candidates = Vec::new();
+    let empty = TermQueryCase { ops: Vec::new() };
+    if encode_term_query_ops(&empty).len() < encode_term_query_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(term_query_case_support, metrics = term_query_case_metrics)]
+pub fn term_query_cases() -> impl Gen<Value = TermQueryCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=4),
+            _ => g.int(0usize..=24),
+        };
+        let ops = (0..count)
+            .map(|_| match g.index(8) {
+                0 => TermQueryOp::Predicate {
+                    kind: g.int(0u8..=TQ_IS_MAP),
+                    term: gen_compare_term(g, 0),
+                },
+                1 => TermQueryOp::ListLength {
+                    term: gen_compare_term(g, 0),
+                },
+                2 => TermQueryOp::ConvToFloat {
+                    term: match gen_compare_leaf(g) {
+                        t @ (CompareTerm::Int(_) | CompareTerm::Float(_)) => t,
+                        _ => CompareTerm::Int(g.int(i64::MIN..=i64::MAX)),
+                    },
+                },
+                3 => TermQueryOp::ToInt64 {
+                    term: match gen_compare_leaf(g) {
+                        CompareTerm::Int(v) => CompareTerm::Int(v),
+                        _ => CompareTerm::Int(g.int(i64::MIN..=i64::MAX)),
+                    },
+                },
+                4 => TermQueryOp::TupleArity {
+                    term: match gen_compare_term(g, 0) {
+                        t @ CompareTerm::Tuple(_) => t,
+                        _ => CompareTerm::Tuple(vec![gen_compare_leaf(g)]),
+                    },
+                },
+                _ => TermQueryOp::Predicate {
+                    kind: g.int(0u8..=TQ_IS_MAP),
+                    term: gen_compare_term(g, 0),
+                },
+            })
+            .collect();
+        TermQueryCase { ops }
+    })
+    .with_shrink(shrink_term_query_case)
 }
 
 // ---------------------------------------------------------------------------
