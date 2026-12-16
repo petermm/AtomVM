@@ -45,6 +45,7 @@
 #include "unicode.h"
 #include "unlocalized.h"
 #include "utils.h"
+#include "valueshashtable.h"
 
 void avm_shim_bitstring_copy_bits(
     uint8_t *dst, size_t bits_offset, const uint8_t *src, size_t bits_count)
@@ -899,6 +900,35 @@ struct AtomTable *avm_shim_atom_table_new(void)
 void avm_shim_atom_table_destroy(struct AtomTable *table)
 {
     atom_table_destroy(table);
+}
+
+struct ValuesHashTable *avm_shim_valueshashtable_new(void)
+{
+    return valueshashtable_new();
+}
+
+void avm_shim_valueshashtable_destroy(struct ValuesHashTable *table)
+{
+    if (!IS_NULL_PTR(table)) {
+        valueshashtable_destroy(table);
+    }
+}
+
+int32_t avm_shim_valueshashtable_insert(
+    struct ValuesHashTable *table, uintptr_t key, uintptr_t value)
+{
+    return valueshashtable_insert(table, key, value);
+}
+
+uintptr_t avm_shim_valueshashtable_get_value(
+    struct ValuesHashTable *table, uintptr_t key, uintptr_t default_value)
+{
+    return valueshashtable_get_value(table, key, default_value);
+}
+
+int32_t avm_shim_valueshashtable_has_key(struct ValuesHashTable *table, uintptr_t key)
+{
+    return valueshashtable_has_key(table, key);
 }
 
 size_t avm_shim_atom_table_count(struct AtomTable *table)

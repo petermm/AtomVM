@@ -52,6 +52,9 @@ existing C test suite.
   also truncated at every byte offset and must behave like the shortened
   model, and corrupt section sizes, missing name terminators and bad end
   markers are rejected.
+- `tests/valueshashtable.rs` replays generated insert/get/has-key operation
+  sequences against `valueshashtable` and a hash-map model, with keys drawn
+  from small pools so same-bucket chains and in-place updates dominate.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
