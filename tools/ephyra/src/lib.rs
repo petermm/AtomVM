@@ -637,6 +637,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_mac_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -5654,6 +5661,105 @@ pub fn crypto_stream_cases() -> impl Gen<Value = CryptoStreamCase> {
         CryptoStreamCase { ops }
     })
     .with_shrink(shrink_crypto_stream_case)
+}
+
+// ---------------------------------------------------------------------------
+// crypto mac (HMAC)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoMacOp {
+    pub mac_type: Vec<u8>,
+    pub sub_type: Vec<u8>,
+    pub key: CompareTerm,
+    pub data: CompareTerm,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoMacCase {
+    pub ops: Vec<CryptoMacOp>,
+}
+
+pub fn encode_crypto_mac_ops(case: &CryptoMacCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        out.extend_from_slice(&(op.mac_type.len() as u16).to_le_bytes());
+        out.extend_from_slice(&op.mac_type);
+        out.extend_from_slice(&(op.sub_type.len() as u16).to_le_bytes());
+        out.extend_from_slice(&op.sub_type);
+        encode_compare_term(&op.key, &mut out);
+        encode_compare_term(&op.data, &mut out);
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_mac_case_support(case: &CryptoMacCase) -> bool {
+    case.ops.len() <= 64
+        && case
+            .ops
+            .iter()
+            .all(|op| op.mac_type.len() <= 254 && op.sub_type.len() <= 254)
+}
+
+pub fn crypto_mac_case_metrics(case: &CryptoMacCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_mac_case(case: &CryptoMacCase) -> Vec<CryptoMacCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoMacCase { ops: Vec::new() };
+    if encode_crypto_mac_ops(&empty).len() < encode_crypto_mac_ops(case).len() {
+        candidates.push(empty);
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_mac_case_support, metrics = crypto_mac_case_metrics)]
+pub fn crypto_mac_cases() -> impl Gen<Value = CryptoMacCase> {
+    (|g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(0usize..=3),
+            _ => g.int(0usize..=12),
+        };
+        let ops = (0..count)
+            .map(|_| {
+                let mac_type = match g.index(6) {
+                    0..=3 => b"hmac".to_vec(),
+                    4 => b"bogus".to_vec(),
+                    _ => b"cmac".to_vec(),
+                };
+                let mut sub_type = match g.index(9) {
+                    0 => b"md5".to_vec(),
+                    1 => b"sha".to_vec(),
+                    2 => b"sha224".to_vec(),
+                    3 => b"sha256".to_vec(),
+                    4 => b"sha384".to_vec(),
+                    5 => b"sha512".to_vec(),
+                    6 => b"aes_128".to_vec(),
+                    7 => b"bogus".to_vec(),
+                    _ => b"sha999".to_vec(),
+                };
+                let mut key = gen_iolist(g, 0);
+                if mac_type == b"cmac" {
+                    // Force a bad-key-size CMAC failure (the oracle has no
+                    // AES); valid CMAC behavior is out of scope here.
+                    sub_type = b"aes_128".to_vec();
+                    key = CompareTerm::Binary(vec![1, 2, 3]);
+                }
+                CryptoMacOp {
+                    mac_type,
+                    sub_type,
+                    key,
+                    data: gen_iolist(g, 0),
+                }
+            })
+            .collect();
+        CryptoMacCase { ops }
+    })
+    .with_shrink(shrink_crypto_mac_case)
 }
 
 // ---------------------------------------------------------------------------

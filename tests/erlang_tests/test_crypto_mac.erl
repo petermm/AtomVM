@@ -97,6 +97,16 @@ test_hmac() ->
     true = is_list(File),
     true = is_integer(Line) and (Line >= 0),
 
+    %% Empty keys are valid HMAC keys (PSA rejects zero-length keys, so the
+    %% NIF substitutes a one-byte zero key, which pads identically).
+    <<182, 19, 103, 154, 8, 20, 217, 236, 119, 47, 149, 215, 120, 195, 95, 197, 255, 22, 151, 196,
+        147, 113, 86, 83, 198, 199, 18, 20, 66, 146, 197, 173>> = crypto:mac(
+        hmac, sha256, <<>>, <<>>
+    ),
+    <<116, 230, 247, 41, 138, 156, 45, 22, 137, 53, 245, 140, 0, 27, 173, 136>> = crypto:mac(
+        hmac, md5, <<>>, <<>>
+    ),
+
     ok.
 
 test_cmac() ->
