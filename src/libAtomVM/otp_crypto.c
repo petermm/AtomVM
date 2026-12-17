@@ -1811,6 +1811,49 @@ static const AtomStringIntPair mac_key_table[] = {
     SELECT_INT_DEFAULT(PSA_KEY_TYPE_NONE)
 };
 
+typedef struct
+{
+    psa_mac_operation_t *operation;
+    psa_status_t status;
+} psa_mac_update_fold_state_t;
+
+static InteropFunctionResult psa_mac_update_fold_fun(term t, void *accum)
+{
+    psa_mac_update_fold_state_t *state = (psa_mac_update_fold_state_t *) accum;
+    const uint8_t *data;
+    uint8_t byte;
+    size_t len;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        byte = (uint8_t) value;
+        data = &byte;
+        len = 1;
+    } else {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    state->status = psa_mac_update(state->operation, data, len);
+    if (UNLIKELY(state->status != PSA_SUCCESS)) {
+        return InteropBadArg;
+    }
+    return InteropOk;
+}
+
+static term make_mac_error(psa_status_t status, Context *ctx)
+{
+    switch (status) {
+        case PSA_ERROR_NOT_SUPPORTED:
+            return make_crypto_error(__FILE__, __LINE__, "Unsupported algorithm", ctx);
+        default:
+            return make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
+    }
+}
+
 static term nif_crypto_mac(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -1831,9 +1874,9 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
     psa_key_id_t key_id = 0;
     void *maybe_allocated_key = NULL;
     size_t key_len = 0;
-    void *maybe_allocated_data = NULL;
     size_t mac_out_size = 0;
     void *mac_out = NULL;
+    psa_mac_operation_t mac_op = PSA_MAC_OPERATION_INIT;
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
@@ -1898,15 +1941,6 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
             goto cleanup;
     }
 
-    term data_term = argv[3];
-    const void *data;
-    size_t data_len;
-    iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
-    if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
-        goto cleanup;
-    }
-
     mac_out_size = PSA_MAC_LENGTH(psa_key_type, key_bit_size, psa_key_algo);
     mac_out = malloc(mac_out_size);
     if (IS_NULL_PTR(mac_out)) {
@@ -1914,17 +1948,32 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
         goto cleanup;
     }
 
+    status = psa_mac_sign_setup(&mac_op, key_id, psa_key_algo);
+    if (UNLIKELY(status != PSA_SUCCESS)) {
+        result = make_mac_error(status, ctx);
+        goto cleanup;
+    }
+
+    term data_term = argv[3];
+    psa_mac_update_fold_state_t fold_state = { .operation = &mac_op, .status = PSA_SUCCESS };
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(data_term, psa_mac_update_fold_fun, NULL, &fold_state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else if (fold_state.status != PSA_SUCCESS) {
+            result = make_mac_error(fold_state.status, ctx);
+        } else {
+            result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        }
+        goto cleanup;
+    }
+
     size_t mac_len = 0;
-    status = psa_mac_compute(key_id, psa_key_algo, data, data_len, mac_out, mac_out_size, &mac_len);
-    switch (status) {
-        case PSA_SUCCESS:
-            break;
-        case PSA_ERROR_NOT_SUPPORTED:
-            result = make_crypto_error(__FILE__, __LINE__, "Unsupported algorithm", ctx);
-            goto cleanup;
-        default:
-            result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
-            goto cleanup;
+    status = psa_mac_sign_finish(&mac_op, mac_out, mac_out_size, &mac_len);
+    if (UNLIKELY(status != PSA_SUCCESS)) {
+        result = make_mac_error(status, ctx);
+        goto cleanup;
     }
 
     if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(mac_len)) != MEMORY_GC_OK)) {
@@ -1936,10 +1985,10 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
     result = term_from_literal_binary(mac_out, mac_len, &ctx->heap, glb);
 
 cleanup:
+    psa_mac_abort(&mac_op);
     psa_destroy_key(key_id);
     secure_free(mac_out, mac_out_size);
     secure_free(maybe_allocated_key, key_len);
-    free(maybe_allocated_data);
 
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);
@@ -2141,22 +2190,30 @@ static term nif_crypto_mac_update(Context *ctx, int argc, term argv[])
     }
     struct MacState *mac_state = (struct MacState *) psa_mac_obj_ptr;
 
-    void *maybe_allocated_data = NULL;
-    size_t data_len;
     term data_term = argv[1];
-    const void *data;
-    term iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
-    if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        free(maybe_allocated_data);
+    size_t data_len = 0;
+    InteropFunctionResult size_result = interop_iolist_size(data_term, &data_len);
+    if (UNLIKELY(size_result != InteropOk)) {
+        if (size_result == InteropMemoryAllocFail) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Bad text", ctx));
     }
+    UNUSED(data_len);
 
+    psa_mac_update_fold_state_t fold_state = { .operation = &mac_state->psa_op, .status = PSA_SUCCESS };
     SMP_MUTEX_LOCK(mac_state->mutex);
-    psa_status_t status = psa_mac_update(&mac_state->psa_op, data, data_len);
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(data_term, psa_mac_update_fold_fun, NULL, &fold_state);
     SMP_MUTEX_UNLOCK(mac_state->mutex);
-    free(maybe_allocated_data);
-    if (UNLIKELY(status != PSA_SUCCESS)) {
-        RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx));
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        if (fold_state.status != PSA_SUCCESS) {
+            RAISE_ERROR(make_mac_error(fold_state.status, ctx));
+        }
+        RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Bad text", ctx));
     }
 
     return argv[0];
@@ -2322,6 +2379,39 @@ static term nif_crypto_hash_init(Context *ctx, int argc, term argv[])
     return obj;
 }
 
+typedef struct
+{
+    psa_hash_operation_t *operation;
+    psa_status_t status;
+} psa_hash_update_fold_state_t;
+
+static InteropFunctionResult psa_hash_update_fold_fun(term t, void *accum)
+{
+    psa_hash_update_fold_state_t *state = (psa_hash_update_fold_state_t *) accum;
+    const uint8_t *data;
+    uint8_t byte;
+    size_t len;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        byte = (uint8_t) value;
+        data = &byte;
+        len = 1;
+    } else {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    state->status = psa_hash_update(state->operation, data, len);
+    if (UNLIKELY(state->status != PSA_SUCCESS)) {
+        return InteropBadArg;
+    }
+    return InteropOk;
+}
+
 static term nif_crypto_hash_update(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -2340,19 +2430,11 @@ static term nif_crypto_hash_update(Context *ctx, int argc, term argv[])
     bool success = false;
     term result = ERROR_ATOM;
 
-    void *maybe_allocated_data = NULL;
     struct HashState *new_hash_obj = NULL;
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
-    size_t data_len;
     term data_term = argv[1];
-    const void *data;
-    term iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
-    if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = BADARG_ATOM;
-        goto cleanup;
-    }
 
     new_hash_obj = enif_alloc_resource(glb->psa_hash_op_resource_type, sizeof(struct HashState));
     if (IS_NULL_PTR(new_hash_obj)) {
@@ -2367,9 +2449,18 @@ static term nif_crypto_hash_update(Context *ctx, int argc, term argv[])
         goto cleanup;
     }
 
-    status = psa_hash_update(&new_hash_obj->psa_op, data, data_len);
-    if (UNLIKELY(status != PSA_SUCCESS)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
+    psa_hash_update_fold_state_t fold_state
+        = { .operation = &new_hash_obj->psa_op, .status = PSA_SUCCESS };
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(data_term, psa_hash_update_fold_fun, NULL, &fold_state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else if (fold_state.status != PSA_SUCCESS) {
+            result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
+        } else {
+            result = BADARG_ATOM;
+        }
         goto cleanup;
     }
 
@@ -2382,7 +2473,6 @@ static term nif_crypto_hash_update(Context *ctx, int argc, term argv[])
     result = term_from_resource(new_hash_obj, &ctx->heap);
 
 cleanup:
-    free(maybe_allocated_data);
     if (new_hash_obj) {
         enif_release_resource(new_hash_obj);
     }

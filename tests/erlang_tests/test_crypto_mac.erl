@@ -31,6 +31,9 @@
     test_cmac_update_iolist/0,
     test_mac_finalN/0,
     test_mac_update_badarg/0,
+    test_hmac_large_iolist/0,
+    test_cmac_large_iolist/0,
+    test_mac_update_invalid_state/0,
     get_bad/0
 ]).
 
@@ -46,7 +49,10 @@ start() ->
             ok = mbedtls_conditional_run(test_cmac_update, 16#03000000),
             ok = mbedtls_conditional_run(test_cmac_update_iolist, 16#03000000),
             ok = mbedtls_conditional_run(test_mac_finalN, 16#03000000),
-            ok = mbedtls_conditional_run(test_mac_update_badarg, 16#03000000);
+            ok = mbedtls_conditional_run(test_mac_update_badarg, 16#03000000),
+            ok = mbedtls_conditional_run(test_hmac_large_iolist, 16#03000000),
+            ok = mbedtls_conditional_run(test_cmac_large_iolist, 16#03000000),
+            ok = mbedtls_conditional_run(test_mac_update_invalid_state, 16#03000000);
         false ->
             ok
     end,
@@ -371,6 +377,60 @@ test_mac_update_badarg() ->
 
     ok.
 
+test_hmac_large_iolist() ->
+    Data = <<"Hello", (make_bytes(600))/binary>>,
+    Chunks = [$H, <<"ell">>, <<"o">>, <<>> | split_bytes(make_bytes(600), 7, [])],
+    Expected = crypto:mac(hmac, sha256, <<"Hello">>, Data),
+    Expected = crypto:mac(hmac, sha256, [<<"He">>, $l, <<"lo">>], Chunks),
+
+    Mac0 = crypto:mac_init(hmac, sha256, <<"Hello">>),
+    Mac1 = crypto:mac_update(Mac0, Chunks),
+    Expected = crypto:mac_final(Mac1),
+
+    Mac2 = crypto:mac_init(hmac, sha256, <<"Hello">>),
+    Mac3 = crypto:mac_update(Mac2, split_bytes(Data, 23, [])),
+    Expected = crypto:mac_final(Mac3),
+    ok.
+
+test_cmac_large_iolist() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    Data = <<"Hello", (make_bytes(600))/binary>>,
+    Chunks = [$H, <<"ell">>, <<"o">>, <<>> | split_bytes(make_bytes(600), 7, [])],
+    Expected = crypto:mac(cmac, aes_128_cbc, Key, Data),
+    Expected = crypto:mac(cmac, aes_128_cbc, Key, Chunks),
+
+    Mac0 = crypto:mac_init(cmac, aes_128_cbc, Key),
+    Mac1 = crypto:mac_update(Mac0, Chunks),
+    Expected = crypto:mac_final(Mac1),
+
+    Mac2 = crypto:mac_init(cmac, aes_128_cbc, Key),
+    Mac3 = crypto:mac_update(Mac2, split_bytes(Data, 23, [])),
+    Expected = crypto:mac_final(Mac3),
+    ok.
+
+test_mac_update_invalid_state() ->
+    Mac0 = crypto:mac_init(hmac, sha256, <<"Hello">>),
+    exp_err =
+        try
+            crypto:mac_update(Mac0, [<<"Da">>, 256])
+        catch
+            error:{badarg, {File, Line}, "Bad text"} when is_list(File) and is_integer(Line) ->
+                exp_err
+        end,
+    exp_err =
+        try
+            crypto:mac_update(Mac0, [<<"Da">>, not_a_byte])
+        catch
+            error:{badarg, {File2, Line2}, "Bad text"} when
+                is_list(File2) and is_integer(Line2)
+            ->
+                exp_err
+        end,
+    Mac1 = crypto:mac_update(Mac0, [<<"Da">>, $t, <<"a">>]),
+    <<211, 117, 58, 171, 240, 87, 74, 125, 159, 217, 148, 133, 209, 234, 203, 27, 68, 220, 32, 133,
+        108, 193, 194, 77, 15, 26, 51, 8, 197, 95, 122, 176>> = crypto:mac_final(Mac1),
+    ok.
+
 get_bad() -> foo.
 
 expect_error(Fun) ->
@@ -379,3 +439,23 @@ expect_error(Fun) ->
     catch
         C:R -> {C, R}
     end.
+
+make_bytes(N) ->
+    make_bytes(N, <<>>).
+
+make_bytes(0, Acc) ->
+    Acc;
+make_bytes(N, Acc) ->
+    make_bytes(N - 1, <<Acc/binary, (N rem 256):8>>).
+
+split_bytes(<<>>, _ChunkSize, Acc) ->
+    reverse_bytes(Acc, []);
+split_bytes(Bin, ChunkSize, Acc) ->
+    Size = min(byte_size(Bin), ChunkSize),
+    <<Head:Size/binary, Rest/binary>> = Bin,
+    split_bytes(Rest, ChunkSize, [Head | Acc]).
+
+reverse_bytes([], Acc) ->
+    Acc;
+reverse_bytes([Head | Tail], Acc) ->
+    reverse_bytes(Tail, [Head | Acc]).

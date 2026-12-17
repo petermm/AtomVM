@@ -27,6 +27,8 @@
     test_sha256_empty/0,
     test_md5/0,
     test_badarg/0,
+    test_large_iolist/0,
+    test_invalid_update_state/0,
     get_bad/0
 ]).
 
@@ -38,7 +40,9 @@ start() ->
     ok = mbedtls_conditional_run(test_md5, 16#03000000),
     case at_least(27) of
         true ->
-            ok = mbedtls_conditional_run(test_badarg, 16#03000000);
+            ok = mbedtls_conditional_run(test_badarg, 16#03000000),
+            ok = mbedtls_conditional_run(test_large_iolist, 16#03000000),
+            ok = mbedtls_conditional_run(test_invalid_update_state, 16#03000000);
         false ->
             ok
     end,
@@ -181,4 +185,49 @@ test_badarg() ->
 
     ok.
 
+test_large_iolist() ->
+    Data = <<"Hello", (make_bytes(600))/binary>>,
+    Chunks = [$H, <<"ell">>, <<"o">>, <<>> | split_bytes(make_bytes(600), 7, [])],
+    Expected = crypto:hash(sha256, Data),
+    Expected = crypto:hash_final(crypto:hash_update(crypto:hash_init(sha256), Chunks)),
+    ok.
+
+test_invalid_update_state() ->
+    State = crypto:hash_init(sha256),
+    exp_err =
+        try
+            crypto:hash_update(State, [<<"abc">>, 256])
+        catch
+            error:badarg -> exp_err
+        end,
+    exp_err =
+        try
+            crypto:hash_update(State, [<<"abc">>, not_a_byte])
+        catch
+            error:badarg -> exp_err
+        end,
+    Expected = crypto:hash(sha256, <<"Hello">>),
+    Expected = crypto:hash_final(crypto:hash_update(State, <<"Hello">>)),
+    ok.
+
 get_bad() -> foo.
+
+make_bytes(N) ->
+    make_bytes(N, <<>>).
+
+make_bytes(0, Acc) ->
+    Acc;
+make_bytes(N, Acc) ->
+    make_bytes(N - 1, <<Acc/binary, (N rem 256):8>>).
+
+split_bytes(<<>>, _ChunkSize, Acc) ->
+    reverse_bytes(Acc, []);
+split_bytes(Bin, ChunkSize, Acc) ->
+    Size = min(byte_size(Bin), ChunkSize),
+    <<Head:Size/binary, Rest/binary>> = Bin,
+    split_bytes(Rest, ChunkSize, [Head | Acc]).
+
+reverse_bytes([], Acc) ->
+    Acc;
+reverse_bytes([Head | Tail], Acc) ->
+    reverse_bytes(Tail, [Head | Acc]).

@@ -242,6 +242,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copying ciphertext and tag together for decryption, and copying the output through another
   buffer: it now streams input and AAD directly through multipart PSA AEAD operations into the
   result binary
+- Fixed `crypto:mac/4`, `crypto:mac_update/2`, and `crypto:hash_update/2` flattening iolist input
+  into a temporary buffer: they now stream it through `interop_chardata_fold` directly into the
+  PSA MAC or hash operation
 
 ## [0.7.0-beta.0] - 2026-09-28
 
