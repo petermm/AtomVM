@@ -34,6 +34,12 @@
     test_gcm_single_byte/0,
     test_gcm_multi_block/0,
     test_gcm_iolist_input/0,
+    test_gcm_integer_iolists/0,
+    test_gcm_large_chunked/0,
+    test_ccm_large_chunked/0,
+    test_chacha_large_chunked/0,
+    test_gcm_empty_iolists/0,
+    test_gcm_bad_iolist_elements/0,
     test_gcm_wrong_tag/0,
     test_gcm_wrong_aad/0,
     test_ccm_wrong_tag/0,
@@ -62,6 +68,12 @@ start() ->
     ok = mbedtls_conditional_run(test_gcm_single_byte, 16#03000000),
     ok = mbedtls_conditional_run(test_gcm_multi_block, 16#03000000),
     ok = mbedtls_conditional_run(test_gcm_iolist_input, 16#03000000),
+    ok = mbedtls_conditional_run(test_gcm_integer_iolists, 16#03000000),
+    ok = mbedtls_conditional_run(test_gcm_large_chunked, 16#03000000),
+    ok = mbedtls_conditional_run(test_ccm_large_chunked, 16#03000000),
+    ok = mbedtls_conditional_run(test_chacha_large_chunked, 16#03000000),
+    ok = mbedtls_conditional_run(test_gcm_empty_iolists, 16#03000000),
+    ok = mbedtls_conditional_run(test_gcm_bad_iolist_elements, 16#03000000),
     ok = mbedtls_conditional_run(test_gcm_wrong_tag, 16#03000000),
     ok = mbedtls_conditional_run(test_gcm_wrong_aad, 16#03000000),
     ok = mbedtls_conditional_run(test_ccm_wrong_tag, 16#03000000),
@@ -259,6 +271,90 @@ test_gcm_iolist_input() ->
     ),
     ok.
 
+test_gcm_integer_iolists() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>>,
+    Text = [<<"ab">>, 99, [100], <<>>],
+    AAD = [1, 2, <<"aad">>],
+
+    {CT, Tag} = crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, Text, AAD, true),
+    <<"abcd">> = crypto:crypto_one_time_aead(
+        aes_128_gcm, Key, IV, [<<>>, CT], [AAD], Tag, false
+    ),
+    ok.
+
+test_gcm_large_chunked() ->
+    test_large_chunked(aes_128_gcm, 16).
+
+test_ccm_large_chunked() ->
+    test_large_chunked(aes_128_ccm, 16).
+
+test_chacha_large_chunked() ->
+    test_large_chunked(chacha20_poly1305, 32).
+
+test_large_chunked(Cipher, KeyBytes) ->
+    Key = make_bytes(KeyBytes, <<>>),
+    IV = make_bytes(12, <<>>),
+    Plain = make_bytes(600, <<>>),
+    AAD = make_bytes(37, <<>>),
+    PlainChunks = split_bytes(Plain, 23, []),
+    AADChunks = [<<>>, split_bytes(AAD, 5, []), []],
+    {CT, Tag} = crypto:crypto_one_time_aead(Cipher, Key, IV, PlainChunks, AADChunks, true),
+    600 = byte_size(CT),
+    16 = byte_size(Tag),
+    Plain = crypto:crypto_one_time_aead(
+        Cipher, Key, IV, split_bytes(CT, 7, []), AADChunks, Tag, false
+    ),
+    <<First, Rest/binary>> = Tag,
+    WrongTag = <<(First bxor 1), Rest/binary>>,
+    error = crypto:crypto_one_time_aead(
+        Cipher, Key, IV, split_bytes(CT, 7, []), AADChunks, WrongTag, false
+    ),
+    ok.
+
+test_gcm_empty_iolists() ->
+    Key = <<0:128>>,
+    IV = <<0:96>>,
+    {<<>>, Tag} = crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, [[]], [<<>>, []], true),
+    16 = byte_size(Tag),
+    <<>> = crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, [], [[]], Tag, false),
+    ok.
+
+test_gcm_bad_iolist_elements() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>>,
+
+    exp_err =
+        try
+            crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, [<<"abc">>, 256], <<>>, true)
+        catch
+            error:{badarg, {File1, Line1}, _Desc1} when
+                is_list(File1) andalso is_integer(Line1)
+            ->
+                exp_err
+        end,
+
+    exp_err =
+        try
+            crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, [<<"abc">>, not_a_byte], <<>>, true)
+        catch
+            error:{badarg, {File2, Line2}, _Desc2} when
+                is_list(File2) andalso is_integer(Line2)
+            ->
+                exp_err
+        end,
+
+    exp_err =
+        try
+            crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, <<"abc">>, [<<"aad">>, -1], true)
+        catch
+            error:{badarg, {File3, Line3}, _Desc3} when
+                is_list(File3) andalso is_integer(Line3)
+            ->
+                exp_err
+        end,
+    ok.
+
 test_gcm_wrong_tag() ->
     Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
     IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>>,
@@ -405,3 +501,20 @@ test_bad_enc_flag() ->
 get_bad() -> foo.
 
 get_list() -> [<<"0123456789">>, <<"ABCDEF">>].
+
+make_bytes(0, Acc) ->
+    Acc;
+make_bytes(N, Acc) ->
+    make_bytes(N - 1, <<Acc/binary, (N rem 256):8>>).
+
+split_bytes(<<>>, _ChunkSize, Acc) ->
+    reverse_bytes(Acc, []);
+split_bytes(Bin, ChunkSize, Acc) ->
+    Size = min(byte_size(Bin), ChunkSize),
+    <<Head:Size/binary, Rest/binary>> = Bin,
+    split_bytes(Rest, ChunkSize, [Head | Acc]).
+
+reverse_bytes([], Acc) ->
+    Acc;
+reverse_bytes([Head | Tail], Acc) ->
+    reverse_bytes(Tail, [Head | Acc]).

@@ -3035,6 +3035,74 @@ static const struct PsaAeadParams *psa_aead_table_lookup(GlobalContext *glb, ter
     return NULL;
 }
 
+static term make_aead_error(psa_status_t status, Context *ctx)
+{
+    switch (status) {
+        case PSA_ERROR_NOT_SUPPORTED:
+            return make_crypto_error(
+                __FILE__, __LINE__, "Unsupported algorithm or parameters", ctx);
+        case PSA_ERROR_INVALID_ARGUMENT:
+            return make_crypto_error(__FILE__, __LINE__, "Invalid argument", ctx);
+        default:
+            return make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
+    }
+}
+
+typedef struct
+{
+    psa_aead_operation_t *operation;
+    uint8_t *out;
+    size_t out_pos;
+    psa_status_t status;
+    bool is_aad;
+} aead_fold_state_t;
+
+static InteropFunctionResult crypto_aead_fold_fun(term t, void *accum)
+{
+    aead_fold_state_t *state = (aead_fold_state_t *) accum;
+    const uint8_t *data;
+    uint8_t byte;
+    size_t len;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        byte = (uint8_t) value;
+        data = &byte;
+        len = 1;
+    } else {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    if (len == 0) {
+        return InteropOk;
+    }
+
+    if (state->is_aad) {
+        state->status = psa_aead_update_ad(state->operation, data, len);
+        if (UNLIKELY(state->status != PSA_SUCCESS)) {
+            return InteropBadArg;
+        }
+        return InteropOk;
+    }
+
+    size_t out_len = 0;
+    state->status = psa_aead_update(
+        state->operation, data, len, state->out + state->out_pos, len, &out_len);
+    if (UNLIKELY(state->status != PSA_SUCCESS)) {
+        return InteropBadArg;
+    }
+    if (UNLIKELY(out_len != len)) {
+        state->status = PSA_ERROR_CORRUPTION_DETECTED;
+        return InteropBadArg;
+    }
+    state->out_pos += out_len;
+    return InteropOk;
+}
+
 static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
 {
     do_psa_init();
@@ -3075,7 +3143,6 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
     }
 
     size_t tag_len = aead_params->default_tag_len;
-    const void *tag_data = NULL;
     size_t tag_data_len = 0;
 
     if (argc == 7) {
@@ -3085,7 +3152,7 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
                     make_crypto_error(__FILE__, __LINE__, "TagLength must be an integer", ctx));
             }
             avm_int_t requested = term_to_int(tag_or_len_term);
-            if (UNLIKELY(requested < 0)) {
+            if (UNLIKELY(requested < 0 || requested > PSA_AEAD_TAG_MAX_SIZE)) {
                 RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Bad tag length", ctx));
             }
             tag_len = requested;
@@ -3093,10 +3160,14 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
             if (UNLIKELY(!term_is_binary(tag_or_len_term))) {
                 RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Tag must be a binary", ctx));
             }
-            tag_data = term_binary_data(tag_or_len_term);
             tag_data_len = term_binary_size(tag_or_len_term);
+            if (UNLIKELY(tag_data_len > PSA_AEAD_TAG_MAX_SIZE)) {
+                RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Invalid argument", ctx));
+            }
             tag_len = tag_data_len;
         }
+    } else if (!encrypting) {
+        RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Tag must be a binary", ctx));
     }
 
     psa_algorithm_t psa_algo;
@@ -3144,135 +3215,159 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
 
     bool success = false;
     term result = ERROR_ATOM;
-
-    void *maybe_allocated_intext = NULL;
-    void *maybe_allocated_aad = NULL;
-    void *out_buf = NULL;
-    size_t out_buf_size = 0;
+    psa_aead_operation_t operation = PSA_AEAD_OPERATION_INIT;
+    uint8_t tag_buf[PSA_AEAD_TAG_MAX_SIZE];
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
-    const void *intext_data;
-    size_t intext_len;
-    term iodata_result = handle_iodata(argv[3], &intext_data, &intext_len, &maybe_allocated_intext);
-    if (UNLIKELY(iodata_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+    size_t intext_len = 0;
+    InteropFunctionResult size_result = interop_iolist_size(argv[3], &intext_len);
+    if (UNLIKELY(size_result != InteropOk)) {
+        if (size_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else {
+            result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        }
         goto cleanup;
     }
 
-    const void *aad_data;
-    size_t aad_len;
-    iodata_result = handle_iodata(argv[4], &aad_data, &aad_len, &maybe_allocated_aad);
-    if (UNLIKELY(iodata_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+    size_t aad_len = 0;
+    size_result = interop_iolist_size(argv[4], &aad_len);
+    if (UNLIKELY(size_result != InteropOk)) {
+        if (size_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else {
+            result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        }
+        goto cleanup;
+    }
+
+    status = encrypting ? psa_aead_encrypt_setup(&operation, key_id, psa_algo)
+                        : psa_aead_decrypt_setup(&operation, key_id, psa_algo);
+    if (UNLIKELY(status != PSA_SUCCESS)) {
+        result = make_aead_error(status, ctx);
+        goto cleanup;
+    }
+
+    status = psa_aead_set_lengths(&operation, aad_len, intext_len);
+    if (UNLIKELY(status != PSA_SUCCESS)) {
+        result = make_aead_error(status, ctx);
+        goto cleanup;
+    }
+
+    status = psa_aead_set_nonce(&operation, iv_data, iv_len);
+    if (UNLIKELY(status != PSA_SUCCESS)) {
+        result = make_aead_error(status, ctx);
+        goto cleanup;
+    }
+
+    aead_fold_state_t fold_state;
+    memset(&fold_state, 0, sizeof(fold_state));
+    fold_state.operation = &operation;
+    fold_state.status = PSA_SUCCESS;
+    fold_state.is_aad = true;
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(argv[4], crypto_aead_fold_fun, NULL, &fold_state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else if (fold_state.status != PSA_SUCCESS) {
+            result = make_aead_error(fold_state.status, ctx);
+        } else {
+            result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        }
+        goto cleanup;
+    }
+
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, TERM_BINARY_HEAP_SIZE(intext_len), 3,
+                     &argv[3], MEMORY_NO_SHRINK)
+            != MEMORY_GC_OK)) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    term result_binary = term_create_uninitialized_binary(intext_len, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(result_binary))) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    fold_state.out = (uint8_t *) term_binary_data(result_binary);
+    fold_state.out_pos = 0;
+    fold_state.status = PSA_SUCCESS;
+    fold_state.is_aad = false;
+    fold_result = interop_chardata_fold(argv[3], crypto_aead_fold_fun, NULL, &fold_state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else if (fold_state.status != PSA_SUCCESS) {
+            result = make_aead_error(fold_state.status, ctx);
+        } else {
+            result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        }
+        goto cleanup;
+    }
+    if (UNLIKELY(fold_state.out_pos != intext_len)) {
+        result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
         goto cleanup;
     }
 
     if (encrypting) {
-        size_t out_size = PSA_AEAD_ENCRYPT_OUTPUT_SIZE(aead_params->key_type, psa_algo, intext_len);
-        out_buf_size = out_size;
-        out_buf = malloc(out_size);
-        if (IS_NULL_PTR(out_buf)) {
-            result = OUT_OF_MEMORY_ATOM;
+        size_t tag_out_len = 0;
+        size_t tail_len = 0;
+        uint8_t *out = (uint8_t *) term_binary_data(result_binary);
+        status = psa_aead_finish(&operation, out + fold_state.out_pos, 0, &tail_len, tag_buf,
+            tag_len, &tag_out_len);
+        if (UNLIKELY(status != PSA_SUCCESS)) {
+            result = make_aead_error(status, ctx);
+            goto cleanup;
+        }
+        if (UNLIKELY(tail_len != 0 || tag_out_len != tag_len)) {
+            result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
             goto cleanup;
         }
 
-        size_t out_len = 0;
-        status = psa_aead_encrypt(key_id, psa_algo, iv_data, iv_len, aad_data, aad_len, intext_data,
-            intext_len, out_buf, out_size, &out_len);
-        switch (status) {
-            case PSA_SUCCESS:
-                break;
-            case PSA_ERROR_NOT_SUPPORTED:
-                result = make_crypto_error(
-                    __FILE__, __LINE__, "Unsupported algorithm or parameters", ctx);
-                goto cleanup;
-            case PSA_ERROR_INVALID_ARGUMENT:
-                result = make_crypto_error(__FILE__, __LINE__, "Invalid argument", ctx);
-                goto cleanup;
-            default:
-                result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
-                goto cleanup;
-        }
-
-        size_t ct_len = out_len - tag_len;
-
-        if (UNLIKELY(
-                memory_ensure_free(ctx,
-                    TERM_BINARY_HEAP_SIZE(ct_len) + TERM_BINARY_HEAP_SIZE(tag_len) + TUPLE_SIZE(2))
+        if (UNLIKELY(memory_ensure_free_with_roots(ctx,
+                         TERM_BINARY_HEAP_SIZE(tag_len) + TUPLE_SIZE(2), 1, &result_binary,
+                         MEMORY_NO_SHRINK)
                 != MEMORY_GC_OK)) {
             result = OUT_OF_MEMORY_ATOM;
             goto cleanup;
         }
 
-        term ct_bin = term_from_literal_binary(out_buf, ct_len, &ctx->heap, glb);
-        term tag_bin
-            = term_from_literal_binary((uint8_t *) out_buf + ct_len, tag_len, &ctx->heap, glb);
-        success = true;
+        term tag_bin = term_from_literal_binary(tag_buf, tag_len, &ctx->heap, glb);
         result = term_alloc_tuple(2, &ctx->heap);
-        term_put_tuple_element(result, 0, ct_bin);
+        term_put_tuple_element(result, 0, result_binary);
         term_put_tuple_element(result, 1, tag_bin);
-
-    } else {
-        size_t ct_len = intext_len;
-        size_t combined_len = ct_len + tag_data_len;
-        void *combined_buf = malloc(combined_len);
-        if (IS_NULL_PTR(combined_buf)) {
-            result = OUT_OF_MEMORY_ATOM;
-            goto cleanup;
-        }
-        memcpy(combined_buf, intext_data, ct_len);
-        memcpy((uint8_t *) combined_buf + ct_len, tag_data, tag_data_len);
-
-        size_t pt_size
-            = PSA_AEAD_DECRYPT_OUTPUT_SIZE(aead_params->key_type, psa_algo, combined_len);
-        out_buf_size = pt_size + 1;
-        out_buf = malloc(out_buf_size); // +1 to ensure valid malloc even for 0
-        if (IS_NULL_PTR(out_buf)) {
-            free(combined_buf);
-            result = OUT_OF_MEMORY_ATOM;
-            goto cleanup;
-        }
-
-        size_t pt_len = 0;
-        status = psa_aead_decrypt(key_id, psa_algo, iv_data, iv_len, aad_data, aad_len,
-            combined_buf, combined_len, out_buf, pt_size, &pt_len);
-        free(combined_buf);
-
-        switch (status) {
-            case PSA_SUCCESS:
-                break;
-            case PSA_ERROR_INVALID_SIGNATURE:
-                // Authentication failed, return atom `error`, no exception
-                success = true;
-                result = ERROR_ATOM;
-                goto cleanup;
-            case PSA_ERROR_NOT_SUPPORTED:
-                result = make_crypto_error(
-                    __FILE__, __LINE__, "Unsupported algorithm or parameters", ctx);
-                goto cleanup;
-            case PSA_ERROR_INVALID_ARGUMENT:
-                result = make_crypto_error(__FILE__, __LINE__, "Invalid argument", ctx);
-                goto cleanup;
-            default:
-                result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
-                goto cleanup;
-        }
-
-        if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(pt_len)) != MEMORY_GC_OK)) {
-            result = OUT_OF_MEMORY_ATOM;
-            goto cleanup;
-        }
-
         success = true;
-        result = term_from_literal_binary(out_buf, pt_len, &ctx->heap, glb);
+    } else {
+        const uint8_t *tag_data = (const uint8_t *) term_binary_data(argv[5]);
+        size_t tail_len = 0;
+        uint8_t *out = (uint8_t *) term_binary_data(result_binary);
+        status = psa_aead_verify(
+            &operation, out + fold_state.out_pos, 0, &tail_len, tag_data, tag_data_len);
+        if (status == PSA_ERROR_INVALID_SIGNATURE) {
+            // Authentication failed, return atom `error`, no exception
+            success = true;
+            result = ERROR_ATOM;
+            goto cleanup;
+        }
+        if (UNLIKELY(status != PSA_SUCCESS)) {
+            result = make_aead_error(status, ctx);
+            goto cleanup;
+        }
+        if (UNLIKELY(tail_len != 0)) {
+            result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
+            goto cleanup;
+        }
+        success = true;
+        result = result_binary;
     }
 
 cleanup:
+    psa_aead_abort(&operation);
     psa_destroy_key(key_id);
-    free(maybe_allocated_intext);
-    free(maybe_allocated_aad);
-    secure_free(out_buf, out_buf_size);
+    mbedtls_platform_zeroize(tag_buf, sizeof(tag_buf));
 
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);
