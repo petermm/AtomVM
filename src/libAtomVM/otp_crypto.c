@@ -1257,43 +1257,78 @@ static term nif_crypto_generate_key(Context *ctx, int argc, term argv[])
     term result = ERROR_ATOM;
 
     size_t exported_priv_size = PSA_KEY_EXPORT_ECC_KEY_PAIR_MAX_SIZE(psa_key_bits);
-    uint8_t *exported_priv = NULL;
     size_t exported_pub_size = PSA_KEY_EXPORT_ECC_PUBLIC_KEY_MAX_SIZE(psa_key_bits);
-    uint8_t *exported_pub = NULL;
+    term priv_term = term_invalid_term();
+    term pub_term = term_invalid_term();
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
-    exported_priv = malloc(exported_priv_size);
-    exported_pub = malloc(exported_pub_size);
-    if (UNLIKELY(exported_priv == NULL || exported_pub == NULL)) {
+    if (UNLIKELY(memory_ensure_free(ctx,
+                     TERM_BINARY_HEAP_SIZE(exported_priv_size)
+                         + TERM_BINARY_HEAP_SIZE(exported_pub_size) + TUPLE_SIZE(2))
+            != MEMORY_GC_OK)) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    priv_term = term_create_uninitialized_binary(exported_priv_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(priv_term))) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+    pub_term = term_create_uninitialized_binary(exported_pub_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(pub_term))) {
         result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
 
     size_t exported_priv_length = 0;
-    status = psa_export_key(key_id, exported_priv, exported_priv_size, &exported_priv_length);
+    status = psa_export_key(key_id, (uint8_t *) term_binary_data(priv_term), exported_priv_size,
+        &exported_priv_length);
     if (UNLIKELY(status != PSA_SUCCESS)) {
         result = make_crypto_error(__FILE__, __LINE__, "Failed private key export", ctx);
         goto cleanup;
     }
 
     size_t exported_pub_length = 0;
-    status = psa_export_public_key(key_id, exported_pub, exported_pub_size, &exported_pub_length);
+    status = psa_export_public_key(key_id, (uint8_t *) term_binary_data(pub_term),
+        exported_pub_size, &exported_pub_length);
     if (UNLIKELY(status != PSA_SUCCESS)) {
         result = make_crypto_error(__FILE__, __LINE__, "Failed public key export", ctx);
         goto cleanup;
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx,
-                     TERM_BINARY_HEAP_SIZE(exported_priv_length)
-                         + TERM_BINARY_HEAP_SIZE(exported_pub_length) + TUPLE_SIZE(2))
-            != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
+    if (exported_priv_length < exported_priv_size || exported_pub_length < exported_pub_size) {
+        term roots[2] = { priv_term, pub_term };
+        if (UNLIKELY(memory_ensure_free_with_roots(ctx,
+                         TERM_BINARY_HEAP_SIZE(exported_priv_length)
+                             + TERM_BINARY_HEAP_SIZE(exported_pub_length) + TUPLE_SIZE(2),
+                         2, roots, MEMORY_NO_SHRINK)
+                != MEMORY_GC_OK)) {
+            result = OUT_OF_MEMORY_ATOM;
+            goto cleanup;
+        }
+        priv_term = roots[0];
+        pub_term = roots[1];
+        if (exported_priv_length < exported_priv_size) {
+            term shrunk
+                = term_reuse_binary(priv_term, exported_priv_length, &ctx->heap, glb);
+            if (UNLIKELY(term_is_invalid_term(shrunk))) {
+                result = OUT_OF_MEMORY_ATOM;
+                goto cleanup;
+            }
+            priv_term = shrunk;
+        }
+        if (exported_pub_length < exported_pub_size) {
+            term shrunk = term_reuse_binary(pub_term, exported_pub_length, &ctx->heap, glb);
+            if (UNLIKELY(term_is_invalid_term(shrunk))) {
+                result = OUT_OF_MEMORY_ATOM;
+                goto cleanup;
+            }
+            pub_term = shrunk;
+        }
     }
 
-    term priv_term = term_from_literal_binary(exported_priv, exported_priv_length, &ctx->heap, glb);
-    term pub_term = term_from_literal_binary(exported_pub, exported_pub_length, &ctx->heap, glb);
     successful = true;
     result = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(result, 0, pub_term);
@@ -1301,8 +1336,6 @@ static term nif_crypto_generate_key(Context *ctx, int argc, term argv[])
 
 cleanup:
     psa_destroy_key(key_id);
-    secure_free(exported_priv, exported_priv_size);
-    secure_free(exported_pub, exported_pub_size);
 
     if (UNLIKELY(!successful)) {
         RAISE_ERROR(result);
@@ -1389,18 +1422,28 @@ static term nif_crypto_compute_key(Context *ctx, int argc, term argv[])
     term result = ERROR_ATOM;
 
     size_t shared_out_size = PSA_RAW_KEY_AGREEMENT_OUTPUT_SIZE(psa_key_type, psa_key_bits);
-    uint8_t *shared_out = NULL;
+    term shared_bin = term_invalid_term();
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
-    shared_out = malloc(shared_out_size);
-    if (IS_NULL_PTR(shared_out)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(
+                     ctx, TERM_BINARY_HEAP_SIZE(shared_out_size), 1, &argv[1], MEMORY_NO_SHRINK)
+            != MEMORY_GC_OK)) {
         result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
+
+    shared_bin = term_create_uninitialized_binary(shared_out_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(shared_bin))) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    pub_key = term_binary_data(argv[1]);
+    pub_key_size = term_binary_size(argv[1]);
     size_t shared_len = 0;
-    status = psa_raw_key_agreement(
-        psa_algo, key_id, pub_key, pub_key_size, shared_out, shared_out_size, &shared_len);
+    status = psa_raw_key_agreement(psa_algo, key_id, pub_key, pub_key_size,
+        (uint8_t *) term_binary_data(shared_bin), shared_out_size, &shared_len);
     switch (status) {
         case PSA_SUCCESS:
             break;
@@ -1413,17 +1456,11 @@ static term nif_crypto_compute_key(Context *ctx, int argc, term argv[])
             goto cleanup;
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(shared_len)) != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
-
     success = true;
-    result = term_from_literal_binary(shared_out, shared_len, &ctx->heap, glb);
+    result = shrink_crypto_binary(shared_bin, shared_out_size, shared_len, ctx);
 
 cleanup:
     psa_destroy_key(key_id);
-    secure_free(shared_out, shared_out_size);
 
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);
@@ -1547,7 +1584,7 @@ static term nif_crypto_sign(Context *ctx, int argc, term argv[])
     size_t sig_raw_size = PSA_ECDSA_SIGNATURE_SIZE(psa_key_bits);
     uint8_t *sig_raw = NULL;
     size_t sig_der_size = MBEDTLS_ECDSA_MAX_SIG_LEN(psa_key_bits);
-    void *sig_der = NULL;
+    term sig_bin = term_invalid_term();
     void *maybe_allocated_data = NULL;
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
@@ -1584,34 +1621,33 @@ static term nif_crypto_sign(Context *ctx, int argc, term argv[])
 
     assert(sig_raw_len == sig_raw_size);
 
-    sig_der = malloc(sig_der_size);
-    if (IS_NULL_PTR(sig_der)) {
+    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(sig_der_size)) != MEMORY_GC_OK)) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    sig_bin = term_create_uninitialized_binary(sig_der_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(sig_bin))) {
         result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
 
     size_t sig_der_len = 0;
-    int ret = mbedtls_ecdsa_raw_to_der(
-        psa_key_bits, sig_raw, sig_raw_len, sig_der, sig_der_size, &sig_der_len);
+    int ret = mbedtls_ecdsa_raw_to_der(psa_key_bits, sig_raw, sig_raw_len,
+        (uint8_t *) term_binary_data(sig_bin), sig_der_size, &sig_der_len);
     if (ret != 0) {
         result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
         goto cleanup;
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(sig_der_len)) != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
-
     success = true;
-    result = term_from_literal_binary(sig_der, sig_der_len, &ctx->heap, glb);
+    result = shrink_crypto_binary(sig_bin, sig_der_size, sig_der_len, ctx);
 
 cleanup:
     psa_destroy_key(key_id);
 
     free(maybe_allocated_data);
     free(sig_raw);
-    free(sig_der);
 
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);
@@ -1875,7 +1911,7 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
     void *maybe_allocated_key = NULL;
     size_t key_len = 0;
     size_t mac_out_size = 0;
-    void *mac_out = NULL;
+    term mac_bin = term_invalid_term();
     psa_mac_operation_t mac_op = PSA_MAC_OPERATION_INIT;
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
@@ -1942,11 +1978,6 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
     }
 
     mac_out_size = PSA_MAC_LENGTH(psa_key_type, key_bit_size, psa_key_algo);
-    mac_out = malloc(mac_out_size);
-    if (IS_NULL_PTR(mac_out)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
 
     status = psa_mac_sign_setup(&mac_op, key_id, psa_key_algo);
     if (UNLIKELY(status != PSA_SUCCESS)) {
@@ -1969,25 +2000,31 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
         goto cleanup;
     }
 
+    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(mac_out_size)) != MEMORY_GC_OK)) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    mac_bin = term_create_uninitialized_binary(mac_out_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(mac_bin))) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
     size_t mac_len = 0;
-    status = psa_mac_sign_finish(&mac_op, mac_out, mac_out_size, &mac_len);
+    status = psa_mac_sign_finish(
+        &mac_op, (uint8_t *) term_binary_data(mac_bin), mac_out_size, &mac_len);
     if (UNLIKELY(status != PSA_SUCCESS)) {
         result = make_mac_error(status, ctx);
         goto cleanup;
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(mac_len)) != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
-
     success = true;
-    result = term_from_literal_binary(mac_out, mac_len, &ctx->heap, glb);
+    result = shrink_crypto_binary(mac_bin, mac_out_size, mac_len, ctx);
 
 cleanup:
     psa_mac_abort(&mac_op);
     psa_destroy_key(key_id);
-    secure_free(mac_out, mac_out_size);
     secure_free(maybe_allocated_key, key_len);
 
     if (UNLIKELY(!success)) {
@@ -2297,19 +2334,27 @@ static term nif_crypto_mac_finalN(Context *ctx, int argc, term argv[])
 
     size_t mac_size
         = PSA_MAC_LENGTH(mac_state->psa_key_type, mac_state->key_bit_size, mac_state->psa_algo);
-    uint8_t *mac_buf = NULL;
+    term mac_bin = term_invalid_term();
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
-    mac_buf = malloc(mac_size);
-    if (IS_NULL_PTR(mac_buf)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(
+                     ctx, TERM_BINARY_HEAP_SIZE(mac_size), 1, &argv[0], MEMORY_NO_SHRINK)
+            != MEMORY_GC_OK)) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+
+    mac_bin = term_create_uninitialized_binary(mac_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(mac_bin))) {
         result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
 
     size_t mac_len = 0;
     SMP_MUTEX_LOCK(mac_state->mutex);
-    psa_status_t status = psa_mac_sign_finish(&mac_state->psa_op, mac_buf, mac_size, &mac_len);
+    psa_status_t status = psa_mac_sign_finish(
+        &mac_state->psa_op, (uint8_t *) term_binary_data(mac_bin), mac_size, &mac_len);
     SMP_MUTEX_UNLOCK(mac_state->mutex);
     if (UNLIKELY(status != PSA_SUCCESS)) {
         result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
@@ -2317,17 +2362,10 @@ static term nif_crypto_mac_finalN(Context *ctx, int argc, term argv[])
     }
 
     size_t out_len = (size_t) requested_len < mac_len ? (size_t) requested_len : mac_len;
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(out_len)) != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
-
     success = true;
-    result = term_from_literal_binary(mac_buf, out_len, &ctx->heap, glb);
+    result = shrink_crypto_binary(mac_bin, mac_size, out_len, ctx);
 
 cleanup:
-    secure_free(mac_buf, mac_size);
-
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);
     }
@@ -3018,8 +3056,6 @@ static term nif_crypto_crypto_final(Context *ctx, int argc, term argv[])
     bool success = false;
     term result = ERROR_ATOM;
 
-    void *out_buf = NULL;
-
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
     /* 2. Finalise via PSA - this terminates the operation */
@@ -3027,27 +3063,29 @@ static term nif_crypto_crypto_final(Context *ctx, int argc, term argv[])
     if (out_size == 0) {
         out_size = 1;
     }
-    out_buf = malloc(out_size);
-    if (IS_NULL_PTR(out_buf)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(
+                     ctx, TERM_BINARY_HEAP_SIZE(out_size), 1, &argv[0], MEMORY_NO_SHRINK)
+            != MEMORY_GC_OK)) {
+        SMP_MUTEX_UNLOCK(cipher_state->mutex);
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+    term result_binary = term_create_uninitialized_binary(out_size, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(result_binary))) {
         SMP_MUTEX_UNLOCK(cipher_state->mutex);
         result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
 
     size_t out_len = 0;
-    psa_status_t status = psa_cipher_finish(&cipher_state->psa_op, out_buf, out_size, &out_len);
+    psa_status_t status = psa_cipher_finish(
+        &cipher_state->psa_op, (uint8_t *) term_binary_data(result_binary), out_size, &out_len);
     cipher_state->finalized = true;
     SMP_MUTEX_UNLOCK(cipher_state->mutex);
 
     if (status == PSA_SUCCESS) {
-        if (UNLIKELY(memory_ensure_free_with_roots(
-                         ctx, TERM_BINARY_HEAP_SIZE(out_len), 1, &argv[0], MEMORY_NO_SHRINK)
-                != MEMORY_GC_OK)) {
-            result = OUT_OF_MEMORY_ATOM;
-            goto cleanup;
-        }
         success = true;
-        result = term_from_literal_binary(out_buf, out_len, &ctx->heap, glb);
+        result = shrink_crypto_binary(result_binary, out_size, out_len, ctx);
     } else if (status == PSA_ERROR_INVALID_ARGUMENT) {
         /* Block cipher with a partial last block: behaviour depends on padding.
          * Note: CipherPaddingPkcs uses PSA_ALG_CBC_PKCS7 which PSA handles
@@ -3060,14 +3098,8 @@ static term nif_crypto_crypto_final(Context *ctx, int argc, term argv[])
                 goto cleanup;
             case CipherPaddingDefault:
                 /* Silently discard the partial block */
-                if (UNLIKELY(memory_ensure_free_with_roots(
-                                 ctx, TERM_BINARY_HEAP_SIZE(0), 1, &argv[0], MEMORY_NO_SHRINK)
-                        != MEMORY_GC_OK)) {
-                    result = OUT_OF_MEMORY_ATOM;
-                    goto cleanup;
-                }
                 success = true;
-                result = term_from_literal_binary("", 0, &ctx->heap, glb);
+                result = shrink_crypto_binary(result_binary, out_size, 0, ctx);
                 break;
             case CipherPaddingPkcs:
                 /* Defensive: should be unreachable since PSA_ALG_CBC_PKCS7
@@ -3083,8 +3115,6 @@ static term nif_crypto_crypto_final(Context *ctx, int argc, term argv[])
     }
 
 cleanup:
-    free(out_buf);
-
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);
     }
@@ -3544,7 +3574,7 @@ static term nif_crypto_pbkdf2_hmac(Context *ctx, int argc, term argv[])
     size_t password_len = 0;
     void *maybe_allocated_salt = NULL;
     size_t salt_len = 0;
-    void *derived_key = NULL;
+    term derived_key_bin = term_invalid_term();
     avm_int_t derived_key_len = 0;
 
     term password_term = argv[1];
@@ -3580,11 +3610,28 @@ static term nif_crypto_pbkdf2_hmac(Context *ctx, int argc, term argv[])
     }
     derived_key_len = term_to_int(key_len_term);
 
-    derived_key = malloc(derived_key_len);
-    if (IS_NULL_PTR(derived_key)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(
+                     ctx, TERM_BINARY_HEAP_SIZE(derived_key_len), 2, &argv[1], MEMORY_NO_SHRINK)
+            != MEMORY_GC_OK)) {
         result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
+
+    if (IS_NULL_PTR(maybe_allocated_password)) {
+        password = term_binary_data(argv[1]);
+        password_len = term_binary_size(argv[1]);
+    }
+    if (IS_NULL_PTR(maybe_allocated_salt)) {
+        salt = term_binary_data(argv[2]);
+        salt_len = term_binary_size(argv[2]);
+    }
+
+    derived_key_bin = term_create_uninitialized_binary(derived_key_len, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(derived_key_bin))) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+    uint8_t *derived_key = (uint8_t *) term_binary_data(derived_key_bin);
 
 #if MBEDTLS_VERSION_NUMBER >= 0x03030000
     // mbedtls_pkcs5_pbkdf2_hmac_ext is available since 3.3.0
@@ -3607,20 +3654,20 @@ static term nif_crypto_pbkdf2_hmac(Context *ctx, int argc, term argv[])
     }
 #endif
     if (UNLIKELY(ret != 0)) {
+        mbedtls_platform_zeroize(derived_key, derived_key_len);
+        derived_key_bin = term_invalid_term();
         result = make_crypto_error(__FILE__, __LINE__, "Key derivation failed", ctx);
         goto cleanup;
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(derived_key_len)) != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
-
     success = true;
-    result = term_from_literal_binary(derived_key, derived_key_len, &ctx->heap, glb);
+    result = derived_key_bin;
 
 cleanup:
-    secure_free(derived_key, derived_key_len);
+    if (UNLIKELY(!success) && !term_is_invalid_term(derived_key_bin)) {
+        mbedtls_platform_zeroize((void *) term_binary_data(derived_key_bin),
+            term_binary_size(derived_key_bin));
+    }
     secure_free(maybe_allocated_password, password_len);
     secure_free(maybe_allocated_salt, salt_len);
 

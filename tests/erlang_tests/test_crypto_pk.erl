@@ -22,6 +22,7 @@
 -export([
     start/0,
     test_generate_and_compute_key/0,
+    test_ecdh_key_agreement/0,
     test_sign_and_verify/0,
     test_sign_bad_algorithm/0,
     test_sign_malformed_key/0,
@@ -40,6 +41,7 @@
 
 start() ->
     ok = mbedtls_conditional_run(test_generate_and_compute_key, 16#03000000),
+    ok = mbedtls_conditional_run(test_ecdh_key_agreement, 16#03000000),
     ok = mbedtls_conditional_run(test_sign_and_verify, 16#03060100),
     case at_least(27) of
         true ->
@@ -128,6 +130,15 @@ test_generate_and_compute_key() ->
     true = is_binary(ComputedKey2),
     32 = byte_size(ComputedKey2),
 
+    ok.
+
+test_ecdh_key_agreement() ->
+    {PubA, PrivA} = crypto:generate_key(ecdh, secp256r1),
+    {PubB, PrivB} = crypto:generate_key(ecdh, secp256r1),
+    SharedA = crypto:compute_key(ecdh, PubB, PrivA, secp256r1),
+    SharedB = crypto:compute_key(ecdh, PubA, PrivB, secp256r1),
+    SharedA = SharedB,
+    32 = byte_size(SharedA),
     ok.
 
 test_sign_and_verify() ->

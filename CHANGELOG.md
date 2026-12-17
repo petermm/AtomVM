@@ -245,6 +245,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `crypto:mac/4`, `crypto:mac_update/2`, and `crypto:hash_update/2` flattening iolist input
   into a temporary buffer: they now stream it through `interop_chardata_fold` directly into the
   PSA MAC or hash operation
+- Fixed `crypto:mac`, `crypto:mac_finalN`, `crypto:crypto_final`, `crypto:pbkdf2_hmac`,
+  `crypto:generate_key`, `crypto:compute_key`, and `crypto:sign` allocating temporary buffers and
+  copying their results into binary terms: they now write results directly into the result binary
 
 ## [0.7.0-beta.0] - 2026-09-28
 

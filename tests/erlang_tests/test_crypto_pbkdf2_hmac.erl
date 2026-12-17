@@ -34,6 +34,7 @@ start() ->
             ok = test_pbkdf2_hmac_sha256_1(),
             ok = test_pbkdf2_hmac_sha256_2(),
             ok = test_result_is_binary(),
+            ok = test_large_key(),
             ok = test_keylen_truncation(),
             ok = test_bad_digest(),
             ok = test_bad_pass(),
@@ -103,6 +104,13 @@ test_result_is_binary() ->
     DK = crypto:pbkdf2_hmac(sha256, <<"pass">>, <<"salt">>, 1, 32),
     true = is_binary(DK),
     32 = byte_size(DK),
+    ok.
+
+test_large_key() ->
+    DK128 = crypto:pbkdf2_hmac(sha256, <<"pass">>, <<"salt">>, 1, 128),
+    128 = byte_size(DK128),
+    <<Prefix:32/binary, _/binary>> = DK128,
+    Prefix = crypto:pbkdf2_hmac(sha256, <<"pass">>, <<"salt">>, 1, 32),
     ok.
 
 test_keylen_truncation() ->
