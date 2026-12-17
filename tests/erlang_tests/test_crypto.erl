@@ -117,6 +117,38 @@ test_crypto_one_time() ->
         true
     ),
 
+    % Padded encryption and decryption of a large chunked iolist
+    PaddedData = make_bytes(600, <<>>),
+    PaddedIolist = split_bytes(PaddedData, 7, []),
+    PaddedCiphertext = crypto:crypto_one_time(
+        aes_128_cbc,
+        <<1:128>>,
+        <<0:128>>,
+        PaddedData,
+        [{encrypt, true}, {padding, pkcs_padding}]
+    ),
+    PaddedCiphertext = crypto:crypto_one_time(
+        aes_128_cbc,
+        <<1:128>>,
+        <<0:128>>,
+        PaddedIolist,
+        [{encrypt, true}, {padding, pkcs_padding}]
+    ),
+    PaddedData = crypto:crypto_one_time(
+        aes_128_cbc,
+        <<1:128>>,
+        <<0:128>>,
+        PaddedCiphertext,
+        [{encrypt, false}, {padding, pkcs_padding}]
+    ),
+    PaddedData = crypto:crypto_one_time(
+        aes_128_cbc,
+        <<1:128>>,
+        <<0:128>>,
+        split_bytes(PaddedCiphertext, 5, []),
+        [{encrypt, false}, {padding, pkcs_padding}]
+    ),
+
     <<117, 16, 152, 235, 154, 151, 58, 120, 64, 65, 33, 201, 242, 240, 41, 177>> = crypto:crypto_one_time(
         aes_256_cbc, <<5, 1:240, 7>>, <<1:120, 7:8>>, <<"Test">>, [
             {encrypt, true}, {padding, pkcs_padding}
@@ -176,6 +208,17 @@ test_crypto_one_time() ->
     true = is_integer(Line3),
     true = is_list(Message3),
 
+    % Invalid iolist byte
+    badarg = get_error(fun() ->
+        crypto:crypto_one_time(
+            aes_128_ctr,
+            <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+            <<1:120, 5:8>>,
+            [<<"Hello">>, 256],
+            true
+        )
+    end),
+
     ok.
 
 test_available_ciphers() ->
@@ -209,3 +252,20 @@ get_error(F) ->
     catch
         _:E -> E
     end.
+
+make_bytes(0, Acc) ->
+    Acc;
+make_bytes(N, Acc) ->
+    make_bytes(N - 1, <<Acc/binary, (N rem 256):8>>).
+
+split_bytes(<<>>, _ChunkSize, Acc) ->
+    reverse_bytes(Acc, []);
+split_bytes(Bin, ChunkSize, Acc) ->
+    Size = min(byte_size(Bin), ChunkSize),
+    <<Head:Size/binary, Rest/binary>> = Bin,
+    split_bytes(Rest, ChunkSize, [Head | Acc]).
+
+reverse_bytes([], Acc) ->
+    Acc;
+reverse_bytes([Head | Tail], Acc) ->
+    reverse_bytes(Tail, [Head | Acc]).

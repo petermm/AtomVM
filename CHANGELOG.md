@@ -232,6 +232,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `binary:replace/3,4` copying the whole input binary when the pattern does not occur and
   copying unchanged spans byte by byte: it now returns the original binary when there is no
   match and copies unchanged spans directly into the result binary
+- Fixed `crypto:crypto_one_time/4,5` flattening iolist input into a temporary buffer and copying
+  the result through another buffer: it now encrypts or decrypts chunks directly into the result
+  binary and shrinks it to the actual output size
 
 ## [0.7.0-beta.0] - 2026-09-28
 

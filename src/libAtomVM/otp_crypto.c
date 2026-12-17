@@ -370,6 +370,28 @@ static void secure_free(void *buf, size_t len)
     }
 }
 
+static term shrink_crypto_binary(term result, size_t capacity, size_t size, Context *ctx)
+{
+    if (size >= capacity) {
+        return result;
+    }
+    if (term_is_refc_binary(result)) {
+        term shrunk = term_reuse_binary(result, size, &ctx->heap, ctx->global);
+        if (UNLIKELY(term_is_invalid_term(shrunk))) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        return shrunk;
+    }
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(size), 1, &result, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term shrunk = term_reuse_binary(result, size, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(shrunk))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    return shrunk;
+}
+
 static term handle_iodata(term iodata, const void **data, size_t *len, void **allocated_ptr)
 {
     *allocated_ptr = NULL;
@@ -455,6 +477,69 @@ static term make_crypto_error(const char *file, int line, const char *message, C
     return make_crypto_error_tag(file, line, message, BADARG_ATOM, ctx);
 }
 
+typedef struct
+{
+    mbedtls_cipher_context_t *cipher_ctx;
+    uint8_t *out;
+    size_t out_pos;
+    size_t pending_len;
+    int error;
+    uint8_t pending[256];
+} cipher_stream_state_t;
+
+static int crypto_cipher_stream_flush_pending(cipher_stream_state_t *state)
+{
+    if (state->pending_len == 0) {
+        return 0;
+    }
+    size_t olen = 0;
+    int ret = mbedtls_cipher_update(state->cipher_ctx, state->pending, state->pending_len,
+        state->out + state->out_pos, &olen);
+    state->pending_len = 0;
+    if (UNLIKELY(ret != 0)) {
+        state->error = ret;
+        return ret;
+    }
+    state->out_pos += olen;
+    return 0;
+}
+
+static InteropFunctionResult crypto_one_time_fold_fun(term t, void *accum)
+{
+    cipher_stream_state_t *state = (cipher_stream_state_t *) accum;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        state->pending[state->pending_len++] = (uint8_t) value;
+        if (state->pending_len == sizeof(state->pending)) {
+            if (UNLIKELY(crypto_cipher_stream_flush_pending(state) != 0)) {
+                return InteropBadArg;
+            }
+        }
+        return InteropOk;
+    }
+
+    if (UNLIKELY(crypto_cipher_stream_flush_pending(state) != 0)) {
+        return InteropBadArg;
+    }
+    size_t len = term_binary_size(t);
+    if (len == 0) {
+        return InteropOk;
+    }
+    size_t olen = 0;
+    int ret = mbedtls_cipher_update(state->cipher_ctx,
+        (const unsigned char *) term_binary_data(t), len, state->out + state->out_pos, &olen);
+    if (UNLIKELY(ret != 0)) {
+        state->error = ret;
+        return InteropBadArg;
+    }
+    state->out_pos += olen;
+    return InteropOk;
+}
+
 static term nif_crypto_crypto_one_time(Context *ctx, int argc, term argv[])
 {
     bool has_iv = argc == 5;
@@ -485,7 +570,6 @@ static term nif_crypto_crypto_one_time(Context *ctx, int argc, term argv[])
 
     void *allocated_key_data = NULL;
     void *allocated_iv_data = NULL;
-    void *allocated_data_data = NULL;
     size_t data_size = 0;
     const void *iv_data = NULL;
     size_t iv_len = 0;
@@ -505,11 +589,15 @@ static term nif_crypto_crypto_one_time(Context *ctx, int argc, term argv[])
         }
     }
 
-    const void *data_data;
-    result_t = handle_iodata(data, &data_data, &data_size, &allocated_data_data);
-    if (UNLIKELY(result_t != OK_ATOM)) {
-        error_atom = result_t;
-        goto raise_error;
+    switch (interop_iolist_size(data, &data_size)) {
+        case InteropOk:
+            break;
+        case InteropMemoryAllocFail:
+            error_atom = OUT_OF_MEMORY_ATOM;
+            goto raise_error;
+        case InteropBadArg:
+            error_atom = BADARG_ATOM;
+            goto raise_error;
     }
 
     mbedtls_operation_t operation;
@@ -550,9 +638,6 @@ static term nif_crypto_crypto_one_time(Context *ctx, int argc, term argv[])
     mbedtls_cipher_context_t cipher_ctx;
     mbedtls_cipher_init(&cipher_ctx);
 
-    void *temp_buf = NULL;
-    size_t temp_buf_capacity = 0;
-
     int source_line;
     int result = mbedtls_cipher_setup(&cipher_ctx, cipher_info);
     if (UNLIKELY(result != 0)) {
@@ -577,54 +662,77 @@ static term nif_crypto_crypto_one_time(Context *ctx, int argc, term argv[])
         }
     }
 
-    unsigned int block_size = mbedtls_cipher_get_block_size(&cipher_ctx);
-
-    temp_buf_capacity = data_size + block_size;
-    temp_buf = malloc(temp_buf_capacity);
-    if (IS_NULL_PTR(temp_buf)) {
-        error_atom = OUT_OF_MEMORY_ATOM;
-        goto raise_error;
+    result = mbedtls_cipher_set_iv(&cipher_ctx, iv_data, iv_len);
+    if (UNLIKELY(result != 0)) {
+        source_line = __LINE__;
+        goto mbed_error;
+    }
+    result = mbedtls_cipher_reset(&cipher_ctx);
+    if (UNLIKELY(result != 0)) {
+        source_line = __LINE__;
+        goto mbed_error;
     }
 
-    // from this point onward use `mbed_error` in order to raise and free all buffers
+    unsigned int block_size = mbedtls_cipher_get_block_size(&cipher_ctx);
+    size_t capacity = data_size + block_size;
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(capacity), 1, &data, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        error_atom = OUT_OF_MEMORY_ATOM;
+        goto mbed_error;
+    }
+    term result_binary = term_create_uninitialized_binary(capacity, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(result_binary))) {
+        error_atom = OUT_OF_MEMORY_ATOM;
+        goto mbed_error;
+    }
 
-    size_t temp_buf_size = temp_buf_capacity;
-    result = mbedtls_cipher_crypt(
-        &cipher_ctx, iv_data, iv_len, data_data, data_size, temp_buf, &temp_buf_size);
+    cipher_stream_state_t state;
+    memset(&state, 0, sizeof(state));
+    state.cipher_ctx = &cipher_ctx;
+    state.out = (uint8_t *) term_binary_data(result_binary);
+
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(data, crypto_one_time_fold_fun, NULL, &state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (state.error != 0) {
+            result = state.error;
+            source_line = __LINE__;
+            goto mbed_error;
+        }
+        error_atom = fold_result == InteropMemoryAllocFail ? OUT_OF_MEMORY_ATOM : BADARG_ATOM;
+        goto mbed_error;
+    }
+    result = crypto_cipher_stream_flush_pending(&state);
+    if (UNLIKELY(result != 0)) {
+        source_line = __LINE__;
+        goto mbed_error;
+    }
+
+    size_t finish_len = 0;
+    result = mbedtls_cipher_finish(&cipher_ctx, state.out + state.out_pos, &finish_len);
     if (result != 0 && result != MBEDTLS_ERR_CIPHER_FULL_BLOCK_EXPECTED) {
         source_line = __LINE__;
         goto mbed_error;
     }
+    state.out_pos += finish_len;
     mbedtls_cipher_free(&cipher_ctx);
 
     secure_free(allocated_key_data, key_len);
     secure_free(allocated_iv_data, iv_len);
-    free(allocated_data_data);
 
-    int ensure_size = term_binary_heap_size(temp_buf_size);
-    if (UNLIKELY(memory_ensure_free(ctx, ensure_size) != MEMORY_GC_OK)) {
-        free(temp_buf);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-
-    term out = term_from_literal_binary(temp_buf, temp_buf_size, &ctx->heap, ctx->global);
-
-    free(temp_buf);
-
-    return out;
+    return shrink_crypto_binary(result_binary, capacity, state.out_pos, ctx);
 
 raise_error:
     secure_free(allocated_key_data, key_len);
     secure_free(allocated_iv_data, iv_len);
-    free(allocated_data_data);
     RAISE_ERROR(error_atom);
 
 mbed_error:
     mbedtls_cipher_free(&cipher_ctx);
-    secure_free(temp_buf, temp_buf_capacity);
     secure_free(allocated_key_data, key_len);
     secure_free(allocated_iv_data, iv_len);
-    secure_free(allocated_data_data, data_size);
+    if (error_atom != UNDEFINED_ATOM) {
+        RAISE_ERROR(error_atom);
+    }
 
     char err_msg[24];
     snprintf(err_msg, sizeof(err_msg), "Error %x", -result);
