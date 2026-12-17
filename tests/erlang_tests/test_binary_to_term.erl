@@ -170,6 +170,7 @@ start() ->
     ok = test_empty_string_ext(),
     ok = test_deeply_nested(),
     ok = test_term_to_binary_options(),
+    ok = test_term_to_binary_gc(),
     ok = test_map_ext_small_key_order(),
     ok = test_map_ext_large_key_order(),
     ok = test_map_ext_duplicate_keys(),
@@ -208,6 +209,33 @@ test_term_to_binary_options() ->
 
 duplicate(0, _T, Acc) -> Acc;
 duplicate(N, T, Acc) -> duplicate(N - 1, T, [T | Acc]).
+
+% Exercise GC inside external_term_to_binary: build a term from dynamically
+% allocated heap/refc binaries, force a mailbox heap fragment, then serialize
+% it.  The input term must survive the GC triggered while allocating the
+% result binary.
+test_term_to_binary_gc() ->
+    RefcSrc =
+        <<"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef">>,
+    RefcDyn = erlang:list_to_binary([RefcSrc, <<"!">>]),
+    <<_:5/binary, Sub:70/binary, _/binary>> = RefcDyn,
+    HeapBin = erlang:list_to_binary([104, 101, 97, 112, 98, 105, 110]),
+    TailBin = erlang:list_to_binary([116, 97, 105, 108]),
+    Term = {HeapBin, [65, 66, Sub], RefcDyn, #{key => TailBin}},
+
+    Parent = self(),
+    spawn_opt(fun() -> Parent ! {frag, [1, 2, 3, <<"msg_frag_payload">>]} end, []),
+    {frag, _Frag} =
+        receive
+            M -> M
+        end,
+
+    Bin = erlang:term_to_binary(Term),
+    true = byte_size(Bin) > 64,
+    Term = erlang:binary_to_term(Bin),
+    {Term, Used} = erlang:binary_to_term(Bin, [used]),
+    Used = byte_size(Bin),
+    ok.
 
 test_reverse(T, Interop) ->
     test_reverse(T, Interop, []).

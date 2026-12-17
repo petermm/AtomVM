@@ -86,7 +86,6 @@
 static term parse_external_terms(const uint8_t *external_term_buf, size_t *eterm_size, size_t stack_depth, bool copy, Heap *heap, GlobalContext *glb, external_term_read_opts_t opts);
 static int calculate_heap_usage(const uint8_t *external_term_buf, size_t remaining, size_t *eterm_size, size_t *stack_depth, bool copy, external_term_read_opts_t opts, GlobalContext *glb);
 static size_t compute_external_size(term t, GlobalContext *glb);
-static int external_term_from_term(uint8_t **buf, size_t *len, term t, GlobalContext *glb);
 static size_t serialize_term(uint8_t *buf, term t, GlobalContext *glb);
 
 external_term_read_result_t external_term_validate_buf_raw(const void *buf, size_t buf_size,
@@ -178,40 +177,33 @@ term external_term_from_const_literal(const void *external_term, size_t size, Co
     return result;
 }
 
-static int external_term_from_term(uint8_t **buf, size_t *len, term t, GlobalContext *glb)
-{
-    *len = compute_external_size(t, glb) + 1;
-    *buf = malloc(*len);
-    if (IS_NULL_PTR(*buf)) {
-        fprintf(stderr, "Unable to allocate %zu bytes for externalized term.\n", *len);
-        AVM_ABORT();
-    }
-    size_t k = serialize_term(*buf + 1, t, glb);
-    *buf[0] = EXTERNAL_TERM_TAG;
-    return k + 1;
-}
-
 term external_term_to_binary(Context *ctx, term t)
 {
     //
-    // convert
+    // compute the size of the serialized term (including the version tag)
     //
-    uint8_t *buf;
     size_t len;
-    external_term_from_term(&buf, &len, t, ctx->global);
+    if (UNLIKELY(external_term_compute_external_size(t, &len, ctx->global) != ExternalTermWriteOk)) {
+        return term_invalid_term();
+    }
     //
-    // Ensure enough free space in heap for binary
+    // Ensure enough free space in heap for binary, keeping t as a GC root
     //
     int size_in_terms = term_binary_heap_size(len);
-    if (UNLIKELY(memory_ensure_free(ctx, size_in_terms) != MEMORY_GC_OK)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, size_in_terms, 1, &t, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
         fprintf(stderr, "Unable to ensure %i free words in heap\n", size_in_terms);
         return term_invalid_term();
     }
     //
-    // create and return the binary
+    // create the binary and serialize directly into it
     //
-    term binary = term_from_literal_binary((void *) buf, len, &ctx->heap, ctx->global);
-    free(buf);
+    term binary = term_create_uninitialized_binary(len, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(binary))) {
+        return term_invalid_term();
+    }
+    if (UNLIKELY(external_term_serialize_term(t, (void *) term_binary_data(binary), ctx->global) != ExternalTermWriteOk)) {
+        return term_invalid_term();
+    }
     return binary;
 }
 
