@@ -260,6 +260,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `atomvm:posix_read/2`, `atomvm:posix_pread/3`, and SSL reads returning sub-binaries on short
   reads, which kept oversized refc binaries pinned until GC; they now shrink the result binary and
   check for binary allocation failure
+- Fixed socket receives on platforms without peek and in the generic_unix legacy socket driver
+  allocating temporary buffers and copying them into binaries; they now receive directly into
+  result binaries and shrink them on short reads. The generic_unix legacy socket driver also
+  streams TCP iolist sends instead of flattening them
 
 ## [0.7.0-beta.0] - 2026-09-28
 

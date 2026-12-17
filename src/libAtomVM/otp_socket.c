@@ -2688,76 +2688,77 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
     GlobalContext *global = ctx->global;
 
     size_t buffer_size = len == 0 ? rsrc_obj->buf_size : len;
-    uint8_t *buffer = (uint8_t *) malloc(buffer_size);
+    size_t binary_heap_size = term_binary_heap_size(buffer_size);
+    size_t requested_size = TUPLE_SIZE(2) + binary_heap_size;
+    if (TERM_BINARY_SIZE_IS_HEAP(buffer_size)) {
+        // Reserve space for shrinking the binary if the read returns short.
+        requested_size += binary_heap_size;
+    }
+    if (is_recvfrom) {
+        requested_size
+            += INET_ADDR4_TUPLE_SIZE + TERM_MAP_SIZE(3) + TUPLE_SIZE(2);
+    }
 
-    if (IS_NULL_PTR(buffer)) {
+    term roots[2];
+    roots[0] = resource_term;
+    roots[1] = term_invalid_term();
+    // Because resource is locked, we must ensure it's not garbage collected
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, 1, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
 
-    } else {
-        term roots[2];
-        roots[0] = resource_term;
-        roots[1] = term_invalid_term();
-        if (is_recvfrom) {
-            // Because resource is locked, we must ensure it's not garbage collected
-            if (UNLIKELY(memory_ensure_free_with_roots(ctx, INET_ADDR4_TUPLE_SIZE + TERM_MAP_SIZE(3), 1, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-                free(buffer);
-                AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
-                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-            }
-        }
+    term data = term_create_uninitialized_binary(buffer_size, &ctx->heap, global);
+    if (UNLIKELY(term_is_invalid_term(data))) {
+        AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
 
-        ssize_t res = socket_recv(rsrc_obj, buffer, buffer_size, 0, is_recvfrom ? &roots[1] : NULL, &ctx->heap);
+    ssize_t res = socket_recv(
+        rsrc_obj, (uint8_t *) term_binary_data(data), buffer_size, 0,
+        is_recvfrom ? &roots[1] : NULL, &ctx->heap);
 
-        if (res < 0) {
-            int err = errno;
-            free(buffer);
-            if (err == ECONNRESET) {
-                TRACE("Peer closed connection.\n");
-                return make_error_tuple(CLOSED_ATOM, ctx);
-            } else if (err == EAGAIN) {
-                return make_error_tuple(TIMEOUT_ATOM, ctx);
-            } else {
-                TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, errno);
-            }
-
-            return make_errno_tuple(ctx);
-        }
-
-        if (res == 0) {
-            TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
-            free(buffer);
+    if (res < 0) {
+        int err = errno;
+        if (err == ECONNRESET) {
+            TRACE("Peer closed connection.\n");
             return make_error_tuple(CLOSED_ATOM, ctx);
+        } else if (err == EAGAIN) {
+            return make_error_tuple(TIMEOUT_ATOM, ctx);
+        } else {
+            TRACE("Unable to read data on socket %i.  errno=%i\n", rsrc_obj->fd, errno);
         }
 
-        size_t len = (size_t) res;
-        TRACE("otp_socket.recv_handler: received data on fd: %i len=%lu\n", rsrc_obj->fd, (unsigned long) len);
+        return make_errno_tuple(ctx);
+    }
 
-        // {ok, Data :: binary()}
-        // {ok, {Source :: #{addr => Address :: {0..255, 0..255, 0..255, 0..255}, family => inet, port => Port :: non_neg_integer()}, Data :: binary()}}
-        size_t ensure_packet_avail = term_binary_data_size_in_terms(len) + BINARY_HEADER_SIZE;
-        size_t requested_size = TUPLE_SIZE(2) + ensure_packet_avail + (is_recvfrom ? TUPLE_SIZE(2) : 0);
+    if (res == 0) {
+        TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
+        return make_error_tuple(CLOSED_ATOM, ctx);
+    }
 
-        // Because resource is locked, we must ensure it's not garbage collected
-        if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, is_recvfrom ? 2 : 1, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-            free(buffer);
+    size_t recv_len = (size_t) res;
+    TRACE("otp_socket.recv_handler: received data on fd: %i len=%lu\n", rsrc_obj->fd, (unsigned long) recv_len);
+    if (recv_len < buffer_size) {
+        term shrunk = term_reuse_binary(data, recv_len, &ctx->heap, global);
+        if (UNLIKELY(term_is_invalid_term(shrunk))) {
             AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
-
-        term data = term_from_literal_binary(buffer, len, &ctx->heap, global);
-
-        term payload;
-        if (is_recvfrom) {
-            term tuple = port_heap_create_tuple2(&ctx->heap, roots[1], data);
-            payload = port_heap_create_ok_tuple(&ctx->heap, tuple);
-        } else {
-            payload = port_heap_create_ok_tuple(&ctx->heap, data);
-        }
-
-        free(buffer);
-        return payload;
+        data = shrunk;
     }
+
+    // {ok, Data :: binary()}
+    // {ok, {Source :: #{addr => Address :: {0..255, 0..255, 0..255, 0..255}, family => inet, port => Port :: non_neg_integer()}, Data :: binary()}}
+    term payload;
+    if (is_recvfrom) {
+        term tuple = port_heap_create_tuple2(&ctx->heap, roots[1], data);
+        payload = port_heap_create_ok_tuple(&ctx->heap, tuple);
+    } else {
+        payload = port_heap_create_ok_tuple(&ctx->heap, data);
+    }
+
+    return payload;
 }
 
 #elif OTP_SOCKET_LWIP

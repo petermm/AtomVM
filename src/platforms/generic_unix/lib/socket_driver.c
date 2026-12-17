@@ -60,6 +60,7 @@ typedef struct ActiveRecvListener
     EventListener base;
     int32_t process_id;
     size_t buf_size;
+    bool binary;
 } ActiveRecvListener;
 
 typedef struct PassiveRecvListener
@@ -71,6 +72,7 @@ typedef struct PassiveRecvListener
     size_t buffer;
     term controlling_process;
     uint64_t ref_ticks;
+    bool binary;
 } PassiveRecvListener;
 
 typedef struct SocketDriverData
@@ -272,6 +274,7 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
             listener->base.handler = active_recvfrom_callback;
             listener->buf_size = socket_data->buffer;
             listener->process_id = ctx->process_id;
+            listener->binary = socket_data->binary;
             register_active_listener(glb, socket_data, listener);
         }
     }
@@ -356,6 +359,7 @@ static term init_client_tcp_socket(Context *ctx, SocketDriverData *socket_data, 
             listener->base.handler = active_recv_callback;
             listener->buf_size = socket_data->buffer;
             listener->process_id = ctx->process_id;
+            listener->binary = socket_data->binary;
             register_active_listener(glb, socket_data, listener);
         }
     }
@@ -426,6 +430,7 @@ static ActiveRecvListener *create_accepting_socket_listener(Context *ctx, Socket
     listener->base.handler = active_recv_callback;
     listener->buf_size = socket_data->buffer;
     listener->process_id = ctx->process_id;
+    listener->binary = socket_data->binary;
     socket_data->active_listener = listener;
     return listener;
 }
@@ -605,51 +610,128 @@ term socket_driver_peername(Context *ctx)
 // send operations
 //
 
+typedef struct
+{
+    int fd;
+    size_t total_sent;
+    int error_errno;
+    bool has_error;
+    bool done;
+    uint8_t pending[64];
+    size_t pending_len;
+} socket_send_fold_state_t;
+
+static void socket_send_fold_flush(socket_send_fold_state_t *state)
+{
+    if (state->pending_len == 0) {
+        return;
+    }
+    ssize_t sent = send(state->fd, state->pending, state->pending_len, 0);
+    if (sent < 0) {
+        state->error_errno = errno;
+        state->has_error = true;
+        state->done = true;
+    } else {
+        state->total_sent += (size_t) sent;
+        if ((size_t) sent < state->pending_len) {
+            state->done = true;
+        }
+    }
+    state->pending_len = 0;
+}
+
+static InteropFunctionResult socket_send_fold_fun(term t, void *accum)
+{
+    socket_send_fold_state_t *state = (socket_send_fold_state_t *) accum;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        state->pending[state->pending_len++] = (uint8_t) value;
+        if (state->pending_len == sizeof(state->pending)) {
+            socket_send_fold_flush(state);
+            if (UNLIKELY(state->done)) {
+                return InteropBadArg;
+            }
+        }
+        return InteropOk;
+    }
+
+    socket_send_fold_flush(state);
+    if (UNLIKELY(state->done)) {
+        return InteropBadArg;
+    }
+    size_t len = term_binary_size(t);
+    if (len > 0) {
+        ssize_t sent = send(state->fd, term_binary_data(t), len, 0);
+        if (sent < 0) {
+            state->error_errno = errno;
+            state->has_error = true;
+            state->done = true;
+            return InteropBadArg;
+        }
+        state->total_sent += (size_t) sent;
+        if ((size_t) sent < len) {
+            state->done = true;
+            return InteropBadArg;
+        }
+    }
+    return InteropOk;
+}
+
 term socket_driver_do_send(Context *ctx, term data)
 {
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
 
-    char *buf;
-    size_t len;
     if (term_is_binary(data)) {
-        buf = (char *) term_binary_data(data);
-        len = term_binary_size(data);
-    } else if (term_is_list(data)) {
-        switch (interop_iolist_size(data, &len)) {
-            case InteropOk:
-                break;
-            case InteropMemoryAllocFail:
-                return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
-            case InteropBadArg:
-                return port_create_error_tuple(ctx, BADARG_ATOM);
+        char *buf = (char *) term_binary_data(data);
+        size_t len = term_binary_size(data);
+        int sent_data = send(socket_data->sockfd, buf, len, 0);
+        if (sent_data == -1) {
+            return port_create_sys_error_tuple(ctx, SEND_ATOM, errno);
         }
-        buf = malloc(len);
-        switch (interop_write_iolist(data, buf)) {
-            case InteropOk:
-                break;
-            case InteropMemoryAllocFail:
-                free(buf);
-                return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
-            case InteropBadArg:
-                free(buf);
-                return port_create_error_tuple(ctx, BADARG_ATOM);
-        }
-    } else {
+        TRACE("socket_driver_do_send: sent data with len %li to fd %i\n", len, socket_data->sockfd);
+        return port_create_ok_tuple(ctx, term_from_int(sent_data));
+    }
+
+    if (!term_is_list(data)) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
 
-    int sent_data = send(socket_data->sockfd, buf, len, 0);
-    if (term_is_list(data)) {
-        free(buf);
+    size_t len;
+    switch (interop_iolist_size(data, &len)) {
+        case InteropOk:
+            break;
+        case InteropMemoryAllocFail:
+            return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
+        case InteropBadArg:
+            return port_create_error_tuple(ctx, BADARG_ATOM);
+    }
+    UNUSED(len);
+
+    socket_send_fold_state_t state;
+    memset(&state, 0, sizeof(state));
+    state.fd = socket_data->sockfd;
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(data, socket_send_fold_fun, NULL, &state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
+        }
+        if (!state.done) {
+            return port_create_error_tuple(ctx, BADARG_ATOM);
+        }
+    } else {
+        socket_send_fold_flush(&state);
     }
 
-    if (sent_data == -1) {
-        return port_create_sys_error_tuple(ctx, SEND_ATOM, errno);
-    } else {
-        TRACE("socket_driver_do_send: sent data with len %li to fd %i\n", len, socket_data->sockfd);
-        term sent_atom = term_from_int(sent_data);
-        return port_create_ok_tuple(ctx, sent_atom);
+    if (state.has_error && state.total_sent == 0) {
+        return port_create_sys_error_tuple(ctx, SEND_ATOM, state.error_errno);
     }
+    TRACE("socket_driver_do_send: sent data with len %zu to fd %i\n", state.total_sent, socket_data->sockfd);
+    return port_create_ok_tuple(ctx, term_from_int(state.total_sent));
 }
 
 term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, term data)
@@ -660,10 +742,11 @@ term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, te
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(socket_tuple_to_addr(dest_address));
     addr.sin_port = htons(term_to_int32(dest_port));
-    char *buf;
+    const char *buf;
     size_t len;
+    void *allocated_buf = NULL;
     if (term_is_binary(data)) {
-        buf = (char *) term_binary_data(data);
+        buf = (const char *) term_binary_data(data);
         len = term_binary_size(data);
     } else if (term_is_list(data)) {
         switch (interop_iolist_size(data, &len)) {
@@ -674,24 +757,30 @@ term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, te
             case InteropBadArg:
                 return port_create_error_tuple(ctx, BADARG_ATOM);
         }
-        buf = malloc(len);
-        switch (interop_write_iolist(data, buf)) {
-            case InteropOk:
-                break;
-            case InteropMemoryAllocFail:
-                free(buf);
+        if (len == 0) {
+            buf = "";
+        } else {
+            allocated_buf = malloc(len);
+            if (IS_NULL_PTR(allocated_buf)) {
                 return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
-            case InteropBadArg:
-                free(buf);
-                return port_create_error_tuple(ctx, BADARG_ATOM);
+            }
+            switch (interop_write_iolist(data, allocated_buf)) {
+                case InteropOk:
+                    break;
+                case InteropMemoryAllocFail:
+                    free(allocated_buf);
+                    return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
+                case InteropBadArg:
+                    free(allocated_buf);
+                    return port_create_error_tuple(ctx, BADARG_ATOM);
+            }
+            buf = (const char *) allocated_buf;
         }
     } else {
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     int sent_data = sendto(socket_data->sockfd, buf, len, 0, (struct sockaddr *) &addr, sizeof(addr));
-    if (term_is_list(data)) {
-        free(buf);
-    }
+    free(allocated_buf);
     if (sent_data == -1) {
         return port_create_sys_error_tuple(ctx, SENDTO_ATOM, errno);
     } else {
@@ -705,26 +794,63 @@ term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, te
 // receive operations
 //
 
-static EventListener *active_recv_callback(GlobalContext *glb, EventListener *base_listener)
+static term recv_binary_alloc(
+    Heap *heap, size_t buf_size, bool is_binary, size_t message_overhead, GlobalContext *glb)
 {
-    ActiveRecvListener *listener = GET_LIST_ENTRY(base_listener, ActiveRecvListener, base);
-    //
-    // allocate the receive buffer
-    //
-    char *buf = malloc(listener->buf_size);
-    if (IS_NULL_PTR(buf)) {
+    size_t heap_size = term_binary_heap_size(buf_size);
+    if (is_binary) {
+        if (TERM_BINARY_SIZE_IS_HEAP(buf_size)) {
+            // Reserve space for shrinking the binary if the read returns short.
+            heap_size += term_binary_heap_size(buf_size);
+        }
+        heap_size += message_overhead;
+    }
+    if (UNLIKELY(memory_init_heap(heap, heap_size) != MEMORY_GC_OK)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         AVM_ABORT();
     }
+    term bin = term_create_uninitialized_binary(buf_size, heap, glb);
+    if (UNLIKELY(term_is_invalid_term(bin))) {
+        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+        AVM_ABORT();
+    }
+    return bin;
+}
+
+static term recv_binary_shrink(
+    term bin, size_t len, size_t buf_size, Heap *heap, GlobalContext *glb)
+{
+    if (len == buf_size) {
+        return bin;
+    }
+    term shrunk = term_reuse_binary(bin, len, heap, glb);
+    if (UNLIKELY(term_is_invalid_term(shrunk))) {
+        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+        AVM_ABORT();
+    }
+    return shrunk;
+}
+
+static EventListener *active_recv_callback(GlobalContext *glb, EventListener *base_listener)
+{
+    ActiveRecvListener *listener = GET_LIST_ENTRY(base_listener, ActiveRecvListener, base);
+    size_t buf_size = listener->buf_size;
+    //
+    // allocate the receive buffer
+    //
+    Heap recv_heap;
+    term recv_bin = recv_binary_alloc(
+        &recv_heap, buf_size, listener->binary, TUPLE_SIZE(3) + TUPLE_SIZE(3), glb);
     //
     // receive the data
     //
     EventListener *result = base_listener;
-    ssize_t len = recvfrom(listener->base.fd, buf, listener->buf_size, 0, NULL, NULL);
+    ssize_t len = recvfrom(
+        listener->base.fd, (void *) term_binary_data(recv_bin), buf_size, 0, NULL, NULL);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
     if (UNLIKELY(ctx == NULL)) {
+        memory_destroy_heap(&recv_heap, glb);
         free(listener);
-        free(buf);
         return NULL;
     }
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -747,30 +873,35 @@ static EventListener *active_recv_callback(GlobalContext *glb, EventListener *ba
         END_WITH_STACK_HEAP(heap, glb);
     } else {
         TRACE("socket_driver|active_recv_callback: received data of len %li from fd %i\n", len, socket_data->sockfd);
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
-        // {tcp, {Moniker :: atom(), pid(), Module :: module()}, binary}
-        Heap heap;
-        size_t requested_size = TUPLE_SIZE(3) + TUPLE_SIZE(3) + ensure_packet_avail;
-        if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
         term pid = socket_data->controlling_process;
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term socket_pid = term_port_from_local_process_id(ctx->process_id);
-        term socket_wrapper = create_tcp_socket_wrapper(socket_pid, &heap, glb);
-        term msgs[3] = { TCP_ATOM, socket_wrapper, packet };
-        term msg = port_heap_create_tuple_n(&heap, 3, msgs);
-        port_send_message_nolock(glb, pid, msg);
-        memory_destroy_heap(&heap, glb);
+        term packet;
+        if (listener->binary) {
+            packet = recv_binary_shrink(recv_bin, (size_t) len, buf_size, &recv_heap, glb);
+            term socket_pid = term_port_from_local_process_id(ctx->process_id);
+            term socket_wrapper = create_tcp_socket_wrapper(socket_pid, &recv_heap, glb);
+            term msgs[3] = { TCP_ATOM, socket_wrapper, packet };
+            term msg = port_heap_create_tuple_n(&recv_heap, 3, msgs);
+            port_send_message_nolock(glb, pid, msg);
+        } else {
+            // {tcp, {Moniker :: atom(), pid(), Module :: module()}, binary}
+            Heap heap;
+            size_t requested_size = TUPLE_SIZE(3) + TUPLE_SIZE(3) + len * 2;
+            if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
+                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                AVM_ABORT();
+            }
+            packet = socket_create_packet_term(
+                (const char *) term_binary_data(recv_bin), len, false, &heap, glb);
+            term socket_pid = term_port_from_local_process_id(ctx->process_id);
+            term socket_wrapper = create_tcp_socket_wrapper(socket_pid, &heap, glb);
+            term msgs[3] = { TCP_ATOM, socket_wrapper, packet };
+            term msg = port_heap_create_tuple_n(&heap, 3, msgs);
+            port_send_message_nolock(glb, pid, msg);
+            memory_destroy_heap(&heap, glb);
+        }
     }
     globalcontext_get_process_unlock(glb, ctx);
-    free(buf);
+    memory_destroy_heap(&recv_heap, glb);
     return result;
 }
 
@@ -787,19 +918,17 @@ static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *b
         buf_size = listener->buffer;
         flags = 0;
     }
-    char *buf = malloc(buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
+    Heap recv_heap;
+    term recv_bin = recv_binary_alloc(&recv_heap, buf_size, listener->binary, 20, glb);
     //
     // receive the data
     //
-    ssize_t len = recvfrom(listener->base.fd, buf, buf_size, flags, NULL, NULL);
+    ssize_t len = recvfrom(
+        listener->base.fd, (void *) term_binary_data(recv_bin), buf_size, flags, NULL, NULL);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
     if (UNLIKELY(ctx == NULL)) {
+        memory_destroy_heap(&recv_heap, glb);
         free(listener);
-        free(buf);
         return NULL;
     }
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -823,33 +952,36 @@ static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *b
         END_WITH_STACK_HEAP(heap, glb);
     } else {
         TRACE("socket_driver|passive_recv_callback: passive received data of len: %li\n", len);
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
         // {Ref, {ok, Packet::binary()}}
-        Heap heap;
-        if (UNLIKELY(memory_init_heap(&heap, 20 + ensure_packet_avail) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
         term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term payload = port_heap_create_ok_tuple(&heap, packet);
-        term reply = port_heap_create_reply(&heap, ref, payload);
-        port_send_message_nolock(glb, pid, reply);
-        memory_destroy_heap(&heap, glb);
+        if (listener->binary) {
+            term packet = recv_binary_shrink(recv_bin, (size_t) len, buf_size, &recv_heap, glb);
+            term ref = term_from_ref_ticks(listener->ref_ticks, &recv_heap);
+            term payload = port_heap_create_ok_tuple(&recv_heap, packet);
+            term reply = port_heap_create_reply(&recv_heap, ref, payload);
+            port_send_message_nolock(glb, pid, reply);
+        } else {
+            Heap heap;
+            if (UNLIKELY(memory_init_heap(&heap, 20 + len * 2) != MEMORY_GC_OK)) {
+                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                AVM_ABORT();
+            }
+            term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
+            term packet = socket_create_packet_term(
+                (const char *) term_binary_data(recv_bin), len, false, &heap, glb);
+            term payload = port_heap_create_ok_tuple(&heap, packet);
+            term reply = port_heap_create_reply(&heap, ref, payload);
+            port_send_message_nolock(glb, pid, reply);
+            memory_destroy_heap(&heap, glb);
+        }
     }
     // See socket_consume_mailbox close path below
     if (socket_data->passive_listener == listener) {
         socket_data->passive_listener = NULL;
     }
     globalcontext_get_process_unlock(glb, ctx);
+    memory_destroy_heap(&recv_heap, glb);
     free(listener);
-    free(buf);
     // remove the EventListener from the global list
     return NULL;
 }
@@ -857,24 +989,24 @@ static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *b
 static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener *base_listener)
 {
     ActiveRecvListener *listener = GET_LIST_ENTRY(base_listener, ActiveRecvListener, base);
+    size_t buf_size = listener->buf_size;
     //
     // allocate the receive buffer
     //
-    char *buf = malloc(listener->buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
+    Heap recv_heap;
+    term recv_bin = recv_binary_alloc(&recv_heap, buf_size, listener->binary,
+        TUPLE_SIZE(5) + TUPLE_SIZE(3) + TUPLE_SIZE(4), glb);
     //
     // receive the data
     //
     struct sockaddr_in clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
-    ssize_t len = recvfrom(listener->base.fd, buf, listener->buf_size, 0, (struct sockaddr *) &clientaddr, &clientlen);
+    ssize_t len = recvfrom(listener->base.fd, (void *) term_binary_data(recv_bin), buf_size, 0,
+        (struct sockaddr *) &clientaddr, &clientlen);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
     if (UNLIKELY(ctx == NULL)) {
+        memory_destroy_heap(&recv_heap, glb);
         free(listener);
-        free(buf);
         return NULL;
     }
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -891,32 +1023,37 @@ static EventListener *active_recvfrom_callback(GlobalContext *glb, EventListener
         END_WITH_STACK_HEAP(heap, glb);
         // Not closing the listener here as there is no connection to close.
     } else {
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
         // {udp, {Moniker :: atom(), pid(), Module :: module()}, Address :: {int,int,int,int}, Port :: integer(), binary()}
-        Heap heap;
-        size_t requested_size = TUPLE_SIZE(5) + TUPLE_SIZE(3) + TUPLE_SIZE(4) + ensure_packet_avail;
-        if (UNLIKELY(memory_init_heap(&heap, requested_size) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
         term pid = socket_data->controlling_process;
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
+        Heap list_heap;
+        Heap *heap;
+        term packet;
+        if (listener->binary) {
+            packet = recv_binary_shrink(recv_bin, (size_t) len, buf_size, &recv_heap, glb);
+            heap = &recv_heap;
+        } else {
+            heap = &list_heap;
+            size_t requested_size = TUPLE_SIZE(5) + TUPLE_SIZE(3) + TUPLE_SIZE(4) + len * 2;
+            if (UNLIKELY(memory_init_heap(heap, requested_size) != MEMORY_GC_OK)) {
+                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                AVM_ABORT();
+            }
+            packet = socket_create_packet_term(
+                (const char *) term_binary_data(recv_bin), len, false, heap, glb);
+        }
+        term addr = socket_heap_tuple_from_addr(heap, htonl(clientaddr.sin_addr.s_addr));
         term port = term_from_int28(htons(clientaddr.sin_port));
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
         term socket_pid = term_port_from_local_process_id(ctx->process_id);
-        term socket_wrapper = create_udp_socket_wrapper(socket_pid, &heap, glb);
+        term socket_wrapper = create_udp_socket_wrapper(socket_pid, heap, glb);
         term msgs[5] = { UDP_ATOM, socket_wrapper, addr, port, packet };
-        term msg = port_heap_create_tuple_n(&heap, 5, msgs);
+        term msg = port_heap_create_tuple_n(heap, 5, msgs);
         port_send_message_nolock(glb, pid, msg);
-        memory_destroy_heap(&heap, glb);
+        if (!listener->binary) {
+            memory_destroy_heap(heap, glb);
+        }
     }
     globalcontext_get_process_unlock(glb, ctx);
-    free(buf);
+    memory_destroy_heap(&recv_heap, glb);
     return base_listener;
 }
 
@@ -933,21 +1070,19 @@ static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListene
         buf_size = listener->buffer;
         flags = 0;
     }
-    char *buf = malloc(buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
+    Heap recv_heap;
+    term recv_bin = recv_binary_alloc(&recv_heap, buf_size, listener->binary, 20, glb);
     //
     // receive the data
     //
     struct sockaddr_in clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
-    ssize_t len = recvfrom(listener->base.fd, buf, buf_size, flags, (struct sockaddr *) &clientaddr, &clientlen);
+    ssize_t len = recvfrom(listener->base.fd, (void *) term_binary_data(recv_bin), buf_size, flags,
+        (struct sockaddr *) &clientaddr, &clientlen);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
     if (UNLIKELY(ctx == NULL)) {
+        memory_destroy_heap(&recv_heap, glb);
         free(listener);
-        free(buf);
         return NULL;
     }
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -960,36 +1095,42 @@ static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListene
         port_send_message_nolock(glb, pid, reply);
         END_WITH_STACK_HEAP(heap, glb);
     } else {
-        int ensure_packet_avail;
-        if (socket_data->binary) {
-            ensure_packet_avail = term_binary_heap_size(len);
-        } else {
-            ensure_packet_avail = len * 2;
-        }
         // {Ref, {ok, {{int,int,int,int}, int, binary}}}
-        Heap heap;
-        if (UNLIKELY(memory_init_heap(&heap, 20 + ensure_packet_avail) != MEMORY_GC_OK)) {
-            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-            AVM_ABORT();
-        }
         term pid = listener->pid;
-        term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
-        term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
-        term port = term_from_int28(htons(clientaddr.sin_port));
-        term packet = socket_create_packet_term(buf, len, socket_data->binary, &heap, glb);
-        term addr_port_packet = port_heap_create_tuple3(&heap, addr, port, packet);
-        term payload = port_heap_create_ok_tuple(&heap, addr_port_packet);
-        term reply = port_heap_create_reply(&heap, ref, payload);
-        port_send_message_nolock(glb, pid, reply);
-        memory_destroy_heap(&heap, glb);
+        if (listener->binary) {
+            term packet = recv_binary_shrink(recv_bin, (size_t) len, buf_size, &recv_heap, glb);
+            term ref = term_from_ref_ticks(listener->ref_ticks, &recv_heap);
+            term addr = socket_heap_tuple_from_addr(&recv_heap, htonl(clientaddr.sin_addr.s_addr));
+            term port = term_from_int28(htons(clientaddr.sin_port));
+            term addr_port_packet = port_heap_create_tuple3(&recv_heap, addr, port, packet);
+            term payload = port_heap_create_ok_tuple(&recv_heap, addr_port_packet);
+            term reply = port_heap_create_reply(&recv_heap, ref, payload);
+            port_send_message_nolock(glb, pid, reply);
+        } else {
+            Heap heap;
+            if (UNLIKELY(memory_init_heap(&heap, 20 + len * 2) != MEMORY_GC_OK)) {
+                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                AVM_ABORT();
+            }
+            term ref = term_from_ref_ticks(listener->ref_ticks, &heap);
+            term addr = socket_heap_tuple_from_addr(&heap, htonl(clientaddr.sin_addr.s_addr));
+            term port = term_from_int28(htons(clientaddr.sin_port));
+            term packet = socket_create_packet_term(
+                (const char *) term_binary_data(recv_bin), len, false, &heap, glb);
+            term addr_port_packet = port_heap_create_tuple3(&heap, addr, port, packet);
+            term payload = port_heap_create_ok_tuple(&heap, addr_port_packet);
+            term reply = port_heap_create_reply(&heap, ref, payload);
+            port_send_message_nolock(glb, pid, reply);
+            memory_destroy_heap(&heap, glb);
+        }
     }
     // See socket_consume_mailbox close path below
     if (socket_data->passive_listener == listener) {
         socket_data->passive_listener = NULL;
     }
     globalcontext_get_process_unlock(glb, ctx);
+    memory_destroy_heap(&recv_heap, glb);
     free(listener);
-    free(buf);
     // remove the EventListener from the global list and clean up
     return NULL;
 }
@@ -1023,6 +1164,7 @@ static void do_recv(Context *ctx, term pid, term ref, term length, term timeout,
     listener->length = term_to_int(length);
     listener->buffer = socket_data->buffer;
     listener->ref_ticks = term_to_ref_ticks(ref);
+    listener->binary = socket_data->binary;
     register_passive_listener(glb, socket_data, listener);
 }
 
