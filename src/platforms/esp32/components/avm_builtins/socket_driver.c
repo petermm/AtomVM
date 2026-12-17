@@ -1182,6 +1182,59 @@ static void do_init(Context *ctx, const GenMessage *gen_message)
     }
 }
 
+typedef struct
+{
+    struct netconn *conn;
+    err_t status;
+    uint8_t pending[64];
+    size_t pending_len;
+} tcp_write_fold_state_t;
+
+static err_t tcp_write_fold_flush(tcp_write_fold_state_t *state)
+{
+    if (state->pending_len == 0) {
+        return ERR_OK;
+    }
+    err_t status = netconn_write(
+        state->conn, state->pending, state->pending_len, NETCONN_COPY);
+    state->pending_len = 0;
+    return status;
+}
+
+static InteropFunctionResult tcp_write_fold_fun(term t, void *accum)
+{
+    tcp_write_fold_state_t *state = (tcp_write_fold_state_t *) accum;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        state->pending[state->pending_len++] = (uint8_t) value;
+        if (state->pending_len == sizeof(state->pending)) {
+            state->status = tcp_write_fold_flush(state);
+            if (UNLIKELY(state->status != ERR_OK)) {
+                return InteropBadArg;
+            }
+        }
+        return InteropOk;
+    }
+
+    state->status = tcp_write_fold_flush(state);
+    if (UNLIKELY(state->status != ERR_OK)) {
+        return InteropBadArg;
+    }
+    size_t len = term_binary_size(t);
+    if (len > 0) {
+        state->status = netconn_write(
+            state->conn, term_binary_data(t), len, NETCONN_COPY);
+        if (UNLIKELY(state->status != ERR_OK)) {
+            return InteropBadArg;
+        }
+    }
+    return InteropOk;
+}
+
 static void do_send(Context *ctx, const GenMessage *gen_message)
 {
     struct TCPServerSocketData *tcp_data = ctx->platform_data;
@@ -1195,35 +1248,52 @@ static void do_send(Context *ctx, const GenMessage *gen_message)
     }
     term data = term_get_tuple_element(gen_message->req, 1);
 
-    size_t buffer_size;
-    switch (interop_iolist_size(data, &buffer_size)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            fprintf(stderr, "error: failed alloc.\n");
+    if (term_is_binary(data)) {
+        size_t len = term_binary_size(data);
+        err_t status = ERR_OK;
+        if (len > 0) {
+            status = netconn_write(
+                tcp_data->socket_data.conn, term_binary_data(data), len, NETCONN_COPY);
+        }
+        if (UNLIKELY(status != ERR_OK)) {
+            fprintf(stderr, "write error: %i\n", status);
             return;
-        case InteropBadArg:
-            fprintf(stderr, "error: invalid iolist.\n");
+        }
+    } else {
+        size_t buffer_size;
+        switch (interop_iolist_size(data, &buffer_size)) {
+            case InteropOk:
+                break;
+            case InteropMemoryAllocFail:
+                fprintf(stderr, "error: failed alloc.\n");
+                return;
+            case InteropBadArg:
+                fprintf(stderr, "error: invalid iolist.\n");
+                return;
+        }
+        UNUSED(buffer_size);
+
+        tcp_write_fold_state_t state;
+        memset(&state, 0, sizeof(state));
+        state.conn = tcp_data->socket_data.conn;
+        state.status = ERR_OK;
+        InteropFunctionResult fold_result
+            = interop_chardata_fold(data, tcp_write_fold_fun, NULL, &state);
+        if (UNLIKELY(fold_result != InteropOk)) {
+            if (fold_result == InteropMemoryAllocFail) {
+                fprintf(stderr, "error: failed alloc.\n");
+            } else if (state.status != ERR_OK) {
+                fprintf(stderr, "write error: %i\n", state.status);
+            } else {
+                fprintf(stderr, "error: invalid iolist.\n");
+            }
             return;
-    }
-    void *buffer = malloc(buffer_size);
-    switch (interop_write_iolist(data, buffer)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            free(buffer);
-            fprintf(stderr, "error: failed alloc.\n");
+        }
+        state.status = tcp_write_fold_flush(&state);
+        if (UNLIKELY(state.status != ERR_OK)) {
+            fprintf(stderr, "write error: %i\n", state.status);
             return;
-        case InteropBadArg:
-            free(buffer);
-            fprintf(stderr, "error: invalid iolist.\n");
-            return;
-    }
-    err_t status = netconn_write(tcp_data->socket_data.conn, buffer, buffer_size, NETCONN_COPY);
-    free(buffer);
-    if (UNLIKELY(status != ERR_OK)) {
-        fprintf(stderr, "write error: %i\n", status);
-        return;
+        }
     }
 
     if (UNLIKELY(memory_ensure_free(ctx, REPLY_SIZE) != MEMORY_GC_OK)) {
@@ -1248,29 +1318,46 @@ static void do_sendto(Context *ctx, const GenMessage *gen_message)
     term dest_port_term = term_get_tuple_element(cmd, 2);
     term data = term_get_tuple_element(cmd, 3);
 
+    const void *buffer;
     size_t buffer_size;
-    switch (interop_iolist_size(data, &buffer_size)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            do_send_error_reply(ctx, ERR_MEM, ref_ticks, pid);
-            return;
-        case InteropBadArg:
-            do_send_error_reply(ctx, ERR_ARG, ref_ticks, pid);
-            return;
-    }
-    void *buffer = malloc(buffer_size);
-    switch (interop_write_iolist(data, buffer)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            free(buffer);
-            do_send_error_reply(ctx, ERR_MEM, ref_ticks, pid);
-            return;
-        case InteropBadArg:
-            free(buffer);
-            do_send_error_reply(ctx, ERR_ARG, ref_ticks, pid);
-            return;
+    void *maybe_allocated_buffer = NULL;
+    if (term_is_binary(data)) {
+        buffer = term_binary_data(data);
+        buffer_size = term_binary_size(data);
+    } else {
+        switch (interop_iolist_size(data, &buffer_size)) {
+            case InteropOk:
+                break;
+            case InteropMemoryAllocFail:
+                do_send_error_reply(ctx, ERR_MEM, ref_ticks, pid);
+                return;
+            case InteropBadArg:
+                do_send_error_reply(ctx, ERR_ARG, ref_ticks, pid);
+                return;
+        }
+        if (buffer_size == 0) {
+            buffer = "";
+        } else {
+            void *allocated = malloc(buffer_size);
+            if (IS_NULL_PTR(allocated)) {
+                do_send_error_reply(ctx, ERR_MEM, ref_ticks, pid);
+                return;
+            }
+            switch (interop_write_iolist(data, allocated)) {
+                case InteropOk:
+                    break;
+                case InteropMemoryAllocFail:
+                    free(allocated);
+                    do_send_error_reply(ctx, ERR_MEM, ref_ticks, pid);
+                    return;
+                case InteropBadArg:
+                    free(allocated);
+                    do_send_error_reply(ctx, ERR_ARG, ref_ticks, pid);
+                    return;
+            }
+            buffer = allocated;
+            maybe_allocated_buffer = allocated;
+        }
     }
 
     ip_addr_t ip4addr;
@@ -1278,18 +1365,23 @@ static void do_sendto(Context *ctx, const GenMessage *gen_message)
     uint16_t destport = term_to_int32(dest_port_term);
 
     struct netbuf *sendbuf = netbuf_new();
+    if (IS_NULL_PTR(sendbuf)) {
+        free(maybe_allocated_buffer);
+        do_send_error_reply(ctx, ERR_MEM, ref_ticks, pid);
+        return;
+    }
 
     err_t status = netbuf_ref(sendbuf, buffer, buffer_size);
     if (UNLIKELY(status != ERR_OK)) {
         netbuf_delete(sendbuf);
-        free(buffer);
+        free(maybe_allocated_buffer);
         do_send_error_reply(ctx, status, ref_ticks, pid);
         return;
     }
 
     status = netconn_sendto(udp_data->socket_data.conn, sendbuf, &ip4addr, destport);
     netbuf_delete(sendbuf);
-    free(buffer);
+    free(maybe_allocated_buffer);
 
     if (UNLIKELY(status != ERR_OK)) {
         do_send_error_reply(ctx, status, ref_ticks, pid);

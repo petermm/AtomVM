@@ -255,6 +255,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them into a temporary buffer
 - [ESP32] [USB CDC]: Avoid flattening writes into a temporary buffer and check whether the host is
   connected before writing; iolist chunks now stream directly to the CDC interface
+- [ESP32] [Socket]: Avoid flattening iolist sends into a temporary buffer when the data is already
+  a binary, and stream TCP writes directly from iolist chunks
 
 ## [0.7.0-beta.0] - 2026-09-28
 
