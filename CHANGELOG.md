@@ -213,6 +213,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `erlang:term_to_binary/1,2` allocating an intermediate `malloc` copy of the external term
   and leaking it when the result binary could not be allocated: it now serializes directly into
   the result binary
+- Fixed `erlang:crc32/1,2` flattening iolist arguments into a temporary `malloc` buffer: it now
+  folds the data incrementally without allocating on the heap
 
 ## [0.7.0-beta.0] - 2026-09-28
 

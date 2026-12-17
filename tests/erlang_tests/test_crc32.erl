@@ -135,6 +135,14 @@ test_crc32_empty_identity() ->
 test_crc32_nested_iodata() ->
     Expected = erlang:crc32(?MODULE:id(<<"Hello">>)),
     Expected = erlang:crc32(?MODULE:id([<<"He">>, [$l, $l], [<<"o">>]])),
+
+    A = seq(0, 70),
+    B = seq(70, 200),
+    LongBin = erlang:iolist_to_binary([A, B]),
+    LongCrc = erlang:crc32(?MODULE:id(LongBin)),
+    LongCrc = erlang:crc32(?MODULE:id([A, B])),
+    LongCrc = erlang:crc32(?MODULE:id([A, <<>>, B])),
+    LongCrc = erlang:crc32(erlang:crc32(?MODULE:id(A)), ?MODULE:id(B)),
     ok.
 
 test_crc32_float_badarg() ->
@@ -166,6 +174,11 @@ test_crc32_cross_check() ->
     erlang:crc32_combine(erlang:crc32(E), erlang:crc32(F), byte_size(F)) =:=
         erlang:crc32(<<E/binary, F/binary>>) orelse error(cross_check_combine3),
     ok.
+
+seq(From, To) -> seq(From, To, []).
+
+seq(From, To, Acc) when From < To -> seq(From + 1, To, [From | Acc]);
+seq(_From, _To, Acc) -> Acc.
 
 expect_badarg(F) ->
     try

@@ -7910,6 +7910,56 @@ static uint32_t crc32_combine_uint(uint32_t crc1, uint32_t crc2, size_t len2)
 }
 #endif
 
+static uint32_t crc32_update(uint32_t crc, const uint8_t *data, size_t len)
+{
+#ifdef WITH_ZLIB
+    uLong zcrc = crc;
+    while (len > UINT_MAX) {
+        zcrc = crc32(zcrc, data, UINT_MAX);
+        data += UINT_MAX;
+        len -= UINT_MAX;
+    }
+    return (uint32_t) crc32(zcrc, data, (uInt) len);
+#else
+    return crc32_uint(crc, data, len);
+#endif
+}
+
+typedef struct
+{
+    uint32_t crc;
+    size_t pending_len;
+    uint8_t pending[64];
+} crc32_fold_state_t;
+
+static InteropFunctionResult crc32_fold_flush(crc32_fold_state_t *state)
+{
+    if (state->pending_len > 0) {
+        state->crc = crc32_update(state->crc, state->pending, state->pending_len);
+        state->pending_len = 0;
+    }
+    return InteropOk;
+}
+
+static InteropFunctionResult crc32_fold_fun(term t, void *accum)
+{
+    crc32_fold_state_t *state = (crc32_fold_state_t *) accum;
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        state->pending[state->pending_len++] = (uint8_t) value;
+        if (state->pending_len == sizeof(state->pending)) {
+            return crc32_fold_flush(state);
+        }
+    } else /* term_is_binary(t) */ {
+        crc32_fold_flush(state);
+        state->crc = crc32_update(state->crc, (const uint8_t *) term_binary_data(t), term_binary_size(t));
+    }
+    return InteropOk;
+}
+
 static term nif_erlang_crc32(Context *ctx, int argc, term argv[])
 {
     uint32_t old_crc_val = 0;
@@ -7924,44 +7974,25 @@ static term nif_erlang_crc32(Context *ctx, int argc, term argv[])
         data = argv[0];
     }
 
-    const void *data_ptr;
-    size_t data_size;
-    char *alloc_ptr = NULL;
-
-    if (LIKELY(term_is_binary(data))) {
-        data_ptr = term_binary_data(data);
-        data_size = term_binary_size(data);
-
-    } else if (LIKELY(term_is_list(data) || term_is_nil(data))) {
-        char *buf = NULL;
-        term status = iolist_to_buffer(data, &buf, &data_size);
-        if (UNLIKELY(status != OK_ATOM)) {
-            RAISE_ERROR(status);
-        }
-        data_ptr = buf;
-        alloc_ptr = buf;
-
-    } else {
+    if (UNLIKELY(!term_is_binary(data) && !term_is_list(data) && !term_is_nil(data))) {
         RAISE_ERROR(BADARG_ATOM);
     }
 
-#ifdef WITH_ZLIB
-    uLong zcrc = old_crc_val;
-    const Bytef *p = (const Bytef *) data_ptr;
-    size_t remaining = data_size;
+    crc32_fold_state_t state;
+    state.crc = old_crc_val;
+    state.pending_len = 0;
 
-    while (remaining > UINT_MAX) {
-        zcrc = crc32(zcrc, p, UINT_MAX);
-        p += UINT_MAX;
-        remaining -= UINT_MAX;
+    switch (interop_chardata_fold(data, crc32_fold_fun, NULL, &state)) {
+        case InteropOk:
+            break;
+        case InteropMemoryAllocFail:
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        case InteropBadArg:
+            RAISE_ERROR(BADARG_ATOM);
     }
-    uint32_t crc = (uint32_t) crc32(zcrc, p, (uInt) remaining);
-#else
-    uint32_t crc = crc32_uint(old_crc_val, data_ptr, data_size);
-#endif
-    free(alloc_ptr);
+    crc32_fold_flush(&state);
 
-    return make_maybe_boxed_int64(ctx, crc);
+    return make_maybe_boxed_int64(ctx, state.crc);
 }
 
 static term nif_erlang_crc32_combine_3(Context *ctx, int argc, term argv[])
