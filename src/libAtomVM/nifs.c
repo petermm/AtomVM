@@ -3089,7 +3089,7 @@ static term display_string_flush(Context *ctx, FILE *fd)
     return TRUE_ATOM;
 }
 
-static term display_string_write(Context *ctx, FILE *fd, const void *buf, size_t len)
+static term display_string_write_buffer(Context *ctx, FILE *fd, const void *buf, size_t len)
 {
     errno = 0;
     if (len > 0) {
@@ -3101,6 +3101,15 @@ static term display_string_write(Context *ctx, FILE *fd, const void *buf, size_t
         }
     }
 
+    return TRUE_ATOM;
+}
+
+static term display_string_write(Context *ctx, FILE *fd, const void *buf, size_t len)
+{
+    term result = display_string_write_buffer(ctx, fd, buf, len);
+    if (UNLIKELY(term_is_invalid_term(result))) {
+        return result;
+    }
     return display_string_flush(ctx, fd);
 }
 
@@ -3125,22 +3134,59 @@ static term nif_erlang_display_string(Context *ctx, int argc, term argv[])
     } else if (term_is_nil(string)) {
         return display_string_flush(ctx, fd);
     } else if (term_is_list(string)) {
-        size_t len;
-        interop_utf8_string_result_t utf8_result;
-        char *buf = interop_list_to_utf8_string(string, &len, &utf8_result);
-        if (UNLIKELY(IS_NULL_PTR(buf))) {
-            switch (utf8_result) {
-                case InteropUTF8StringBadArg:
-                    RAISE_ERROR(BADARG_ATOM);
-                case InteropUTF8StringMemoryAllocFail:
-                default:
-                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        // Validate the whole list before writing anything, so invalid input
+        // does not emit partial output.
+        term l = string;
+        while (term_is_nonempty_list(l)) {
+            term head = term_get_list_head(l);
+            if (UNLIKELY(!term_is_integer(head))) {
+                RAISE_ERROR(BADARG_ATOM);
             }
+            avm_int_t codepoint = term_to_int(head);
+            if (UNLIKELY(codepoint < 0)) {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+            if (codepoint > 127) {
+                size_t char_size;
+                if (UNLIKELY(!bitstring_utf8_encode((uint32_t) codepoint, NULL, &char_size))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            }
+            l = term_get_list_tail(l);
+        }
+        if (UNLIKELY(!term_is_nil(l))) {
+            RAISE_ERROR(BADARG_ATOM);
         }
 
-        term result = display_string_write(ctx, fd, buf, len);
-        free(buf);
-        return result;
+        uint8_t buf[256];
+        size_t buf_len = 0;
+        l = string;
+        while (term_is_nonempty_list(l)) {
+            avm_int_t codepoint = term_to_int(term_get_list_head(l));
+            if (UNLIKELY(buf_len > sizeof(buf) - 4)) {
+                term result = display_string_write_buffer(ctx, fd, buf, buf_len);
+                if (UNLIKELY(term_is_invalid_term(result))) {
+                    return result;
+                }
+                buf_len = 0;
+            }
+            if (codepoint <= 127) {
+                buf[buf_len++] = (uint8_t) codepoint;
+            } else {
+                size_t char_size;
+                if (UNLIKELY(!bitstring_utf8_encode(
+                        (uint32_t) codepoint, buf + buf_len, &char_size))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+                buf_len += char_size;
+            }
+            l = term_get_list_tail(l);
+        }
+        term result = display_string_write_buffer(ctx, fd, buf, buf_len);
+        if (UNLIKELY(term_is_invalid_term(result))) {
+            return result;
+        }
+        return display_string_flush(ctx, fd);
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
@@ -5993,6 +6039,26 @@ static term nif_atomvm_get_creation(Context *ctx, int argc, term argv[])
     return term_make_maybe_boxed_int64(ctx->global->creation, &ctx->heap);
 }
 
+static InteropFunctionResult console_print_fold_fun(term t, void *accum)
+{
+    FILE *stream = (FILE *) accum;
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        uint8_t byte = (uint8_t) value;
+        fwrite(&byte, 1, 1, stream);
+    } else /* term_is_binary(t) */ {
+        const char *data = term_binary_data(t);
+        size_t n = term_binary_size(t);
+        if (n > 0) {
+            fwrite(data, 1, n, stream);
+        }
+    }
+    return InteropOk;
+}
+
 static term console_print_to(FILE *stream, Context *ctx, term argv[])
 {
     term t = argv[0];
@@ -6015,23 +6081,15 @@ static term console_print_to(FILE *stream, Context *ctx, term argv[])
             fflush(stream);
             return OK_ATOM;
         }
-        char *buf = malloc(size);
-        if (IS_NULL_PTR(buf)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        switch (interop_write_iolist(t, buf)) {
+        switch (interop_chardata_fold(t, console_print_fold_fun, NULL, stream)) {
             case InteropOk:
                 break;
             case InteropMemoryAllocFail:
-                free(buf);
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
             case InteropBadArg:
-                free(buf);
                 RAISE_ERROR(BADARG_ATOM);
         }
-        fwrite(buf, 1, size, stream);
         fflush(stream);
-        free(buf);
     }
     return OK_ATOM;
 }

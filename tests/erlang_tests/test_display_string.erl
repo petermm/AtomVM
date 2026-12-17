@@ -33,6 +33,17 @@ start() ->
     true = erlang:display_string(stdout, ?MODULE:id(<<230, 188, 162, 229, 173, 151>>)),
     true = erlang:display_string(stderr, ?MODULE:id([])),
 
+    ok = console:print(<<"console binary\n">>),
+    ok = console:print(["console", <<" iolist\n">>, [104, 105, $\n]]),
+    ok = console:print(<<>>),
+    ok = console:print([]),
+    ok = console:print_err(<<"console err\n">>),
+    true = erlang:display_string(stdout, ?MODULE:id(append_repeated("é漢", 60))),
+    true = erlang:display_string(stdout, ?MODULE:id("\n")),
+    ok = console:print([binary:copy(<<"x">>, 300), $\n]),
+    ok = assert_badarg(fun() -> console:print(?MODULE:id([<<"ok">>, 300])) end),
+    ok = assert_badarg(fun() -> console:print(?MODULE:id(foo)) end),
+
     ok = assert_badarg(fun() -> erlang:display_string(standard_io, ?MODULE:id("bad")) end),
     ok = assert_badarg(fun() -> erlang:display_string(stdout, ?MODULE:id(["bad"])) end),
     ok = assert_badarg(fun() -> erlang:display_string(stdout, ?MODULE:id([<<"io">> | "data"])) end),
@@ -48,6 +59,9 @@ assert_badarg(F) ->
     catch
         error:badarg -> ok
     end.
+
+append_repeated(_Chars, 0) -> [];
+append_repeated(Chars, N) -> Chars ++ append_repeated(Chars, N - 1).
 
 id(T) ->
     T.

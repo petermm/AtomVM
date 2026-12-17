@@ -226,6 +226,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `erlang:atom_to_list/1` allocating intermediate `malloc` buffers: they now write the result
   list directly on the process heap, and `unicode:characters_to_list/2` with `latin1` input now
   rejects characters above 255 with an error tuple, like OTP
+- Fixed `console:print/1`, `console:print_err/1` and `erlang:display_string/2` allocating
+  intermediate buffers for iolists and Unicode lists: they now stream output directly to the
+  target stream
 
 ## [0.7.0-beta.0] - 2026-09-28
 
