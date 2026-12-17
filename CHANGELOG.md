@@ -250,6 +250,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copying their results into binary terms: they now write results directly into the result binary
 - [ESP32] Fixed `atomvm:rand_bytes/1` allocating a temporary buffer and copying it into a binary,
   and leaking it when memory allocation failed; it now fills the result binary directly
+- [ESP32] [UART]: Avoid temporary buffers when reading and writing: reads now fill result binaries
+  directly and writes stream iolist chunks to the UART or USB serial JTAG instead of flattening
+  them into a temporary buffer
 
 ## [0.7.0-beta.0] - 2026-09-28
 

@@ -252,14 +252,14 @@ static size_t uart_read_received(struct UARTData *uart_data, uint8_t *buf, size_
     return read > 0 ? (size_t) read : 0;
 }
 
-static uint8_t *alloc_read_buf(size_t count)
+static size_t uart_read_binary_heap_size(size_t count)
 {
-    uint8_t *buf = malloc(count);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory size %i: %s:%i.\n", (int) count, __FILE__, __LINE__);
-        AVM_ABORT();
+    // Reserve space for shrinking the binary if the read returns short.
+    size_t size = term_binary_heap_size(count);
+    if (TERM_BINARY_SIZE_IS_HEAP(count)) {
+        size += term_binary_heap_size(count);
     }
-    return buf;
+    return size;
 }
 
 EventListener *uart_interrupt_callback(GlobalContext *glb, EventListener *listener)
@@ -274,26 +274,38 @@ EventListener *uart_interrupt_callback(GlobalContext *glb, EventListener *listen
                 if (uart_data->reader_process_pid != term_invalid_term()) {
                     // Not event.size: a read that found data took the bytes of events still
                     // queued, so an event may announce more than the buffer holds, even nothing.
-                    size_t count = uart_received_len(uart_data);
-                    if (count == 0) {
-                        break;
-                    }
-                    uint8_t *buf = alloc_read_buf(count);
-                    count = uart_read_received(uart_data, buf, count);
-                    if (count == 0) {
-                        free(buf);
+                    size_t max_count = uart_received_len(uart_data);
+                    if (max_count == 0) {
                         break;
                     }
 
                     Heap heap;
-                    if (UNLIKELY(memory_init_heap(&heap, term_binary_heap_size(count) + TERM_BOXED_REFERENCE_SHORT_SIZE + TUPLE_SIZE(2) * 2) != MEMORY_GC_OK)) {
-                        free(buf);
+                    if (UNLIKELY(memory_init_heap(&heap, uart_read_binary_heap_size(max_count) + TERM_BOXED_REFERENCE_SHORT_SIZE + TUPLE_SIZE(2) * 2) != MEMORY_GC_OK)) {
                         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
                         AVM_ABORT();
                     }
 
-                    term bin = term_from_literal_binary(buf, count, &heap, glb);
-                    free(buf);
+                    term bin = term_create_uninitialized_binary(max_count, &heap, glb);
+                    if (UNLIKELY(term_is_invalid_term(bin))) {
+                        memory_destroy_heap(&heap, glb);
+                        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                        AVM_ABORT();
+                    }
+                    size_t count = uart_read_received(
+                        uart_data, (uint8_t *) term_binary_data(bin), max_count);
+                    if (count == 0) {
+                        memory_destroy_heap(&heap, glb);
+                        break;
+                    }
+                    if (count < max_count) {
+                        term shrunk = term_reuse_binary(bin, count, &heap, glb);
+                        if (UNLIKELY(term_is_invalid_term(shrunk))) {
+                            memory_destroy_heap(&heap, glb);
+                            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                            AVM_ABORT();
+                        }
+                        bin = shrunk;
+                    }
 
                     term ok_tuple = term_alloc_tuple(2, &heap);
                     term_put_tuple_element(ok_tuple, 0, OK_ATOM);
@@ -641,29 +653,39 @@ static void uart_driver_do_read(Context *ctx, GenMessage gen_message)
         return;
     }
 
-    size_t count = uart_received_len(uart_data);
-    if (count == 0) {
+    size_t max_count = uart_received_len(uart_data);
+    if (max_count == 0) {
         safe_update_reader_data(uart_data, pid, ref_ticks);
         return;
     }
 
     // Before reading: on failure the bytes stay for the next read.
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(count) + TUPLE_SIZE(2) * 2, 1, &ref, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, uart_read_binary_heap_size(max_count) + TUPLE_SIZE(2) * 2, 1, &ref, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "[uart_driver_do_read] Failed to allocate space for return value");
         globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
         return;
     }
 
-    uint8_t *buf = alloc_read_buf(count);
-    count = uart_read_received(uart_data, buf, count);
+    term bin = term_create_uninitialized_binary(max_count, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(bin))) {
+        ESP_LOGE(TAG, "[uart_driver_do_read] Failed to allocate return binary");
+        globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
+        return;
+    }
+    size_t count = uart_read_received(uart_data, (uint8_t *) term_binary_data(bin), max_count);
     if (count == 0) {
-        free(buf);
         safe_update_reader_data(uart_data, pid, ref_ticks);
         return;
     }
-
-    term bin = term_from_literal_binary(buf, count, &ctx->heap, glb);
-    free(buf);
+    if (count < max_count) {
+        term shrunk = term_reuse_binary(bin, count, &ctx->heap, glb);
+        if (UNLIKELY(term_is_invalid_term(shrunk))) {
+            ESP_LOGE(TAG, "[uart_driver_do_read] Failed to shrink return binary");
+            globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
+            return;
+        }
+        bin = shrunk;
+    }
 
     term ok_tuple = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(ok_tuple, 0, OK_ATOM);
@@ -689,6 +711,64 @@ static void uart_driver_do_cancel_read(Context *ctx, GenMessage gen_message)
     port_send_reply(ctx, pid, ref, OK_ATOM);
 }
 
+static void uart_write_all(struct UARTData *uart_data, const uint8_t *data, size_t len)
+{
+    if (len == 0) {
+        return;
+    }
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (uart_data->use_usj) {
+        usb_serial_jtag_write_bytes(data, len, portMAX_DELAY);
+    }
+#endif
+#if SOC_USB_SERIAL_JTAG_SUPPORTED
+    if (!uart_data->use_usj)
+#endif
+    {
+        uart_write_bytes(uart_data->uart_num, data, len);
+    }
+}
+
+typedef struct
+{
+    struct UARTData *uart_data;
+    uint8_t pending[64];
+    size_t pending_len;
+} uart_write_fold_state_t;
+
+static void uart_write_fold_flush(uart_write_fold_state_t *state)
+{
+    if (state->pending_len == 0) {
+        return;
+    }
+    uart_write_all(state->uart_data, state->pending, state->pending_len);
+    state->pending_len = 0;
+}
+
+static InteropFunctionResult uart_write_fold_fun(term t, void *accum)
+{
+    uart_write_fold_state_t *state = (uart_write_fold_state_t *) accum;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        state->pending[state->pending_len++] = (uint8_t) value;
+        if (state->pending_len == sizeof(state->pending)) {
+            uart_write_fold_flush(state);
+        }
+        return InteropOk;
+    }
+
+    uart_write_fold_flush(state);
+    size_t len = term_binary_size(t);
+    if (len > 0) {
+        uart_write_all(state->uart_data, (const uint8_t *) term_binary_data(t), len);
+    }
+    return InteropOk;
+}
+
 static void uart_driver_do_write(Context *ctx, GenMessage gen_message)
 {
     GlobalContext *glb = ctx->global;
@@ -710,33 +790,24 @@ static void uart_driver_do_write(Context *ctx, GenMessage gen_message)
             ESP_LOGE(TAG, "[uart_driver_do_write] Bad arg");
             return;
     }
-    void *buffer = malloc(buffer_size);
-    switch (interop_write_iolist(data, buffer)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            free(buffer);
-            ESP_LOGE(TAG, "[uart_driver_do_write] Failed to allocate memory");
+    if (term_is_binary(data)) {
+        uart_write_all(uart_data, (const uint8_t *) term_binary_data(data), buffer_size);
+    } else {
+        uart_write_fold_state_t state;
+        memset(&state, 0, sizeof(state));
+        state.uart_data = uart_data;
+        InteropFunctionResult fold_result
+            = interop_chardata_fold(data, uart_write_fold_fun, NULL, &state);
+        if (UNLIKELY(fold_result != InteropOk)) {
+            if (fold_result == InteropMemoryAllocFail) {
+                ESP_LOGE(TAG, "[uart_driver_do_write] Failed to allocate memory");
+            } else {
+                ESP_LOGE(TAG, "[uart_driver_do_write] Bad arg");
+            }
             return;
-        case InteropBadArg:
-            free(buffer);
-            ESP_LOGE(TAG, "[uart_driver_do_write] Bad arg");
-            return;
+        }
+        uart_write_fold_flush(&state);
     }
-
-#if SOC_USB_SERIAL_JTAG_SUPPORTED
-    if (uart_data->use_usj) {
-        usb_serial_jtag_write_bytes(buffer, buffer_size, portMAX_DELAY);
-    }
-#endif
-#if SOC_USB_SERIAL_JTAG_SUPPORTED
-    if (!uart_data->use_usj)
-#endif
-    {
-        uart_write_bytes(uart_data->uart_num, buffer, buffer_size);
-    }
-
-    free(buffer);
 
     int local_pid = term_to_local_process_id(pid);
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2), 1, &ref, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
