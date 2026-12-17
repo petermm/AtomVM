@@ -455,6 +455,92 @@ static void usb_cdc_driver_do_cancel_read(Context *ctx, GenMessage gen_message)
     port_send_reply(ctx, pid, ref, OK_ATOM);
 }
 
+enum usb_cdc_write_status
+{
+    USB_CDC_WRITE_OK = 0,
+    USB_CDC_WRITE_CLOSED,
+    USB_CDC_WRITE_TIMEOUT
+};
+
+typedef struct
+{
+    struct USBCDCData *cdc_data;
+    TickType_t deadline;
+    enum usb_cdc_write_status status;
+    uint8_t pending[64];
+    size_t pending_len;
+} usb_cdc_write_state_t;
+
+static enum usb_cdc_write_status usb_cdc_write_bytes(
+    usb_cdc_write_state_t *state, const uint8_t *data, size_t len)
+{
+    size_t written = 0;
+    while (written < len) {
+        if (!tud_cdc_n_connected(state->cdc_data->itf)) {
+            return USB_CDC_WRITE_CLOSED;
+        }
+        size_t to_write = len - written;
+        size_t chunk = tinyusb_cdcacm_write_queue(state->cdc_data->itf, data + written, to_write);
+        tinyusb_cdcacm_write_flush(state->cdc_data->itf, pdMS_TO_TICKS(100));
+        if (chunk > 0) {
+            written += chunk;
+            // Reset the deadline on any progress so a slow but moving
+            // host can drain a buffer larger than the FIFO without tripping.
+            state->deadline = xTaskGetTickCount() + pdMS_TO_TICKS(USB_CDC_WRITE_TIMEOUT_MS);
+        } else {
+            if ((int32_t) (xTaskGetTickCount() - state->deadline) >= 0) {
+                return USB_CDC_WRITE_TIMEOUT;
+            }
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+    return USB_CDC_WRITE_OK;
+}
+
+static enum usb_cdc_write_status usb_cdc_write_flush(usb_cdc_write_state_t *state)
+{
+    if (state->pending_len == 0) {
+        return USB_CDC_WRITE_OK;
+    }
+    enum usb_cdc_write_status status
+        = usb_cdc_write_bytes(state, state->pending, state->pending_len);
+    state->pending_len = 0;
+    return status;
+}
+
+static InteropFunctionResult usb_cdc_write_fold_fun(term t, void *accum)
+{
+    usb_cdc_write_state_t *state = (usb_cdc_write_state_t *) accum;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        state->pending[state->pending_len++] = (uint8_t) value;
+        if (state->pending_len == sizeof(state->pending)) {
+            state->status = usb_cdc_write_flush(state);
+            if (UNLIKELY(state->status != USB_CDC_WRITE_OK)) {
+                return InteropBadArg;
+            }
+        }
+        return InteropOk;
+    }
+
+    state->status = usb_cdc_write_flush(state);
+    if (UNLIKELY(state->status != USB_CDC_WRITE_OK)) {
+        return InteropBadArg;
+    }
+    size_t len = term_binary_size(t);
+    if (len > 0) {
+        state->status = usb_cdc_write_bytes(state, (const uint8_t *) term_binary_data(t), len);
+        if (UNLIKELY(state->status != USB_CDC_WRITE_OK)) {
+            return InteropBadArg;
+        }
+    }
+    return InteropOk;
+}
+
 static void usb_cdc_driver_do_write(Context *ctx, GenMessage gen_message)
 {
     GlobalContext *glb = ctx->global;
@@ -478,28 +564,11 @@ static void usb_cdc_driver_do_write(Context *ctx, GenMessage gen_message)
             usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x6", "badarg"));
             return;
     }
-    void *buffer = malloc(buffer_size);
-    if (IS_NULL_PTR(buffer)) {
-        globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
-        return;
-    }
-    switch (interop_write_iolist(data, buffer)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            free(buffer);
-            globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
-            return;
-        case InteropBadArg:
-            free(buffer);
-            usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x6", "badarg"));
-            return;
-    }
+    UNUSED(buffer_size);
 
     // If the host hasn't opened the CDC interface yet, silently drop the
     // data and report success
     if (!tud_cdc_n_connected(cdc_data->itf)) {
-        free(buffer);
         if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2), 1, &ref, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
             globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
             return;
@@ -508,35 +577,42 @@ static void usb_cdc_driver_do_write(Context *ctx, GenMessage gen_message)
         return;
     }
 
-    // Write in chunks if needed (CDC has limited TX buffer)
-    size_t written = 0;
-    TickType_t deadline = xTaskGetTickCount() + pdMS_TO_TICKS(USB_CDC_WRITE_TIMEOUT_MS);
-    while (written < buffer_size) {
-        if (!tud_cdc_n_connected(cdc_data->itf)) {
-            free(buffer);
-            usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x6", "closed"));
-            return;
+    usb_cdc_write_state_t state;
+    memset(&state, 0, sizeof(state));
+    state.cdc_data = cdc_data;
+    state.deadline = xTaskGetTickCount() + pdMS_TO_TICKS(USB_CDC_WRITE_TIMEOUT_MS);
+    state.status = USB_CDC_WRITE_OK;
+
+    InteropFunctionResult fold_result = InteropOk;
+    if (term_is_binary(data)) {
+        size_t len = term_binary_size(data);
+        if (len > 0) {
+            state.status = usb_cdc_write_bytes(
+                &state, (const uint8_t *) term_binary_data(data), len);
         }
-        size_t to_write = buffer_size - written;
-        size_t chunk = tinyusb_cdcacm_write_queue(cdc_data->itf,
-            (const uint8_t *) buffer + written, to_write);
-        tinyusb_cdcacm_write_flush(cdc_data->itf, pdMS_TO_TICKS(100));
-        if (chunk > 0) {
-            written += chunk;
-            // Reset the deadline on any progress so a slow but moving
-            // host can drain a buffer larger than the FIFO without tripping.
-            deadline = xTaskGetTickCount() + pdMS_TO_TICKS(USB_CDC_WRITE_TIMEOUT_MS);
-        } else {
-            if ((int32_t) (xTaskGetTickCount() - deadline) >= 0) {
-                free(buffer);
-                usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x7", "timeout"));
-                return;
-            }
-            vTaskDelay(pdMS_TO_TICKS(1));
+    } else {
+        fold_result = interop_chardata_fold(data, usb_cdc_write_fold_fun, NULL, &state);
+        if (fold_result == InteropOk) {
+            state.status = usb_cdc_write_flush(&state);
         }
     }
 
-    free(buffer);
+    if (state.status == USB_CDC_WRITE_CLOSED) {
+        usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x6", "closed"));
+        return;
+    }
+    if (state.status == USB_CDC_WRITE_TIMEOUT) {
+        usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x7", "timeout"));
+        return;
+    }
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            globalcontext_send_message(glb, local_pid, OUT_OF_MEMORY_ATOM);
+        } else {
+            usb_cdc_send_error_reply(ctx, pid, ref, ATOM_STR("\x6", "badarg"));
+        }
+        return;
+    }
 
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2), 1, &ref, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         ESP_LOGE(TAG, "Failed to allocate space for return value");

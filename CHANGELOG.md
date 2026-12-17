@@ -253,6 +253,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [ESP32] [UART]: Avoid temporary buffers when reading and writing: reads now fill result binaries
   directly and writes stream iolist chunks to the UART or USB serial JTAG instead of flattening
   them into a temporary buffer
+- [ESP32] [USB CDC]: Avoid flattening writes into a temporary buffer and check whether the host is
+  connected before writing; iolist chunks now stream directly to the CDC interface
 
 ## [0.7.0-beta.0] - 2026-09-28
 
