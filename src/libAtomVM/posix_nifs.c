@@ -480,7 +480,12 @@ static term nif_atomvm_posix_read(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(count_term, term_is_non_neg_int);
     size_t count = term_to_int(count_term);
 
-    size_t size = term_binary_data_size_in_terms(count) + BINARY_HEADER_SIZE + TERM_BOXED_SUB_BINARY_SIZE + TUPLE_SIZE(2);
+    size_t binary_heap_size = term_binary_heap_size(count);
+    size_t size = binary_heap_size + TUPLE_SIZE(2);
+    if (TERM_BINARY_SIZE_IS_HEAP(count)) {
+        // Reserve space for shrinking the binary if the read returns short.
+        size += binary_heap_size;
+    }
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, size, argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
@@ -492,6 +497,9 @@ static term nif_atomvm_posix_read(Context *ctx, int argc, term argv[])
     }
     struct PosixFd *fd_obj = (struct PosixFd *) fd_obj_ptr;
     term bin_term = term_create_uninitialized_binary(count, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(bin_term))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     ssize_t res = read(fd_obj->fd, (void *) term_binary_data(bin_term), count);
     if (UNLIKELY(res < 0)) {
         // Return an error.
@@ -505,7 +513,11 @@ static term nif_atomvm_posix_read(Context *ctx, int argc, term argv[])
         return eof_atom;
     }
     if ((size_t) res < count) {
-        bin_term = term_alloc_sub_binary(bin_term, 0, res, &ctx->heap);
+        term shrunk = term_reuse_binary(bin_term, res, &ctx->heap, glb);
+        if (UNLIKELY(term_is_invalid_term(shrunk))) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        bin_term = shrunk;
     }
     term result = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(result, 0, OK_ATOM);
@@ -638,8 +650,12 @@ static term nif_atomvm_posix_pread(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(offset_term, term_is_non_neg_off_t);
     int64_t offset = term_to_int64(offset_term);
 
-    size_t size = term_binary_data_size_in_terms(count) + BINARY_HEADER_SIZE
-        + TERM_BOXED_SUB_BINARY_SIZE + TUPLE_SIZE(2);
+    size_t binary_heap_size = term_binary_heap_size(count);
+    size_t size = binary_heap_size + TUPLE_SIZE(2);
+    if (TERM_BINARY_SIZE_IS_HEAP(count)) {
+        // Reserve space for shrinking the binary if the read returns short.
+        size += binary_heap_size;
+    }
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, size, argc, argv, MEMORY_CAN_SHRINK)
             != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -652,6 +668,9 @@ static term nif_atomvm_posix_pread(Context *ctx, int argc, term argv[])
     }
     struct PosixFd *fd_obj = (struct PosixFd *) fd_obj_ptr;
     term bin_term = term_create_uninitialized_binary(count, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(bin_term))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     ssize_t res = pread(fd_obj->fd, (void *) term_binary_data(bin_term), count, offset);
     if (UNLIKELY(res < 0)) {
         return errno_to_error_tuple_maybe_gc(ctx);
@@ -664,7 +683,11 @@ static term nif_atomvm_posix_pread(Context *ctx, int argc, term argv[])
         return eof_atom;
     }
     if ((size_t) res < count) {
-        bin_term = term_alloc_sub_binary(bin_term, 0, res, &ctx->heap);
+        term shrunk = term_reuse_binary(bin_term, res, &ctx->heap, glb);
+        if (UNLIKELY(term_is_invalid_term(shrunk))) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        bin_term = shrunk;
     }
     term result = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(result, 0, OK_ATOM);

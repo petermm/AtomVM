@@ -655,15 +655,23 @@ static term nif_ssl_read(Context *ctx, int argc, term argv[])
     if (len <= 0) {
         len = DEFAULT_READ_BUFFER_FALLBACK;
     }
-    size_t ensure_packet_avail = term_binary_data_size_in_terms(len) + BINARY_HEADER_SIZE;
-    size_t requested_size = TUPLE_SIZE(2) + ensure_packet_avail;
+    size_t binary_heap_size = term_binary_heap_size(len);
+    size_t requested_size = TUPLE_SIZE(2) + binary_heap_size;
+    if (TERM_BINARY_SIZE_IS_HEAP(len)) {
+        // Reserve space for shrinking the binary if the read returns short.
+        requested_size += binary_heap_size;
+    }
 
-    if (UNLIKELY(memory_ensure_free(ctx, requested_size) != MEMORY_GC_OK)) {
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
     term data = term_create_uninitialized_binary(len, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(data))) {
+        AVM_LOGW(TAG, "Failed to allocate return binary: %s:%i.", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     uint8_t *buffer = (uint8_t *) term_binary_data(data);
 
     int res = mbedtls_ssl_read(&context_rsrc->context, buffer, len);
@@ -673,14 +681,12 @@ static term nif_ssl_read(Context *ctx, int argc, term argv[])
     }
 
     if (res >= 0 && res < len) {
-        size_t requested_size = term_sub_binary_heap_size(data, res);
-        if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2) + requested_size, 1, &data, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-            AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+        term shrunk = term_reuse_binary(data, res, &ctx->heap, ctx->global);
+        if (UNLIKELY(term_is_invalid_term(shrunk))) {
+            AVM_LOGW(TAG, "Failed to allocate return binary: %s:%i.", __FILE__, __LINE__);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
-
-        term rest = term_maybe_create_sub_binary(data, 0, res, &ctx->heap, ctx->global);
-        return port_create_tuple2(ctx, OK_ATOM, rest);
+        return port_create_tuple2(ctx, OK_ATOM, shrunk);
     }
 
     return make_err_result(res, ctx);

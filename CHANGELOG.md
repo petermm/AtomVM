@@ -257,6 +257,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connected before writing; iolist chunks now stream directly to the CDC interface
 - [ESP32] [Socket]: Avoid flattening iolist sends into a temporary buffer when the data is already
   a binary, and stream TCP writes directly from iolist chunks
+- Fixed `atomvm:posix_read/2`, `atomvm:posix_pread/3`, and SSL reads returning sub-binaries on short
+  reads, which kept oversized refc binaries pinned until GC; they now shrink the result binary and
+  check for binary allocation failure
 
 ## [0.7.0-beta.0] - 2026-09-28
 
