@@ -286,6 +286,9 @@ static term nif_esp_partition_read(Context *ctx, int argc, term argv[])
     }
 
     term binary_term = term_create_uninitialized_binary(size, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(binary_term))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     char *data = (char *) term_binary_data(binary_term);
 
     esp_err_t res = esp_partition_read(partition, offset, data, size);

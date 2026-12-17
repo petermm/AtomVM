@@ -2823,6 +2823,10 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
     }
 
     term data = term_create_uninitialized_binary(buffer_size, &ctx->heap, global);
+    if (UNLIKELY(term_is_invalid_term(data))) {
+        AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     uint8_t *ptr = (uint8_t *) term_binary_data(data);
     size_t remaining = buffer_size;
 

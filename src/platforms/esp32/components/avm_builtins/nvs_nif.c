@@ -108,6 +108,10 @@ static term nif_esp_nvs_fetch_binary(Context *ctx, int argc, term argv[])
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     term binary = term_create_uninitialized_binary(size, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(binary))) {
+        nvs_close(nvs);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
 
     err = nvs_get_blob(nvs, key, (void *) term_binary_data(binary), &size);
     nvs_close(nvs);

@@ -264,6 +264,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   allocating temporary buffers and copying them into binaries; they now receive directly into
   result binaries and shrink them on short reads. The generic_unix legacy socket driver also
   streams TCP iolist sends instead of flattening them
+- Fixed missing binary allocation failure checks in POSIX reads, SSL reads, lwIP socket receives,
+  and ESP32 partition and NVS reads
 
 ## [0.7.0-beta.0] - 2026-09-28
 
