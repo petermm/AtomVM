@@ -266,6 +266,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   streams TCP iolist sends instead of flattening them
 - Fixed missing binary allocation failure checks in POSIX reads, SSL reads, lwIP socket receives,
   and ESP32 partition and NVS reads
+- Fixed `binary_to_atom/2` and `binary_to_existing_atom/2` leaking the temporary buffer used to
+  convert non-ASCII `latin1` binary input; it now uses a stack buffer
 
 ## [0.7.0-beta.0] - 2026-09-28
 

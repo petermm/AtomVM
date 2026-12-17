@@ -2257,7 +2257,7 @@ term binary_to_atom(Context *ctx, term a_binary, term encoding, bool create_new,
 
     const uint8_t *atom_data;
     size_t atom_data_len;
-    uint8_t *buf = NULL;
+    uint8_t buf[510];
     if (LIKELY(!encode_latin1_to_utf8)) {
         if (UNLIKELY(!unicode_is_valid_utf8_buf((const uint8_t *) atom_string, atom_string_len))) {
             *error_reason = BADARG_ATOM;
@@ -2277,13 +2277,7 @@ term binary_to_atom(Context *ctx, term a_binary, term encoding, bool create_new,
             return term_invalid_term();
         }
 
-        // * 2 is the worst case size
-        size_t buf_len = atom_string_len * 2;
-        buf = malloc(buf_len);
-        if (IS_NULL_PTR(buf)) {
-            *error_reason = OUT_OF_MEMORY_ATOM;
-            return term_invalid_term();
-        }
+        // * 2 is the worst case size; atom_string_len <= 255
         atom_data = buf;
         atom_data_len = 0;
         for (size_t i = 0; i < atom_string_len; i++) {
