@@ -222,6 +222,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `base64:decode_to_string/1,2` flattening iolist arguments into temporary `malloc` buffers and
   building string results through an intermediate buffer: they now fold the input directly into
   the result binary or list
+- Fixed `unicode:characters_to_list/1,2` and UTF-8 list conversion helpers such as
+  `erlang:atom_to_list/1` allocating intermediate `malloc` buffers: they now write the result
+  list directly on the process heap, and `unicode:characters_to_list/2` with `latin1` input now
+  rejects characters above 255 with an error tuple, like OTP
 
 ## [0.7.0-beta.0] - 2026-09-28
 

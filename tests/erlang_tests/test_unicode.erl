@@ -25,6 +25,7 @@
 start() ->
     ok = test_to_list_latin1(),
     ok = test_to_list_utf8(),
+    ok = test_to_list_large(),
     ok = test_to_binary_latin1(),
     ok = test_to_binary_utf8(),
     ok = test_improper_tail(),
@@ -80,6 +81,7 @@ test_to_list_latin1() ->
     {error, "h", [-1]} = unicode:characters_to_list([$h, -1], latin1),
     {error, "h", [-1 | "ello"]} = unicode:characters_to_list([$h, -1 | "ello"], latin1),
     {error, "h", [16#110000]} = unicode:characters_to_list([$h, 16#110000], latin1),
+    {error, "h", [300]} = unicode:characters_to_list([$h, 300], latin1),
     {error, "fooh", [[-1 | "ello"], "bar"]} = unicode:characters_to_list(
         ["foo", [$h, -1 | "ello"], "bar"], latin1
     ),
@@ -123,6 +125,21 @@ test_to_list_utf8() ->
         end,
     {error, "fooh", Expected2} = unicode:characters_to_list(["foo", [<<"hé">>, ["bar"], "foobar"]]),
     ok.
+
+test_to_list_large() ->
+    Chunk = <<"hello héllo 日本語"/utf8>>,
+    BigBin = binary:copy(Chunk, 200),
+    ChunkChars = unicode:characters_to_list(Chunk),
+    BigChars = append_repeated(ChunkChars, 200),
+    BigChars = unicode:characters_to_list(BigBin),
+    BigBin = unicode:characters_to_binary(BigChars),
+    Iolist = [Chunk, [104, 105, 16#1F600], binary:copy(<<"é"/utf8>>, 50)],
+    IolistChars = ChunkChars ++ [104, 105, 16#1F600] ++ append_repeated([16#E9], 50),
+    IolistChars = unicode:characters_to_list(Iolist),
+    ok.
+
+append_repeated(_List, 0) -> [];
+append_repeated(List, N) -> List ++ append_repeated(List, N - 1).
 
 test_to_binary_latin1() ->
     <<"hello">> = unicode:characters_to_binary("hello", latin1, latin1),

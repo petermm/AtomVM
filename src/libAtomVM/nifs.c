@@ -2728,35 +2728,35 @@ static term make_list_from_utf8_buf(const uint8_t *buf, size_t buf_len, Context 
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
-    term prev = term_nil();
-
     if (is_latin1) {
-        prev = interop_bytes_to_list(buf, buf_len, &ctx->heap);
-
-    } else {
-        uint32_t *codepoints = malloc(u8len * sizeof(uint32_t));
-        if (IS_NULL_PTR(codepoints)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        const uint8_t *u_in = buf;
-        for (size_t i = 0; i < u8len; i++) {
-            size_t codepoint_size;
-            enum UnicodeTransformDecodeResult result
-                = unicode_utf8_decode(u_in, buf_len, &codepoints[i], &codepoint_size);
-            if (UNLIKELY((result != UnicodeTransformDecodeSuccess)
-                    || !unicode_is_valid_codepoint(codepoints[i]))) {
-                AVM_ABORT();
-            }
-            u_in += codepoint_size;
-        }
-
-        for (int i = u8len - 1; i >= 0; i--) {
-            prev = term_list_prepend(term_from_int(codepoints[i]), prev, &ctx->heap);
-        }
-        free(codepoints);
+        return interop_bytes_to_list(buf, buf_len, &ctx->heap);
+    }
+    if (UNLIKELY(u8len == 0)) {
+        return term_nil();
     }
 
-    return prev;
+    term *cells = memory_heap_alloc(&ctx->heap, u8len * CONS_SIZE);
+    const uint8_t *u_in = buf;
+    size_t consumed = 0;
+    for (size_t i = 0; i < u8len; i++) {
+        size_t codepoint_size;
+        uint32_t codepoint;
+        enum UnicodeTransformDecodeResult result
+            = unicode_utf8_decode(u_in, buf_len - consumed, &codepoint, &codepoint_size);
+        if (UNLIKELY((result != UnicodeTransformDecodeSuccess)
+                || !unicode_is_valid_codepoint(codepoint))) {
+            AVM_ABORT();
+        }
+        term *cell = cells + i * CONS_SIZE;
+        cell[LIST_TAIL_INDEX] = (i + 1 < u8len)
+            ? (((term) (cell + CONS_SIZE)) | 0x1)
+            : TERM_NIL;
+        cell[LIST_HEAD_INDEX] = term_from_int(codepoint);
+        u_in += codepoint_size;
+        consumed += codepoint_size;
+    }
+
+    return ((term) cells) | 0x1;
 }
 
 static term nif_erlang_atom_to_list_1(Context *ctx, int argc, term argv[])
@@ -7361,6 +7361,83 @@ static bool encoding_from_atom(term encoding_atom, enum CharDataEncoding *encodi
     }
 }
 
+typedef struct
+{
+    term *cells;
+    size_t pos;
+    term *rest;
+    Heap *heap;
+    enum CharDataEncoding in_encoding;
+    bool badarg;
+    bool incomplete_transform;
+} unicode_to_list_state_t;
+
+static InteropFunctionResult unicode_to_list_fold_fun(term t, void *accum)
+{
+    unicode_to_list_state_t *state = (unicode_to_list_state_t *) accum;
+
+    if (term_is_binary(t)) {
+        const uint8_t *input = (const uint8_t *) term_binary_data(t);
+        size_t len = term_binary_size(t);
+        if (state->in_encoding == Latin1Encoding) {
+            for (size_t i = 0; i < len; i++) {
+                state->cells[state->pos * CONS_SIZE + LIST_HEAD_INDEX] = term_from_int(input[i]);
+                state->pos++;
+            }
+            return InteropOk;
+        }
+        size_t input_index = 0;
+        while (input_index < len) {
+            size_t char_size;
+            uint32_t codepoint;
+            enum UnicodeTransformDecodeResult decode_result = unicode_utf8_decode(
+                input + input_index, len - input_index, &codepoint, &char_size);
+            if (UNLIKELY(decode_result != UnicodeTransformDecodeSuccess)) {
+                if (state->rest) {
+                    *state->rest = term_alloc_sub_binary(
+                        t, input_index, len - input_index, state->heap);
+                }
+                if (decode_result == UnicodeTransformDecodeIncomplete) {
+                    state->incomplete_transform = true;
+                }
+                return InteropBadArg;
+            }
+            state->cells[state->pos * CONS_SIZE + LIST_HEAD_INDEX] = term_from_int(codepoint);
+            state->pos++;
+            input_index += char_size;
+        }
+        return InteropOk;
+    } else /* term_is_integer(t) */ {
+        avm_int_t codepoint = term_to_int(t);
+        if (UNLIKELY(codepoint < 0 || codepoint > UNICODE_CHAR_MAX
+                || (state->in_encoding == Latin1Encoding && codepoint > UCHAR_MAX))) {
+            if (state->rest) {
+                *state->rest = t;
+            }
+            return InteropBadArg;
+        }
+        state->cells[state->pos * CONS_SIZE + LIST_HEAD_INDEX] = term_from_int(codepoint);
+        state->pos++;
+        return InteropOk;
+    }
+}
+
+static void unicode_to_list_rest_fun(term t, void *accum)
+{
+    unicode_to_list_state_t *state = (unicode_to_list_state_t *) accum;
+    if (!term_is_binary(t) && !term_is_list(t)) {
+        state->badarg = true;
+    }
+    if (!state->badarg) {
+        if (!term_is_nil(t)) {
+            state->incomplete_transform = false;
+        }
+        if (state->rest) {
+            *state->rest = term_list_prepend(*state->rest, t, state->heap);
+        }
+    }
+}
+
 static term nif_unicode_characters_to_list(Context *ctx, int argc, term argv[])
 {
     enum CharDataEncoding in_encoding = UTF8Encoding;
@@ -7373,7 +7450,8 @@ static term nif_unicode_characters_to_list(Context *ctx, int argc, term argv[])
     }
     size_t size;
     size_t rest_size;
-    enum UnicodeConversionResult conv_result = interop_chardata_to_bytes_size(argv[0], &size, &rest_size, in_encoding, UCS4NativeEncoding);
+    enum UnicodeConversionResult conv_result
+        = interop_chardata_to_bytes_size(argv[0], &size, &rest_size, in_encoding, UCS4NativeEncoding);
     if (UNLIKELY(conv_result == UnicodeMemoryAllocFail)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
@@ -7381,42 +7459,50 @@ static term nif_unicode_characters_to_list(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     size_t len = size / sizeof(uint32_t);
-    uint32_t *chars = malloc(size);
-    // fun fact: malloc(size) when size is 0, on some platforms may return NULL, causing a failure here
-    // so in order to avoid out_of_memory (while having plenty of memory) let's treat size==0 as a
-    // special case
-    if (UNLIKELY((chars == NULL) && (size != 0))) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
+    bool has_rest = conv_result == UnicodeError || conv_result == UnicodeIncompleteTransform;
     size_t needed_terms = CONS_SIZE * len;
-    if (UNLIKELY(conv_result == UnicodeError || conv_result == UnicodeIncompleteTransform)) {
+    if (has_rest) {
         needed_terms += rest_size + TUPLE_SIZE(3);
     }
-    if (UNLIKELY(conv_result == UnicodeBadArg)) {
-        free(chars);
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, needed_terms, 1, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+
+    term result = term_nil();
+    term *cells = NULL;
+    if (len > 0) {
+        cells = memory_heap_alloc(&ctx->heap, len * CONS_SIZE);
+        for (size_t i = 0; i < len; i++) {
+            term *cell = cells + i * CONS_SIZE;
+            cell[LIST_TAIL_INDEX] = (i + 1 < len)
+                ? (((term) (cell + CONS_SIZE)) | 0x1)
+                : TERM_NIL;
+        }
+        result = ((term) cells) | 0x1;
+    }
+
+    term rest = term_nil();
+    unicode_to_list_state_t state;
+    state.cells = cells;
+    state.pos = 0;
+    state.rest = has_rest ? &rest : NULL;
+    state.heap = &ctx->heap;
+    state.in_encoding = in_encoding;
+    state.badarg = false;
+    state.incomplete_transform = false;
+    InteropFunctionResult fold_result = interop_chardata_fold(
+        argv[0], unicode_to_list_fold_fun, unicode_to_list_rest_fun, &state);
+    if (UNLIKELY(fold_result == InteropMemoryAllocFail)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    if (UNLIKELY(state.badarg)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, needed_terms, 1, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        free(chars);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-    term rest;
-    conv_result = interop_chardata_to_bytes(argv[0], (uint8_t *) chars, &rest, in_encoding, UCS4NativeEncoding, &ctx->heap);
-    if (UNLIKELY(conv_result == UnicodeMemoryAllocFail)) {
-        free(chars);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-    term result = term_nil();
-    uint32_t *crsr = chars + len - 1;
-    for (size_t index_list = len; index_list > 0; index_list--) {
-        result = term_list_prepend(term_from_int(*crsr--), result, &ctx->heap);
-    }
-    free(chars);
-    if (LIKELY(conv_result == UnicodeOk)) {
+    if (LIKELY(fold_result == InteropOk)) {
         return result;
     }
     term result_tuple = term_alloc_tuple(3, &ctx->heap);
-    term_put_tuple_element(result_tuple, 0, conv_result == UnicodeError ? ERROR_ATOM : INCOMPLETE_ATOM);
+    term_put_tuple_element(result_tuple, 0, state.incomplete_transform ? INCOMPLETE_ATOM : ERROR_ATOM);
     term_put_tuple_element(result_tuple, 1, result);
     term_put_tuple_element(result_tuple, 2, rest);
     return result_tuple;

@@ -499,6 +499,10 @@ static InteropFunctionResult chardata_to_bytes_size_fold_fun(term t, void *accum
                 acc->size += char_size;
             } break;
             case UCS4NativeEncoding: {
+                // Special case: if input encoding is latin1, only accept characters < 256.
+                if (acc->in_encoding == Latin1Encoding && c > 255) {
+                    return InteropBadArg;
+                }
                 acc->size += sizeof(uint32_t);
             } break;
         }
