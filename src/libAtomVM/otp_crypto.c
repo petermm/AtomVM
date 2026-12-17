@@ -2760,6 +2760,49 @@ cleanup:
     return result;
 }
 
+typedef struct
+{
+    struct CipherState *cipher_state;
+    uint8_t *out;
+    size_t out_pos;
+    size_t capacity;
+    psa_status_t status;
+} cipher_update_stream_state_t;
+
+static InteropFunctionResult crypto_update_fold_fun(term t, void *accum)
+{
+    cipher_update_stream_state_t *state = (cipher_update_stream_state_t *) accum;
+    const uint8_t *data;
+    uint8_t byte;
+    size_t len;
+
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        byte = (uint8_t) value;
+        data = &byte;
+        len = 1;
+    } else {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    if (len == 0) {
+        return InteropOk;
+    }
+
+    size_t out_len = 0;
+    state->status = psa_cipher_update(&state->cipher_state->psa_op, data, len,
+        state->out + state->out_pos, state->capacity - state->out_pos, &out_len);
+    if (UNLIKELY(state->status != PSA_SUCCESS)) {
+        return InteropBadArg;
+    }
+    state->out_pos += out_len;
+    return InteropOk;
+}
+
 static term nif_crypto_crypto_update(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -2784,60 +2827,73 @@ static term nif_crypto_crypto_update(Context *ctx, int argc, term argv[])
     }
 
     bool success = false;
+    bool locked = true;
     term result = ERROR_ATOM;
-
-    void *maybe_allocated_data = NULL;
-    void *out_buf = NULL;
 
     // from this point onward use `goto cleanup` in order to raise and free all buffers
 
     /* 2. Handle iodata input */
-    const void *data;
-    size_t data_len;
-    term iodata_result = handle_iodata(argv[1], &data, &data_len, &maybe_allocated_data);
-    if (UNLIKELY(iodata_result == BADARG_ATOM)) {
-        SMP_MUTEX_UNLOCK(cipher_state->mutex);
-        result = make_crypto_error(__FILE__, __LINE__, "expected binary", ctx);
+    size_t data_size = 0;
+    InteropFunctionResult size_result = interop_iolist_size(argv[1], &data_size);
+    if (UNLIKELY(size_result != InteropOk)) {
+        if (size_result == InteropBadArg) {
+            SMP_MUTEX_UNLOCK(cipher_state->mutex);
+            locked = false;
+            result = make_crypto_error(__FILE__, __LINE__, "expected binary", ctx);
+        } else {
+            result = OUT_OF_MEMORY_ATOM;
+        }
         goto cleanup;
     }
-    if (UNLIKELY(iodata_result != OK_ATOM)) {
-        SMP_MUTEX_UNLOCK(cipher_state->mutex);
-        result = iodata_result;
+
+    size_t capacity = PSA_CIPHER_UPDATE_OUTPUT_MAX_SIZE(data_size);
+    if (UNLIKELY(memory_ensure_free_with_roots(
+                     ctx, term_binary_heap_size(capacity), 2, argv, MEMORY_CAN_SHRINK)
+            != MEMORY_GC_OK)) {
+        result = OUT_OF_MEMORY_ATOM;
+        goto cleanup;
+    }
+    term result_binary = term_create_uninitialized_binary(capacity, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(result_binary))) {
+        result = OUT_OF_MEMORY_ATOM;
         goto cleanup;
     }
 
     /* 3. Encrypt/decrypt via PSA - PSA handles internal block buffering */
-    size_t out_size = PSA_CIPHER_UPDATE_OUTPUT_MAX_SIZE(data_len);
-    if (out_size == 0) {
-        out_size = 1; /* ensure valid malloc even for zero-length input */
-    }
-    out_buf = malloc(out_size);
-    if (IS_NULL_PTR(out_buf)) {
-        SMP_MUTEX_UNLOCK(cipher_state->mutex);
-        result = OUT_OF_MEMORY_ATOM;
-        goto cleanup;
-    }
+    cipher_update_stream_state_t state;
+    memset(&state, 0, sizeof(state));
+    state.cipher_state = cipher_state;
+    state.out = (uint8_t *) term_binary_data(result_binary);
+    state.capacity = capacity;
+    state.status = PSA_SUCCESS;
 
-    size_t out_len = 0;
-    psa_status_t status
-        = psa_cipher_update(&cipher_state->psa_op, data, data_len, out_buf, out_size, &out_len);
-    SMP_MUTEX_UNLOCK(cipher_state->mutex);
-    if (UNLIKELY(status != PSA_SUCCESS)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
-        goto cleanup;
-    }
-
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(out_len)) != MEMORY_GC_OK)) {
-        result = OUT_OF_MEMORY_ATOM;
+    InteropFunctionResult fold_result
+        = interop_chardata_fold(argv[1], crypto_update_fold_fun, NULL, &state);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        if (fold_result == InteropMemoryAllocFail) {
+            result = OUT_OF_MEMORY_ATOM;
+        } else {
+            SMP_MUTEX_UNLOCK(cipher_state->mutex);
+            locked = false;
+            if (state.status != PSA_SUCCESS) {
+                result = make_crypto_error(__FILE__, __LINE__, "Unexpected error", ctx);
+            } else {
+                result = make_crypto_error(__FILE__, __LINE__, "expected binary", ctx);
+            }
+        }
         goto cleanup;
     }
 
     success = true;
-    result = term_from_literal_binary(out_buf, out_len, &ctx->heap, glb);
+    SMP_MUTEX_UNLOCK(cipher_state->mutex);
+    locked = false;
+
+    return shrink_crypto_binary(result_binary, capacity, state.out_pos, ctx);
 
 cleanup:
-    free(maybe_allocated_data);
-    free(out_buf);
+    if (locked) {
+        SMP_MUTEX_UNLOCK(cipher_state->mutex);
+    }
 
     if (UNLIKELY(!success)) {
         RAISE_ERROR(result);

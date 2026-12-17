@@ -110,6 +110,31 @@ test_encrypt_aes128_ctr_list() ->
         EncryptState, [<<"Hello World ">>, <<"!!!!">>]
     ),
     <<"">> = crypto:crypto_final(EncryptState),
+
+    % Stream a large chunked iolist through CBC + PKCS7 and decrypt it back.
+    Data = make_bytes(600, <<>>),
+    Chunks = split_bytes(Data, 7, []),
+    EncState1 = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, true}
+    ]),
+    Ciphertext1 = iolist_to_binary([
+        crypto:crypto_update(EncState1, Chunks), crypto:crypto_final(EncState1)
+    ]),
+    EncState2 = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, true}
+    ]),
+    Ciphertext2 = iolist_to_binary([
+        crypto:crypto_update(EncState2, Data), crypto:crypto_final(EncState2)
+    ]),
+    Ciphertext1 = Ciphertext2,
+    DecState = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, false}
+    ]),
+    Decrypted = iolist_to_binary([
+        crypto:crypto_update(DecState, split_bytes(Ciphertext1, 5, [])),
+        crypto:crypto_final(DecState)
+    ]),
+    Data = Decrypted,
     ok.
 
 test_decrypt_aes128_cbc() ->
@@ -495,3 +520,20 @@ test_bad_data() ->
 get_bad() -> foo.
 
 get_list() -> [<<"0123456789">>, <<"ABCDEF">>].
+
+make_bytes(0, Acc) ->
+    Acc;
+make_bytes(N, Acc) ->
+    make_bytes(N - 1, <<Acc/binary, (N rem 256):8>>).
+
+split_bytes(<<>>, _ChunkSize, Acc) ->
+    reverse_bytes(Acc, []);
+split_bytes(Bin, ChunkSize, Acc) ->
+    Size = min(byte_size(Bin), ChunkSize),
+    <<Head:Size/binary, Rest/binary>> = Bin,
+    split_bytes(Rest, ChunkSize, [Head | Acc]).
+
+reverse_bytes([], Acc) ->
+    Acc;
+reverse_bytes([Head | Tail], Acc) ->
+    reverse_bytes(Tail, [Head | Acc]).
