@@ -248,6 +248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `crypto:mac`, `crypto:mac_finalN`, `crypto:crypto_final`, `crypto:pbkdf2_hmac`,
   `crypto:generate_key`, `crypto:compute_key`, and `crypto:sign` allocating temporary buffers and
   copying their results into binary terms: they now write results directly into the result binary
+- [ESP32] Fixed `atomvm:rand_bytes/1` allocating a temporary buffer and copying it into a binary,
+  and leaking it when memory allocation failed; it now fills the result binary directly
 
 ## [0.7.0-beta.0] - 2026-09-28
 

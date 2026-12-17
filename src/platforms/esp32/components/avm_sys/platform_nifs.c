@@ -137,25 +137,17 @@ static term nif_esp_random_bytes(Context *ctx, int argc, term argv[])
     if (len < 0) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    if (len == 0) {
-        if (UNLIKELY(memory_ensure_free(ctx, term_binary_heap_size(0)) != MEMORY_GC_OK)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        term binary = term_create_empty_binary(0, &ctx->heap, ctx->global);
-        return binary;
-    } else {
-        uint8_t *buf = malloc(len);
-        if (IS_NULL_PTR(buf)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        esp_fill_random(buf, len);
-        if (UNLIKELY(memory_ensure_free(ctx, term_binary_heap_size(len)) != MEMORY_GC_OK)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        term binary = term_from_literal_binary(buf, len, &ctx->heap, ctx->global);
-        free(buf);
-        return binary;
+    if (UNLIKELY(memory_ensure_free(ctx, term_binary_heap_size(len)) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
+    term binary = term_create_uninitialized_binary(len, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(binary))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    if (len > 0) {
+        esp_fill_random((void *) term_binary_data(binary), len);
+    }
+    return binary;
 }
 
 static term nif_esp_restart(Context *ctx, int argc, term argv[])
