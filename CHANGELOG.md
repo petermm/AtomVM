@@ -229,6 +229,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `console:print/1`, `console:print_err/1` and `erlang:display_string/2` allocating
   intermediate buffers for iolists and Unicode lists: they now stream output directly to the
   target stream
+- Fixed `binary:replace/3,4` copying the whole input binary when the pattern does not occur and
+  copying unchanged spans byte by byte: it now returns the original binary when there is no
+  match and copies unchanged spans directly into the result binary
 
 ## [0.7.0-beta.0] - 2026-09-28
 

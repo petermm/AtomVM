@@ -4193,23 +4193,28 @@ static term nif_binary_replace(Context *ctx, int argc, term argv[])
     const char *pattern_data = term_binary_data(pattern);
     const char *repl_data = term_binary_data(replacement);
 
-    int pattern_n = 0;
-    const char *sub_bin = bin_data;
-    size_t sub_bin_size = bin_size;
-    while (sub_bin_size >= pattern_size) {
-        const char *found_pattern = memmem(sub_bin, sub_bin_size, pattern_data, pattern_size);
-        if (found_pattern == NULL) {
-            break;
-        }
-        ++pattern_n;
-        if (!global) {
-            break;
-        }
-        size_t found_offset = found_pattern - sub_bin;
-        sub_bin_size -= found_offset + pattern_size;
-        sub_bin = found_pattern + pattern_size;
+    const char *first_match = memmem(bin_data, bin_size, pattern_data, pattern_size);
+    if (first_match == NULL) {
+        return bin_term;
     }
-    size_t result_size = bin_size + pattern_n * (repl_size - pattern_size);
+
+    size_t pattern_n = 1;
+    if (global) {
+        const char *sub_bin = first_match + pattern_size;
+        size_t sub_bin_size = bin_size - (sub_bin - bin_data);
+        while (sub_bin_size >= pattern_size) {
+            const char *found_pattern = memmem(sub_bin, sub_bin_size, pattern_data, pattern_size);
+            if (found_pattern == NULL) {
+                break;
+            }
+            ++pattern_n;
+            size_t found_offset = found_pattern - sub_bin;
+            sub_bin = found_pattern + pattern_size;
+            sub_bin_size -= found_offset + pattern_size;
+        }
+    }
+    size_t first_offset = first_match - bin_data;
+    size_t result_size = bin_size - pattern_n * pattern_size + pattern_n * repl_size;
 
     size_t size_binary = term_binary_heap_size(result_size);
     term roots[3] = { bin_term, pattern, replacement };
@@ -4227,28 +4232,42 @@ static term nif_binary_replace(Context *ctx, int argc, term argv[])
     term result_binary = term_create_uninitialized_binary(result_size, &ctx->heap, ctx->global);
     char *result_data = (char *) term_binary_data(result_binary);
 
-    size_t bin_idx = 0;
-    size_t result_idx = 0;
-    while (bin_idx <= bin_size - pattern_size) {
-        bool pattern_found = memcmp(bin_data + bin_idx, pattern_data, pattern_size) == 0;
-        if (pattern_found) {
-            memcpy(result_data + result_idx, repl_data, repl_size);
-            result_idx += repl_size;
-            bin_idx += pattern_size;
-            if (!global) {
-                break;
-            }
-        } else {
-            result_data[result_idx] = bin_data[bin_idx];
-            ++result_idx;
-            ++bin_idx;
+    if (!global) {
+        if (first_offset > 0) {
+            memcpy(result_data, bin_data, first_offset);
         }
+        if (repl_size > 0) {
+            memcpy(result_data + first_offset, repl_data, repl_size);
+        }
+        size_t tail_offset = first_offset + pattern_size;
+        size_t tail_size = bin_size - tail_offset;
+        if (tail_size > 0) {
+            memcpy(result_data + first_offset + repl_size, bin_data + tail_offset, tail_size);
+        }
+        return result_binary;
     }
 
-    bool has_leftover = bin_idx < bin_size;
-    if (has_leftover) {
-        // result_idx is not updated, we don't need it
-        memcpy(result_data + result_idx, bin_data + bin_idx, bin_size - bin_idx);
+    size_t bin_idx = 0;
+    size_t result_idx = 0;
+    while (bin_idx < bin_size) {
+        const char *found_pattern = memmem(
+            bin_data + bin_idx, bin_size - bin_idx, pattern_data, pattern_size);
+        if (found_pattern == NULL) {
+            size_t remaining = bin_size - bin_idx;
+            memcpy(result_data + result_idx, bin_data + bin_idx, remaining);
+            break;
+        }
+        size_t found_offset = found_pattern - bin_data;
+        size_t prefix_len = found_offset - bin_idx;
+        if (prefix_len > 0) {
+            memcpy(result_data + result_idx, bin_data + bin_idx, prefix_len);
+            result_idx += prefix_len;
+        }
+        if (repl_size > 0) {
+            memcpy(result_data + result_idx, repl_data, repl_size);
+            result_idx += repl_size;
+        }
+        bin_idx = found_offset + pattern_size;
     }
 
     return result_binary;

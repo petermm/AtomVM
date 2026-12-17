@@ -25,6 +25,7 @@
 start() ->
     ok = replace(),
     ok = global_replace(),
+    ok = large_replace(),
     ok = invalid_args(),
     0.
 
@@ -46,6 +47,24 @@ global_replace() ->
     <<"foooobar">> = binary:replace(<<"foobar">>, <<"o">>, <<"oo">>, [global]),
     <<"">> = binary:replace(<<"foofoo">>, <<"foo">>, <<"">>, [global]),
     <<"foofoo">> = binary:replace(<<"oo">>, <<"o">>, <<"foo">>, [global]),
+    <<"bba">> = binary:replace(<<"aaaaa">>, <<"aa">>, <<"b">>, [global]),
+    <<"alongalonga">> = binary:replace(<<"aXaXa">>, <<"X">>, <<"long">>, [global]),
+    <<"aaa">> = binary:replace(<<"aXaXa">>, <<"X">>, <<"">>, [global]),
+    <<"xx">> = binary:replace(<<"abcabc">>, <<"abc">>, <<"x">>, [global]),
+    <<"foobar">> = binary:replace(<<"foobar">>, <<"zzz">>, <<"x">>),
+    <<"foobar">> = binary:replace(<<"foobar">>, <<"zzz">>, <<"x">>, [global]),
+    ok.
+
+large_replace() ->
+    Big = binary:copy(<<"0123456789">>, 20),
+    Big = binary:replace(Big, <<"missing">>, <<"!">>),
+    Big = binary:replace(Big, <<"missing">>, <<"!">>, [global]),
+    Replaced = binary:replace(Big, <<"56">>, <<"abcdefgh">>, [global]),
+    320 = byte_size(Replaced),
+    true = binary:match(Replaced, <<"56">>) == nomatch,
+    First = binary:replace(Big, <<"56">>, <<"">>),
+    198 = byte_size(First),
+    <<"01234789", _/binary>> = First,
     ok.
 
 invalid_args() ->
