@@ -25,6 +25,9 @@
 start() ->
     ok = compress_binary(),
     ok = compress_iolist(),
+    ok = compress_small(),
+    ok = compress_shrink(),
+    ok = compress_gc_root(),
     ok = bad_inputs(),
     0.
 
@@ -64,6 +67,42 @@ compress_iolist() ->
     true = is_binary(zlib:compress([[]])),
     true = is_binary(zlib:compress([[], []])),
     true = is_binary(zlib:compress([[] | <<>>])),
+    ok.
+
+compress_small() ->
+    Small = zlib:compress(<<"a">>),
+    Small = zlib:compress([<<"a">>]),
+    true = is_binary(Small),
+    true = byte_size(Small) < 32,
+    Empty = zlib:compress(<<>>),
+    Empty = zlib:compress([]),
+    true = is_binary(Empty),
+    ok.
+
+compress_shrink() ->
+    Chunk = <<"compress me compress me compress me compress me ">>,
+    Chunks = [Chunk, Chunk, Chunk, Chunk, Chunk, Chunk, Chunk, Chunk],
+    Flat = erlang:iolist_to_binary(Chunks),
+    Expected = zlib:compress(Flat),
+    Expected = zlib:compress(Chunks),
+    true = byte_size(Expected) < byte_size(Flat),
+    ok.
+
+compress_gc_root() ->
+    PartA = erlang:list_to_binary([104, 101, 108, 108, 111, 32]),
+    PartB = erlang:list_to_binary([119, 111, 114, 108, 100, 33]),
+    Flat = erlang:iolist_to_binary([PartA, PartB, PartA, PartB]),
+    Expected = zlib:compress(Flat),
+
+    Parent = self(),
+    spawn_opt(fun() -> Parent ! {frag, [1, 2, 3, <<"msg_frag_payload">>]} end, []),
+    {frag, _Frag} =
+        receive
+            M -> M
+        end,
+    Compressed = zlib:compress([PartA, PartB, PartA, PartB]),
+    Expected = Compressed,
+    true = is_binary(Compressed),
     ok.
 
 bad_inputs() ->

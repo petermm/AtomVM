@@ -3003,47 +3003,6 @@ static term nif_erlang_float_to_list(Context *ctx, int argc, term argv[])
     return make_list_from_ascii_buf((uint8_t *) float_buf, len, ctx);
 }
 
-static term iolist_to_buffer(term list, char **buf, size_t *size)
-{
-    *buf = NULL;
-    *size = 0;
-
-    size_t bin_size;
-    switch (interop_iolist_size(list, &bin_size)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            return OUT_OF_MEMORY_ATOM;
-        case InteropBadArg:
-            return BADARG_ATOM;
-    }
-
-    if (bin_size == 0) {
-        return OK_ATOM;
-    }
-
-    char *bin_buf = NULL;
-    bin_buf = malloc(bin_size * sizeof(char));
-    if (IS_NULL_PTR(bin_buf)) {
-        return OUT_OF_MEMORY_ATOM;
-    }
-
-    switch (interop_write_iolist(list, bin_buf)) {
-        case InteropOk:
-            break;
-        case InteropMemoryAllocFail:
-            free(bin_buf);
-            return OUT_OF_MEMORY_ATOM;
-        case InteropBadArg:
-            free(bin_buf);
-            return BADARG_ATOM;
-    }
-
-    *buf = bin_buf;
-    *size = bin_size;
-    return OK_ATOM;
-}
-
 static term nif_erlang_list_to_binary_1(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -8087,61 +8046,161 @@ static term nif_erlang_unalias(Context *ctx, int argc, term argv[])
 }
 
 #ifdef WITH_ZLIB
+typedef struct
+{
+    z_stream strm;
+    uint8_t *out;
+    size_t out_capacity;
+    size_t out_pos;
+    int z_ret;
+} zlib_compress_state_t;
+
+static InteropFunctionResult zlib_compress_fold_fun(term t, void *accum)
+{
+    zlib_compress_state_t *state = (zlib_compress_state_t *) accum;
+
+    uint8_t single_byte;
+    const uint8_t *data;
+    size_t len;
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        single_byte = (uint8_t) value;
+        data = &single_byte;
+        len = 1;
+    } else /* term_is_binary(t) */ {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    while (len > 0) {
+        uInt chunk = len > UINT_MAX ? UINT_MAX : (uInt) len;
+        state->strm.next_in = (Bytef *) data;
+        state->strm.avail_in = chunk;
+
+        while (state->strm.avail_in > 0) {
+            size_t remaining = state->out_capacity - state->out_pos;
+            if (UNLIKELY(remaining == 0)) {
+                state->z_ret = Z_BUF_ERROR;
+                return InteropBadArg;
+            }
+            state->strm.next_out = state->out + state->out_pos;
+            state->strm.avail_out = remaining > UINT_MAX ? UINT_MAX : (uInt) remaining;
+            uInt old_avail_out = state->strm.avail_out;
+            int z_ret = deflate(&state->strm, Z_NO_FLUSH);
+            state->out_pos += old_avail_out - state->strm.avail_out;
+            if (UNLIKELY(z_ret != Z_OK)) {
+                state->z_ret = z_ret;
+                return InteropBadArg;
+            }
+        }
+        data += chunk;
+        len -= chunk;
+    }
+    return InteropOk;
+}
+
 static term nif_zlib_compress_1(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc)
 
-    char *input_buf = NULL;
-    size_t input_size = 0;
-    char *alloc_ptr = NULL;
-
     term input = argv[0];
+    size_t input_size;
     if (LIKELY(term_is_list(input))) {
-        term status = iolist_to_buffer(input, &input_buf, &input_size);
-        if (UNLIKELY(status != OK_ATOM)) {
-            RAISE_ERROR(status);
-        }
-
-        bool allocated = input_size > 0;
-        if (allocated) {
-            alloc_ptr = input_buf;
-        } else {
-            input_buf = "";
-            input_size = 0;
+        switch (interop_iolist_size(input, &input_size)) {
+            case InteropOk:
+                break;
+            case InteropMemoryAllocFail:
+                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            case InteropBadArg:
+                RAISE_ERROR(BADARG_ATOM);
         }
     } else if (LIKELY(term_is_binary(input))) {
-        input_buf = (char *) term_binary_data(input);
         input_size = term_binary_size(input);
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    // to_allocate is an upper bound for compression size
-    // changes to actual size after calling compress
-    uLong to_allocate = compressBound(input_size);
-    // TODO: use `to_allocate` binary directly instead of allocating a buffer
-    // Currently not possible, there's no way to shrink backing buffer for the binary
-    Bytef *output_buf = malloc(to_allocate);
-    if (IS_NULL_PTR(output_buf)) {
-        free(alloc_ptr);
+    // compressBound is an upper bound for the compressed size
+    uLong max_output_size = compressBound(input_size);
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(max_output_size), 1, &input, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term result = term_create_uninitialized_binary(max_output_size, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(result))) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
-    int z_ret = compress(output_buf, &to_allocate, (const Bytef *) input_buf, input_size);
-    free(alloc_ptr);
-    if (UNLIKELY(z_ret != Z_OK)) {
-        free(output_buf);
+    zlib_compress_state_t state;
+    memset(&state, 0, sizeof(state));
+    state.out = (uint8_t *) term_binary_data(result);
+    state.out_capacity = max_output_size;
+    state.z_ret = Z_OK;
+
+    if (UNLIKELY(deflateInit(&state.strm, Z_DEFAULT_COMPRESSION) != Z_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
-    if (UNLIKELY(memory_ensure_free(ctx, term_binary_heap_size(to_allocate)) != MEMORY_GC_OK)) {
-        free(output_buf);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    InteropFunctionResult fold_result;
+    if (input_size == 0) {
+        fold_result = InteropOk;
+    } else {
+        fold_result = interop_chardata_fold(input, zlib_compress_fold_fun, NULL, &state);
     }
-    term bin_res = term_from_literal_binary(output_buf, to_allocate, &ctx->heap, ctx->global);
+    if (UNLIKELY(fold_result != InteropOk)) {
+        int z_ret = state.z_ret;
+        deflateEnd(&state.strm);
+        if (fold_result == InteropMemoryAllocFail || z_ret != Z_OK) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        } else {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+    }
 
-    free(output_buf);
-    return bin_res;
+    int z_ret;
+    for (;;) {
+        size_t remaining = state.out_capacity - state.out_pos;
+        if (UNLIKELY(remaining == 0)) {
+            deflateEnd(&state.strm);
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        state.strm.next_out = state.out + state.out_pos;
+        state.strm.avail_out = remaining > UINT_MAX ? UINT_MAX : (uInt) remaining;
+        uInt old_avail_out = state.strm.avail_out;
+        z_ret = deflate(&state.strm, Z_FINISH);
+        state.out_pos += old_avail_out - state.strm.avail_out;
+        if (z_ret == Z_STREAM_END) {
+            break;
+        }
+        if (UNLIKELY(z_ret != Z_OK)) {
+            deflateEnd(&state.strm);
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+    }
+    deflateEnd(&state.strm);
+
+    size_t output_size = state.out_pos;
+    if (output_size < max_output_size) {
+        if (term_is_refc_binary(result)) {
+            result = term_reuse_binary(result, output_size, &ctx->heap, ctx->global);
+            if (UNLIKELY(term_is_invalid_term(result))) {
+                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            }
+        } else {
+            // Heap binaries cannot be resized in place, so make room for the
+            // exact-size replacement before copying into it.
+            if (UNLIKELY(memory_ensure_free_with_roots(ctx, term_binary_heap_size(output_size), 1, &result, MEMORY_NO_SHRINK) != MEMORY_GC_OK)) {
+                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            }
+            result = term_reuse_binary(result, output_size, &ctx->heap, ctx->global);
+            if (UNLIKELY(term_is_invalid_term(result))) {
+                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            }
+        }
+    }
+    return result;
 }
 #endif
 #ifndef WITH_ZLIB

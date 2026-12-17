@@ -215,6 +215,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result binary
 - Fixed `erlang:crc32/1,2` flattening iolist arguments into a temporary `malloc` buffer: it now
   folds the data incrementally without allocating on the heap
+- Fixed `zlib:compress/1` flattening iolist arguments and allocating an intermediate output
+  buffer: it now streams input through `deflate` directly into the result binary and shrinks it
+  to the compressed size
 
 ## [0.7.0-beta.0] - 2026-09-28
 
