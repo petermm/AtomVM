@@ -218,6 +218,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `zlib:compress/1` flattening iolist arguments and allocating an intermediate output
   buffer: it now streams input through `deflate` directly into the result binary and shrinks it
   to the compressed size
+- Fixed `base64:encode/1,2`, `base64:decode/1,2`, `base64:encode_to_string/1,2` and
+  `base64:decode_to_string/1,2` flattening iolist arguments into temporary `malloc` buffers and
+  building string results through an intermediate buffer: they now fold the input directly into
+  the result binary or list
 
 ## [0.7.0-beta.0] - 2026-09-28
 

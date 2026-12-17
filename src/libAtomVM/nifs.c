@@ -6068,9 +6068,122 @@ static const char b64_table_urlsafe[64] = {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H
 
 // per https://tools.ietf.org/rfc/rfc4648.txt
 
+typedef struct
+{
+    bool is_binary;
+    uint8_t *bytes;
+    term *cells;
+    size_t size;
+} base64_output_t;
+
+static inline void base64_output_set(base64_output_t *out, size_t index, uint8_t value)
+{
+    if (out->is_binary) {
+        out->bytes[index] = value;
+    } else {
+        term *cell = out->cells + index * CONS_SIZE;
+        cell[LIST_TAIL_INDEX] = (index + 1 < out->size)
+            ? (((term) (cell + CONS_SIZE)) | 0x1)
+            : TERM_NIL;
+        cell[LIST_HEAD_INDEX] = term_from_int11(value);
+    }
+}
+
+static term base64_alloc_output(Context *ctx, term *src, size_t size, bool return_binary, base64_output_t *out)
+{
+    size_t heap_free = return_binary ? term_binary_heap_size(size) : size * CONS_SIZE;
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, heap_free, 1, src, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    out->size = size;
+    if (return_binary) {
+        term dst = term_create_uninitialized_binary(size, &ctx->heap, ctx->global);
+        if (UNLIKELY(term_is_invalid_term(dst))) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        out->is_binary = true;
+        out->bytes = (uint8_t *) term_binary_data(dst);
+        out->cells = NULL;
+        return dst;
+    } else {
+        out->is_binary = false;
+        out->bytes = NULL;
+        out->cells = size > 0 ? memory_heap_alloc(&ctx->heap, size * CONS_SIZE) : NULL;
+        return size > 0 ? (((term) out->cells) | 0x1) : TERM_NIL;
+    }
+}
+
 // Support for iolists is an AtomVM extension;
 // the original base64 implementation accepts only byte lists
 // TODO: Evaluate whether this extension is worthwhile
+typedef struct
+{
+    base64_output_t out;
+    const char *table;
+    size_t out_pos;
+    size_t pending_len;
+    uint8_t pending[3];
+} base64_encode_state_t;
+
+static inline void base64_encode_emit(base64_encode_state_t *state, uint8_t c)
+{
+    base64_output_set(&state->out, state->out_pos, c);
+    state->out_pos++;
+}
+
+static inline void base64_encode_emit_group(base64_encode_state_t *state, const uint8_t *b)
+{
+    base64_encode_emit(state, state->table[b[0] >> 2]);
+    base64_encode_emit(state, state->table[((b[0] & 0x03) << 4) | (b[1] >> 4)]);
+    base64_encode_emit(state, state->table[((b[1] & 0x0F) << 2) | (b[2] >> 6)]);
+    base64_encode_emit(state, state->table[b[2] & 0x3F]);
+}
+
+static InteropFunctionResult base64_encode_fold_fun(term t, void *accum)
+{
+    base64_encode_state_t *state = (base64_encode_state_t *) accum;
+
+    uint8_t single_byte;
+    const uint8_t *data;
+    size_t len;
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        single_byte = (uint8_t) value;
+        data = &single_byte;
+        len = 1;
+    } else /* term_is_binary(t) */ {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    while (len > 0) {
+        if (state->pending_len > 0) {
+            while (len > 0 && state->pending_len < 3) {
+                state->pending[state->pending_len++] = *data++;
+                len--;
+            }
+            if (state->pending_len == 3) {
+                base64_encode_emit_group(state, state->pending);
+                state->pending_len = 0;
+            }
+        } else {
+            while (len >= 3) {
+                base64_encode_emit_group(state, data);
+                data += 3;
+                len -= 3;
+            }
+            while (len > 0 && state->pending_len < 3) {
+                state->pending[state->pending_len++] = *data++;
+                len--;
+            }
+        }
+    }
+    return InteropOk;
+}
+
 static term base64_encode(Context *ctx, int argc, term argv[], bool return_binary)
 {
     term src = argv[0];
@@ -6092,7 +6205,6 @@ static term base64_encode(Context *ctx, int argc, term argv[], bool return_binar
     }
 
     size_t src_size;
-    uint8_t *src_pos = NULL, *src_buf = NULL;
     if (term_is_binary(src)) {
         src_size = term_binary_size(src);
         if (src_size == 0) {
@@ -6107,34 +6219,13 @@ static term base64_encode(Context *ctx, int argc, term argv[], bool return_binar
             case InteropBadArg:
                 RAISE_ERROR(BADARG_ATOM);
         }
-        if (src_size == 0) {
-            if (return_binary) {
-                if (UNLIKELY(memory_ensure_free_opt(ctx, term_binary_heap_size(0), MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-                }
-                return term_create_empty_binary(0, &ctx->heap, ctx->global);
-            } else {
-                return term_nil();
-            }
+        if (src_size == 0 && !return_binary) {
+            return term_nil();
         }
-        src_buf = malloc(src_size);
-        if (IS_NULL_PTR(src_buf)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        switch (interop_write_iolist(src, (char *) src_buf)) {
-            case InteropOk:
-                break;
-            case InteropMemoryAllocFail:
-                free(src_buf);
-                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-            case InteropBadArg:
-                free(src_buf);
-                RAISE_ERROR(BADARG_ATOM);
-        }
-        src_pos = src_buf;
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
+
     size_t dst_size = (4 * src_size) / 3;
     size_t pad = 0;
     switch (src_size % 3) {
@@ -6151,66 +6242,43 @@ static term base64_encode(Context *ctx, int argc, term argv[], bool return_binar
     }
     size_t dst_size_with_pad = emit_padding ? dst_size + pad : dst_size;
     const char *table = urlsafe ? b64_table_urlsafe : b64_table;
-    size_t heap_free = return_binary ? term_binary_heap_size(dst_size_with_pad)
-                                     : 2 * dst_size_with_pad;
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, heap_free, 1, &src, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        free(src_buf);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+
+    base64_output_t out;
+    term dst = base64_alloc_output(ctx, &src, dst_size_with_pad, return_binary, &out);
+    if (UNLIKELY(term_is_invalid_term(dst))) {
+        return term_invalid_term();
     }
-    // src may have been invalidated by GC
-    if (term_is_binary(src)) {
-        src_pos = (uint8_t *) term_binary_data(src);
-    }
-    term dst;
-    uint8_t *dst_pos;
-    if (return_binary) {
-        dst = term_create_empty_binary(dst_size_with_pad, &ctx->heap, ctx->global);
-        dst_pos = (uint8_t *) term_binary_data(dst);
-    } else {
-        dst = term_invalid_term();
-        dst_pos = malloc(dst_size_with_pad);
-        if (IS_NULL_PTR(dst_pos)) {
-            free(src_buf);
+
+    base64_encode_state_t state;
+    state.out = out;
+    state.table = table;
+    state.out_pos = 0;
+    state.pending_len = 0;
+
+    switch (interop_chardata_fold(src, base64_encode_fold_fun, NULL, &state)) {
+        case InteropOk:
+            break;
+        case InteropMemoryAllocFail:
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
+        case InteropBadArg:
+            RAISE_ERROR(BADARG_ATOM);
     }
-    for (size_t i = 0; i < dst_size; ++i) {
-        uint8_t accum = 0;
-        switch (i & 0x03) {
-            case 0:
-                dst_pos[i] = table[(*src_pos) >> 2];
-                break;
-            case 1:
-                accum = ((*src_pos) & 0x03) << 4;
-                src_pos++;
-                if (i < dst_size - 1) {
-                    accum |= ((*src_pos) & 0xF0) >> 4;
-                }
-                dst_pos[i] = table[accum];
-                break;
-            case 2:
-                accum = ((*src_pos) & 0x0F) << 2;
-                src_pos++;
-                if (i < dst_size - 1) {
-                    accum |= ((*src_pos) & 0xC0) >> 6;
-                }
-                dst_pos[i] = table[accum];
-                break;
-            case 3:
-                dst_pos[i] = table[(*src_pos) & 0x3F];
-                src_pos++;
-                break;
-        }
+
+    if (state.pending_len == 1) {
+        uint8_t b0 = state.pending[0];
+        base64_encode_emit(&state, table[b0 >> 2]);
+        base64_encode_emit(&state, table[(b0 & 0x03) << 4]);
+    } else if (state.pending_len == 2) {
+        uint8_t b0 = state.pending[0];
+        uint8_t b1 = state.pending[1];
+        base64_encode_emit(&state, table[b0 >> 2]);
+        base64_encode_emit(&state, table[((b0 & 0x03) << 4) | (b1 >> 4)]);
+        base64_encode_emit(&state, table[(b1 & 0x0F) << 2]);
     }
-    free(src_buf);
     if (emit_padding) {
         for (size_t i = 0; i < pad; ++i) {
-            dst_pos[dst_size + i] = '=';
+            base64_encode_emit(&state, '=');
         }
-    }
-    if (!return_binary) {
-        dst = term_from_string(dst_pos, dst_size_with_pad, &ctx->heap);
-        free(dst_pos);
     }
     return dst;
 }
@@ -6250,6 +6318,122 @@ static inline uint8_t find_index_urlsafe(uint8_t c)
     }
 }
 
+typedef struct
+{
+    uint8_t tail[2];
+    size_t tail_len;
+} base64_tail_state_t;
+
+static inline void base64_tail_append(base64_tail_state_t *state, uint8_t b)
+{
+    if (state->tail_len == 0) {
+        state->tail[1] = b;
+        state->tail_len = 1;
+    } else {
+        state->tail[0] = state->tail[1];
+        state->tail[1] = b;
+        state->tail_len = 2;
+    }
+}
+
+static InteropFunctionResult base64_tail_fold_fun(term t, void *accum)
+{
+    base64_tail_state_t *state = (base64_tail_state_t *) accum;
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        base64_tail_append(state, (uint8_t) value);
+    } else /* term_is_binary(t) */ {
+        const uint8_t *data = (const uint8_t *) term_binary_data(t);
+        size_t len = term_binary_size(t);
+        if (len >= 2) {
+            state->tail[0] = data[len - 2];
+            state->tail[1] = data[len - 1];
+            state->tail_len = 2;
+        } else if (len == 1) {
+            base64_tail_append(state, data[0]);
+        }
+    }
+    return InteropOk;
+}
+
+typedef struct
+{
+    base64_output_t out;
+    size_t remaining;
+    size_t i;
+    size_t n;
+    size_t pad;
+    size_t out_index;
+    uint8_t cur;
+    bool urlsafe;
+} base64_decode_state_t;
+
+static InteropFunctionResult base64_decode_fold_fun(term t, void *accum)
+{
+    base64_decode_state_t *state = (base64_decode_state_t *) accum;
+
+    uint8_t single_byte;
+    const uint8_t *data;
+    size_t len;
+    if (term_is_integer(t)) {
+        avm_int_t value = term_to_int(t);
+        if (UNLIKELY(value < 0 || value > UCHAR_MAX)) {
+            return InteropBadArg;
+        }
+        single_byte = (uint8_t) value;
+        data = &single_byte;
+        len = 1;
+    } else /* term_is_binary(t) */ {
+        data = (const uint8_t *) term_binary_data(t);
+        len = term_binary_size(t);
+    }
+
+    if (len > state->remaining) {
+        len = state->remaining;
+    }
+    for (size_t j = 0; j < len; j++) {
+        uint8_t octet = state->urlsafe ? find_index_urlsafe(data[j]) : find_index(data[j]);
+        if (UNLIKELY(octet == NOT_FOUND)) {
+            return InteropBadArg;
+        }
+        size_t i = state->i++;
+        switch (i & 0x03) {
+            case 0:
+                state->cur = octet << 2;
+                base64_output_set(&state->out, state->out_index, state->cur);
+                break;
+            case 1:
+                state->cur |= octet >> 4;
+                base64_output_set(&state->out, state->out_index, state->cur);
+                if ((state->pad != 2) || i < state->n - 1) {
+                    state->out_index++;
+                    state->cur = (octet & 0x0F) << 4;
+                    base64_output_set(&state->out, state->out_index, state->cur);
+                }
+                break;
+            case 2:
+                state->cur |= (octet & 0xFC) >> 2;
+                base64_output_set(&state->out, state->out_index, state->cur);
+                if ((state->pad != 1) || i < state->n - 1) {
+                    state->out_index++;
+                    state->cur = (octet & 0x03) << 6;
+                    base64_output_set(&state->out, state->out_index, state->cur);
+                }
+                break;
+            case 3:
+                state->cur |= octet;
+                base64_output_set(&state->out, state->out_index, state->cur);
+                state->out_index++;
+                break;
+        }
+    }
+    state->remaining -= len;
+    return InteropOk;
+}
+
 // Support for iolists is an AtomVM extension;
 // the original base64 implementation accepts only byte lists
 // TODO: Evaluate whether this extension is worthwhile
@@ -6274,7 +6458,6 @@ static term base64_decode(Context *ctx, int argc, term argv[], bool return_binar
     }
 
     size_t src_size;
-    uint8_t *src_pos, *src_buf = NULL;
     if (term_is_binary(src)) {
         src_size = term_binary_size(src);
         if (src_size == 0) {
@@ -6288,7 +6471,6 @@ static term base64_decode(Context *ctx, int argc, term argv[], bool return_binar
         if (require_padding && src_size % 4 != 0) {
             RAISE_ERROR(BADARG_ATOM);
         }
-        src_pos = (uint8_t *) term_binary_data(src);
     } else if (term_is_list(src)) {
         switch (interop_iolist_size(src, &src_size)) {
             case InteropOk:
@@ -6298,47 +6480,39 @@ static term base64_decode(Context *ctx, int argc, term argv[], bool return_binar
             case InteropBadArg:
                 RAISE_ERROR(BADARG_ATOM);
         }
-        if (src_size == 0) {
-            if (return_binary) {
-                if (UNLIKELY(memory_ensure_free_opt(ctx, term_binary_heap_size(0), MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-                }
-                return term_create_empty_binary(0, &ctx->heap, ctx->global);
-            } else {
-                return term_nil();
+        if (src_size == 0 && !return_binary) {
+            return term_nil();
+        }
+        if (src_size > 0) {
+            // length % 4 == 1 is never valid base64 (padded or unpadded)
+            if (src_size % 4 == 1) {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+            // without padding option, input must be a multiple of 4
+            if (require_padding && src_size % 4 != 0) {
+                RAISE_ERROR(BADARG_ATOM);
             }
         }
-        // length % 4 == 1 is never valid base64 (padded or unpadded)
-        if (src_size % 4 == 1) {
-            RAISE_ERROR(BADARG_ATOM);
-        }
-        // without padding option, input must be a multiple of 4
-        if (require_padding && src_size % 4 != 0) {
-            RAISE_ERROR(BADARG_ATOM);
-        }
-        src_buf = malloc(src_size);
-        if (IS_NULL_PTR(src_buf)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        switch (interop_write_iolist(src, (char *) src_buf)) {
-            case InteropOk:
-                break;
-            case InteropMemoryAllocFail:
-                free(src_buf);
-                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-            case InteropBadArg:
-                free(src_buf);
-                RAISE_ERROR(BADARG_ATOM);
-        }
-        src_pos = src_buf;
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    // count explicit '=' padding characters at the end of the input
     size_t explicit_pad = 0;
-    if (src_pos[src_size - 1] == '=') {
-        explicit_pad = (src_pos[src_size - 2] == '=') ? 2 : 1;
+    if (src_size > 0) {
+        // Find the last two bytes of the (possibly iolist) input without flattening it
+        base64_tail_state_t tail_state;
+        tail_state.tail_len = 0;
+        switch (interop_chardata_fold(src, base64_tail_fold_fun, NULL, &tail_state)) {
+            case InteropOk:
+                break;
+            case InteropMemoryAllocFail:
+                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            case InteropBadArg:
+                RAISE_ERROR(BADARG_ATOM);
+        }
+        if (tail_state.tail[1] == '=') {
+            explicit_pad = (tail_state.tail[0] == '=') ? 2 : 1;
+        }
     }
     // total logical padding: explicit '=' chars, or inferred from unpadded length
     size_t pad = explicit_pad;
@@ -6347,65 +6521,30 @@ static term base64_decode(Context *ctx, int argc, term argv[], bool return_binar
     }
     // decoded size: round up to the next group of 4, decode 3 bytes per group, subtract pad
     size_t dst_size = ((src_size + 3) / 4) * 3 - pad;
-    size_t heap_free = return_binary ? term_binary_heap_size(dst_size)
-                                     : 2 * dst_size;
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, heap_free, 1, &src, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        free(src_buf);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+
+    base64_output_t out;
+    term dst = base64_alloc_output(ctx, &src, dst_size, return_binary, &out);
+    if (UNLIKELY(term_is_invalid_term(dst))) {
+        return term_invalid_term();
     }
-    term dst = term_invalid_term();
-    uint8_t *dst_pos, *dst_buf = NULL;
-    if (return_binary) {
-        dst = term_create_empty_binary(dst_size, &ctx->heap, ctx->global);
-        dst_pos = (uint8_t *) term_binary_data(dst);
-    } else {
-        dst_buf = malloc(dst_size);
-        if (IS_NULL_PTR(dst_buf)) {
-            free(src_buf);
+
+    base64_decode_state_t state;
+    state.out = out;
+    state.n = src_size - explicit_pad;
+    state.remaining = state.n;
+    state.i = 0;
+    state.pad = pad;
+    state.out_index = 0;
+    state.cur = 0;
+    state.urlsafe = urlsafe;
+
+    switch (interop_chardata_fold(src, base64_decode_fold_fun, NULL, &state)) {
+        case InteropOk:
+            break;
+        case InteropMemoryAllocFail:
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        dst_pos = dst_buf;
-    }
-    if (term_is_binary(src)) {
-        src_pos = (uint8_t *) term_binary_data(src);
-    }
-    // iterate over real (non-'=') source characters only
-    size_t n = src_size - explicit_pad;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t octet = urlsafe ? find_index_urlsafe(src_pos[i]) : find_index(src_pos[i]);
-        if (octet == NOT_FOUND) {
-            free(src_buf);
-            free(dst_buf);
+        case InteropBadArg:
             RAISE_ERROR(BADARG_ATOM);
-        }
-        switch (i & 0x03) {
-            case 0:
-                *dst_pos = octet << 2;
-                break;
-            case 1:
-                *dst_pos |= octet >> 4;
-                if ((pad != 2) || i < n - 1) {
-                    dst_pos++;
-                    *dst_pos = (octet & 0x0F) << 4;
-                }
-                break;
-            case 2:
-                *dst_pos |= (octet & 0xFC) >> 2;
-                if ((pad != 1) || i < n - 1) {
-                    dst_pos++;
-                    *dst_pos = (octet & 0x03) << 6;
-                }
-                break;
-            case 3:
-                *dst_pos |= octet;
-                dst_pos++;
-                break;
-        }
-    }
-    free(src_buf);
-    if (!return_binary) {
-        dst = term_from_string(dst_buf, dst_size, &ctx->heap);
-        free(dst_buf);
     }
     return dst;
 }

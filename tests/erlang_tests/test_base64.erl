@@ -79,11 +79,17 @@ start() ->
             <<"AQIDBAUG">> = base64:encode([<<1, 2>>, <<3, 4, 5>>, <<6>>]),
             <<"AQIDBAUG">> = base64:encode([<<1, 2>>, <<3, 4, 5>>, 6]),
             <<1, 2, 3, 4, 5, 6>> = base64:decode(["AQ", "ID", "BAUG"]),
-            <<1, 2, 3, 4, 5, 6>> = base64:decode(["AQ", "ID", <<"BAUG">>])
+            <<1, 2, 3, 4, 5, 6>> = base64:decode(["AQ", "ID", <<"BAUG">>]),
+            <<1, 2, 3, 4>> = base64:decode([<<"AQIDBA">>, <<"==">>]),
+            <<1, 2, 3, 4>> = base64:decode([<<"AQIDBA">>, $=, <<"=">>]),
+            <<1, 2, 3, 4>> = base64:decode(["AQID", "BA", "", <<"==">>]),
+            expect_error(fun() -> base64:encode(["AQ", 300]) end, badarg),
+            expect_error(fun() -> base64:decode(["AQ", $%, "ID"]) end, badarg)
     end,
 
     test_padding_option(),
     test_urlsafe_mode(),
+    test_iolist_streaming(),
 
     0.
 
@@ -227,6 +233,35 @@ test_urlsafe_mode() ->
     %% round-trip with mode => urlsafe for various sizes
     [verify_b64_urlsafe(rand_bytes(I)) || I <- lists_seq(0, 20) ++ [50, 100, 131]],
 
+    ok.
+
+test_iolist_streaming() ->
+    A = rand_bytes(71),
+    B = rand_bytes(53),
+    Iolist = [A, [1, 2, 3, 4, 5], B, <<>>],
+    Flat = erlang:iolist_to_binary(Iolist),
+
+    Parent = self(),
+    spawn_opt(fun() -> Parent ! {frag, [1, 2, 3, <<"msg_frag_payload">>]} end, []),
+    {frag, _Frag} =
+        receive
+            M -> M
+        end,
+
+    Encoded = base64:encode(Iolist),
+    Encoded = base64:encode(Flat),
+    EncodedString = base64:encode_to_string(Iolist),
+    EncodedString = base64:encode_to_string(Flat),
+    EncodedList = binary_to_list(Encoded),
+    EncodedString = EncodedList,
+
+    <<Head:10/binary, Tail/binary>> = Encoded,
+    EncodedIolist = [binary_to_list(Head), Tail],
+    Flat = base64:decode(Encoded),
+    Flat = base64:decode([Head | binary_to_list(Tail)]),
+    Flat = base64:decode(EncodedIolist),
+    DecodedString = base64:decode_to_string(EncodedIolist),
+    DecodedString = binary_to_list(Flat),
     ok.
 
 verify_b64_urlsafe(Input) ->
