@@ -800,7 +800,7 @@ static void destroy_extended_registers(Context *ctx, unsigned int live)
                     break;                                                                      \
                 }                                                                               \
                 case GCSignal: {                                                                \
-                    if (UNLIKELY(memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK)) { \
+                    if (UNLIKELY(memory_ensure_free_with_roots(ctx, 0, MAX_REG, x_regs, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK)) { \
                         SET_ERROR(OUT_OF_MEMORY_ATOM);                                          \
                         handle_error = true;                                                    \
                     }                                                                           \

@@ -443,6 +443,7 @@ struct Test tests[] = {
     TEST_CASE_EXPECTED(bs_append_extra_words, 1),
     TEST_CASE(test_catch),
     TEST_CASE(test_gc),
+    TEST_CASE(test_gc_other_process),
     TEST_CASE_EXPECTED(test_raise, 7),
     TEST_CASE(test_map),
     TEST_CASE_ATOMVM_ONLY(test_refc_binaries, 0),

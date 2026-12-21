@@ -51,6 +51,7 @@
 
 static void memory_scan_and_copy(HeapFragment *old_fragment, term *mem_start, const term *mem_end, term **new_heap_pos, term *mso_list, bool move);
 static term memory_shallow_copy_term(HeapFragment *old_fragment, term t, term **new_heap, bool move);
+static inline bool memory_heap_fragment_contains_pointer(HeapFragment *old_fragment, term *ptr);
 static enum MemoryGCResult memory_gc(Context *ctx, size_t new_size, size_t num_roots, term *roots);
 #ifdef ENABLE_REALLOC_GC
 static enum MemoryGCResult memory_shrink(Context *ctx, size_t new_size, size_t num_roots, term *roots);
@@ -304,6 +305,36 @@ static enum MemoryGCResult memory_gc(Context *ctx, size_t new_size, size_t num_r
     TRACE("- Running copy GC on provided roots\n");
     for (size_t i = 0; i < num_roots; i++) {
         roots[i] = memory_shallow_copy_term(old_root_fragment, roots[i], &ctx->heap.heap_ptr, true);
+    }
+
+    // Registers that were not passed as roots are dead, but they may still hold
+    // pointers into heap fragments that are about to be freed. Clear them so a
+    // later GC that has to treat all x registers as roots (forced GC signal)
+    // cannot mistake a stale pointer for a live term.
+    for (int i = 0; i < MAX_REG; i++) {
+        term *x_reg = &ctx->x[i];
+        if (roots != NULL) {
+            uintptr_t x_addr = (uintptr_t) x_reg;
+            uintptr_t roots_start = (uintptr_t) roots;
+            if (x_addr >= roots_start && x_addr < roots_start + (uintptr_t) num_roots * sizeof(term)) {
+                continue;
+            }
+        }
+        term t = *x_reg;
+        switch (t & TERM_PRIMARY_MASK) {
+            case TERM_PRIMARY_BOXED:
+                if (memory_heap_fragment_contains_pointer(old_root_fragment, term_to_term_ptr(t))) {
+                    *x_reg = term_nil();
+                }
+                break;
+            case TERM_PRIMARY_LIST:
+                if (memory_heap_fragment_contains_pointer(old_root_fragment, term_get_list_ptr(t))) {
+                    *x_reg = term_nil();
+                }
+                break;
+            default:
+                break;
+        }
     }
 
     term *temp_start = new_heap;

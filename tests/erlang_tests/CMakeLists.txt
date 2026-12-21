@@ -466,6 +466,7 @@ compile_erlang(test_bs_start_match_live)
 compile_erlang(test_bs_utf)
 compile_erlang(test_catch)
 compile_erlang(test_gc)
+compile_erlang(test_gc_other_process)
 compile_erlang(test_raise)
 compile_erlang(test_map)
 
@@ -1036,6 +1037,7 @@ set(erlang_test_beams
     test_bs_utf.beam
     test_catch.beam
     test_gc.beam
+    test_gc_other_process.beam
     test_raise.beam
     test_map.beam
 

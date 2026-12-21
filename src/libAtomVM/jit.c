@@ -903,7 +903,7 @@ static Context *jit_process_signal_messages(Context *ctx, JITState *jit_state)
                 break;
             }
             case GCSignal: {
-                if (UNLIKELY(memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK)) {
+                if (UNLIKELY(memory_ensure_free_with_roots(ctx, 0, MAX_REG, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK)) {
                     set_error(ctx, jit_state, 0, OUT_OF_MEMORY_ATOM);
                     handle_error = true;
                 }
