@@ -293,6 +293,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal or `DOWN` message, with SMP
 - Fixed `socket:send/2` reporting any error other than backpressure as `closed` on BSD sockets:
   the actual error (e.g. `epipe`, `enobufs`) is now returned
+- Fixed `erlang:delete_element/2` accepting an index one past the end of the tuple: it
+  returned a truncated tuple, and for the empty tuple built a corrupt term. It now raises
+  `badarg`, as Erlang/OTP does
 - `socket:send/2,3` and `socket:sendto/3,4` on a socket that was closed now return
   `{error, closed}`, as in OTP, instead of `{error, ebadf}`
 - Fixed a use-after-free in `socket:shutdown/2` with `read_write` on lwIP (Raspberry Pi Pico W):
