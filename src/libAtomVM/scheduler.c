@@ -31,9 +31,6 @@
 
 static void scheduler_timeout_callback(struct TimerListItem *it);
 static void scheduler_make_ready(Context *ctx);
-#ifdef AVM_TASK_DRIVER_ENABLED
-static void scheduler_make_ready_from_task(Context *ctx);
-#endif
 
 static int update_timer_list(GlobalContext *global)
 {
@@ -399,23 +396,6 @@ static void scheduler_make_ready(Context *ctx)
     scheduler_update_flags_and_make_ready(ctx, ~NoFlags);
 }
 
-#ifdef AVM_TASK_DRIVER_ENABLED
-static void scheduler_make_ready_from_task(Context *ctx)
-{
-    GlobalContext *global = ctx->global;
-    if (context_get_flags(ctx, Killed)) {
-        return;
-    }
-    list_remove(&ctx->processes_list_head);
-    // Move to ready queue (from waiting or running)
-    // The process may be running (it would be signaled), so mark it
-    // as ready
-    context_update_flags(ctx, ~NoFlags, Ready);
-    list_append(&global->ready_processes, &ctx->processes_list_head);
-    sys_signal(global);
-}
-#endif
-
 void scheduler_init_ready(Context *ctx)
 {
     // Clear the flag with the lock: otherwise, a signal could make the process ready first, and it
@@ -427,13 +407,6 @@ void scheduler_signal_message(Context *c)
 {
     scheduler_make_ready(c);
 }
-
-#ifdef AVM_TASK_DRIVER_ENABLED
-void scheduler_signal_message_from_task(Context *c)
-{
-    scheduler_make_ready_from_task(c);
-}
-#endif
 
 void scheduler_terminate(Context *ctx)
 {
