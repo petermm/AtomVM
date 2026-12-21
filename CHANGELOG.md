@@ -305,6 +305,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still used by `socket:send/2`, `socket:close/1` and others, and processes blocked in
   `socket:recv/2,3` or `socket:send/2` were never woken up; they now get `{error, closed}`.
   Accepted sockets did not even register the error callback
+- Fixed `erlang:make_tuple/2` with a count of `1 bsl 26` or more: the count was truncated
+  when computing the size to allocate and when writing the tuple header, so it returned
+  a tuple with the wrong arity or wrote past the allocated heap. It now raises `badarg`
 - Fixed `socket:send/2` busy looping on lwIP when `tcp_write` fails for lack of memory while the
   send buffer has room (Raspberry Pi Pico W)
 - Fixed a race on the write select flag between the `tcp_sent` callback and
