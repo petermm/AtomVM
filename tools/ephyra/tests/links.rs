@@ -1,6 +1,6 @@
 //! Links, monitors and aliases between processes, driven through the NIFs of
 //! `erlang:link/1`, `unlink/1`, `monitor/3`, `demonitor/2`, `alias/1`,
-//! `unalias/1` and `send/2`, and the signal handlers of `context.c`.
+//! `unalias/1`, `send/2` and `process_info/2`, and the signal handlers of `context.c`.
 //!
 //! The model follows OTP. For links these are the rules of the "Link Protocol"
 //! section of the distribution protocol documentation, that OTP also uses
@@ -8,7 +8,8 @@
 //! so, so that every interleaving can happen.
 
 use atomvm_ephyra::{
-    encode_links_ops, ffi, links_cases, LinksCase, LinksOp, MonitorAliasMode, LINKS_SLOTS,
+    encode_links_ops, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
+    LINKS_SLOTS,
 };
 use std::collections::BTreeMap;
 
@@ -37,6 +38,48 @@ enum OpResult {
     Raised,
     /// The process is dead, or the ref is not one of its refs.
     NotApplicable,
+    /// Until the process handles the answer to `process_info/2`.
+    Waiting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Info {
+    Links(Vec<u8>),
+    MonitoredBy(Vec<u8>),
+    TrapExit(bool),
+    /// Minimum and maximum. AtomVM also counts messages that arrived with the
+    /// request but after it, which OTP does not.
+    MessageQueueLen(u8, u8),
+    RegisteredName(u8),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Answer {
+    Undefined,
+    Item(Info),
+    List(Vec<Info>),
+}
+
+impl Answer {
+    /// Use the actual message queue length if it is in the expected range.
+    fn accept_queue_len(&mut self, actual: &Answer) {
+        let (expected, actual) = match (self, actual) {
+            (Answer::Item(expected), Answer::Item(actual)) => {
+                (std::slice::from_mut(expected), std::slice::from_ref(actual))
+            }
+            (Answer::List(expected), Answer::List(actual)) => (&mut expected[..], &actual[..]),
+            _ => return,
+        };
+        for (expected, actual) in expected.iter_mut().zip(actual) {
+            if let (Info::MessageQueueLen(min, max), Info::MessageQueueLen(len, _)) =
+                (&expected, actual)
+            {
+                if (min..=max).contains(&len) {
+                    *expected = actual.clone();
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -51,10 +94,11 @@ struct Step {
     result: OpResult,
     /// Sorted: the order is only defined between messages of one sender.
     messages: Vec<Message>,
+    answer: Option<Answer>,
     slots: Vec<Option<SlotState>>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Signal {
     Message(Message),
     AliasMessage { reference: u8, payload: u8 },
@@ -65,6 +109,8 @@ enum Signal {
     Monitor { reference: u8, from: u8 },
     Demonitor { reference: u8 },
     Down { reference: u8, from: u8, reason: u8 },
+    InfoRequest { from: u8, query: InfoQuery },
+    InfoAnswer(Answer),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +123,9 @@ enum Link {
 #[derive(Default)]
 struct Process {
     trap_exit: bool,
+    /// Called `process_info/2`, and did not handle the answer yet.
+    waiting: bool,
+    answer: Option<Answer>,
     inbox: Vec<Signal>,
     messages: Vec<Message>,
     links: BTreeMap<u8, Link>,
@@ -87,6 +136,40 @@ struct Process {
 }
 
 impl Process {
+    fn active_links(&self) -> Vec<u8> {
+        let links = self.links.iter();
+        links
+            .filter(|(_, link)| **link == Link::Active)
+            .map(|(slot, _)| *slot)
+            .collect()
+    }
+
+    fn sorted_monitored_by(&self) -> Vec<u8> {
+        let mut slots: Vec<u8> = self.monitored_by.values().copied().collect();
+        slots.sort();
+        slots
+    }
+
+    /// `later` is the number of messages received after the request.
+    fn info(&self, slot: u8, query: InfoQuery, later: usize) -> Answer {
+        let info = |item| match item {
+            InfoItem::Links => Info::Links(self.active_links()),
+            InfoItem::MonitoredBy => Info::MonitoredBy(self.sorted_monitored_by()),
+            InfoItem::TrapExit => Info::TrapExit(self.trap_exit),
+            InfoItem::MessageQueueLen => {
+                let len = self.messages.len();
+                Info::MessageQueueLen(len as u8, (len + later) as u8)
+            }
+            InfoItem::RegisteredName => Info::RegisteredName(slot),
+        };
+        match query {
+            InfoQuery::Item(item) => Answer::Item(info(item)),
+            InfoQuery::EmptyList => Answer::List(Vec::new()),
+            InfoQuery::List(item) => Answer::List(vec![info(item)]),
+            InfoQuery::Pair(first, second) => Answer::List(vec![info(first), info(second)]),
+        }
+    }
+
     /// A monitor and the aliases that live as long as it.
     fn remove_monitor(&mut self, reference: u8) -> Option<(u8, bool)> {
         let monitor = self.monitoring.remove(&reference)?;
@@ -136,7 +219,10 @@ impl Model {
     fn process_signals(&mut self, slot: u8) -> bool {
         let signals = std::mem::take(&mut self.get(slot).unwrap().inbox);
         for (i, signal) in signals.iter().enumerate() {
-            if let Some(reason) = self.handle_signal(slot, *signal) {
+            let later = signals[i + 1..].iter().filter(|signal| {
+                matches!(signal, Signal::Message(_) | Signal::AliasMessage { .. })
+            });
+            if let Some(reason) = self.handle_signal(slot, signal.clone(), later.count()) {
                 self.get(slot).unwrap().inbox = signals[i + 1..].to_vec();
                 self.exit(slot, reason);
                 return false;
@@ -146,7 +232,7 @@ impl Model {
     }
 
     /// Returns the exit reason if the signal terminates the process.
-    fn handle_signal(&mut self, slot: u8, signal: Signal) -> Option<u8> {
+    fn handle_signal(&mut self, slot: u8, signal: Signal, later: usize) -> Option<u8> {
         let process = self.processes[slot as usize].as_mut().unwrap();
         match signal {
             Signal::Message(message) => process.messages.push(message),
@@ -205,6 +291,14 @@ impl Model {
                     });
                 }
             }
+            Signal::InfoRequest { from, query } => {
+                let answer = process.info(slot, query, later);
+                self.send(from, Signal::InfoAnswer(answer));
+            }
+            Signal::InfoAnswer(answer) => {
+                process.waiting = false;
+                process.answer = Some(answer);
+            }
         }
         None
     }
@@ -233,6 +327,9 @@ impl Model {
                 }
                 Signal::Demonitor { reference } => {
                     process.monitored_by.remove(&reference);
+                }
+                Signal::InfoRequest { from, .. } => {
+                    self.send(from, Signal::InfoAnswer(Answer::Undefined));
                 }
                 _ => {}
             }
@@ -273,14 +370,18 @@ impl Model {
             | LinksOp::Alias { slot, .. }
             | LinksOp::Process(slot)
             | LinksOp::Receive(slot)
-            | LinksOp::Exit(slot, _) => (slot, None),
+            | LinksOp::Exit(slot, _)
+            | LinksOp::Info(slot, ..) => (slot, None),
         };
         let owner_matches = reference.map_or(true, |(reference, own)| {
             self.ref_owners
                 .get(reference as usize)
                 .is_some_and(|owner| !own || *owner == slot)
         });
-        if self.get(slot).is_none() || !owner_matches {
+        let can_run = self
+            .get(slot)
+            .is_some_and(|process| !process.waiting || matches!(op, LinksOp::Process(_)));
+        if !can_run || !owner_matches {
             return (OpResult::NotApplicable, Vec::new());
         }
         let mut messages = Vec::new();
@@ -406,6 +507,36 @@ impl Model {
                 self.exit(slot, reason);
                 OpResult::True
             }
+            LinksOp::Info(_, target, query) => {
+                let queue_len = InfoItem::MessageQueueLen;
+                let has_queue_len = match query {
+                    InfoQuery::Item(item) | InfoQuery::List(item) => item == queue_len,
+                    InfoQuery::Pair(first, second) => first == queue_len || second == queue_len,
+                    InfoQuery::EmptyList => false,
+                };
+                let process = self.get(slot).unwrap();
+                if query == InfoQuery::EmptyList || (target == slot && !has_queue_len) {
+                    let answer = process.info(slot, query, 0);
+                    let alive = self.get(target).is_some();
+                    self.get(slot).unwrap().answer =
+                        Some(if alive { answer } else { Answer::Undefined });
+                    OpResult::True
+                } else if self.send(target, Signal::InfoRequest { from: slot, query }) {
+                    self.get(slot).unwrap().waiting = true;
+                    if target != slot {
+                        OpResult::Waiting
+                    } else {
+                        // Received signals are handled before the request
+                        if self.process_signals(slot) {
+                            self.process_signals(slot);
+                        }
+                        OpResult::True
+                    }
+                } else {
+                    self.get(slot).unwrap().answer = Some(Answer::Undefined);
+                    OpResult::True
+                }
+            }
         };
         (result, messages)
     }
@@ -413,32 +544,54 @@ impl Model {
     fn expected(&mut self, op: LinksOp) -> Step {
         let (result, mut messages) = self.step(op);
         messages.sort();
+        let answer = self
+            .processes
+            .iter_mut()
+            .flatten()
+            .find_map(|process| process.answer.take());
         let slots = self
             .processes
             .iter()
             .map(|process| {
-                process.as_ref().map(|process| {
-                    let mut monitored_by: Vec<u8> =
-                        process.monitored_by.values().copied().collect();
-                    monitored_by.sort();
-                    SlotState {
-                        links: process
-                            .links
-                            .iter()
-                            .filter(|(_, link)| **link == Link::Active)
-                            .map(|(slot, _)| *slot)
-                            .collect(),
-                        monitored_by,
-                        aliases: process.aliases.len() as u8,
-                    }
+                process.as_ref().map(|process| SlotState {
+                    links: process.active_links(),
+                    monitored_by: process.sorted_monitored_by(),
+                    aliases: process.aliases.len() as u8,
                 })
             })
             .collect();
         Step {
             result,
             messages,
+            answer,
             slots,
         }
+    }
+}
+
+fn read_links(next: &mut impl FnMut() -> u8) -> Vec<u8> {
+    let mask = next();
+    (0..LINKS_SLOTS)
+        .filter(|slot| mask & (1 << slot) != 0)
+        .collect()
+}
+
+fn read_monitored_by(next: &mut impl FnMut() -> u8) -> Vec<u8> {
+    let mut slots: Vec<u8> = (0..next()).map(|_| next()).collect();
+    slots.sort();
+    slots
+}
+
+fn read_info(next: &mut impl FnMut() -> u8) -> Info {
+    match next() {
+        0 => Info::Links(read_links(next)),
+        1 => Info::MonitoredBy(read_monitored_by(next)),
+        2 => Info::TrapExit(next() != 0),
+        3 => {
+            let len = next();
+            Info::MessageQueueLen(len, len)
+        }
+        _ => Info::RegisteredName(next()),
     }
 }
 
@@ -448,7 +601,8 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
         0 => OpResult::False,
         1 => OpResult::True,
         2 => OpResult::Raised,
-        _ => OpResult::NotApplicable,
+        3 => OpResult::NotApplicable,
+        _ => OpResult::Waiting,
     };
     let mut messages: Vec<Message> = (0..next())
         .map(|_| match [next(), next(), next(), next()] {
@@ -463,19 +617,22 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
         })
         .collect();
     messages.sort();
+    let answer = match next() {
+        0 => None,
+        1 => Some(Answer::Undefined),
+        2 => Some(Answer::Item(read_info(&mut next))),
+        _ => Some(Answer::List(
+            (0..next()).map(|_| read_info(&mut next)).collect(),
+        )),
+    };
     let slots = (0..LINKS_SLOTS)
         .map(|_| {
             if next() == 0 {
                 return None;
             }
-            let mask = next();
-            let links = (0..LINKS_SLOTS).filter(|slot| mask & (1 << slot) != 0);
-            let links = links.collect();
-            let mut monitored_by: Vec<u8> = (0..next()).map(|_| next()).collect();
-            monitored_by.sort();
             Some(SlotState {
-                links,
-                monitored_by,
+                links: read_links(&mut next),
+                monitored_by: read_monitored_by(&mut next),
                 aliases: next(),
             })
         })
@@ -483,6 +640,7 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
     Step {
         result,
         messages,
+        answer,
         slots,
     }
 }
@@ -504,8 +662,11 @@ fn check(case: &LinksCase) {
     let mut bytes = out[..out_len].iter().copied();
     let mut model = Model::new();
     for (i, op) in case.ops.iter().enumerate() {
-        let expected = model.expected(*op);
+        let mut expected = model.expected(*op);
         let actual = read_step(&mut bytes);
+        if let (Some(expected), Some(actual)) = (&mut expected.answer, &actual.answer) {
+            expected.accept_queue_len(actual);
+        }
         assert_eq!(actual, expected, "after op {i} {op:?} of case={case:?}");
     }
     assert_eq!(bytes.next(), None, "trailing bytes in shim output");
@@ -596,5 +757,38 @@ fn demonitor_info_is_true_when_down_was_not_delivered() {
             flush: false,
         },
         Receive(0),
+    ]);
+}
+
+#[test]
+fn message_queue_len_excludes_messages_to_inactive_aliases() {
+    use LinksOp::*;
+    let send = |payload| SendAlias {
+        slot: 0,
+        reference: 0,
+        payload,
+    };
+    check_ops(&[
+        Alias {
+            slot: 0,
+            reply: true,
+        },
+        send(1),
+        send(2),
+        Info(0, 0, InfoQuery::Item(InfoItem::MessageQueueLen)),
+        Receive(0),
+    ]);
+}
+
+#[test]
+fn process_info_is_undefined_after_an_exit_signal() {
+    use LinksOp::*;
+    check_ops(&[
+        Link(0, 1),
+        Process(1),
+        Exit(0, 1),
+        Info(2, 1, InfoQuery::Item(InfoItem::Links)),
+        Process(1),
+        Process(2),
     ]);
 }

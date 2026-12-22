@@ -12117,6 +12117,25 @@ pub enum LinksOp {
     Receive(u8),
     /// Terminate with a reason, 0 is `normal`.
     Exit(u8, u8),
+    Info(u8, u8, InfoQuery),
+}
+
+/// Second argument of `process_info/2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoQuery {
+    Item(InfoItem),
+    EmptyList,
+    List(InfoItem),
+    Pair(InfoItem, InfoItem),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InfoItem {
+    Links,
+    MonitoredBy,
+    TrapExit,
+    MessageQueueLen,
+    RegisteredName,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12161,6 +12180,15 @@ pub fn encode_links_ops(case: &LinksCase) -> Vec<u8> {
             LinksOp::Process(slot) => [8, slot, 0, 0, 0],
             LinksOp::Receive(slot) => [9, slot, 0, 0, 0],
             LinksOp::Exit(slot, reason) => [10, slot, reason, 0, 0],
+            LinksOp::Info(slot, target, query) => {
+                let (kind, items) = match query {
+                    InfoQuery::Item(item) => (0, item as u8),
+                    InfoQuery::EmptyList => (1, 0),
+                    InfoQuery::List(item) => (2, item as u8),
+                    InfoQuery::Pair(first, second) => (3, first as u8 | (second as u8) << 4),
+                };
+                [11, slot, target, kind, items]
+            }
         })
         .collect()
 }
@@ -12173,7 +12201,9 @@ pub fn links_case_support(case: &LinksCase) -> bool {
             LinksOp::Link(slot, target) | LinksOp::Unlink(slot, target) => {
                 slot != target && slot < LINKS_SLOTS && target < LINKS_SLOTS
             }
-            LinksOp::Monitor { slot, target, .. } => slot < LINKS_SLOTS && target < LINKS_SLOTS,
+            LinksOp::Monitor { slot, target, .. } | LinksOp::Info(slot, target, _) => {
+                slot < LINKS_SLOTS && target < LINKS_SLOTS
+            }
             LinksOp::Exit(slot, reason) => slot < LINKS_SLOTS && reason <= 3,
             LinksOp::TrapExit(slot, _)
             | LinksOp::Demonitor { slot, .. }
@@ -12196,6 +12226,7 @@ pub fn links_case_metrics(case: &LinksCase, _size: usize) -> Vec<(&'static str, 
             count(|op| matches!(op, LinksOp::Monitor { .. })),
         ),
         ("exits", count(|op| matches!(op, LinksOp::Exit(..)))),
+        ("infos", count(|op| matches!(op, LinksOp::Info(..)))),
     ]
 }
 
@@ -12229,7 +12260,7 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             let slot = g.int(0u8..slots);
             let other = (slot + g.int(1u8..slots)) % slots;
             let reference = if refs == 0 { 0 } else { g.int(0u8..refs) };
-            ops.push(match g.index(20) {
+            ops.push(match g.index(23) {
                 0..=2 => LinksOp::Link(slot, other),
                 3..=5 => LinksOp::Unlink(slot, other),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
@@ -12268,8 +12299,36 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 },
                 14 => LinksOp::Exit(slot, g.int(0u8..=3)),
                 15..=16 => LinksOp::Receive(slot),
+                20..=22 => {
+                    let mut item = || {
+                        *g.pick(&[
+                            InfoItem::Links,
+                            InfoItem::MonitoredBy,
+                            InfoItem::TrapExit,
+                            InfoItem::MessageQueueLen,
+                            InfoItem::RegisteredName,
+                        ])
+                    };
+                    let (first, second) = (item(), item());
+                    let query = match g.index(10) {
+                        0..=4 => InfoQuery::Item(first),
+                        5 => InfoQuery::EmptyList,
+                        6 => InfoQuery::List(first),
+                        _ => InfoQuery::Pair(first, second),
+                    };
+                    let target = if g.bool_with(0.3) { slot } else { other };
+                    LinksOp::Info(slot, target, query)
+                }
                 _ => LinksOp::Process(slot),
             });
+            // The caller waits for the answer, let it continue most of the time
+            if matches!(ops.last(), Some(LinksOp::Info(_, target, _)) if *target != slot)
+                && ops.len() < count
+                && g.bool_with(0.6)
+            {
+                ops.push(LinksOp::Process(other));
+                ops.push(LinksOp::Process(slot));
+            }
         }
         LinksCase { ops }
     })

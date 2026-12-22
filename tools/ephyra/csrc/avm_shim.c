@@ -7532,8 +7532,12 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 //   8 process signals
 //   9 receive: process signals, then take every message
 //  10 exit: reason
-// Output for each op: result u8 (0 false, 1 true, 2 raised, 3 not applicable),
-// message count u8 and 4 bytes per message (receive only), then for every slot
+//  11 process_info: slot, query (0 item, 1 empty list, 2 list of one item, 3 list
+//     of two items), items (4 bits each, see avm_shim_links_info_keys)
+// A process that waits for the answer to process_info can only process signals.
+// Output for each op: result u8 (0 false, 1 true, 2 raised, 3 not applicable,
+// 4 waiting), message count u8 and 4 bytes per message (receive only),
+// process_info answer (see avm_shim_links_write_answer), then for every slot
 // alive u8, and if alive: linked slots mask u8, monitored_by count u8 and slots,
 // alias count u8.
 // Reasons: 0 normal, 1 to 3 other atoms, 4 noproc.
@@ -7589,6 +7593,13 @@ static bool avm_shim_links_process(struct AvmShimLinks *s, uint8_t slot)
                 if (context_process_link_exit_signal(ctx, CONTAINER_OF(signal, struct TermSignal, base))) {
                     reprocess = true;
                 }
+                break;
+            case ProcessInfoRequestSignal:
+                context_process_process_info_request_signal(
+                    ctx, CONTAINER_OF(signal, struct ProcessInfoRequestSignal, base), false);
+                break;
+            case TrapAnswerSignal:
+                context_process_signal_trap_answer(ctx, CONTAINER_OF(signal, struct TermSignal, base));
                 break;
             case MonitorSignal:
                 context_add_monitor(ctx, CONTAINER_OF(signal, struct MonitorPointerSignal, base)->monitor);
@@ -7679,6 +7690,89 @@ static bool avm_shim_links_write_message(
     return avm_shim_desc_write(writer, out, sizeof(out));
 }
 
+// Linked processes as a mask, others as count and slots
+static bool avm_shim_links_write_pids(
+    const struct AvmShimLinks *s, struct AvmShimDescWriter *writer, term list, bool links)
+{
+    uint8_t slots[UINT8_MAX];
+    uint8_t count = 0;
+    uint8_t mask = 0;
+    for (; term_is_nonempty_list(list); list = term_get_list_tail(list)) {
+        uint8_t slot = avm_shim_links_slot_of(s, term_get_list_head(list));
+        // a process must not be in links twice
+        if (slot >= AVM_SHIM_LINKS_SLOTS || count == UINT8_MAX || (links && mask & (1 << slot))) {
+            return false;
+        }
+        slots[count++] = slot;
+        mask |= (uint8_t) (1 << slot);
+    }
+    if (links) {
+        return avm_shim_desc_write_u8(writer, mask);
+    }
+    return avm_shim_desc_write_u8(writer, count) && avm_shim_desc_write(writer, slots, count);
+}
+
+static const term avm_shim_links_info_keys[] = {
+    LINKS_ATOM, MONITORED_BY_ATOM, TRAP_EXIT_ATOM, MESSAGE_QUEUE_LEN_ATOM, REGISTERED_NAME_ATOM
+};
+
+// Key index u8 and value: pids as in the state, others as u8
+static bool avm_shim_links_write_info(const struct AvmShimLinks *s, struct AvmShimDescWriter *writer, term info)
+{
+    if (!term_is_tuple(info) || term_get_tuple_arity(info) != 2) {
+        return false;
+    }
+    const uint8_t keys_count = sizeof(avm_shim_links_info_keys) / sizeof(avm_shim_links_info_keys[0]);
+    uint8_t key = 0;
+    while (key < keys_count && avm_shim_links_info_keys[key] != term_get_tuple_element(info, 0)) {
+        key++;
+    }
+    term value = term_get_tuple_element(info, 1);
+    if (key == keys_count || !avm_shim_desc_write_u8(writer, key)) {
+        return false;
+    }
+    switch (key) {
+        case 0:
+        case 1:
+            return avm_shim_links_write_pids(s, writer, value, key == 0);
+        case 2:
+            return (value == TRUE_ATOM || value == FALSE_ATOM) && avm_shim_desc_write_u8(writer, value == TRUE_ATOM);
+        case 3:
+            return term_is_integer(value) && avm_shim_desc_write_u8(writer, (uint8_t) term_to_int(value));
+        default: {
+            uint8_t slot = 0;
+            while (slot < AVM_SHIM_LINKS_SLOTS && s->name[slot] != value) {
+                slot++;
+            }
+            return avm_shim_desc_write_u8(writer, slot);
+        }
+    }
+}
+
+// 0 no answer, 1 undefined, 2 and an item, 3 and a list as count u8 and items
+static bool avm_shim_links_write_answer(const struct AvmShimLinks *s, struct AvmShimDescWriter *writer, term answer)
+{
+    if (term_is_invalid_term(answer)) {
+        return avm_shim_desc_write_u8(writer, 0);
+    }
+    if (answer == UNDEFINED_ATOM) {
+        return avm_shim_desc_write_u8(writer, 1);
+    }
+    if (term_is_tuple(answer)) {
+        return avm_shim_desc_write_u8(writer, 2) && avm_shim_links_write_info(s, writer, answer);
+    }
+    int proper = 0;
+    if (!term_is_list(answer)) {
+        return false;
+    }
+    avm_int_t len = term_list_length(answer, &proper);
+    bool ok = proper && avm_shim_desc_write_u8(writer, 3) && avm_shim_desc_write_u8(writer, (uint8_t) len);
+    for (; ok && term_is_nonempty_list(answer); answer = term_get_list_tail(answer)) {
+        ok = avm_shim_links_write_info(s, writer, term_get_list_head(answer));
+    }
+    return ok;
+}
+
 static bool avm_shim_links_write_state(const struct AvmShimLinks *s, struct AvmShimDescWriter *writer)
 {
     bool ok = true;
@@ -7697,26 +7791,9 @@ static bool avm_shim_links_write_state(const struct AvmShimLinks *s, struct AvmS
                 || memory_init_heap(&heap, size) != MEMORY_GC_OK) {
                 return false;
             }
-            ok = context_get_process_info(ctx, &info, NULL, keys[k], &heap);
-            uint8_t slots[UINT8_MAX];
-            uint8_t count = 0;
-            uint8_t mask = 0;
-            for (term l = term_get_tuple_element(info, 1); ok && term_is_nonempty_list(l); l = term_get_list_tail(l)) {
-                uint8_t slot = avm_shim_links_slot_of(s, term_get_list_head(l));
-                ok = slot < AVM_SHIM_LINKS_SLOTS && count < UINT8_MAX;
-                if (ok) {
-                    slots[count++] = slot;
-                    // a process must not be in links twice
-                    ok = k == 1 || !(mask & (1 << slot));
-                    mask |= (uint8_t) (1 << slot);
-                }
-            }
+            ok = context_get_process_info(ctx, &info, NULL, keys[k], &heap)
+                && avm_shim_links_write_pids(s, writer, term_get_tuple_element(info, 1), k == 0);
             memory_destroy_heap(&heap, s->glb);
-            if (k == 0) {
-                ok = ok && avm_shim_desc_write_u8(writer, mask);
-            } else {
-                ok = ok && avm_shim_desc_write_u8(writer, count) && avm_shim_desc_write(writer, slots, count);
-            }
         }
         ok = ok && avm_shim_desc_write_u8(writer, (uint8_t) ctx->active_alias_count);
     }
@@ -7752,8 +7829,10 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
     Context *ctx = s->ctx[slot];
     const bool uses_ref = op[0] == 4 || op[0] == 6 || op[0] == 7;
     // Only alias messages are sent to the refs of other processes
-    if (!ctx || (uses_ref && (op[2] >= s->refs_count || (op[0] != 7 && s->ref_owner[op[2]] != slot)))) {
-        return avm_shim_desc_write_u8(writer, 3) && avm_shim_desc_write_u8(writer, 0);
+    const bool was_waiting = ctx && context_get_flags(ctx, Trap);
+    if (!ctx || (was_waiting && op[0] != 8) || (uses_ref && (op[2] >= s->refs_count || (op[0] != 7 && s->ref_owner[op[2]] != slot)))) {
+        return avm_shim_desc_write_u8(writer, 3) && avm_shim_desc_write_u8(writer, 0)
+            && avm_shim_links_write_answer(s, writer, term_invalid_term());
     }
     if (op[0] != 8 && op[0] != 9) {
         // room for a ref, two options and the list that holds them
@@ -7766,6 +7845,7 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
     }
 
     term ret = TRUE_ATOM;
+    term answer = term_invalid_term();
     bool ok = true;
     switch (op[0]) {
         case 0:
@@ -7836,6 +7916,9 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
         case 8:
         case 9:
             ok = avm_shim_links_process(s, slot);
+            if (was_waiting && s->ctx[slot] && !context_get_flags(ctx, Trap)) {
+                answer = ctx->x[0];
+            }
             break;
         case 10:
             if (op[2] >= AVM_SHIM_LINKS_REASONS) {
@@ -7844,11 +7927,38 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             ctx->exit_reason = s->reason[op[2]];
             avm_shim_links_exit(s, slot);
             break;
+        case 11: {
+            const uint8_t keys_count = sizeof(avm_shim_links_info_keys) / sizeof(avm_shim_links_info_keys[0]);
+            if (op[2] >= AVM_SHIM_LINKS_SLOTS || op[3] > 3 || (op[4] & 15) >= keys_count || op[4] >> 4 >= keys_count) {
+                return false;
+            }
+            term item = avm_shim_links_info_keys[op[4] & 15];
+            ctx->x[0] = term_from_local_process_id(s->pid[op[2]]);
+            ctx->x[1] = op[3] == 0 ? item : term_nil();
+            if (op[3] == 3) {
+                ctx->x[1] = term_list_prepend(avm_shim_links_info_keys[op[4] >> 4], ctx->x[1], &ctx->heap);
+            }
+            if (op[3] >= 2) {
+                ctx->x[1] = term_list_prepend(item, ctx->x[1], &ctx->heap);
+            }
+            answer = avm_shim_links_call(ctx, "erlang:process_info/2", 2);
+            if (op[2] == slot && context_get_flags(ctx, Trap)) {
+                // The request, then the answer
+                ok = avm_shim_links_process(s, slot) && (!s->ctx[slot] || avm_shim_links_process(s, slot));
+                answer = s->ctx[slot] ? ctx->x[0] : term_invalid_term();
+            } else {
+                ok = !term_is_invalid_term(answer) || context_get_flags(ctx, Trap);
+            }
+            break;
+        }
         default:
             return false;
     }
 
     uint8_t result = term_is_invalid_term(ret) ? 2 : (ret == TRUE_ATOM ? 1 : 0);
+    if (op[0] == 11 && s->ctx[slot] && context_get_flags(ctx, Trap)) {
+        result = 4;
+    }
     ok = ok && (result != 0 || ret == FALSE_ATOM) && avm_shim_desc_write_u8(writer, result);
     if (!ok) {
         return false;
@@ -7868,7 +7978,7 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             writer->out[count_pos] = count;
         }
     }
-    return ok;
+    return ok && avm_shim_links_write_answer(s, writer, answer);
 }
 
 bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t out_cap, size_t *out_len)
