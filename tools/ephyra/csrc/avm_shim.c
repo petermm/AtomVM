@@ -7547,7 +7547,10 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 // previous instance of this node. They can only be linked and sent messages. The
 // caller plays the other node, through dist_ctrl_put_data and dist_ctrl_get_data.
 // When this node is not connected, link and send ask net_kernel to connect.
-// Packets kinds: 0 none, 1 link, 2 exit, 3 unlink, 4 unlink ack, 5 message. Ids of the
+// Slot 7 is a process of the previous instance of this node, with the id of slot 0:
+// only packets of the other node can be for it.
+// Packets kinds: 0 none, 1 link, 2 exit, 3 unlink, 4 unlink ack, 5 message, 6 monitor
+// (from the other node) or its 'DOWN' (to the other node). Ids of the
 // unlinks of local processes are indexes, in the order packets were taken.
 // Output for each op: result u8 (0 false, 1 true, 2 raised, 3 not applicable,
 // 4 waiting), message count u8 and 4 bytes per message (receive only),
@@ -7561,6 +7564,8 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 #define AVM_SHIM_LINKS_REASONS 6
 #define AVM_SHIM_LINKS_REMOTE_SLOTS 2
 #define AVM_SHIM_LINKS_ALL_SLOTS 7
+#define AVM_SHIM_LINKS_OLD_LOCAL_SLOT 7
+#define AVM_SHIM_LINKS_LOCAL_CREATION 3
 #define AVM_SHIM_LINKS_MAX_ATTEMPTS 64
 #define AVM_SHIM_LINKS_CREATION 7
 #define AVM_SHIM_LINKS_MAX_PACKETS 1024
@@ -7705,12 +7710,20 @@ static term avm_shim_links_pid(const struct AvmShimLinks *s, uint8_t slot, Heap 
     if (slot < AVM_SHIM_LINKS_SLOTS) {
         return term_from_local_process_id(s->pid[slot]);
     }
+    if (slot == AVM_SHIM_LINKS_OLD_LOCAL_SLOT) {
+        return term_make_external_process_id(s->glb->node_name, s->pid[0], 0, AVM_SHIM_LINKS_LOCAL_CREATION - 1, heap);
+    }
     return term_make_external_process_id(s->node, 100 + slot, 0, avm_shim_links_creation(slot), heap);
 }
 
 static uint8_t avm_shim_links_slot_of(const struct AvmShimLinks *s, term pid)
 {
     if (term_is_external_pid(pid)) {
+        if (term_get_external_node(pid) == s->glb->node_name) {
+            bool is_old_local = term_get_external_pid_process_id(pid) == (uint32_t) s->pid[0]
+                && term_get_external_node_creation(pid) == AVM_SHIM_LINKS_LOCAL_CREATION - 1;
+            return is_old_local ? AVM_SHIM_LINKS_OLD_LOCAL_SLOT : UINT8_MAX;
+        }
         uint8_t slot = (uint8_t) (term_get_external_pid_process_id(pid) - 100);
         bool is_valid = term_get_external_node(pid) == s->node
             && term_get_external_node_creation(pid) == avm_shim_links_creation(slot);
@@ -8063,6 +8076,8 @@ static void avm_shim_links_disconnect(struct AvmShimLinks *s)
     }
 }
 
+static const uint32_t avm_shim_links_remote_ref[] = { 11, 22, 33 };
+
 static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op)
 {
     const uint8_t kind = op[1];
@@ -8070,13 +8085,14 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
         return true;
     }
     Context *ctx = s->dist_ctrl;
-    if (!ctx || kind > 4 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS || op[3] >= AVM_SHIM_LINKS_SLOTS
+    if (!ctx || kind > 6 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS
+        || (op[3] >= AVM_SHIM_LINKS_SLOTS && op[3] != AVM_SHIM_LINKS_OLD_LOCAL_SLOT)
         || memory_ensure_free(ctx, 256) != MEMORY_GC_OK) {
         return false;
     }
-    const int operations[] = { 1, 24, 35, 36 };
-    const bool has_id = kind >= 3;
-    term control = term_alloc_tuple(has_id ? 4 : 3, &ctx->heap);
+    const int operations[] = { 1, 24, 35, 36, 22, 19 };
+    const bool has_id = kind == 3 || kind == 4;
+    term control = term_alloc_tuple(has_id || kind == 6 ? 4 : 3, &ctx->heap);
     term_put_tuple_element(control, 0, term_from_int(operations[kind - 1]));
     if (has_id) {
         int64_t id = op[4] + 1 + (op[4] % 2 ? AVM_SHIM_LINKS_LARGE_ID : 0);
@@ -8090,23 +8106,27 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
     }
     term_put_tuple_element(control, has_id ? 2 : 1, avm_shim_links_pid(s, op[2], &ctx->heap));
     term_put_tuple_element(control, has_id ? 3 : 2, avm_shim_links_pid(s, op[3], &ctx->heap));
+    if (kind == 6) {
+        term_put_tuple_element(control, 3,
+            term_make_external_reference(s->node, 3, avm_shim_links_remote_ref, AVM_SHIM_LINKS_CREATION, &ctx->heap));
+    }
 
     uint8_t bytes[256] = { 112 };
     size_t size = 0;
-    size_t reason_size = 0;
+    size_t payload_size = 0;
     if (external_term_compute_external_size(control, &size, s->glb) != ExternalTermWriteOk) {
         return false;
     }
-    term reason = kind == 2 && op[4] < AVM_SHIM_LINKS_REASONS ? s->reason[op[4]] : NORMAL_ATOM;
-    if (external_term_compute_external_size(reason, &reason_size, s->glb) != ExternalTermWriteOk
-        || 1 + size + reason_size > sizeof(bytes)) {
+    term payload = kind == 2 && op[4] < AVM_SHIM_LINKS_REASONS ? s->reason[op[4]] : term_from_int(op[4]);
+    if (external_term_compute_external_size(payload, &payload_size, s->glb) != ExternalTermWriteOk
+        || 1 + size + payload_size > sizeof(bytes)) {
         return false;
     }
     external_term_serialize_term(control, bytes + 1, s->glb);
     size++;
-    if (kind == 2) {
-        external_term_serialize_term(reason, bytes + size, s->glb);
-        size += reason_size;
+    if (kind == 2 || kind == 5) {
+        external_term_serialize_term(payload, bytes + size, s->glb);
+        size += payload_size;
     }
     ctx->x[1] = term_from_literal_binary(bytes, size, &ctx->heap, s->glb);
     return avm_shim_links_dist_call(s, "erlang:dist_ctrl_put_data/2", 2) == OK_ATOM;
@@ -8138,8 +8158,19 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
             case 1:
                 packet.kind = 1;
                 break;
-            case 24: {
-                packet.kind = 2;
+            case 24:
+            case 28: {
+                const bool is_exit = term_to_int(term_get_tuple_element(roots[1], 0)) == 24;
+                packet.kind = is_exit ? 2 : 6;
+                if (!is_exit) {
+                    term ref = term_get_tuple_element(roots[1], 3);
+                    if (term_get_external_reference_len(ref) != 3
+                        || memcmp(term_get_external_reference_words(ref), avm_shim_links_remote_ref,
+                               sizeof(avm_shim_links_remote_ref))
+                            != 0) {
+                        return false;
+                    }
+                }
                 size_t reason_size = 0;
                 term reason = external_term_from_binary_with_roots(ctx, 0, 1 + size, &reason_size, 2, roots);
                 packet.arg = avm_shim_links_reason_of(s, reason);
@@ -8189,7 +8220,7 @@ static bool avm_shim_links_to_remote(struct AvmShimLinks *s, uint8_t slot, struc
     }
     const struct AvmShimLinksPacket *packet = &queue->packets[queue->first++];
     uint8_t arg = 0;
-    if (packet->kind == 2 || packet->kind == 5) {
+    if (packet->kind == 2 || packet->kind == 5 || packet->kind == 6) {
         arg = packet->arg;
     } else if (packet->kind == 3) {
         arg = (uint8_t) s->unlink_ids_count;
@@ -8433,6 +8464,8 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
             NOCONNECTION_ATOM,
         },
     };
+    glb->node_name = globalcontext_make_atom(glb, ATOM_STR("\x3", "l@h"));
+    glb->creation = AVM_SHIM_LINKS_LOCAL_CREATION;
     bool ok = true;
     for (size_t i = 0; ok && i < AVM_SHIM_LINKS_SLOTS; i++) {
         s->ctx[i] = context_new(glb);

@@ -11,11 +11,13 @@
 //! of the distribution protocol. They trap exits, and handle packets when a
 //! case says so. The connection with that node can be lost: linked processes
 //! then get an exit signal with reason `noconnection`. This also happens when
-//! `net_kernel`, that the test plays too, cannot connect to that node.
+//! `net_kernel`, that the test plays too, cannot connect to that node. The
+//! other node may still use the pid of a process from before this node was
+//! restarted, that is answered like a dead process.
 
 use atomvm_ephyra::{
     encode_links_op, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
-    LINKS_OLD_SLOT, LINKS_REMOTE_SLOTS, LINKS_SLOTS,
+    LINKS_OLD_LOCAL_SLOT, LINKS_OLD_SLOT, LINKS_REMOTE_SLOTS, LINKS_SLOTS,
 };
 use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
 
@@ -161,10 +163,18 @@ enum Signal {
         query: InfoQuery,
     },
     InfoAnswer(Answer),
-    /// Message to a process of the other node.
+    /// Message to or from a process of the other node.
     Send {
         from: u8,
         payload: u8,
+    },
+    /// Monitor by a process of the other node, and its answer.
+    RemoteMonitor {
+        from: u8,
+    },
+    RemoteDown {
+        from: u8,
+        reason: u8,
     },
 }
 
@@ -366,6 +376,9 @@ impl Model {
     /// Returns false when the target is dead. Signals to the other node are
     /// dropped when it is not connected.
     fn send(&mut self, target: u8, signal: Signal) -> bool {
+        if target == LINKS_OLD_LOCAL_SLOT {
+            return false;
+        }
         if target >= LINKS_SLOTS {
             if self.connection_state == Connection::Lost {
                 return true;
@@ -392,7 +405,10 @@ impl Model {
         let signals = std::mem::take(&mut self.get(slot).unwrap().inbox);
         for (i, signal) in signals.iter().enumerate() {
             let later = signals[i + 1..].iter().filter(|signal| {
-                matches!(signal, Signal::Message(_) | Signal::AliasMessage { .. })
+                matches!(
+                    signal,
+                    Signal::Message(_) | Signal::AliasMessage { .. } | Signal::Send { .. }
+                )
             });
             if let Some(reason) = self.handle_signal(slot, signal.clone(), later.count()) {
                 self.get(slot).unwrap().inbox = signals[i + 1..].to_vec();
@@ -480,7 +496,10 @@ impl Model {
                 process.waiting = false;
                 process.answer = Some(answer);
             }
-            Signal::Send { .. } => unreachable!("only sent to another node"),
+            Signal::Send { payload, .. } => process.messages.push(Message::Payload(payload)),
+            Signal::RemoteMonitor { .. } | Signal::RemoteDown { .. } => {
+                unreachable!("not sent to these processes")
+            }
         }
         None
     }
@@ -558,6 +577,8 @@ impl Model {
             Signal::Unlink { from, id } => (3, from, id as u8),
             Signal::UnlinkAck { from, id } => (4, from, id as u8),
             Signal::Send { from, payload } => (5, from, payload),
+            Signal::RemoteMonitor { from } => (6, from, 0),
+            Signal::RemoteDown { from, reason } => (6, from, reason),
             _ => unreachable!("not sent to another node"),
         };
         Packet { kind, from, arg }
@@ -600,7 +621,26 @@ impl Model {
                 None
             }
             // The other node does not connect by itself
-            LinksOp::RemoteLink(..) if self.connection_state != Connection::Up => None,
+            LinksOp::RemoteLink(..) | LinksOp::RemoteSend(..) | LinksOp::RemoteMonitorOld(_)
+                if self.connection_state != Connection::Up =>
+            {
+                None
+            }
+            LinksOp::RemoteSend(slot, target, payload) => {
+                self.remote(slot)?;
+                let signal = Signal::Send {
+                    from: slot,
+                    payload,
+                };
+                self.from_remote.push_back((target, signal));
+                None
+            }
+            LinksOp::RemoteMonitorOld(slot) => {
+                self.remote(slot)?;
+                let signal = Signal::RemoteMonitor { from: slot };
+                self.from_remote.push_back((LINKS_OLD_LOCAL_SLOT, signal));
+                None
+            }
             LinksOp::ToRemote(_) if self.connection_state != Connection::Up => None,
             LinksOp::RemoteLink(slot, target) => {
                 let connection = self.connection;
@@ -637,11 +677,15 @@ impl Model {
             LinksOp::FromRemote => {
                 let (target, signal) = self.from_remote.pop_front()?;
                 let packet = self.packet(&signal);
-                if let (false, Signal::Link { from, .. }) =
-                    (self.send(target, signal.clone()), signal)
-                {
-                    let (reason, dead) = (NOPROC, target);
-                    self.send(from, Signal::LinkExit { from: dead, reason });
+                let (reason, dead) = (NOPROC, target);
+                match (self.send(target, signal.clone()), signal) {
+                    (false, Signal::Link { from, .. }) => {
+                        self.send(from, Signal::LinkExit { from: dead, reason });
+                    }
+                    (false, Signal::RemoteMonitor { from }) => {
+                        self.send(from, Signal::RemoteDown { from: dead, reason });
+                    }
+                    _ => {}
                 }
                 Some((target, packet))
             }
@@ -707,6 +751,8 @@ impl Model {
             LinksOp::RemoteLink(..)
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
+            | LinksOp::RemoteSend(..)
+            | LinksOp::RemoteMonitorOld(_)
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
@@ -930,6 +976,8 @@ impl Model {
             LinksOp::RemoteLink(..)
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
+            | LinksOp::RemoteSend(..)
+            | LinksOp::RemoteMonitorOld(_)
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
@@ -1402,4 +1450,49 @@ fn connection_with_dead_process_is_still_pending() {
         AbortConnect(0),
         Process(0),
     ]);
+}
+
+#[test]
+fn link_from_other_node_to_previous_instance_is_answered() {
+    use LinksOp::*;
+    check_ops(&[RemoteLink(4, LINKS_OLD_LOCAL_SLOT), FromRemote, ToRemote(4)]);
+}
+
+#[test]
+fn unlink_and_exit_for_previous_instance_are_ignored() {
+    use LinksOp::*;
+    check_ops(&[
+        TrapExit(0, true),
+        RemoteLink(4, 0),
+        FromRemote,
+        RemoteLink(4, LINKS_OLD_LOCAL_SLOT),
+        RemoteUnlink(4, LINKS_OLD_LOCAL_SLOT),
+        RemoteLink(5, LINKS_OLD_LOCAL_SLOT),
+        RemoteExit(5, 1),
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        Receive(0),
+        ToRemote(4),
+        ToRemote(5),
+    ]);
+}
+
+#[test]
+fn message_to_previous_instance_is_dropped() {
+    use LinksOp::*;
+    check_ops(&[
+        RemoteSend(4, LINKS_OLD_LOCAL_SLOT, 1),
+        RemoteSend(4, 0, 2),
+        FromRemote,
+        FromRemote,
+        Receive(0),
+    ]);
+}
+
+#[test]
+fn monitor_of_previous_instance_is_answered() {
+    use LinksOp::*;
+    check_ops(&[RemoteMonitorOld(4), FromRemote, ToRemote(4)]);
 }

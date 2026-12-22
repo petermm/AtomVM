@@ -12086,6 +12086,8 @@ pub const LINKS_SLOTS: u8 = 4;
 pub const LINKS_REMOTE_SLOTS: u8 = 2;
 /// A process of a previous instance of the other node.
 pub const LINKS_OLD_SLOT: u8 = LINKS_SLOTS + LINKS_REMOTE_SLOTS;
+/// A process of a previous instance of this node, that only the other node knows.
+pub const LINKS_OLD_LOCAL_SLOT: u8 = LINKS_OLD_SLOT + 1;
 
 /// Operations of the process in the first field. Refs are indexes, in creation
 /// order, into the refs that `Monitor` and `Alias` return.
@@ -12127,6 +12129,10 @@ pub enum LinksOp {
     RemoteLink(u8, u8),
     RemoteUnlink(u8, u8),
     RemoteExit(u8, u8),
+    /// Send a payload from a process of the other node.
+    RemoteSend(u8, u8, u8),
+    /// Monitor the process of the previous instance of this node.
+    RemoteMonitorOld(u8),
     /// This node handles the next packet of the other node.
     FromRemote,
     /// The other node handles the next packet for one of its processes.
@@ -12218,6 +12224,8 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::RemoteLink(..)
         | LinksOp::RemoteUnlink(..)
         | LinksOp::RemoteExit(..)
+        | LinksOp::RemoteSend(..)
+        | LinksOp::RemoteMonitorOld(_)
         | LinksOp::FromRemote => [12, 0, 0, 0, 0],
         LinksOp::ToRemote(slot) => [13, slot, 0, 0, 0],
         LinksOp::Disconnect => [14, 0, 0, 0, 0],
@@ -12232,6 +12240,7 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
 #[ephyra::generator]
 pub fn links_case_support(case: &LinksCase) -> bool {
     let is_remote = |slot| (LINKS_SLOTS..LINKS_OLD_SLOT).contains(&slot);
+    let is_known = |target| target < LINKS_SLOTS || target == LINKS_OLD_LOCAL_SLOT;
     case.ops.len() <= 64
         && case.ops.iter().all(|op| match *op {
             // OTP ignores links to self, AtomVM lists them
@@ -12243,8 +12252,10 @@ pub fn links_case_support(case: &LinksCase) -> bool {
             }
             LinksOp::Exit(slot, reason) => slot < LINKS_SLOTS && reason <= 3,
             LinksOp::RemoteLink(slot, target) | LinksOp::RemoteUnlink(slot, target) => {
-                is_remote(slot) && target < LINKS_SLOTS
+                is_remote(slot) && is_known(target)
             }
+            LinksOp::RemoteSend(slot, target, _) => is_remote(slot) && is_known(target),
+            LinksOp::RemoteMonitorOld(slot) => is_remote(slot),
             LinksOp::RemoteExit(slot, reason) => is_remote(slot) && reason <= 3,
             LinksOp::FromRemote
             | LinksOp::Disconnect
@@ -12334,7 +12345,13 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             } else {
                 remote
             };
-            ops.push(match g.index(if has_remote { 45 } else { 23 }) {
+            // Any process that the other node knows
+            let known = if g.bool_with(0.1) {
+                LINKS_OLD_LOCAL_SLOT
+            } else {
+                slot
+            };
+            ops.push(match g.index(if has_remote { 48 } else { 23 }) {
                 0..=2 => LinksOp::Link(slot, linked),
                 3..=5 => LinksOp::Unlink(slot, linked),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
@@ -12393,8 +12410,8 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                     let target = if g.bool_with(0.3) { slot } else { other };
                     LinksOp::Info(slot, target, query)
                 }
-                23..=24 => LinksOp::RemoteLink(remote, slot),
-                25..=26 => LinksOp::RemoteUnlink(remote, slot),
+                23..=24 => LinksOp::RemoteLink(remote, known),
+                25..=26 => LinksOp::RemoteUnlink(remote, known),
                 27 => LinksOp::RemoteExit(remote, g.int(0u8..=3)),
                 28..=30 => LinksOp::FromRemote,
                 31..=34 => LinksOp::ToRemote(remote_or_old),
@@ -12407,6 +12424,8 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                     1 => LinksOp::NetKernel(false),
                     _ => LinksOp::NetKernel(true),
                 },
+                45..=46 => LinksOp::RemoteSend(remote, known, g.int(0u8..=9)),
+                47 => LinksOp::RemoteMonitorOld(remote),
                 _ => LinksOp::Process(slot),
             });
             // Connect again while signals about the lost connection are pending
