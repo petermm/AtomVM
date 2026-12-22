@@ -100,6 +100,7 @@ enum MessageType
     MonitorDownSignal,
     CodeServerResumeSignal,
     AliasMessageSignal,
+    DistConnectionDownSignal,
 };
 
 struct MailboxMessage

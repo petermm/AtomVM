@@ -44,6 +44,7 @@ test() ->
             ok = test_link_remote_exit_remote(Platform),
             ok = test_link_remote_exit_local(Platform),
             ok = test_link_remote_to_dead(Platform),
+            ok = test_link_lost_connection(Platform),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
@@ -466,6 +467,59 @@ test_link_remote_to_dead(Platform) ->
     {exit, DeadPid, noproc} = call_apply_loop(SpawnedPid, {self(), flush_exit}),
     quit = call_apply_loop(SpawnedPid, {self(), quit}),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
+    ok.
+
+test_link_lost_connection(Platform) ->
+    Main = self(),
+    {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
+    SpawnedPid = call_apply_loop(BeamMainPid, {self(), spawn}),
+    %% Linked from this node and traps exits
+    {TrapPid, TrapMonitor} = spawn_opt(
+        fun() ->
+            process_flag(trap_exit, true),
+            true = link(SpawnedPid),
+            Main ! {self(), linked},
+            receive
+                {'EXIT', SpawnedPid, Reason} -> exit({trapped, Reason})
+            after 30000 -> exit(timeout)
+            end
+        end,
+        [monitor]
+    ),
+    ok =
+        receive
+            {TrapPid, linked} -> ok
+        after 30000 -> timeout
+        end,
+    %% Linked from the other node and does not trap exits
+    {LinkedPid, LinkedMonitor} = spawn_opt(
+        fun() ->
+            receive
+            after 30000 -> exit(timeout)
+            end
+        end,
+        [monitor]
+    ),
+    true = call_apply_loop(SpawnedPid, {self(), apply, erlang, link, [LinkedPid]}),
+    %% Terminate the other node without exit signals
+    BeamMainPid ! {self(), apply, erlang, halt, []},
+    {trapped, noconnection} =
+        receive
+            {'DOWN', TrapMonitor, process, TrapPid, TrapReason} -> TrapReason
+        after 30000 -> timeout
+        end,
+    noconnection =
+        receive
+            {'DOWN', LinkedMonitor, process, LinkedPid, LinkedReason} -> LinkedReason
+        after 30000 -> timeout
+        end,
+    normal =
+        receive
+            {'DOWN', MonitorRef, process, Pid, Reason} -> Reason
+        after 30000 -> timeout
+        end,
+    net_kernel:stop(),
+    unregister(atomvm),
     ok.
 
 test_link_local_unlink_remote(Platform) ->

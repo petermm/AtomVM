@@ -141,6 +141,23 @@ Context *context_new(GlobalContext *glb)
     return ctx;
 }
 
+// Remove a link that was set up on this connection and return it, or NULL if there is none
+static struct LinkRemoteMonitor *context_take_connection_link(Context *ctx, uint64_t connection_id)
+{
+    struct ListHead *item;
+    LIST_FOR_EACH (item, &ctx->monitors_head) {
+        struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
+        if (monitor->monitor_type == CONTEXT_MONITOR_LINK_REMOTE) {
+            struct LinkRemoteMonitor *link = CONTAINER_OF(monitor, struct LinkRemoteMonitor, monitor);
+            if (link->connection_id == connection_id) {
+                list_remove(&monitor->monitor_list_head);
+                return link;
+            }
+        }
+    }
+    return NULL;
+}
+
 void context_destroy(Context *ctx)
 {
     // Hold and release the spin lock for timers and cancel any timer
@@ -230,6 +247,15 @@ void context_destroy(Context *ctx)
                 struct RefSignal *ref_signal
                     = CONTAINER_OF(signal_message, struct RefSignal, base);
                 context_demonitor(ctx, ref_signal->ref_ticks);
+                break;
+            }
+            case DistConnectionDownSignal: {
+                struct RefSignal *down_signal
+                    = CONTAINER_OF(signal_message, struct RefSignal, base);
+                struct LinkRemoteMonitor *link;
+                while ((link = context_take_connection_link(ctx, down_signal->ref_ticks)) != NULL) {
+                    free(link);
+                }
                 break;
             }
             case KillSignal: // we are already terminating
@@ -496,6 +522,29 @@ void context_process_flush_monitor_signal(Context *ctx, uint64_t ref_ticks, bool
     ctx->x[0] = result ? TRUE_ATOM : FALSE_ATOM;
 }
 
+// exit_tuple is {'EXIT', Pid, Reason}. Returns true if it was enqueued as a message.
+static bool context_handle_link_exit(Context *ctx, term exit_tuple)
+{
+    // Determine if we are trapping exits
+    if (ctx->trap_exit) {
+        // Simply enqueue the term as a message.
+        // Message orders between link_pid and ctx is preserved even if this
+        // message is enqueued later than the signal: other messages from
+        // link_pid were before the exit signal
+        mailbox_send(ctx, exit_tuple);
+        return true;
+    } else {
+        term reason = term_get_tuple_element(exit_tuple, 2);
+        // The first signal that terminates the process determines the exit reason
+        if (reason != NORMAL_ATOM && !context_get_flags(ctx, Killed)) {
+            // exit_reason is one of the roots when garbage collecting
+            ctx->exit_reason = reason;
+            context_update_flags(ctx, ~NoFlags, Killed);
+        }
+        return false;
+    }
+}
+
 bool context_process_link_exit_signal(Context *ctx, struct TermSignal *signal)
 {
     term link_pid = term_get_tuple_element(signal->signal_term, 1);
@@ -511,24 +560,27 @@ bool context_process_link_exit_signal(Context *ctx, struct TermSignal *signal)
         // unlink/1 already returned: the link must not have effects anymore
         return false;
     }
-    // Determine if we are trapping exits
-    if (ctx->trap_exit) {
-        // Simply enqueue the term as a message.
-        // Message orders between link_pid and ctx is preserved even if this
-        // message is enqueued later than the signal: other messages from
-        // link_pid were before the exit signal
-        mailbox_send(ctx, signal->signal_term);
-        return true;
-    } else {
-        term reason = term_get_tuple_element(signal->signal_term, 2);
-        // The first signal that terminates the process determines the exit reason
-        if (reason != NORMAL_ATOM && !context_get_flags(ctx, Killed)) {
-            // exit_reason is one of the roots when garbage collecting
-            ctx->exit_reason = reason;
-            context_update_flags(ctx, ~NoFlags, Killed);
+    return context_handle_link_exit(ctx, signal->signal_term);
+}
+
+bool context_process_dist_connection_down_signal(Context *ctx, uint64_t connection_id)
+{
+    bool enqueued = false;
+    struct LinkRemoteMonitor *link;
+    while ((link = context_take_connection_link(ctx, connection_id)) != NULL) {
+        // An unlink that was not acknowledged never will be, and must not have effects
+        if (link->unlink_id == UNLINK_ID_LINK_ACTIVE) {
+            BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3) + EXTERNAL_PID_SIZE, heap)
+            term exit_tuple = term_alloc_tuple(3, &heap);
+            term_put_tuple_element(exit_tuple, 0, EXIT_ATOM);
+            term_put_tuple_element(exit_tuple, 1, term_make_external_process_id(link->node, link->pid_number, link->pid_serial, link->creation, &heap));
+            term_put_tuple_element(exit_tuple, 2, NOCONNECTION_ATOM);
+            enqueued = context_handle_link_exit(ctx, exit_tuple) || enqueued;
+            END_WITH_STACK_HEAP(heap, ctx->global)
         }
-        return false;
+        free(link);
     }
+    return enqueued;
 }
 
 void context_process_monitor_down_signal(Context *ctx, struct TermSignal *signal)
@@ -1030,6 +1082,7 @@ struct Monitor *monitor_link_new(term link_pid)
         }
         monitor->monitor.monitor_type = CONTEXT_MONITOR_LINK_REMOTE;
         monitor->unlink_id = UNLINK_ID_LINK_ACTIVE;
+        monitor->connection_id = 0; // set once the connection is known
         monitor->node = term_get_external_node(link_pid);
         monitor->pid_number = term_get_external_pid_process_id(link_pid);
         monitor->pid_serial = term_get_external_pid_serial(link_pid);
@@ -1230,6 +1283,13 @@ static struct Monitor *context_find_link(Context *ctx, term link_pid, uint64_t *
         }
     }
     return NULL;
+}
+
+struct LinkRemoteMonitor *context_find_remote_link(Context *ctx, term link_pid)
+{
+    uint64_t *unlink_id;
+    struct Monitor *link = context_find_link(ctx, link_pid, &unlink_id);
+    return link == NULL ? NULL : CONTAINER_OF(link, struct LinkRemoteMonitor, monitor);
 }
 
 bool context_reactivate_link(Context *ctx, term link_pid)
