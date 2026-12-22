@@ -9,7 +9,8 @@ existing C test suite.
 
 - `build.rs` configures and builds AtomVM's host libraries (`libAtomVM` and
   the `generic_unix` platform library) into `target/atomvm-build` with
-  AddressSanitizer and UBSan by default, then compiles `csrc/avm_shim.c`.
+  AddressSanitizer and UBSan by default, then compiles `csrc/avm_shim.c`
+  and, when MbedTLS is found, `csrc/emscripten_shim.c`.
 - `csrc/avm_shim.c` is the plain-data FFI layer. AtomVM headers expose many
   `static inline` functions, macros and internal structs; Rust calls these
   wrappers instead of binding them directly.
@@ -227,6 +228,13 @@ existing C test suite.
   or a label past the labels count. The loader must reject exactly the
   corrupt ones, and `code:load_binary/3`, called through its NIF, must
   return `{error, badfile}` for them.
+- `tests/emscripten.rs` checks how the emscripten platform loads `.beam` and
+  `.avm` files, local or downloaded, at startup or later. The platform's
+  `sys.c` and `main.c` are compiled for the host by `csrc/emscripten_shim.c`,
+  against the stand-in headers in `csrc/emscripten_stub`, where
+  `emscripten_fetch` can succeed, fail, or return NULL as it does on the main
+  thread. It uses corrupt and truncated modules, then looks up the atoms of
+  modules that failed to load. JavaScript and browser code is not covered.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that

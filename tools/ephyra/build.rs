@@ -97,7 +97,7 @@ fn main() {
         .to_path_buf();
 
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=csrc/avm_shim.c");
+    println!("cargo:rerun-if-changed=csrc");
     println!(
         "cargo:rerun-if-changed={}",
         atomvm_root.join("src/libAtomVM").display()
@@ -106,6 +106,11 @@ fn main() {
         "cargo:rerun-if-changed={}",
         atomvm_root.join("src/platforms/generic_unix/lib").display()
     );
+    println!(
+        "cargo:rerun-if-changed={}",
+        atomvm_root.join("src/platforms/emscripten/src").display()
+    );
+    println!("cargo:rustc-check-cfg=cfg(emscripten_shim)");
     for var in [
         "CC",
         "EPHYRA_ATOMVM_BUILD_DIR",
@@ -247,10 +252,13 @@ fn main() {
         println!("cargo:rustc-link-lib=dl");
     }
 
+    // Directory that holds the MbedTLS `lib` and `include` directories
+    let mut mbedtls_prefix: Option<PathBuf> = None;
     if let Some(mbedtls_dir) = cmake_cache_value(&cache, "MbedTLS_DIR") {
         let dir = PathBuf::from(mbedtls_dir);
         if let Some(lib_dir) = dir.parent().and_then(Path::parent) {
             println!("cargo:rustc-link-search=native={}", lib_dir.display());
+            mbedtls_prefix = lib_dir.parent().map(Path::to_path_buf);
         }
         println!("cargo:rustc-link-lib=mbedtls");
         println!("cargo:rustc-link-lib=mbedx509");
@@ -259,6 +267,7 @@ fn main() {
         if let Some(mbedtls) = cmake_cache_value(&cache, "MBEDTLS") {
             if let Some(lib_dir) = Path::new(&mbedtls).parent() {
                 println!("cargo:rustc-link-search=native={}", lib_dir.display());
+                mbedtls_prefix = lib_dir.parent().map(Path::to_path_buf);
             }
         }
         println!("cargo:rustc-link-lib=mbedtls");
@@ -326,24 +335,40 @@ fn main() {
 
     let mut shim = cc::Build::new();
     shim.file(manifest_dir.join("csrc/avm_shim.c"))
-        .compiler(&compiler)
-        .include(atomvm_root.join("src/libAtomVM"))
         .include(atomvm_root.join("src/platforms/generic_unix/lib"))
-        .include(build_dir.join("src/platforms/generic_unix/libAtomVM"))
-        .include(build_dir.join("src/libAtomVM"))
         .flag("-std=c11")
         .warnings(true);
-    for define in &defines {
-        shim.flag(define);
+    let mut shims = vec![(shim, "avm_shim")];
+    // The emscripten platform needs the MbedTLS headers
+    if let Some(prefix) = mbedtls_prefix {
+        let mut shim = cc::Build::new();
+        shim.file(manifest_dir.join("csrc/emscripten_shim.c"))
+            .include(manifest_dir.join("csrc/emscripten_stub"))
+            .include(atomvm_root.join("src"))
+            .include(atomvm_root.join("src/platforms/emscripten/src/lib"))
+            .include(prefix.join("include"))
+            .flag("-std=gnu11")
+            .warnings(false);
+        shims.push((shim, "emscripten_shim"));
+        println!("cargo:rustc-cfg=emscripten_shim");
     }
-    if sanitize {
-        shim.flag("-fsanitize=address,undefined")
-            .flag("-fno-sanitize-recover=all")
-            .flag("-fno-omit-frame-pointer");
+    for (mut shim, name) in shims {
+        shim.compiler(&compiler)
+            .include(atomvm_root.join("src/libAtomVM"))
+            .include(build_dir.join("src/platforms/generic_unix/libAtomVM"))
+            .include(build_dir.join("src/libAtomVM"));
+        for define in &defines {
+            shim.flag(define);
+        }
+        if sanitize {
+            shim.flag("-fsanitize=address,undefined")
+                .flag("-fno-sanitize-recover=all")
+                .flag("-fno-omit-frame-pointer");
+        }
+        if coverage {
+            shim.flag("-fprofile-instr-generate")
+                .flag("-fcoverage-mapping");
+        }
+        shim.flag("-g").compile(name);
     }
-    if coverage {
-        shim.flag("-fprofile-instr-generate")
-            .flag("-fcoverage-mapping");
-    }
-    shim.flag("-g").compile("avm_shim");
 }

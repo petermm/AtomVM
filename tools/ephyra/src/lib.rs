@@ -676,6 +676,12 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_emscripten_set_fetch(status: u16, data: *const u8, len: usize);
+        pub fn avm_shim_emscripten_load_module(
+            glb: *mut core::ffi::c_void,
+            path: *const core::ffi::c_char,
+        ) -> bool;
+        pub fn avm_shim_emscripten_main(path: *const core::ffi::c_char) -> i32;
         pub fn avm_shim_module_type_run(
             beam: *const u8,
             beam_len: usize,
