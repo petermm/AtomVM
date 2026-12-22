@@ -879,6 +879,15 @@ static void destroy_extended_registers(Context *ctx, unsigned int live)
                     }                                                                           \
                     break;                                                                      \
                 }                                                                               \
+                case DistConnectionDownSignal: {                                                \
+                    struct RefSignal *down_signal                                               \
+                        = CONTAINER_OF(signal_message, struct RefSignal, base);                 \
+                    if (context_process_dist_connection_down_signal(                            \
+                            ctx, down_signal->ref_ticks)) {                                     \
+                        reprocess_outer = true;                                                 \
+                    }                                                                           \
+                    break;                                                                      \
+                }                                                                               \
                 case MonitorSignal: {                                                           \
                     struct MonitorPointerSignal *monitor_signal                                 \
                         = CONTAINER_OF(signal_message, struct MonitorPointerSignal, base);      \

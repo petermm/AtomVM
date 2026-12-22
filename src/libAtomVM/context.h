@@ -241,6 +241,7 @@ struct LinkRemoteMonitor
 {
     struct Monitor monitor;
     uint64_t unlink_id;
+    uint64_t connection_id;
     term node;
     uint32_t pid_number;
     uint32_t pid_serial;
@@ -621,6 +622,27 @@ bool context_reactivate_link(Context *ctx, term link_pid);
  * @return true if process was found
  */
 bool context_set_unlink_id(Context *ctx, term link_pid, uint64_t *unlink_id);
+
+/**
+ * @brief Find the half-link to a process of another node, active or not.
+ *
+ * @param ctx the context being executed
+ * @param link_pid external pid of the linked process
+ * @return the link or NULL if it was not found
+ */
+struct LinkRemoteMonitor *context_find_remote_link(Context *ctx, term link_pid);
+
+/**
+ * @brief Process a signal that a connection with another node was lost.
+ * @details Called within the process only. Remove all the links that were set up
+ * on this connection, and handle an exit signal with reason noconnection for
+ * each of the active ones.
+ *
+ * @param ctx the context being executed
+ * @param connection_id id of the lost connection
+ * @return \c true if a message was enqueued
+ */
+bool context_process_dist_connection_down_signal(Context *ctx, uint64_t connection_id);
 
 /**
  * @brief Half-unlink process to another process

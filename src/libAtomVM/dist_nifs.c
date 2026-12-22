@@ -99,6 +99,7 @@ struct RemoteMonitor
 struct DistConnection
 {
     struct ListHead head;
+    uint64_t id; // unlike the address, never reused
     int node_atom_index;
     uint32_t node_creation;
     int32_t selecting_process_id;
@@ -247,6 +248,27 @@ static void dist_enqueue_unlink_id_or_ack_message(int operation_id, uint64_t unl
     END_WITH_STACK_HEAP(heap, global)
 }
 
+static void dist_connection_lost(struct DistConnection *conn_obj, GlobalContext *global)
+{
+    // The resource may outlive the connection: remove it from the list so that it is not used
+    // anymore and that the node can be connected again.
+    synclist_remove(&global->dist_connections, &conn_obj->head);
+    list_init(&conn_obj->head); // dtor also removes it
+
+    // Only a process can access its links: tell all of them
+    struct ListHead *processes = synclist_rdlock(&global->processes_table);
+    struct ListHead *item;
+    LIST_FOR_EACH (item, processes) {
+        Context *ctx = GET_LIST_ENTRY(item, Context, processes_table_head);
+        // Ports have no module and no links to other nodes. They must be skipped even if their native
+        // handler is not set yet, as they would be scheduled as processes.
+        if (context_get_flags(ctx, Spawning) || ctx->saved_module != NULL) {
+            mailbox_send_ref_signal(ctx, DistConnectionDownSignal, conn_obj->id);
+        }
+    }
+    synclist_unlock(&global->processes_table);
+}
+
 static void dist_connection_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon)
 {
     UNUSED(pid);
@@ -254,7 +276,9 @@ static void dist_connection_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pi
 
     struct DistConnection *conn_obj = (struct DistConnection *) obj;
 
-    if (enif_compare_monitors(&conn_obj->connection_process_monitor, mon) != 0) {
+    if (enif_compare_monitors(&conn_obj->connection_process_monitor, mon) == 0) {
+        dist_connection_lost(conn_obj, caller_env->global);
+    } else {
         struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
         struct ListHead *item;
         LIST_FOR_EACH (item, remote_monitors) {
@@ -332,6 +356,7 @@ static term nif_erlang_setnode_3(Context *ctx, int argc, term argv[])
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         allocated_resource = true;
+        conn_obj->id = globalcontext_get_ref_ticks(ctx->global);
         conn_obj->node_atom_index = node_atom_index;
         conn_obj->selecting_process_id = INVALID_PROCESS_ID;
         synclist_init(&conn_obj->remote_monitors);
@@ -491,13 +516,14 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             if (IS_NULL_PTR(remote_link)) {
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
             }
+            struct LinkRemoteMonitor *link = CONTAINER_OF(remote_link, struct LinkRemoteMonitor, monitor);
+            link->connection_id = conn_obj->id;
 
             Context *target = globalcontext_get_process_lock(ctx->global, term_to_local_process_id(to_pid));
             if (LIKELY(target)) {
                 mailbox_send_monitor_signal(target, MonitorSignal, remote_link);
                 globalcontext_get_process_unlock(ctx->global, target);
             } else {
-                struct LinkRemoteMonitor *link = CONTAINER_OF(remote_link, struct LinkRemoteMonitor, monitor);
                 dist_enqueue_exit_message(term_to_local_process_id(to_pid), link, NOPROC_ATOM, conn_obj, ctx->global);
                 monitor_destroy(remote_link);
             }
@@ -734,6 +760,7 @@ static term dist_get_net_kernel_and_create_connection(struct DistConnection **co
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     *conn_obj = new_conn_obj;
+    new_conn_obj->id = globalcontext_get_ref_ticks(ctx->global);
     new_conn_obj->node_atom_index = node_atom_index;
     new_conn_obj->node_creation = 0;
     new_conn_obj->selecting_process_id = INVALID_PROCESS_ID;
@@ -848,25 +875,22 @@ void dist_spawn_reply(term req_id, term to_pid, bool link, bool monitor, term re
 
 void dist_send_payload_exit(struct LinkRemoteMonitor *monitor, term reason, Context *ctx)
 {
-    int node_atom_index = term_to_atom_index(monitor->node);
-    uint32_t node_creation = monitor->creation;
-
     // Search for dhandle.
     struct ListHead *dist_connections = synclist_rdlock(&ctx->global->dist_connections);
     struct ListHead *item;
     LIST_FOR_EACH (item, dist_connections) {
         struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
-        if (dist_connection->node_atom_index == node_atom_index && dist_connection->node_creation == node_creation) {
+        if (dist_connection->id == monitor->connection_id) {
             dist_enqueue_exit_message(ctx->process_id, monitor, reason, dist_connection, ctx->global);
             break;
         }
     }
 
     synclist_unlock(&ctx->global->dist_connections);
-    // We're not connected to the node: link was broken.
+    // If the connection was lost, link was broken.
 }
 
-term dist_send_link(term from_pid, term to_pid, Context *ctx)
+term dist_send_link(term from_pid, term to_pid, uint64_t *connection_id, Context *ctx)
 {
     int node_atom_index = term_to_atom_index(term_get_external_node(to_pid));
     uint32_t node_creation = term_get_external_node_creation(to_pid);
@@ -879,6 +903,7 @@ term dist_send_link(term from_pid, term to_pid, Context *ctx)
         if (dist_connection->node_atom_index == node_atom_index) {
             if (dist_connection->node_creation == node_creation) {
                 dist_enqueue_link_message(from_pid, to_pid, dist_connection, ctx->global);
+                *connection_id = dist_connection->id;
                 synclist_unlock(&ctx->global->dist_connections);
                 return TRUE_ATOM;
             } else {
@@ -898,6 +923,7 @@ term dist_send_link(term from_pid, term to_pid, Context *ctx)
 
     // Enqueue message
     dist_enqueue_link_message(from_pid, to_pid, new_conn_obj, ctx->global);
+    *connection_id = new_conn_obj->id;
 
     // We can unlock list now
     synclist_unlock(&ctx->global->dist_connections);
@@ -908,7 +934,24 @@ term dist_send_link(term from_pid, term to_pid, Context *ctx)
     return TRUE_ATOM;
 }
 
-static void dist_send_unlink_id_or_ack(int operation, uint64_t unlink_id, term from_pid, term to_pid, Context *ctx)
+void dist_send_unlink_id(uint64_t unlink_id, uint64_t connection_id, term from_pid, term to_pid, Context *ctx)
+{
+    // Search for dhandle. Do not use another connection to the same node: the other process may
+    // already have set up a new link on it.
+    struct ListHead *dist_connections = synclist_rdlock(&ctx->global->dist_connections);
+    struct ListHead *item;
+    LIST_FOR_EACH (item, dist_connections) {
+        struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
+        if (dist_connection->id == connection_id) {
+            dist_enqueue_unlink_id_or_ack_message(OPERATION_UNLINK_ID, unlink_id, from_pid, to_pid, dist_connection, ctx->global);
+            break;
+        }
+    }
+
+    synclist_unlock(&ctx->global->dist_connections);
+}
+
+void dist_send_unlink_id_ack(uint64_t unlink_id, term from_pid, term to_pid, Context *ctx)
 {
     int node_atom_index = term_to_atom_index(term_get_external_node(to_pid));
     uint32_t node_creation = term_get_external_node_creation(to_pid);
@@ -920,7 +963,7 @@ static void dist_send_unlink_id_or_ack(int operation, uint64_t unlink_id, term f
         struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
         if (dist_connection->node_atom_index == node_atom_index) {
             if (dist_connection->node_creation == node_creation) {
-                dist_enqueue_unlink_id_or_ack_message(operation, unlink_id, from_pid, to_pid, dist_connection, ctx->global);
+                dist_enqueue_unlink_id_or_ack_message(OPERATION_UNLINK_ID_ACK, unlink_id, from_pid, to_pid, dist_connection, ctx->global);
             }
             // Creation doesn't match, so pid no longer exists
             break;
@@ -929,16 +972,6 @@ static void dist_send_unlink_id_or_ack(int operation, uint64_t unlink_id, term f
 
     synclist_unlock(&ctx->global->dist_connections);
     // Silently do nothing if node is not connected
-}
-
-void dist_send_unlink_id(uint64_t unlink_id, term from_pid, term to_pid, Context *ctx)
-{
-    dist_send_unlink_id_or_ack(OPERATION_UNLINK_ID, unlink_id, from_pid, to_pid, ctx);
-}
-
-void dist_send_unlink_id_ack(uint64_t unlink_id, term from_pid, term to_pid, Context *ctx)
-{
-    dist_send_unlink_id_or_ack(OPERATION_UNLINK_ID_ACK, unlink_id, from_pid, to_pid, ctx);
 }
 
 const struct Nif setnode_3_nif = {

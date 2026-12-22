@@ -85,6 +85,7 @@ X(PROCESS_ATOM, "\x7", "process")
 X(NOCATCH_ATOM, "\x7", "nocatch")
 X(REFC_BINARY_INFO_ATOM, "\x10", "refc_binary_info")
 X(NOPROC_ATOM, "\x6", "noproc")
+X(NOCONNECTION_ATOM, "\xC", "noconnection")
 X(TRAP_EXIT_ATOM, "\x9", "trap_exit")
 X(EXIT_ATOM, "\x4", "EXIT")
 

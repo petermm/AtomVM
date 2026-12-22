@@ -130,7 +130,8 @@ void mailbox_message_dispose(MailboxMessage *m, Heap *heap)
         }
         case FlushMonitorSignal:
         case FlushInfoMonitorSignal:
-        case DemonitorSignal: {
+        case DemonitorSignal:
+        case DistConnectionDownSignal: {
             struct RefSignal *ref_signal = CONTAINER_OF(m, struct RefSignal, base);
             free(ref_signal);
             break;

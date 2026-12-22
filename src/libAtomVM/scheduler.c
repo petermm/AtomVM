@@ -138,6 +138,7 @@ static void scheduler_process_native_signal_messages(Context *ctx)
             case UnlinkRemoteIDAckSignal: // id.
             case CodeServerResumeSignal: // ports do not wait for code server
             case AliasMessageSignal: // ports cannot own aliases
+            case DistConnectionDownSignal: // ports can't be part of distributed links
                 break;
             case NormalMessage: {
                 UNREACHABLE();
