@@ -46,6 +46,7 @@ test() ->
             ok = test_link_remote_to_dead(Platform),
             ok = test_link_lost_connection(Platform),
             ok = test_link_unreachable_node(),
+            ok = test_pid_of_previous_instance(Platform),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
@@ -573,6 +574,33 @@ link_unreachable(Ghost1, Ghost2) ->
         receive
             {'DOWN', LinkedMonitor, process, LinkedPid, LinkedReason} -> LinkedReason
         end,
+    ok.
+
+test_pid_of_previous_instance(Platform) ->
+    {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
+    SpawnedPid = call_apply_loop(BeamMainPid, {self(), spawn}),
+    %% Same process id as this process, with another creation
+    PidBin = term_to_binary(self()),
+    PrefixSize = byte_size(PidBin) - 4,
+    <<Prefix:PrefixSize/binary, Creation:32>> = PidBin,
+    OldPid = binary_to_term(<<Prefix/binary, (Creation + 1):32>>),
+    false = OldPid =:= self(),
+    false = call_apply_loop(SpawnedPid, {self(), apply, erlang, process_flag, [trap_exit, true]}),
+    unexpected = call_apply_loop(SpawnedPid, {self(), apply, erlang, send, [OldPid, unexpected]}),
+    Ref = call_apply_loop(SpawnedPid, {self(), apply, erlang, monitor, [process, OldPid]}),
+    true = call_apply_loop(SpawnedPid, {self(), apply, erlang, link, [OldPid]}),
+    %% The connection is still up
+    {exit, OldPid, noproc} = call_apply_loop(SpawnedPid, {self(), flush_exit}),
+    {messages, [{'DOWN', Ref, process, OldPid, noproc}]} = call_apply_loop(
+        SpawnedPid, {self(), apply, erlang, process_info, [SpawnedPid, messages]}
+    ),
+    ok =
+        receive
+            unexpected -> error
+        after 0 -> ok
+        end,
+    quit = call_apply_loop(SpawnedPid, {self(), quit}),
+    ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.
 
 test_link_local_unlink_remote(Platform) ->

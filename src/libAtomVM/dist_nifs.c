@@ -171,6 +171,14 @@ static bool dist_connection_may_reach(const struct DistConnection *connection, u
     return dist_connection_is_pending(connection) || connection->node_creation == node_creation;
 }
 
+// Other nodes may still use pids of a previous instance of this node. As in OTP, these processes are
+// handled as processes that terminated.
+static bool dist_is_previous_instance_pid(term t, GlobalContext *global)
+{
+    // Pids of the current instance are decoded as local pids
+    return term_is_external_pid(t) && term_get_external_node(t) == global->node_name;
+}
+
 static void dist_enqueue_message(term control_message, term payload, struct DistConnection *connection, GlobalContext *global)
 {
     size_t control_message_size = 0; // some compilers including esp-idf 5.0.7 are not smart enough
@@ -245,12 +253,12 @@ static void dist_enqueue_monitor_exit_message(struct RemoteMonitor *monitor, ter
     END_WITH_STACK_HEAP(heap, global)
 }
 
-static void dist_enqueue_exit_message(int32_t local_process_id, struct LinkRemoteMonitor *monitor, term reason, struct DistConnection *connection, GlobalContext *global)
+static void dist_enqueue_exit_message(term from_pid, struct LinkRemoteMonitor *monitor, term reason, struct DistConnection *connection, GlobalContext *global)
 {
     BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3) + EXTERNAL_PID_SIZE, heap)
     term control_message = term_alloc_tuple(3, &heap);
     term_put_tuple_element(control_message, 0, term_from_int(OPERATION_PAYLOAD_EXIT));
-    term_put_tuple_element(control_message, 1, term_from_local_process_id(local_process_id));
+    term_put_tuple_element(control_message, 1, from_pid);
     term external_pid = term_make_external_process_id(monitor->node, monitor->pid_number, monitor->pid_serial, monitor->creation, &heap);
     term_put_tuple_element(control_message, 2, external_pid);
 
@@ -542,7 +550,7 @@ term dist_monitor(struct DistConnection *conn_obj, term from_pid, term target_pr
     }
     if (term_is_local_pid(target_process_pid)) {
         target_process_id = term_to_local_process_id(target_process_pid);
-    } else {
+    } else if (UNLIKELY(!dist_is_previous_instance_pid(target_process_pid, ctx->global))) {
         RAISE_ERROR(BADARG_ATOM);
     }
     struct RemoteMonitor *monitor = malloc(sizeof(struct RemoteMonitor));
@@ -604,7 +612,8 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             }
             term from_pid = term_get_tuple_element(control, 1);
             term to_pid = term_get_tuple_element(control, 2);
-            if (UNLIKELY(!term_is_local_pid(to_pid))) {
+            const bool is_previous_instance = dist_is_previous_instance_pid(to_pid, ctx->global);
+            if (UNLIKELY(!term_is_local_pid(to_pid) && !is_previous_instance)) {
                 RAISE_ERROR(BADARG_ATOM);
             }
             struct Monitor *remote_link = monitor_link_new(from_pid);
@@ -614,12 +623,12 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             struct LinkRemoteMonitor *link = CONTAINER_OF(remote_link, struct LinkRemoteMonitor, monitor);
             link->connection_id = conn_obj->id;
 
-            Context *target = globalcontext_get_process_lock(ctx->global, term_to_local_process_id(to_pid));
+            Context *target = is_previous_instance ? NULL : globalcontext_get_process_lock(ctx->global, term_to_local_process_id(to_pid));
             if (LIKELY(target)) {
                 mailbox_send_monitor_signal(target, MonitorSignal, remote_link);
                 globalcontext_get_process_unlock(ctx->global, target);
             } else {
-                dist_enqueue_exit_message(term_to_local_process_id(to_pid), link, NOPROC_ATOM, conn_obj, ctx->global);
+                dist_enqueue_exit_message(to_pid, link, NOPROC_ATOM, conn_obj, ctx->global);
                 monitor_destroy(remote_link);
             }
             break;
@@ -678,6 +687,9 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
                 RAISE_ERROR(BADARG_ATOM);
             }
             term target = term_get_tuple_element(control, 2);
+            if (dist_is_previous_instance_pid(target, ctx->global)) {
+                break;
+            }
             if (UNLIKELY(!term_is_local_pid(target))) {
                 RAISE_ERROR(BADARG_ATOM);
             }
@@ -776,6 +788,9 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             control = roots[2];
             term from_pid = term_get_tuple_element(control, 1);
             term to_pid = term_get_tuple_element(control, 2);
+            if (dist_is_previous_instance_pid(to_pid, ctx->global)) {
+                break;
+            }
             if (UNLIKELY(!term_is_local_pid(to_pid))) {
                 RAISE_ERROR(BADARG_ATOM);
             }
@@ -812,6 +827,9 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
                 RAISE_ERROR(BADARG_ATOM);
             }
             term to_pid = term_get_tuple_element(control, 3);
+            if (dist_is_previous_instance_pid(to_pid, ctx->global)) {
+                break;
+            }
             if (UNLIKELY(!term_is_local_pid(to_pid))) {
                 RAISE_ERROR(BADARG_ATOM);
             }
@@ -978,7 +996,7 @@ void dist_send_payload_exit(struct LinkRemoteMonitor *monitor, term reason, Cont
     LIST_FOR_EACH (item, dist_connections) {
         struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
         if (dist_connection->id == monitor->connection_id) {
-            dist_enqueue_exit_message(ctx->process_id, monitor, reason, dist_connection, ctx->global);
+            dist_enqueue_exit_message(term_from_local_process_id(ctx->process_id), monitor, reason, dist_connection, ctx->global);
             break;
         }
     }
