@@ -108,6 +108,12 @@ fn main() {
     );
     println!(
         "cargo:rerun-if-changed={}",
+        atomvm_root
+            .join("src/platforms/generic_unix/main.c")
+            .display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
         atomvm_root.join("src/platforms/emscripten/src").display()
     );
     println!("cargo:rustc-check-cfg=cfg(emscripten_shim)");
@@ -338,7 +344,14 @@ fn main() {
         .include(atomvm_root.join("src/platforms/generic_unix/lib"))
         .flag("-std=c11")
         .warnings(true);
-    let mut shims = vec![(shim, "avm_shim")];
+    let mut generic_unix_shim = cc::Build::new();
+    generic_unix_shim
+        .file(manifest_dir.join("csrc/generic_unix_shim.c"))
+        .include(atomvm_root.join("src"))
+        .include(atomvm_root.join("src/platforms/generic_unix/lib"))
+        .flag("-std=gnu11")
+        .warnings(false);
+    let mut shims = vec![(shim, "avm_shim"), (generic_unix_shim, "generic_unix_shim")];
     // The emscripten platform needs the MbedTLS headers
     if let Some(prefix) = mbedtls_prefix {
         let mut shim = cc::Build::new();
