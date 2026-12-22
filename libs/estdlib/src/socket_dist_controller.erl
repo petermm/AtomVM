@@ -198,7 +198,9 @@ recv_data_loop(
         {select, {select_info, recv, SelectHandle}} when is_reference(SelectHandle) ->
             {ok, State#state{select_handle = SelectHandle}};
         {error, closed} ->
-            {stop, normal, State};
+            % not normal, so that the linked connection process terminates as well and net_kernel
+            % can connect to this node again
+            {stop, shutdown, State};
         {error, Reason} ->
             {stop, {recv_error, Reason}, State}
     end.
