@@ -30,7 +30,7 @@
 %%-----------------------------------------------------------------------------
 -module(erts_internal).
 
--export([mc_iterator/1, mc_refill/1, cmp_term/2]).
+-export([mc_iterator/1, mc_refill/1, cmp_term/2, abort_pending_connection/2]).
 
 %%-----------------------------------------------------------------------------
 %% @param   MapOrIter   a map or a map iterator to iterate over
@@ -109,4 +109,20 @@ mc_refill([Path | Map]) ->
 %%-----------------------------------------------------------------------------
 -spec cmp_term(A :: term(), B :: term()) -> -1 | 0 | 1.
 cmp_term(_A, _B) ->
+    erlang:nif_error(undefined).
+
+%%-----------------------------------------------------------------------------
+%% @param   Node        node that could not be connected
+%% @param   DHandle     handle that `net_kernel' received in the connect message
+%% @returns `false' if the node was connected in the meantime, `true' otherwise
+%% @doc     Abort a connection that was requested by a process.
+%%
+%% Messages that were waiting for the connection are dropped, and processes that
+%% linked to a process of this node receive an exit signal with reason
+%% `noconnection'. This is a helper for `net_kernel' and is not meant to be
+%% called directly.
+%% @end
+%%-----------------------------------------------------------------------------
+-spec abort_pending_connection(Node :: node(), DHandle :: reference()) -> boolean().
+abort_pending_connection(_Node, _DHandle) ->
     erlang:nif_error(undefined).

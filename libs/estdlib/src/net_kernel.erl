@@ -239,10 +239,6 @@ handle_call(
             {reply, ok, State0#state{
                 connections = maps:put(OtherNode, {pending, ConnPid, undefined}, Connections)
             }};
-        {ok, {pending, undefined, DHandle}} ->
-            {reply, ok, State0#state{
-                connections = maps:put(OtherNode, {pending, ConnPid, DHandle}, Connections)
-            }};
         {ok, {pending, OtherConnPid, DHandle}} when OtherNode > ThisNode ->
             {reply, {ok_simultaneous, OtherConnPid}, State0#state{
                 connections = maps:update(OtherNode, {pending, ConnPid, DHandle}, Connections)
@@ -319,11 +315,18 @@ handle_info(
     {noreply, State#state{accept_pid = NewAcceptPid}};
 handle_info({'EXIT', Pid, _Reason}, #state{connections = Connections} = State) ->
     NewConnections = maps:filter(
-        fun(_Node, Status) ->
+        fun(Node, Status) ->
             case Status of
-                {alive, Pid, _Address} -> false;
-                {pending, Pid, _DHandle} -> false;
-                _ -> true
+                {alive, Pid, _Address} ->
+                    false;
+                {pending, Pid, undefined} ->
+                    false;
+                {pending, Pid, DHandle} ->
+                    % break links that were waiting for the connection
+                    erts_internal:abort_pending_connection(Node, DHandle),
+                    false;
+                _ ->
+                    true
             end
         end,
         Connections
@@ -338,11 +341,14 @@ handle_info(
     NewConnections =
         case maps:find(OtherNode, Connections) of
             error ->
-                ProtoDist:setup(OtherNode, normal, MyNode, Longnames, ?SETUPTIME),
-                maps:put(OtherNode, {pending, undefined, DHandle}, Connections);
+                SetupPid = ProtoDist:setup(OtherNode, normal, MyNode, Longnames, ?SETUPTIME),
+                maps:put(OtherNode, {pending, SetupPid, DHandle}, Connections);
             {ok, {pending, ConnPid, _}} ->
                 maps:put(OtherNode, {pending, ConnPid, DHandle}, Connections);
             {ok, {alive, _ConnPid, _Address}} ->
+                % if DHandle is still pending, the previous connection was just lost and its process
+                % did not terminate yet
+                erts_internal:abort_pending_connection(OtherNode, DHandle),
                 Connections
         end,
     {noreply, State#state{connections = NewConnections}}.

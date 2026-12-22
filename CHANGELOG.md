@@ -154,6 +154,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `atomvm:read_priv/2` returning a binary that extends past its pack entry, reading other
   entries or memory after the pack, when the entry's recorded size is corrupt; it now raises
   `invalid_avm`. A resource that is genuinely absent still returns `undefined`
+- Fixed a node that could not be reached never being tried again, and links with its processes
+  never being broken: linked processes now receive an exit signal with reason `noconnection`
+- Fixed messages and links to a process of another node failing while the connection is being set up
+- Fixed the exit of a process that terminates while the connection is being set up not reaching the
+  processes of the other node that it linked to
 - Fixed `gen_server` returning an error instead of `ignore` when `init/1` returns `ignore`
 - Fixed `gen_server` start when `init/1` stops, crashes or returns a bad value: like OTP, the
   server now exits with that reason, which a linked caller receives, and the start returns
