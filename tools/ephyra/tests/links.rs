@@ -9,16 +9,18 @@
 //!
 //! The model also plays another node, whose processes are linked with packets
 //! of the distribution protocol. They trap exits, and handle packets when a
-//! case says so.
+//! case says so. The connection with that node can be lost: linked processes
+//! then get an exit signal with reason `noconnection`.
 
 use atomvm_ephyra::{
     encode_links_op, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
     LINKS_OLD_SLOT, LINKS_REMOTE_SLOTS, LINKS_SLOTS,
 };
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
 
 const NORMAL: u8 = 0;
 const NOPROC: u8 = 4;
+const NOCONNECTION: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Message {
@@ -115,15 +117,46 @@ struct Step {
 #[derive(Clone, Debug)]
 enum Signal {
     Message(Message),
-    AliasMessage { reference: u8, payload: u8 },
-    Link { from: u8 },
-    Unlink { from: u8, id: u32 },
-    UnlinkAck { from: u8, id: u32 },
-    LinkExit { from: u8, reason: u8 },
-    Monitor { reference: u8, from: u8 },
-    Demonitor { reference: u8 },
-    Down { reference: u8, from: u8, reason: u8 },
-    InfoRequest { from: u8, query: InfoQuery },
+    AliasMessage {
+        reference: u8,
+        payload: u8,
+    },
+    /// The connection only matters for links from the other node.
+    Link {
+        from: u8,
+        connection: u32,
+    },
+    Unlink {
+        from: u8,
+        id: u32,
+    },
+    UnlinkAck {
+        from: u8,
+        id: u32,
+    },
+    LinkExit {
+        from: u8,
+        reason: u8,
+    },
+    ConnectionLost {
+        connection: u32,
+    },
+    Monitor {
+        reference: u8,
+        from: u8,
+    },
+    Demonitor {
+        reference: u8,
+    },
+    Down {
+        reference: u8,
+        from: u8,
+        reason: u8,
+    },
+    InfoRequest {
+        from: u8,
+        query: InfoQuery,
+    },
     InfoAnswer(Answer),
 }
 
@@ -143,6 +176,9 @@ struct Process {
     inbox: Vec<Signal>,
     messages: Vec<Message>,
     links: BTreeMap<u8, Link>,
+    /// Connection that each link to the other node was set up on. The entries
+    /// of removed links are not used.
+    connections: BTreeMap<u8, u32>,
     /// Target and whether it is monitored by name, by ref.
     monitoring: BTreeMap<u8, (u8, bool)>,
     monitored_by: BTreeMap<u8, u8>,
@@ -156,6 +192,25 @@ impl Process {
             .filter(|(_, link)| **link == Link::Active)
             .map(|(slot, _)| *slot)
             .collect()
+    }
+
+    /// Handles a link signal. It is ignored even if there is an outstanding
+    /// unlink: the sender has not received that unlink yet.
+    fn add_link(&mut self, from: u8, connection: u32) {
+        if let Entry::Vacant(entry) = self.links.entry(from) {
+            entry.insert(Link::Active);
+            self.connections.insert(from, connection);
+        }
+    }
+
+    /// Returns the processes of the active links that were removed.
+    fn remove_links_of(&mut self, connection: u32) -> Vec<u8> {
+        let connections = &self.connections;
+        let is_lost = |slot: u8| slot >= LINKS_SLOTS && connections.get(&slot) == Some(&connection);
+        let mut active = self.active_links();
+        active.retain(|slot| is_lost(*slot));
+        self.links.retain(|slot, _| !is_lost(*slot));
+        active
     }
 
     fn sorted_monitored_by(&self) -> Vec<u8> {
@@ -198,6 +253,9 @@ struct Model {
     processes: Vec<Option<Process>>,
     ref_owners: Vec<u8>,
     next_unlink_id: u32,
+    connected: bool,
+    /// Number of the current or last connection.
+    connection: u32,
     remotes: Vec<Option<BTreeMap<u8, Link>>>,
     from_remote: VecDeque<(u8, Signal)>,
     to_remote: Vec<VecDeque<Signal>>,
@@ -212,6 +270,8 @@ impl Model {
             processes: (0..LINKS_SLOTS).map(|_| Some(Process::default())).collect(),
             ref_owners: Vec::new(),
             next_unlink_id: 0,
+            connected: true,
+            connection: 0,
             remotes: (0..LINKS_REMOTE_SLOTS)
                 .map(|_| Some(BTreeMap::new()))
                 .collect(),
@@ -226,9 +286,19 @@ impl Model {
         self.processes[slot as usize].as_mut()
     }
 
-    /// Returns false when the target is dead.
+    /// Signals about a link are not sent on another connection than the one it
+    /// was set up on.
+    fn can_send_on(&self, target: u8, connection: Option<&u32>) -> bool {
+        target < LINKS_SLOTS || (self.connected && connection == Some(&self.connection))
+    }
+
+    /// Returns false when the target is dead. Signals to the other node are
+    /// dropped when it is not connected.
     fn send(&mut self, target: u8, signal: Signal) -> bool {
         if target >= LINKS_SLOTS {
+            if !self.connected {
+                return true;
+            }
             self.to_remote[(target - LINKS_SLOTS) as usize].push_back(signal);
             return true;
         }
@@ -277,11 +347,7 @@ impl Model {
                     }
                 }
             }
-            // Ignored even if there is an outstanding unlink: the sender has
-            // not received that unlink yet
-            Signal::Link { from } => {
-                process.links.entry(from).or_insert(Link::Active);
-            }
+            Signal::Link { from, connection } => process.add_link(from, connection),
             Signal::Unlink { from, id } => {
                 if process.links.get(&from) == Some(&Link::Active) {
                     process.links.remove(&from);
@@ -300,6 +366,19 @@ impl Model {
                     } else if reason != NORMAL {
                         return Some(reason);
                     }
+                }
+            }
+            Signal::ConnectionLost { connection } => {
+                let reason = NOCONNECTION;
+                let lost = process.remove_links_of(connection);
+                if process.trap_exit {
+                    let exits = lost.iter().map(|from| Message::Exit {
+                        from: *from,
+                        reason,
+                    });
+                    process.messages.extend(exits);
+                } else if !lost.is_empty() {
+                    return Some(reason);
                 }
             }
             Signal::Monitor { reference, from } => {
@@ -343,8 +422,9 @@ impl Model {
         // Signals that change what other processes must be told
         for signal in std::mem::take(&mut process.inbox) {
             match signal {
-                Signal::Link { from } => {
-                    process.links.entry(from).or_insert(Link::Active);
+                Signal::Link { from, connection } => process.add_link(from, connection),
+                Signal::ConnectionLost { connection } => {
+                    process.remove_links_of(connection);
                 }
                 Signal::Unlink { from, id } => {
                     if process.links.get(&from) == Some(&Link::Active) {
@@ -373,7 +453,7 @@ impl Model {
             }
         }
         for (target, link) in process.links {
-            if link == Link::Active {
+            if link == Link::Active && self.can_send_on(target, process.connections.get(&target)) {
                 self.send(target, Signal::LinkExit { from: slot, reason });
             }
         }
@@ -394,7 +474,7 @@ impl Model {
 
     fn packet(&self, signal: &Signal) -> Packet {
         let (kind, from, arg) = match *signal {
-            Signal::Link { from } => (1, from, 0),
+            Signal::Link { from, .. } => (1, from, 0),
             Signal::LinkExit { from, reason } => (2, from, reason),
             // The shim encodes ids of local processes as indexes
             Signal::Unlink { from, id } if from < LINKS_SLOTS => {
@@ -423,9 +503,35 @@ impl Model {
     /// sent.
     fn remote_step(&mut self, op: LinksOp) -> Option<(u8, Packet)> {
         match op {
+            LinksOp::Disconnect => {
+                if self.connected {
+                    self.connected = false;
+                    self.from_remote.clear();
+                    self.to_remote.iter_mut().for_each(VecDeque::clear);
+                    self.remotes.iter_mut().flatten().for_each(BTreeMap::clear);
+                    let connection = self.connection;
+                    for process in self.processes.iter_mut().flatten() {
+                        process.inbox.push(Signal::ConnectionLost { connection });
+                    }
+                }
+                None
+            }
+            LinksOp::Connect => {
+                if !self.connected {
+                    self.connected = true;
+                    self.connection += 1;
+                }
+                None
+            }
+            // The other node does not connect by itself
+            LinksOp::RemoteLink(..) if !self.connected => None,
             LinksOp::RemoteLink(slot, target) => {
+                let connection = self.connection;
                 if self.remote(slot)?.insert(target, Link::Active) != Some(Link::Active) {
-                    let signal = Signal::Link { from: slot };
+                    let signal = Signal::Link {
+                        from: slot,
+                        connection,
+                    };
                     self.from_remote.push_back((target, signal));
                 }
                 None
@@ -454,7 +560,8 @@ impl Model {
             LinksOp::FromRemote => {
                 let (target, signal) = self.from_remote.pop_front()?;
                 let packet = self.packet(&signal);
-                if let (false, Signal::Link { from }) = (self.send(target, signal.clone()), signal)
+                if let (false, Signal::Link { from, .. }) =
+                    (self.send(target, signal.clone()), signal)
                 {
                     let (reason, dead) = (NOPROC, target);
                     self.send(from, Signal::LinkExit { from: dead, reason });
@@ -468,11 +575,11 @@ impl Model {
                 }
                 let packet = self.packet(&signal);
                 let answer = match (self.remote(slot), signal) {
-                    (Some(links), Signal::Link { from }) => {
+                    (Some(links), Signal::Link { from, .. }) => {
                         links.entry(from).or_insert(Link::Active);
                         None
                     }
-                    (None, Signal::Link { from }) => {
+                    (None, Signal::Link { from, .. }) => {
                         let reason = NOPROC;
                         Some((from, Signal::LinkExit { from: slot, reason }))
                     }
@@ -523,7 +630,9 @@ impl Model {
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
             | LinksOp::FromRemote
-            | LinksOp::ToRemote(_) => unreachable!("see remote_step"),
+            | LinksOp::ToRemote(_)
+            | LinksOp::Disconnect
+            | LinksOp::Connect => unreachable!("see remote_step"),
         };
         let owner_matches = reference.map_or(true, |(reference, own)| {
             self.ref_owners
@@ -541,15 +650,28 @@ impl Model {
             LinksOp::Link(_, target) => {
                 let is_missing = match target {
                     LINKS_OLD_SLOT => true,
-                    _ => target < LINKS_SLOTS && self.get(target).is_none(),
+                    _ if target >= LINKS_SLOTS => !self.connected,
+                    _ => self.get(target).is_none(),
                 };
-                if is_missing {
-                    // AtomVM does not send an exit signal like OTP
+                let connection = self.connection;
+                let process = self.get(slot).unwrap();
+                let is_active = process.links.get(&target) == Some(&Link::Active);
+                if is_active && target >= LINKS_SLOTS {
+                    // Even if the connection was lost: the exit signal follows
+                    OpResult::True
+                } else if is_missing {
+                    // AtomVM does not send an exit signal like OTP. Without
+                    // net_kernel, it cannot connect to the other node.
+                    if target >= LINKS_SLOTS {
+                        process.links.remove(&target);
+                    }
                     OpResult::Raised
                 } else {
-                    let previous = self.get(slot).unwrap().links.insert(target, Link::Active);
-                    if previous != Some(Link::Active) {
-                        self.send(target, Signal::Link { from: slot });
+                    process.links.insert(target, Link::Active);
+                    process.connections.insert(target, connection);
+                    if !is_active {
+                        let from = slot;
+                        self.send(target, Signal::Link { from, connection });
                     }
                     OpResult::True
                 }
@@ -560,7 +682,10 @@ impl Model {
                     self.next_unlink_id += 1;
                     let links = &mut self.get(slot).unwrap().links;
                     links.insert(target, Link::Unlinking(id));
-                    if !self.send(target, Signal::Unlink { from: slot, id }) {
+                    let connection = self.get(slot).unwrap().connections.get(&target).copied();
+                    if self.can_send_on(target, connection.as_ref())
+                        && !self.send(target, Signal::Unlink { from: slot, id })
+                    {
                         self.get(slot).unwrap().links.remove(&target);
                     }
                 }
@@ -707,7 +832,9 @@ impl Model {
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
             | LinksOp::FromRemote
-            | LinksOp::ToRemote(_) => {
+            | LinksOp::ToRemote(_)
+            | LinksOp::Disconnect
+            | LinksOp::Connect => {
                 let packet = self.remote_step(op);
                 if let (LinksOp::FromRemote, Some((to, packet))) = (op, &packet) {
                     encoded = [12, packet.kind, packet.from, *to, packet.arg];
@@ -1001,6 +1128,72 @@ fn pending_remote_unlink_is_acknowledged_at_exit() {
         FromRemote,
         Exit(0, 1),
         ToRemote(4),
+        ToRemote(4),
+    ]);
+}
+
+#[test]
+fn lost_connection_sends_noconnection_to_linked_processes() {
+    use LinksOp::*;
+    check_ops(&[
+        TrapExit(0, true),
+        Link(0, 4),
+        Link(0, 5),
+        Link(1, 4),
+        RemoteLink(5, 2),
+        FromRemote,
+        Disconnect,
+        Receive(0),
+        Process(1),
+        Process(2),
+        Process(3),
+    ]);
+}
+
+#[test]
+fn lost_connection_does_not_break_links_of_the_next_one() {
+    use LinksOp::*;
+    check_ops(&[
+        TrapExit(0, true),
+        Link(0, 4),
+        Unlink(0, 4),
+        Disconnect,
+        Connect,
+        Link(0, 4),
+        ToRemote(4),
+        Receive(0),
+        Exit(0, 1),
+        ToRemote(4),
+    ]);
+}
+
+#[test]
+fn unlink_is_not_sent_on_another_connection() {
+    use LinksOp::*;
+    check_ops(&[
+        Link(0, 4),
+        Disconnect,
+        Connect,
+        RemoteLink(4, 0),
+        FromRemote,
+        Unlink(0, 4),
+        ToRemote(4),
+        Process(0),
+        Exit(0, 1),
+        ToRemote(4),
+    ]);
+}
+
+#[test]
+fn exit_after_reconnection_is_sent_to_processes_that_linked_again() {
+    use LinksOp::*;
+    check_ops(&[
+        Link(0, 4),
+        Disconnect,
+        Connect,
+        RemoteLink(4, 0),
+        FromRemote,
+        Exit(0, 1),
         ToRemote(4),
     ]);
 }

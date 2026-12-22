@@ -12130,6 +12130,10 @@ pub enum LinksOp {
     FromRemote,
     /// The other node handles the next packet for one of its processes.
     ToRemote(u8),
+    /// Lose the connection, and the packets that were not handled.
+    Disconnect,
+    /// Connect again, the processes of the other node are still the same.
+    Connect,
 }
 
 /// Second argument of `process_info/2`.
@@ -12206,6 +12210,8 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         | LinksOp::RemoteExit(..)
         | LinksOp::FromRemote => [12, 0, 0, 0, 0],
         LinksOp::ToRemote(slot) => [13, slot, 0, 0, 0],
+        LinksOp::Disconnect => [14, 0, 0, 0, 0],
+        LinksOp::Connect => [15, 0, 0, 0, 0],
     }
 }
 
@@ -12226,7 +12232,7 @@ pub fn links_case_support(case: &LinksCase) -> bool {
                 is_remote(slot) && target < LINKS_SLOTS
             }
             LinksOp::RemoteExit(slot, reason) => is_remote(slot) && reason <= 3,
-            LinksOp::FromRemote => true,
+            LinksOp::FromRemote | LinksOp::Disconnect | LinksOp::Connect => true,
             LinksOp::ToRemote(slot) => is_remote(slot),
             LinksOp::TrapExit(slot, _)
             | LinksOp::Demonitor { slot, .. }
@@ -12254,6 +12260,7 @@ pub fn links_case_metrics(case: &LinksCase, _size: usize) -> Vec<(&'static str, 
             "remote",
             count(|op| matches!(op, LinksOp::FromRemote | LinksOp::ToRemote(_))),
         ),
+        ("disconnects", count(|op| matches!(op, LinksOp::Disconnect))),
     ]
 }
 
@@ -12298,7 +12305,7 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             } else {
                 other
             };
-            ops.push(match g.index(if has_remote { 35 } else { 23 }) {
+            ops.push(match g.index(if has_remote { 39 } else { 23 }) {
                 0..=2 => LinksOp::Link(slot, linked),
                 3..=5 => LinksOp::Unlink(slot, linked),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
@@ -12362,8 +12369,17 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 27 => LinksOp::RemoteExit(remote, g.int(0u8..=3)),
                 28..=30 => LinksOp::FromRemote,
                 31..=34 => LinksOp::ToRemote(remote),
+                35 => LinksOp::Disconnect,
+                36..=38 => LinksOp::Connect,
                 _ => LinksOp::Process(slot),
             });
+            // Connect again while signals about the lost connection are pending
+            if matches!(ops.last(), Some(LinksOp::Disconnect))
+                && ops.len() < count
+                && g.bool_with(0.6)
+            {
+                ops.push(LinksOp::Connect);
+            }
             // The caller waits for the answer, let it continue most of the time
             if matches!(ops.last(), Some(LinksOp::Info(_, target, _)) if *target != slot)
                 && ops.len() < count

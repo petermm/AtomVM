@@ -4600,7 +4600,7 @@ static bool avm_shim_mailbox_is_term_signal_type(enum MessageType type)
 static bool avm_shim_mailbox_is_ref_signal_type(enum MessageType type)
 {
     return type == FlushMonitorSignal || type == FlushInfoMonitorSignal
-        || type == DemonitorSignal;
+        || type == DemonitorSignal || type == DistConnectionDownSignal;
 }
 
 static bool avm_shim_mailbox_is_immediate_ref_signal_type(enum MessageType type)
@@ -7536,6 +7536,8 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 //     of two items), items (4 bits each, see avm_shim_links_info_keys)
 //  12 packet from the other node: kind, from slot, to slot, id or reason (no slot)
 //  13 to other node: slot, takes the next packet for this process (no slot)
+//  14 lose the connection, with the packets that were not taken (no slot)
+//  15 connect again, to the same instance of the other node (no slot)
 // A process that waits for the answer to process_info can only process signals.
 // Slots 4 and 5 are processes of another node, and slot 6 had the creation of a
 // previous instance of this node. They can only be linked. The caller plays the
@@ -7548,10 +7550,10 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 // from slot and id or reason (only the kind if none), then for every slot
 // alive u8, and if alive: linked slots mask u8, monitored_by count u8 and slots,
 // alias count u8.
-// Reasons: 0 normal, 1 to 3 other atoms, 4 noproc.
+// Reasons: 0 normal, 1 to 3 other atoms, 4 noproc, 5 noconnection.
 #define AVM_SHIM_LINKS_SLOTS 4
 #define AVM_SHIM_LINKS_MAX_REFS 256
-#define AVM_SHIM_LINKS_REASONS 5
+#define AVM_SHIM_LINKS_REASONS 6
 #define AVM_SHIM_LINKS_REMOTE_SLOTS 2
 #define AVM_SHIM_LINKS_ALL_SLOTS 7
 #define AVM_SHIM_LINKS_CREATION 7
@@ -7586,8 +7588,9 @@ struct AvmShimLinks
     size_t refs_count;
     // Connection with the other node
     term node;
-    Context *dist_ctrl;
+    Context *dist_ctrl; // NULL when not connected
     void *connection;
+    void *lost_connection;
     struct AvmShimLinksPackets to_remote[AVM_SHIM_LINKS_REMOTE_SLOTS];
     int64_t unlink_ids[AVM_SHIM_LINKS_MAX_PACKETS];
     size_t unlink_ids_count;
@@ -7648,6 +7651,11 @@ static bool avm_shim_links_process(struct AvmShimLinks *s, uint8_t slot)
                 }
                 break;
             }
+            case DistConnectionDownSignal:
+                if (context_process_dist_connection_down_signal(ctx, CONTAINER_OF(signal, struct RefSignal, base)->ref_ticks)) {
+                    reprocess = true;
+                }
+                break;
             case MonitorSignal:
                 context_add_monitor(ctx, CONTAINER_OF(signal, struct MonitorPointerSignal, base)->monitor);
                 break;
@@ -7909,6 +7917,24 @@ static bool avm_shim_links_connect(struct AvmShimLinks *s)
         && avm_shim_links_dist_call(s, "erlang:dist_ctrl_get_data_notification/1", 1) == OK_ATOM;
 }
 
+static void avm_shim_links_disconnect(struct AvmShimLinks *s)
+{
+    if (!s->dist_ctrl) {
+        return;
+    }
+    scheduler_terminate(s->dist_ctrl);
+    s->dist_ctrl = NULL;
+    // Something may still have a reference to the resource when the node is connected again
+    if (s->lost_connection) {
+        enif_release_resource(s->lost_connection);
+    }
+    s->lost_connection = s->connection;
+    s->connection = NULL;
+    for (size_t i = 0; i < AVM_SHIM_LINKS_REMOTE_SLOTS; i++) {
+        s->to_remote[i].first = s->to_remote[i].count;
+    }
+}
+
 static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op)
 {
     const uint8_t kind = op[1];
@@ -7916,7 +7942,7 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
         return true;
     }
     Context *ctx = s->dist_ctrl;
-    if (kind > 4 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS || op[3] >= AVM_SHIM_LINKS_SLOTS
+    if (!ctx || kind > 4 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS || op[3] >= AVM_SHIM_LINKS_SLOTS
         || memory_ensure_free(ctx, 256) != MEMORY_GC_OK) {
         return false;
     }
@@ -7961,6 +7987,9 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
 static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
 {
     Context *ctx = s->dist_ctrl;
+    if (!ctx) {
+        return true;
+    }
     for (;;) {
         if (memory_ensure_free(ctx, 64) != MEMORY_GC_OK) {
             return false;
@@ -8038,6 +8067,15 @@ static bool avm_shim_links_to_remote(struct AvmShimLinks *s, uint8_t slot, struc
 static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struct AvmShimDescWriter *writer)
 {
     const uint8_t slot = op[1];
+    if (op[0] == 14 || op[0] == 15) {
+        if (op[0] == 14) {
+            avm_shim_links_disconnect(s);
+        } else if (!s->dist_ctrl && !avm_shim_links_connect(s)) {
+            return false;
+        }
+        return avm_shim_desc_write_u8(writer, 1) && avm_shim_desc_write_u8(writer, 0)
+            && avm_shim_links_write_answer(s, writer, term_invalid_term()) && avm_shim_desc_write_u8(writer, 0);
+    }
     if (op[0] == 12 || op[0] == 13) {
         return (op[0] == 13 || avm_shim_links_from_remote(s, op)) && avm_shim_desc_write_u8(writer, 1)
             && avm_shim_desc_write_u8(writer, 0) && avm_shim_links_write_answer(s, writer, term_invalid_term())
@@ -8230,6 +8268,7 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
             globalcontext_make_atom(glb, ATOM_STR("\x2", "r2")),
             globalcontext_make_atom(glb, ATOM_STR("\x2", "r3")),
             NOPROC_ATOM,
+            NOCONNECTION_ATOM,
         },
     };
     bool ok = true;
@@ -8255,11 +8294,9 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
             avm_shim_links_exit(s, i);
         }
     }
-    if (s->dist_ctrl) {
-        scheduler_terminate(s->dist_ctrl);
-    }
-    if (s->connection) {
-        enif_release_resource(s->connection);
+    avm_shim_links_disconnect(s);
+    if (s->lost_connection) {
+        enif_release_resource(s->lost_connection);
     }
     globalcontext_destroy(glb);
     free(s);
