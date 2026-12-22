@@ -39,6 +39,7 @@ test() ->
             ok = test_rpc_loop_from_beam(Platform),
             ok = test_autoconnect_fail(),
             ok = test_autoconnect_to_beam(Platform),
+            ok = test_reconnect_restarted_node(Platform),
             ok = test_groupleader(Platform),
             ok = test_link_remote_exit_remote(Platform),
             ok = test_link_remote_exit_local(Platform),
@@ -261,6 +262,49 @@ test_autoconnect_to_beam(Platform) ->
         end,
     net_kernel:stop(),
     ok.
+
+test_reconnect_restarted_node(Platform) ->
+    {ok, _NetKernelPid} = net_kernel:start(atomvm, #{name_domain => shortnames}),
+    erlang:set_cookie('AtomVM'),
+    [_, Host] = string:split(atom_to_list(node()), "@"),
+    OtpSname = ?OTP_SNAME,
+    Remote = {beam, list_to_atom(OtpSname ++ "@" ++ Host)},
+    Command =
+        "erl -sname " ++ OtpSname ++
+            " -setcookie AtomVM -noshell -eval \""
+            "register(beam, self()),"
+            "io:put_chars(<<114,101,97,100,121,13,10>>),"
+            "F = fun(G) ->"
+            " receive"
+            "   {Caller, ping} -> Caller ! {self(), pong}, G(G);"
+            "   halt -> erlang:halt()"
+            "   after 20000 -> erlang:halt()"
+            " end "
+            "end, "
+            "F(F).\"",
+    RemotePid = ping_and_halt(Platform, Command, Remote, undefined),
+    _ = ping_and_halt(Platform, Command, Remote, RemotePid),
+    net_kernel:stop(),
+    ok.
+
+ping_and_halt(Platform, Command, Remote, PreviousPid) ->
+    Obj = subprocess(Platform, Command),
+    "ready\r\n" = subprocess_line(Platform, Obj),
+    RemotePid = ping_until_pong(Remote, PreviousPid, 16),
+    Remote ! halt,
+    [] = subprocess_loop(Platform, Obj),
+    RemotePid.
+
+%% Messages are lost until this node finds out that the connection was lost. A tick, every 15 seconds,
+%% also does it, so stop before.
+ping_until_pong(_Remote, _PreviousPid, 0) ->
+    exit(timeout);
+ping_until_pong(Remote, PreviousPid, N) ->
+    Remote ! {self(), ping},
+    receive
+        {RemotePid, pong} when RemotePid =/= PreviousPid -> RemotePid
+    after 500 -> ping_until_pong(Remote, PreviousPid, N - 1)
+    end.
 
 start_apply_loop(Platform) ->
     {ok, _NetKernelPid} = net_kernel:start(atomvm, #{name_domain => shortnames}),

@@ -228,6 +228,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sends are queued and completed as the socket becomes writable, so `gen_tcp:recv/2,3`,
   `gen_tcp:close/1` and `gen_tcp:controlling_process/2` keep working meanwhile, and a pending send
   fails with `{error, closed}` when the socket is closed
+- Fixed a node that was restarted not being reachable for up to 15 seconds after its connection was
+  closed
 - `gen_udp:send/4` no longer blocks the process serving the socket while the send buffer is full
   on BSD sockets: datagrams are queued and sent as the socket becomes writable, so
   `gen_udp:recv/2,3` and `gen_udp:close/1` keep working meanwhile, and a pending send fails with
