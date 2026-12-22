@@ -620,6 +620,7 @@ struct Test tests[] = {
     TEST_CASE_EXPECTED(spawn_opt_link_throw, 1),
     TEST_CASE_EXPECTED(spawn_opt_monitor_error, 1),
     TEST_CASE_EXPECTED(link_kill_parent, 1),
+    TEST_CASE(test_spawn_after_kill),
     TEST_CASE_EXPECTED(link_throw, 1),
     TEST_CASE_EXPECTED(unlink_error, 1),
     TEST_CASE(trap_exit_flag),

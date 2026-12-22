@@ -174,6 +174,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on targets whose float conversion shims flush denormals (such as RP2040)
 - Fixed float segments at a bit offset that is not a multiple of 8, which raised `badarg` on
   construction and did not match
+- Fixed a crash with the JIT when a process was spawned while another one was being killed: the new
+  process could run the code of the killed one
 - Fixed the x86_64 JIT failing to compile a float segment of variable size
 - Fixed integer segments wider than 64 bits being written at the end of the binary under
   construction instead of in their own field when other segments followed them, and raising

@@ -605,6 +605,7 @@ compile_erlang(spawn_opt_link_normal)
 compile_erlang(spawn_opt_link_throw)
 compile_erlang(spawn_opt_monitor_error)
 compile_erlang(link_kill_parent)
+compile_erlang(test_spawn_after_kill)
 compile_erlang(link_throw)
 compile_erlang(unlink_error)
 compile_erlang(trap_exit_flag)
@@ -1181,6 +1182,7 @@ set(erlang_test_beams
     spawn_opt_link_throw.beam
     spawn_opt_monitor_error.beam
     link_kill_parent.beam
+    test_spawn_after_kill.beam
     link_throw.beam
     unlink_error.beam
     trap_exit_flag.beam

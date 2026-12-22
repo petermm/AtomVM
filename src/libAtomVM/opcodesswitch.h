@@ -1763,6 +1763,11 @@ schedule_in:
             Context *new_ctx = native_pc(ctx, &jit_state, &module_native_interface);
             TRACE("returning from native code at %p, ctx = %p, new_ctx = %p, jit_state.continuation = %p\n", (void *) native_pc, (void *) ctx, (void *) new_ctx, (void *) jit_state.continuation);
             remaining_reductions = jit_state.remaining_reductions;
+            if (UNLIKELY(new_ctx == (Context *) &jit_state)) {
+                // ctx was terminated
+                ctx = scheduler_run(glb);
+                goto schedule_in;
+            }
             if (UNLIKELY(new_ctx != ctx)) {
                 ctx = new_ctx;
                 goto schedule_in;

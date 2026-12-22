@@ -294,13 +294,13 @@ static Context *jit_terminate_context(Context *ctx, JITState *jit_state)
 {
     TRACE("jit_terminate_context: ctx->process_id = %" PRId32 "\n", ctx->process_id);
     TRACE("-- Code execution finished for %" PRId32 "--\n", ctx->process_id);
-    GlobalContext *global = ctx->global;
     if (ctx->leader) {
-        scheduler_stop_all(global);
+        scheduler_stop_all(ctx->global);
     }
     scheduler_terminate(ctx);
-    jit_state->remaining_reductions = 0;
-    return scheduler_run(global);
+    // ctx may be freed and its address reused by the next process. Callers compare the result with
+    // ctx, so return a value that is never a context and let the main loop schedule.
+    return (Context *) jit_state;
 }
 
 static Context *jit_handle_error(Context *ctx, JITState *jit_state, int offset)
