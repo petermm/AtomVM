@@ -160,6 +160,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed the exit of a process that terminates while the connection is being set up not reaching the
   processes of the other node that it linked to
 - Fixed `gen_server` returning an error instead of `ignore` when `init/1` returns `ignore`
+- Fixed the connection with another node being closed when it linked to, monitored or sent a message
+  to a pid from before this node was restarted: links and monitors are now answered with `noproc`,
+  and messages are dropped
 - Fixed `gen_server` start when `init/1` stops, crashes or returns a bad value: like OTP, the
   server now exits with that reason, which a linked caller receives, and the start returns
   `{error, Reason}` with the exit reason instead of `{unexpected_reply_from_init, _}` or
