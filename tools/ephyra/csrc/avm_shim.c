@@ -5142,6 +5142,57 @@ static void avm_shim_module_query_close(GlobalContext *glb, Context *ctx, Module
     }
 }
 
+// Calls code:load_binary/3 through its registered NIF. Writes a status byte
+// (1 = returned, 0 = raised) followed by the descriptor of the returned term
+// or of the exception reason.
+bool avm_shim_code_load_binary(const uint8_t *beam, size_t beam_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const struct Nif *nif = nifs_get("code:load_binary/3");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, TERM_BOXED_REFC_BINARY_SIZE) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term argv[3] = {
+        globalcontext_make_atom(glb, ATOM_STR("\x6", "loaded")),
+        term_nil(),
+        term_from_const_binary(beam, beam_len, &heap, glb)
+    };
+    ctx->exception_reason = term_invalid_term();
+    term ret = nif->nif_ptr(ctx, 3, argv);
+    bool returned = !term_is_invalid_term(ret);
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, returned ? 1 : 0)
+        && avm_shim_write_term_desc(&writer, returned ? ret : ctx->exception_reason, glb, 0);
+    ctx->exception_reason = term_invalid_term();
+
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 // Loads a BEAM binary, queries module_get_type_by_index for every index in
 // the input array, and writes: a load success byte, then one term descriptor
 // per query. A failed module load writes a single 0 byte.

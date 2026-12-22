@@ -669,6 +669,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_code_load_binary(
+            beam: *const u8,
+            beam_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_module_type_run(
             beam: *const u8,
             beam_len: usize,
@@ -7817,7 +7824,8 @@ fn encode_atoms_long(atoms: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Encodes a minimal loadable BEAM: AtU8 atoms, ImpT imports, ExpT exports
-/// and a Code chunk (28-byte header with zero labels, then int_call_end).
+/// and a Code chunk (header whose labels count covers every exported label,
+/// then int_call_end).
 pub fn encode_module_beam(case: &BeamCase) -> Vec<u8> {
     let mut atoms_data = Vec::new();
     let count = case.atoms.len() as i32;
@@ -7849,6 +7857,8 @@ pub fn encode_module_beam(case: &BeamCase) -> Vec<u8> {
     // info_size, version, opcode_max, labels, functions_count (5 words of
     // chunk data), followed by the instruction stream.
     let mut code_data = vec![0u8; 20];
+    let labels_count = case.exports.iter().map(|&(_, _, label)| label + 1).max();
+    code_data[12..16].copy_from_slice(&labels_count.unwrap_or(0).to_be_bytes());
     code_data.push(3);
 
     encode_beam(&IffCase {
@@ -8560,6 +8570,511 @@ pub fn beam_cases() -> impl Gen<Value = BeamCase> {
         }
     })
     .with_shrink(shrink_beam_case)
+}
+
+// ---------------------------------------------------------------------------
+// Corrupt BEAM module tables
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleTable {
+    Atoms,
+    Imports,
+    Exports,
+    Locals,
+    Funs,
+    Code,
+}
+
+impl ModuleTable {
+    pub const ALL: [ModuleTable; 6] = [
+        ModuleTable::Atoms,
+        ModuleTable::Imports,
+        ModuleTable::Exports,
+        ModuleTable::Locals,
+        ModuleTable::Funs,
+        ModuleTable::Code,
+    ];
+
+    pub fn chunk_name(self) -> [u8; 4] {
+        match self {
+            ModuleTable::Atoms => *b"AtU8",
+            ModuleTable::Imports => *b"ImpT",
+            ModuleTable::Exports => *b"ExpT",
+            ModuleTable::Locals => *b"LocT",
+            ModuleTable::Funs => *b"FunT",
+            ModuleTable::Code => *b"Code",
+        }
+    }
+}
+
+/// The single defect of a corrupt module. Every variant makes a valid module
+/// invalid, see [`module_table_case_support`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleCorruption {
+    /// Required chunk that is not in the file.
+    Missing(ModuleTable),
+    /// Chunk payload cut to `len` bytes.
+    Truncated { table: ModuleTable, len: usize },
+    /// Raw value of the count field at the start of a table.
+    Count { table: ModuleTable, value: u32 },
+    /// The last atom claims one byte more than the table holds.
+    AtomLength,
+    /// Atom index of a table entry. `field` is the 32-bit word in the entry.
+    AtomIndex {
+        table: ModuleTable,
+        entry: usize,
+        field: usize,
+        value: u32,
+    },
+    /// Label of an exports, locals or funs entry.
+    EntryLabel {
+        table: ModuleTable,
+        entry: usize,
+        value: u32,
+    },
+    /// Operand of a label instruction.
+    CodeLabel { entry: usize, value: u32 },
+}
+
+/// A module with every table the loader indexes, and at most one corruption.
+/// Without corruption the module is valid and must load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleTableCase {
+    pub atoms: Vec<Vec<u8>>,
+    pub long_format: bool,
+    /// Module atom, function atom, arity.
+    pub imports: Vec<[u32; 3]>,
+    /// Function atom, arity, label.
+    pub exports: Vec<[u32; 3]>,
+    /// Same as exports. The chunk is optional.
+    pub locals: Option<Vec<[u32; 3]>>,
+    /// Function atom, arity, label, index, num free, old uniq. The chunk is
+    /// optional.
+    pub funs: Option<Vec<[u32; 6]>>,
+    pub labels_count: u32,
+    pub code_labels: Vec<u32>,
+    pub corruption: Option<ModuleCorruption>,
+}
+
+impl ModuleTableCase {
+    fn entries(&self, table: ModuleTable) -> Option<usize> {
+        match table {
+            ModuleTable::Atoms => Some(self.atoms.len()),
+            ModuleTable::Imports => Some(self.imports.len()),
+            ModuleTable::Exports => Some(self.exports.len()),
+            ModuleTable::Locals => self.locals.as_ref().map(Vec::len),
+            ModuleTable::Funs => self.funs.as_ref().map(Vec::len),
+            ModuleTable::Code => Some(self.code_labels.len()),
+        }
+    }
+}
+
+/// Encodes an unsigned operand as a compact term with the literal tag.
+fn encode_compact_literal(value: u32) -> Vec<u8> {
+    if value < 16 {
+        vec![(value as u8) << 4]
+    } else if value < 2048 {
+        vec![0x08 | (((value >> 8) as u8) << 5), value as u8]
+    } else {
+        // A leading zero byte would be needed for values with the top bit
+        // set, which are not generated.
+        let mut out = vec![0x18 | (2 << 5)];
+        out.extend_from_slice(&value.to_be_bytes());
+        out
+    }
+}
+
+fn encode_word_table<const N: usize>(entries: &[[u32; N]]) -> Vec<u8> {
+    let mut out = (entries.len() as u32).to_be_bytes().to_vec();
+    for word in entries.iter().flatten() {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Payload of one chunk, before corruption.
+fn module_table_payload(case: &ModuleTableCase, table: ModuleTable) -> Option<Vec<u8>> {
+    match table {
+        ModuleTable::Atoms => {
+            let count = case.atoms.len() as i32;
+            let mut out = if case.long_format { -count } else { count }
+                .to_be_bytes()
+                .to_vec();
+            out.extend(if case.long_format {
+                encode_atoms_long(&case.atoms)
+            } else {
+                encode_atoms_short(&case.atoms)
+            });
+            Some(out)
+        }
+        ModuleTable::Imports => Some(encode_word_table(&case.imports)),
+        ModuleTable::Exports => Some(encode_word_table(&case.exports)),
+        ModuleTable::Locals => case.locals.as_deref().map(encode_word_table),
+        ModuleTable::Funs => case.funs.as_deref().map(encode_word_table),
+        ModuleTable::Code => {
+            let mut out = vec![0u8; 20];
+            out[12..16].copy_from_slice(&case.labels_count.to_be_bytes());
+            for (i, &label) in case.code_labels.iter().enumerate() {
+                let operand = match case.corruption {
+                    Some(ModuleCorruption::CodeLabel { entry, value }) if entry == i => value,
+                    _ => label,
+                };
+                out.push(1);
+                out.extend(encode_compact_literal(operand));
+            }
+            out.push(3);
+            Some(out)
+        }
+    }
+}
+
+pub fn encode_module_table_case(case: &ModuleTableCase) -> Vec<u8> {
+    let put = |payload: &mut Vec<u8>, pos: usize, value: u32| {
+        payload[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+    };
+    let mut chunks = Vec::new();
+    for table in ModuleTable::ALL {
+        let Some(mut payload) = module_table_payload(case, table) else {
+            continue;
+        };
+        match case.corruption {
+            Some(ModuleCorruption::Missing(t)) if t == table => continue,
+            Some(ModuleCorruption::Truncated { table: t, len }) if t == table => {
+                payload.truncate(len)
+            }
+            Some(ModuleCorruption::Count { table: t, value }) if t == table => {
+                put(&mut payload, 0, value)
+            }
+            Some(ModuleCorruption::AtomLength) if table == ModuleTable::Atoms => {
+                // Dropping the last byte has the same effect as increasing the
+                // length, for both encodings.
+                payload.pop();
+            }
+            Some(ModuleCorruption::AtomIndex {
+                table: t,
+                entry,
+                field,
+                value,
+            }) if t == table => {
+                let words = if table == ModuleTable::Funs { 6 } else { 3 };
+                put(&mut payload, 4 + (entry * words + field) * 4, value);
+            }
+            Some(ModuleCorruption::EntryLabel {
+                table: t,
+                entry,
+                value,
+            }) if t == table => {
+                let words = if table == ModuleTable::Funs { 6 } else { 3 };
+                put(&mut payload, 4 + (entry * words + 2) * 4, value);
+            }
+            _ => {}
+        }
+        chunks.push(IffChunk {
+            name: table.chunk_name(),
+            data: payload,
+        });
+    }
+    encode_beam(&IffCase { chunks })
+}
+
+fn module_corruption_support(case: &ModuleTableCase, corruption: &ModuleCorruption) -> bool {
+    let max_atom = case.atoms.len() as u32;
+    let bad_atom = |value: u32| value == 0 || value > max_atom;
+    match *corruption {
+        ModuleCorruption::Missing(table) => {
+            !matches!(table, ModuleTable::Locals | ModuleTable::Funs)
+        }
+        ModuleCorruption::Truncated { table, len } => match table {
+            // Only the header of the code is checked when loading.
+            ModuleTable::Code => len < 20,
+            _ => module_table_payload(case, table).is_some_and(|payload| len < payload.len()),
+        },
+        ModuleCorruption::Count { table, value } => match table {
+            ModuleTable::Code => false,
+            // The first atom is the module name.
+            ModuleTable::Atoms if value == 0 => true,
+            ModuleTable::Atoms if case.long_format => value.wrapping_neg() as i32 > max_atom as i32,
+            ModuleTable::Atoms => value as i32 > max_atom as i32,
+            _ => case.entries(table).is_some_and(|len| value as usize > len),
+        },
+        ModuleCorruption::AtomLength => case.atoms.last().is_some_and(|atom| !atom.is_empty()),
+        ModuleCorruption::AtomIndex {
+            table,
+            entry,
+            field,
+            value,
+        } => {
+            !matches!(table, ModuleTable::Atoms | ModuleTable::Code)
+                && field <= usize::from(table == ModuleTable::Imports)
+                && case.entries(table).is_some_and(|len| entry < len)
+                && bad_atom(value)
+        }
+        ModuleCorruption::EntryLabel {
+            table,
+            entry,
+            value,
+        } => {
+            matches!(
+                table,
+                ModuleTable::Exports | ModuleTable::Locals | ModuleTable::Funs
+            ) && case.entries(table).is_some_and(|len| entry < len)
+                && value >= case.labels_count
+        }
+        ModuleCorruption::CodeLabel { entry, value } => {
+            entry < case.code_labels.len() && value >= case.labels_count && value < 0x8000_0000
+        }
+    }
+}
+
+#[ephyra::generator]
+pub fn module_table_case_support(case: &ModuleTableCase) -> bool {
+    let max_atom = case.atoms.len() as u32;
+    let atom_ok = |value: u32| value >= 1 && value <= max_atom;
+    let function_ok = |atom: u32, label: u32| atom_ok(atom) && label < case.labels_count;
+    !case.atoms.is_empty()
+        && case.atoms.len() <= 8
+        && case.atoms.iter().all(|a| a.len() <= 255)
+        && case.imports.len() <= 8
+        && case.imports.iter().all(|e| atom_ok(e[0]) && atom_ok(e[1]))
+        && case.exports.len() <= 8
+        && case.exports.iter().all(|e| function_ok(e[0], e[2]))
+        && case
+            .locals
+            .iter()
+            .flatten()
+            .all(|e| function_ok(e[0], e[2]))
+        && case.funs.iter().flatten().all(|e| function_ok(e[0], e[2]))
+        && case.code_labels.len() <= 8
+        && case.code_labels.iter().all(|&l| l < case.labels_count)
+        && case
+            .corruption
+            .as_ref()
+            .map_or(true, |c| module_corruption_support(case, c))
+}
+
+pub fn module_table_case_metrics(
+    case: &ModuleTableCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    let is = |matched: bool| if matched { 1.0 } else { 0.0 };
+    let c = &case.corruption;
+    vec![
+        ("beam_len", encode_module_table_case(case).len() as f64),
+        ("valid", is(c.is_none())),
+        ("missing", is(matches!(c, Some(ModuleCorruption::Missing(_))))),
+        ("truncated", is(matches!(c, Some(ModuleCorruption::Truncated { .. })))),
+        ("count", is(matches!(c, Some(ModuleCorruption::Count { .. })))),
+        ("atom_length", is(matches!(c, Some(ModuleCorruption::AtomLength)))),
+        ("atom_index", is(matches!(c, Some(ModuleCorruption::AtomIndex { .. })))),
+        ("entry_label", is(matches!(c, Some(ModuleCorruption::EntryLabel { .. })))),
+        ("code_label", is(matches!(c, Some(ModuleCorruption::CodeLabel { .. })))),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_table_case(case: &ModuleTableCase) -> Vec<ModuleTableCase> {
+    let mut candidates = Vec::new();
+    // Drop the last entry of each table, as long as the corruption still
+    // applies.
+    for table in ModuleTable::ALL {
+        let mut smaller = case.clone();
+        let dropped = match table {
+            ModuleTable::Atoms => smaller.atoms.pop().is_some(),
+            ModuleTable::Imports => smaller.imports.pop().is_some(),
+            ModuleTable::Exports => smaller.exports.pop().is_some(),
+            ModuleTable::Locals => smaller.locals.as_mut().is_some_and(|t| t.pop().is_some()),
+            ModuleTable::Funs => smaller.funs.as_mut().is_some_and(|t| t.pop().is_some()),
+            ModuleTable::Code => smaller.code_labels.pop().is_some(),
+        };
+        if dropped
+            && module_table_case_support(&smaller)
+            && encode_module_table_case(&smaller).len() < encode_module_table_case(case).len()
+        {
+            candidates.push(smaller);
+        }
+    }
+    candidates
+}
+
+fn gen_module_corruption(g: &mut Source, case: &ModuleTableCase) -> ModuleCorruption {
+    let max_atom = case.atoms.len() as u32;
+    let with_entries = |tables: &[ModuleTable]| -> Vec<ModuleTable> {
+        tables
+            .iter()
+            .copied()
+            .filter(|&t| case.entries(t).is_some_and(|len| len > 0))
+            .collect()
+    };
+    let gen_label = |g: &mut Source| match g.index(4) {
+        // the first label after the end of the labels table
+        0 | 1 => case.labels_count,
+        2 => case.labels_count + g.int(1u32..=2000),
+        _ => *g.pick(&[0xFFFFu32, 0x0100_0000, 0x7FFF_FFFF]),
+    };
+    let present: Vec<ModuleTable> = ModuleTable::ALL
+        .into_iter()
+        .filter(|&t| case.entries(t).is_some())
+        .collect();
+    match g.index(7) {
+        0 => ModuleCorruption::Missing(*g.pick(&[
+            ModuleTable::Atoms,
+            ModuleTable::Imports,
+            ModuleTable::Exports,
+            ModuleTable::Code,
+        ])),
+        1 => {
+            let table = *g.pick(&present);
+            let len = match table {
+                ModuleTable::Code => 20,
+                _ => module_table_payload(case, table).map_or(4, |payload| payload.len()),
+            };
+            ModuleCorruption::Truncated {
+                table,
+                len: g.int(0usize..len),
+            }
+        }
+        2 => {
+            let tables: Vec<ModuleTable> = present
+                .into_iter()
+                .filter(|&t| t != ModuleTable::Code)
+                .collect();
+            let table = *g.pick(&tables);
+            let len = case.entries(table).unwrap_or(0) as u32;
+            // The large counts wrap 32 bits when multiplied by the size of an
+            // entry (12 or 24 bytes).
+            let count = match g.index(4) {
+                0 | 1 => len + 1,
+                2 => len + g.int(1u32..=1000),
+                _ => *g.pick(&[0x2000_0000u32, 0x4000_0000, 0x7FFF_FFFF]),
+            };
+            let value = if table != ModuleTable::Atoms {
+                *g.pick(&[count, count, count, 0xFFFF_FFFF])
+            } else if g.bool_with(0.1) {
+                0
+            } else if case.long_format {
+                count.wrapping_neg()
+            } else {
+                count
+            };
+            ModuleCorruption::Count { table, value }
+        }
+        3 if case.atoms.last().is_some_and(|atom| !atom.is_empty()) => ModuleCorruption::AtomLength,
+        4 => {
+            let tables = with_entries(&[
+                ModuleTable::Imports,
+                ModuleTable::Exports,
+                ModuleTable::Locals,
+                ModuleTable::Funs,
+            ]);
+            if tables.is_empty() {
+                return ModuleCorruption::Missing(ModuleTable::Exports);
+            }
+            let table = *g.pick(&tables);
+            ModuleCorruption::AtomIndex {
+                table,
+                entry: g.int(0usize..case.entries(table).unwrap_or(1)),
+                field: if table == ModuleTable::Imports {
+                    g.index(2)
+                } else {
+                    0
+                },
+                value: *g.pick(&[0, max_atom + 1, max_atom + 2, 0xFFFF, 0x7FFF_FFFF, u32::MAX]),
+            }
+        }
+        5 => {
+            let tables = with_entries(&[
+                ModuleTable::Exports,
+                ModuleTable::Locals,
+                ModuleTable::Funs,
+            ]);
+            if tables.is_empty() {
+                return ModuleCorruption::Missing(ModuleTable::Imports);
+            }
+            let table = *g.pick(&tables);
+            ModuleCorruption::EntryLabel {
+                table,
+                entry: g.int(0usize..case.entries(table).unwrap_or(1)),
+                value: gen_label(g),
+            }
+        }
+        _ if !case.code_labels.is_empty() => ModuleCorruption::CodeLabel {
+            entry: g.int(0usize..case.code_labels.len()),
+            value: gen_label(g),
+        },
+        _ => ModuleCorruption::Missing(ModuleTable::Code),
+    }
+}
+
+#[ephyra::generator(module_table_case_support, metrics = module_table_case_metrics)]
+pub fn module_table_cases() -> impl Gen<Value = ModuleTableCase> {
+    (|g: &mut Source| {
+        let long_format = g.bool_with(0.5);
+        let atoms: Vec<Vec<u8>> = (0..g.int(1usize..=5))
+            .map(|_| {
+                let len = *g.pick(&[0usize, 1, 3, 15, 16, 40, 255]);
+                draw_bytes(g, len)
+            })
+            .collect();
+        let max_atom = atoms.len() as u32;
+        let labels_count = *g.pick(&[1u32, 2, 3, 15, 16, 17, 40]);
+        let functions = |g: &mut Source| -> Vec<[u32; 3]> {
+            (0..g.int(0usize..=4))
+                .map(|_| {
+                    [
+                        g.int(1u32..=max_atom),
+                        g.int(0u32..=10),
+                        g.int(0u32..labels_count),
+                    ]
+                })
+                .collect()
+        };
+        let imports = (0..g.int(0usize..=4))
+            .map(|_| {
+                [
+                    g.int(1u32..=max_atom),
+                    g.int(1u32..=max_atom),
+                    g.int(0u32..=10),
+                ]
+            })
+            .collect();
+        let exports = functions(g);
+        let locals = if g.bool_with(0.7) {
+            Some(functions(g))
+        } else {
+            None
+        };
+        let funs = if g.bool_with(0.7) {
+            Some(
+                functions(g)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, [atom, arity, label])| [atom, arity, label, i as u32, 0, 42])
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let code_labels = (0..g.int(0usize..=4))
+            .map(|_| g.int(0u32..labels_count))
+            .collect();
+        let mut case = ModuleTableCase {
+            atoms,
+            long_format,
+            imports,
+            exports,
+            locals,
+            funs,
+            labels_count,
+            code_labels,
+            corruption: None,
+        };
+        if g.bool_with(0.75) {
+            case.corruption = Some(gen_module_corruption(g, &case));
+        }
+        case
+    })
+    .with_shrink(shrink_module_table_case)
 }
 
 // ---------------------------------------------------------------------------
