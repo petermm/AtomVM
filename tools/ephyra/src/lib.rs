@@ -12081,7 +12081,8 @@ pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
 // ---------------------------------------------------------------------------
 
 pub const LINKS_SLOTS: u8 = 4;
-/// The next slots are processes of another node, that can only be linked.
+/// The next slots are processes of another node, that can only be linked and
+/// sent messages.
 pub const LINKS_REMOTE_SLOTS: u8 = 2;
 /// A process of a previous instance of the other node.
 pub const LINKS_OLD_SLOT: u8 = LINKS_SLOTS + LINKS_REMOTE_SLOTS;
@@ -12134,6 +12135,15 @@ pub enum LinksOp {
     Disconnect,
     /// Connect again, the processes of the other node are still the same.
     Connect,
+    /// The process that handles the connection is dead before `setnode/3`.
+    ConnectDead,
+    /// Send a payload to a process of the other node.
+    SendRemote(u8, u8, u8),
+    /// `net_kernel` fails to connect. Attempt 0 is the last one, and any of them
+    /// may have succeeded or failed already.
+    AbortConnect(u8),
+    /// Terminate `net_kernel`, or start it again.
+    NetKernel(bool),
 }
 
 /// Second argument of `process_info/2`.
@@ -12212,6 +12222,10 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::ToRemote(slot) => [13, slot, 0, 0, 0],
         LinksOp::Disconnect => [14, 0, 0, 0, 0],
         LinksOp::Connect => [15, 0, 0, 0, 0],
+        LinksOp::ConnectDead => [15, 1, 0, 0, 0],
+        LinksOp::SendRemote(slot, target, payload) => [16, slot, target, payload, 0],
+        LinksOp::AbortConnect(attempt) => [17, attempt, 0, 0, 0],
+        LinksOp::NetKernel(running) => [18, running as u8, 0, 0, 0],
     }
 }
 
@@ -12232,8 +12246,16 @@ pub fn links_case_support(case: &LinksCase) -> bool {
                 is_remote(slot) && target < LINKS_SLOTS
             }
             LinksOp::RemoteExit(slot, reason) => is_remote(slot) && reason <= 3,
-            LinksOp::FromRemote | LinksOp::Disconnect | LinksOp::Connect => true,
-            LinksOp::ToRemote(slot) => is_remote(slot),
+            LinksOp::FromRemote
+            | LinksOp::Disconnect
+            | LinksOp::Connect
+            | LinksOp::ConnectDead
+            | LinksOp::AbortConnect(_)
+            | LinksOp::NetKernel(_) => true,
+            LinksOp::SendRemote(slot, target, _) => {
+                slot < LINKS_SLOTS && (LINKS_SLOTS..=LINKS_OLD_SLOT).contains(&target)
+            }
+            LinksOp::ToRemote(slot) => is_remote(slot) || slot == LINKS_OLD_SLOT,
             LinksOp::TrapExit(slot, _)
             | LinksOp::Demonitor { slot, .. }
             | LinksOp::Alias { slot, .. }
@@ -12261,6 +12283,7 @@ pub fn links_case_metrics(case: &LinksCase, _size: usize) -> Vec<(&'static str, 
             count(|op| matches!(op, LinksOp::FromRemote | LinksOp::ToRemote(_))),
         ),
         ("disconnects", count(|op| matches!(op, LinksOp::Disconnect))),
+        ("aborts", count(|op| matches!(op, LinksOp::AbortConnect(_)))),
     ]
 }
 
@@ -12305,7 +12328,13 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             } else {
                 other
             };
-            ops.push(match g.index(if has_remote { 39 } else { 23 }) {
+            // Any process of the other node, or of its previous instance
+            let remote_or_old = if g.bool_with(0.1) {
+                LINKS_OLD_SLOT
+            } else {
+                remote
+            };
+            ops.push(match g.index(if has_remote { 45 } else { 23 }) {
                 0..=2 => LinksOp::Link(slot, linked),
                 3..=5 => LinksOp::Unlink(slot, linked),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
@@ -12368,15 +12397,22 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 25..=26 => LinksOp::RemoteUnlink(remote, slot),
                 27 => LinksOp::RemoteExit(remote, g.int(0u8..=3)),
                 28..=30 => LinksOp::FromRemote,
-                31..=34 => LinksOp::ToRemote(remote),
-                35 => LinksOp::Disconnect,
-                36..=38 => LinksOp::Connect,
+                31..=34 => LinksOp::ToRemote(remote_or_old),
+                35..=36 => LinksOp::Disconnect,
+                37..=39 => LinksOp::Connect,
+                40..=41 => LinksOp::SendRemote(slot, remote_or_old, g.int(0u8..=9)),
+                42..=43 => LinksOp::AbortConnect(if g.bool_with(0.7) { 0 } else { g.int(1u8..=2) }),
+                44 => match g.index(3) {
+                    0 => LinksOp::ConnectDead,
+                    1 => LinksOp::NetKernel(false),
+                    _ => LinksOp::NetKernel(true),
+                },
                 _ => LinksOp::Process(slot),
             });
             // Connect again while signals about the lost connection are pending
             if matches!(ops.last(), Some(LinksOp::Disconnect))
                 && ops.len() < count
-                && g.bool_with(0.6)
+                && g.bool_with(0.4)
             {
                 ops.push(LinksOp::Connect);
             }

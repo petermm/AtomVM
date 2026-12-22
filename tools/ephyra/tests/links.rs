@@ -10,7 +10,8 @@
 //! The model also plays another node, whose processes are linked with packets
 //! of the distribution protocol. They trap exits, and handle packets when a
 //! case says so. The connection with that node can be lost: linked processes
-//! then get an exit signal with reason `noconnection`.
+//! then get an exit signal with reason `noconnection`. This also happens when
+//! `net_kernel`, that the test plays too, cannot connect to that node.
 
 use atomvm_ephyra::{
     encode_links_op, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
@@ -112,6 +113,8 @@ struct Step {
     answer: Option<Answer>,
     packet: Option<Packet>,
     slots: Vec<Option<SlotState>>,
+    /// Number of resources that monitor `net_kernel`: a pending connection.
+    net_kernel_monitors: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +161,19 @@ enum Signal {
         query: InfoQuery,
     },
     InfoAnswer(Answer),
+    /// Message to a process of the other node.
+    Send {
+        from: u8,
+        payload: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Connection {
+    Lost,
+    /// `net_kernel` was asked to connect, signals wait for the connection.
+    Pending,
+    Up,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,9 +269,14 @@ struct Model {
     processes: Vec<Option<Process>>,
     ref_owners: Vec<u8>,
     next_unlink_id: u32,
-    connected: bool,
+    connection_state: Connection,
     /// Number of the current or last connection.
     connection: u32,
+    /// Whether `net_kernel` is running.
+    net_kernel: bool,
+    /// Numbers of the connections that `net_kernel` was asked for.
+    attempts: Vec<u32>,
+    /// The last one is the process of the previous instance, that is dead.
     remotes: Vec<Option<BTreeMap<u8, Link>>>,
     from_remote: VecDeque<(u8, Signal)>,
     to_remote: Vec<VecDeque<Signal>>,
@@ -270,13 +291,18 @@ impl Model {
             processes: (0..LINKS_SLOTS).map(|_| Some(Process::default())).collect(),
             ref_owners: Vec::new(),
             next_unlink_id: 0,
-            connected: true,
+            connection_state: Connection::Up,
             connection: 0,
+            net_kernel: true,
+            attempts: Vec::new(),
             remotes: (0..LINKS_REMOTE_SLOTS)
                 .map(|_| Some(BTreeMap::new()))
+                .chain([None])
                 .collect(),
             from_remote: VecDeque::new(),
-            to_remote: (0..LINKS_REMOTE_SLOTS).map(|_| VecDeque::new()).collect(),
+            to_remote: (LINKS_SLOTS..=LINKS_OLD_SLOT)
+                .map(|_| VecDeque::new())
+                .collect(),
             next_remote_unlink_id: 0,
             received_unlink_ids: Vec::new(),
         }
@@ -289,14 +315,59 @@ impl Model {
     /// Signals about a link are not sent on another connection than the one it
     /// was set up on.
     fn can_send_on(&self, target: u8, connection: Option<&u32>) -> bool {
-        target < LINKS_SLOTS || (self.connected && connection == Some(&self.connection))
+        target < LINKS_SLOTS
+            || (self.connection_state != Connection::Lost && connection == Some(&self.connection))
+    }
+
+    /// Ask `net_kernel` to connect if needed. Returns false if a signal for this
+    /// process cannot be sent.
+    fn connect_to(&mut self, target: u8) -> bool {
+        match self.connection_state {
+            // The creation is only known then
+            Connection::Up => target != LINKS_OLD_SLOT,
+            Connection::Pending => true,
+            Connection::Lost => {
+                if self.net_kernel {
+                    self.connection_state = Connection::Pending;
+                    self.connection += 1;
+                    self.attempts.push(self.connection);
+                }
+                self.net_kernel
+            }
+        }
+    }
+
+    fn lose_connection(&mut self) {
+        self.connection_state = Connection::Lost;
+        self.from_remote.clear();
+        self.to_remote.iter_mut().for_each(VecDeque::clear);
+        self.remotes.iter_mut().flatten().for_each(BTreeMap::clear);
+        let connection = self.connection;
+        for process in self.processes.iter_mut().flatten() {
+            process.inbox.push(Signal::ConnectionLost { connection });
+        }
+    }
+
+    fn abort_connect(&mut self, index: u8) -> OpResult {
+        let attempt = self.attempts.iter().rev().nth(index as usize).copied();
+        let Some(attempt) = attempt.filter(|_| self.net_kernel) else {
+            return OpResult::NotApplicable;
+        };
+        if attempt == self.connection {
+            match self.connection_state {
+                Connection::Up => return OpResult::False,
+                Connection::Pending => self.lose_connection(),
+                Connection::Lost => {}
+            }
+        }
+        OpResult::True
     }
 
     /// Returns false when the target is dead. Signals to the other node are
     /// dropped when it is not connected.
     fn send(&mut self, target: u8, signal: Signal) -> bool {
         if target >= LINKS_SLOTS {
-            if !self.connected {
+            if self.connection_state == Connection::Lost {
                 return true;
             }
             self.to_remote[(target - LINKS_SLOTS) as usize].push_back(signal);
@@ -409,6 +480,7 @@ impl Model {
                 process.waiting = false;
                 process.answer = Some(answer);
             }
+            Signal::Send { .. } => unreachable!("only sent to another node"),
         }
         None
     }
@@ -485,6 +557,7 @@ impl Model {
             }
             Signal::Unlink { from, id } => (3, from, id as u8),
             Signal::UnlinkAck { from, id } => (4, from, id as u8),
+            Signal::Send { from, payload } => (5, from, payload),
             _ => unreachable!("not sent to another node"),
         };
         Packet { kind, from, arg }
@@ -504,27 +577,31 @@ impl Model {
     fn remote_step(&mut self, op: LinksOp) -> Option<(u8, Packet)> {
         match op {
             LinksOp::Disconnect => {
-                if self.connected {
-                    self.connected = false;
-                    self.from_remote.clear();
-                    self.to_remote.iter_mut().for_each(VecDeque::clear);
-                    self.remotes.iter_mut().flatten().for_each(BTreeMap::clear);
-                    let connection = self.connection;
-                    for process in self.processes.iter_mut().flatten() {
-                        process.inbox.push(Signal::ConnectionLost { connection });
-                    }
+                if self.connection_state == Connection::Up {
+                    self.lose_connection();
                 }
                 None
             }
             LinksOp::Connect => {
-                if !self.connected {
-                    self.connected = true;
+                if self.connection_state == Connection::Lost {
                     self.connection += 1;
                 }
+                self.connection_state = Connection::Up;
+                None
+            }
+            LinksOp::NetKernel(running) => {
+                if !running && self.connection_state == Connection::Pending {
+                    self.lose_connection();
+                }
+                if !running {
+                    self.attempts.clear();
+                }
+                self.net_kernel = running;
                 None
             }
             // The other node does not connect by itself
-            LinksOp::RemoteLink(..) if !self.connected => None,
+            LinksOp::RemoteLink(..) if self.connection_state != Connection::Up => None,
+            LinksOp::ToRemote(_) if self.connection_state != Connection::Up => None,
             LinksOp::RemoteLink(slot, target) => {
                 let connection = self.connection;
                 if self.remote(slot)?.insert(target, Link::Active) != Some(Link::Active) {
@@ -625,6 +702,7 @@ impl Model {
             | LinksOp::Process(slot)
             | LinksOp::Receive(slot)
             | LinksOp::Exit(slot, _)
+            | LinksOp::SendRemote(slot, ..)
             | LinksOp::Info(slot, ..) => (slot, None),
             LinksOp::RemoteLink(..)
             | LinksOp::RemoteUnlink(..)
@@ -632,7 +710,10 @@ impl Model {
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
-            | LinksOp::Connect => unreachable!("see remote_step"),
+            | LinksOp::Connect
+            | LinksOp::ConnectDead
+            | LinksOp::AbortConnect(_)
+            | LinksOp::NetKernel(_) => unreachable!("not an operation of a process"),
         };
         let owner_matches = reference.map_or(true, |(reference, own)| {
             self.ref_owners
@@ -648,14 +729,15 @@ impl Model {
         let mut messages = Vec::new();
         let result = match op {
             LinksOp::Link(_, target) => {
-                let is_missing = match target {
-                    LINKS_OLD_SLOT => true,
-                    _ if target >= LINKS_SLOTS => !self.connected,
-                    _ => self.get(target).is_none(),
+                let links = &self.get(slot).unwrap().links;
+                let is_active = links.get(&target) == Some(&Link::Active);
+                let is_missing = if target < LINKS_SLOTS {
+                    self.get(target).is_none()
+                } else {
+                    !is_active && !self.connect_to(target)
                 };
                 let connection = self.connection;
                 let process = self.get(slot).unwrap();
-                let is_active = process.links.get(&target) == Some(&Link::Active);
                 if is_active && target >= LINKS_SLOTS {
                     // Even if the connection was lost: the exit signal follows
                     OpResult::True
@@ -690,6 +772,23 @@ impl Model {
                     }
                 }
                 OpResult::True
+            }
+            LinksOp::SendRemote(_, target, payload) => {
+                if self.connect_to(target) {
+                    self.send(
+                        target,
+                        Signal::Send {
+                            from: slot,
+                            payload,
+                        },
+                    );
+                    OpResult::True
+                } else if self.connection_state == Connection::Up {
+                    // The message is lost
+                    OpResult::True
+                } else {
+                    OpResult::Raised
+                }
             }
             LinksOp::TrapExit(_, flag) => {
                 self.get(slot).unwrap().trap_exit = flag;
@@ -818,7 +917,7 @@ impl Model {
                     OpResult::True
                 }
             }
-            _ => unreachable!("see remote_step"),
+            _ => unreachable!("not an operation of a process"),
         };
         (result, messages)
     }
@@ -834,7 +933,8 @@ impl Model {
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
-            | LinksOp::Connect => {
+            | LinksOp::Connect
+            | LinksOp::NetKernel(_) => {
                 let packet = self.remote_step(op);
                 if let (LinksOp::FromRemote, Some((to, packet))) = (op, &packet) {
                     encoded = [12, packet.kind, packet.from, *to, packet.arg];
@@ -843,6 +943,8 @@ impl Model {
                 }
                 (OpResult::True, Vec::new())
             }
+            LinksOp::ConnectDead => (OpResult::Raised, Vec::new()),
+            LinksOp::AbortConnect(attempt) => (self.abort_connect(attempt), Vec::new()),
             _ => self.step(op),
         };
         messages.sort();
@@ -868,6 +970,7 @@ impl Model {
             answer,
             packet: sent,
             slots,
+            net_kernel_monitors: (self.connection_state == Connection::Pending) as u8,
         };
         (step, encoded)
     }
@@ -955,6 +1058,7 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
         answer,
         packet,
         slots,
+        net_kernel_monitors: next(),
     }
 }
 
@@ -1195,5 +1299,107 @@ fn exit_after_reconnection_is_sent_to_processes_that_linked_again() {
         FromRemote,
         Exit(0, 1),
         ToRemote(4),
+    ]);
+}
+
+#[test]
+fn failed_connection_sends_noconnection_to_linked_processes() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        TrapExit(0, true),
+        Link(0, 4),
+        Link(0, 5),
+        Link(1, 4),
+        Link(2, 5),
+        Unlink(2, 5),
+        AbortConnect(0),
+        Receive(0),
+        Process(1),
+        Process(2),
+        Link(2, 5),
+        Connect,
+        ToRemote(5),
+    ]);
+}
+
+#[test]
+fn signals_wait_for_the_connection() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        SendRemote(0, 4, 1),
+        SendRemote(0, 4, 2),
+        Link(0, 4),
+        Link(1, 5),
+        Exit(1, 1),
+        Connect,
+        AbortConnect(0),
+        ToRemote(4),
+        ToRemote(4),
+        ToRemote(4),
+        ToRemote(5),
+        ToRemote(5),
+        Process(0),
+    ]);
+}
+
+#[test]
+fn link_to_previous_instance_while_connecting_is_answered() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        TrapExit(0, true),
+        Link(0, LINKS_OLD_SLOT),
+        Connect,
+        ToRemote(LINKS_OLD_SLOT),
+        FromRemote,
+        Receive(0),
+    ]);
+}
+
+#[test]
+fn late_abort_does_not_affect_the_next_attempt() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        Link(0, 4),
+        AbortConnect(0),
+        Link(1, 4),
+        AbortConnect(1),
+        Process(1),
+        Connect,
+        ToRemote(4),
+    ]);
+}
+
+#[test]
+fn net_kernel_exit_fails_the_attempt() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        Link(0, 4),
+        NetKernel(false),
+        Process(0),
+        Link(1, 4),
+        NetKernel(true),
+        Link(1, 4),
+        Connect,
+        NetKernel(false),
+        ToRemote(4),
+        Process(1),
+    ]);
+}
+
+#[test]
+fn connection_with_dead_process_is_still_pending() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        ConnectDead,
+        Link(0, 4),
+        ConnectDead,
+        AbortConnect(0),
+        Process(0),
     ]);
 }

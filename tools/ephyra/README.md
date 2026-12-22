@@ -152,8 +152,10 @@ existing C test suite.
   process-info requests and answers arrive in every order. The test also plays
   another node, whose processes link, unlink and exit through the packets of
   the distribution protocol. The connection with that node can be lost and set
-  up again, with packets and signals still pending. Links to self, and the
-  memory and stacktrace items are not covered.
+  up again, with packets and signals still pending. The test plays `net_kernel`
+  too: a link or a message to the node when it is not connected starts an
+  attempt, that can succeed, fail, or end with `net_kernel`. Links to self, the
+  memory and stacktrace items, and the code of `net_kernel.erl` are not covered.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
