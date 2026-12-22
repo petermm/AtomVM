@@ -139,6 +139,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does not fit now stay unresolved instead of aborting the load
 - Fixed `code:get_object_code/1` returning extra bytes after the module (the start of the next
   pack entry) for modules loaded from an AVM pack
+- Fixed a VM abort or deadlock when a process terminated while an `unlink/1` from a process of
+  another node was pending
+- Fixed `link/1` from another node to a process that does not exist never being answered: the
+  caller now receives an exit signal with reason `noproc`
+- Fixed `link/1` to a process of another node keeping the link after it raised `noproc`
 - Fixed truncated AVM packs, such as an image larger than its flash partition, being accepted at
   load and failing later in unpredictable ways; they are now rejected when loaded, with an error
   at boot or from `atomvm:add_avm_pack_file/2` and `atomvm:add_avm_pack_binary/2`

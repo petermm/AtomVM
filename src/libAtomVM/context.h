@@ -626,7 +626,8 @@ bool context_set_unlink_id(Context *ctx, term link_pid, uint64_t *unlink_id);
  * @brief Half-unlink process to another process
  * @details Called within the process only when an UnlinkID signal is received.
  * If an active link is found, remove it. An UnlinkIDAck signal is always sent to
- * the other process.
+ * the other process, unless it is on another node and the process table is locked:
+ * the caller must then call dist_send_unlink_id_ack after unlocking it.
  *
  * @param ctx the context being executed
  * @param link_pid process to unlink from

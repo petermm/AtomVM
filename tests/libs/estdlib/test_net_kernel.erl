@@ -43,6 +43,7 @@ test() ->
             ok = test_groupleader(Platform),
             ok = test_link_remote_exit_remote(Platform),
             ok = test_link_remote_exit_local(Platform),
+            ok = test_link_remote_to_dead(Platform),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
@@ -447,6 +448,22 @@ test_link_remote_exit_local(Platform) ->
         after 30000 -> timeout
         end,
     {exit, LocalSpawnedPid, some_reason} = call_apply_loop(SpawnedPid, {self(), flush_exit}),
+    quit = call_apply_loop(SpawnedPid, {self(), quit}),
+    ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
+    ok.
+
+test_link_remote_to_dead(Platform) ->
+    {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
+    SpawnedPid = call_apply_loop(BeamMainPid, {self(), spawn}),
+    {DeadPid, DeadMonitor} = spawn_opt(fun() -> ok end, [monitor]),
+    normal =
+        receive
+            {'DOWN', DeadMonitor, process, DeadPid, Reason} -> Reason
+        after 30000 -> timeout
+        end,
+    false = call_apply_loop(SpawnedPid, {self(), apply, erlang, process_flag, [trap_exit, true]}),
+    true = call_apply_loop(SpawnedPid, {self(), apply, erlang, link, [DeadPid]}),
+    {exit, DeadPid, noproc} = call_apply_loop(SpawnedPid, {self(), flush_exit}),
     quit = call_apply_loop(SpawnedPid, {self(), quit}),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.

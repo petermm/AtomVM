@@ -333,6 +333,7 @@ static term nif_erlang_setnode_3(Context *ctx, int argc, term argv[])
         }
         allocated_resource = true;
         conn_obj->node_atom_index = node_atom_index;
+        conn_obj->selecting_process_id = INVALID_PROCESS_ID;
         synclist_init(&conn_obj->remote_monitors);
         synclist_init(&conn_obj->pending_packets);
         list_prepend(dist_connections, &conn_obj->head);
@@ -495,6 +496,10 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             if (LIKELY(target)) {
                 mailbox_send_monitor_signal(target, MonitorSignal, remote_link);
                 globalcontext_get_process_unlock(ctx->global, target);
+            } else {
+                struct LinkRemoteMonitor *link = CONTAINER_OF(remote_link, struct LinkRemoteMonitor, monitor);
+                dist_enqueue_exit_message(term_to_local_process_id(to_pid), link, NOPROC_ATOM, conn_obj, ctx->global);
+                monitor_destroy(remote_link);
             }
             break;
         }

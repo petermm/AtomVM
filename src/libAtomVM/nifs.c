@@ -5503,7 +5503,12 @@ static term nif_erlang_link(Context *ctx, int argc, term argv[])
         }
 
         term self_pid = term_from_local_process_id(ctx->process_id);
-        return dist_send_link(self_pid, target_pid, ctx);
+        term result = dist_send_link(self_pid, target_pid, ctx);
+        uint64_t unlink_id;
+        if (UNLIKELY(term_is_invalid_term(result) && context_set_unlink_id(ctx, target_pid, &unlink_id))) {
+            context_unlink_ack(ctx, target_pid, unlink_id);
+        }
+        return result;
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
