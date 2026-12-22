@@ -7535,7 +7535,8 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 //  11 process_info: slot, query (0 item, 1 empty list, 2 list of one item, 3 list
 //     of two items), items (4 bits each, see avm_shim_links_info_keys)
 //  12 packet from the other node: kind, from slot, to slot, id or reason (no slot)
-//  13 to other node: slot, takes the next packet for this process (no slot)
+//  13 to other node: slot, takes the next packet for this process, or if the next byte
+//     is 1, the 'DOWN' with the ref in the last one (no slot)
 //  14 lose the connection, with the packets that were not taken (no slot)
 //  15 connect again, to the same instance of the other node (no slot): with a
 //     process that is dead if the next byte is 1, which raises
@@ -7550,7 +7551,9 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 // Slot 7 is a process of the previous instance of this node, with the id of slot 0:
 // only packets of the other node can be for it.
 // Packets kinds: 0 none, 1 link, 2 exit, 3 unlink, 4 unlink ack, 5 message, 6 monitor
-// (from the other node) or its 'DOWN' (to the other node). Ids of the
+// by pid, 7 by name, 8 demonitor by pid, 9 by name, with a ref (from the other node).
+// To the other node, 6 is 'DOWN' of a pid and 7 of a name, with the reason plus 8 times
+// the slot. By name, slot 7 is a name that is not registered. Ids of the
 // unlinks of local processes are indexes, in the order packets were taken.
 // Output for each op: result u8 (0 false, 1 true, 2 raised, 3 not applicable,
 // 4 waiting), message count u8 and 4 bytes per message (receive only),
@@ -7607,6 +7610,9 @@ struct AvmShimLinks
     size_t attempts_count;
     // Also for the process of the previous instance, that no longer exists
     struct AvmShimLinksPackets to_remote[AVM_SHIM_LINKS_ALL_SLOTS - AVM_SHIM_LINKS_SLOTS];
+    // The order of the exit signals and 'DOWN' of a process is not defined
+    struct AvmShimLinksPackets down_to_remote;
+    term unregistered_name;
     int64_t unlink_ids[AVM_SHIM_LINKS_MAX_PACKETS];
     size_t unlink_ids_count;
 };
@@ -7796,6 +7802,10 @@ static bool avm_shim_links_write_pids(
     uint8_t count = 0;
     uint8_t mask = 0;
     for (; term_is_nonempty_list(list); list = term_get_list_tail(list)) {
+        if (!links && term_is_resource_reference(term_get_list_head(list))) {
+            // Monitors from the other node, checked with their 'DOWN'
+            continue;
+        }
         uint8_t slot = avm_shim_links_slot_of(s, term_get_list_head(list));
         // a process must not be in links twice
         if (slot >= AVM_SHIM_LINKS_ALL_SLOTS || count == UINT8_MAX || (links && mask & (1 << slot))) {
@@ -8074,9 +8084,8 @@ static void avm_shim_links_disconnect(struct AvmShimLinks *s)
     for (size_t i = 0; i < AVM_SHIM_LINKS_ALL_SLOTS - AVM_SHIM_LINKS_SLOTS; i++) {
         s->to_remote[i].first = s->to_remote[i].count;
     }
+    s->down_to_remote.first = s->down_to_remote.count;
 }
-
-static const uint32_t avm_shim_links_remote_ref[] = { 11, 22, 33 };
 
 static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op)
 {
@@ -8085,14 +8094,16 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
         return true;
     }
     Context *ctx = s->dist_ctrl;
-    if (!ctx || kind > 6 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS
+    if (!ctx || kind > 9 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS
         || (op[3] >= AVM_SHIM_LINKS_SLOTS && op[3] != AVM_SHIM_LINKS_OLD_LOCAL_SLOT)
         || memory_ensure_free(ctx, 256) != MEMORY_GC_OK) {
         return false;
     }
-    const int operations[] = { 1, 24, 35, 36, 22, 19 };
+    const int operations[] = { 1, 24, 35, 36, 22, 19, 19, 20, 20 };
+    const bool has_ref = kind >= 6;
+    const bool by_name = kind == 7 || kind == 9;
     const bool has_id = kind == 3 || kind == 4;
-    term control = term_alloc_tuple(has_id || kind == 6 ? 4 : 3, &ctx->heap);
+    term control = term_alloc_tuple(has_id || has_ref ? 4 : 3, &ctx->heap);
     term_put_tuple_element(control, 0, term_from_int(operations[kind - 1]));
     if (has_id) {
         int64_t id = op[4] + 1 + (op[4] % 2 ? AVM_SHIM_LINKS_LARGE_ID : 0);
@@ -8105,10 +8116,13 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
         term_put_tuple_element(control, 1, term_make_maybe_boxed_int64(id, &ctx->heap));
     }
     term_put_tuple_element(control, has_id ? 2 : 1, avm_shim_links_pid(s, op[2], &ctx->heap));
-    term_put_tuple_element(control, has_id ? 3 : 2, avm_shim_links_pid(s, op[3], &ctx->heap));
-    if (kind == 6) {
+    term to = by_name ? (op[3] < AVM_SHIM_LINKS_SLOTS ? s->name[op[3]] : s->unregistered_name)
+                      : avm_shim_links_pid(s, op[3], &ctx->heap);
+    term_put_tuple_element(control, has_id ? 3 : 2, to);
+    if (has_ref) {
+        const uint32_t words[] = { op[4], 22, 33 };
         term_put_tuple_element(control, 3,
-            term_make_external_reference(s->node, 3, avm_shim_links_remote_ref, AVM_SHIM_LINKS_CREATION, &ctx->heap));
+            term_make_external_reference(s->node, 3, words, AVM_SHIM_LINKS_CREATION, &ctx->heap));
     }
 
     uint8_t bytes[256] = { 112 };
@@ -8164,12 +8178,11 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
                 packet.kind = is_exit ? 2 : 6;
                 if (!is_exit) {
                     term ref = term_get_tuple_element(roots[1], 3);
-                    if (term_get_external_reference_len(ref) != 3
-                        || memcmp(term_get_external_reference_words(ref), avm_shim_links_remote_ref,
-                               sizeof(avm_shim_links_remote_ref))
-                            != 0) {
+                    const uint32_t *words = term_get_external_reference_words(ref);
+                    if (term_get_external_reference_len(ref) != 3 || words[1] != 22 || words[2] != 33) {
                         return false;
                     }
+                    packet.id = words[0];
                 }
                 size_t reason_size = 0;
                 term reason = external_term_from_binary_with_roots(ctx, 0, 1 + size, &reason_size, 2, roots);
@@ -8195,12 +8208,32 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
             default:
                 return false;
         }
-        packet.from = avm_shim_links_slot_of(s, term_get_tuple_element(roots[1], from));
+        term from_proc = term_get_tuple_element(roots[1], from);
+        if (packet.kind == 6 && term_is_atom(from_proc)) {
+            packet.kind = 7;
+            uint8_t slot = 0;
+            while (slot < AVM_SHIM_LINKS_SLOTS && s->name[slot] != from_proc) {
+                slot++;
+            }
+            if (slot == AVM_SHIM_LINKS_SLOTS) {
+                slot = from_proc == s->unregistered_name ? AVM_SHIM_LINKS_OLD_LOCAL_SLOT : UINT8_MAX;
+            }
+            packet.from = slot;
+        } else {
+            packet.from = avm_shim_links_slot_of(s, from_proc);
+        }
         uint8_t to = avm_shim_links_slot_of(s, term_get_tuple_element(roots[1], from + 1));
         if (to < AVM_SHIM_LINKS_SLOTS || to >= AVM_SHIM_LINKS_ALL_SLOTS) {
             return false;
         }
         struct AvmShimLinksPackets *queue = &s->to_remote[to - AVM_SHIM_LINKS_SLOTS];
+        if (packet.kind >= 6) {
+            if (packet.arg == UINT8_MAX) {
+                return false;
+            }
+            packet.arg |= to << 3;
+            queue = &s->down_to_remote;
+        }
         if (queue->count == AVM_SHIM_LINKS_MAX_PACKETS) {
             return false;
         }
@@ -8220,7 +8253,7 @@ static bool avm_shim_links_to_remote(struct AvmShimLinks *s, uint8_t slot, struc
     }
     const struct AvmShimLinksPacket *packet = &queue->packets[queue->first++];
     uint8_t arg = 0;
-    if (packet->kind == 2 || packet->kind == 5 || packet->kind == 6) {
+    if (packet->kind == 2 || packet->kind == 5) {
         arg = packet->arg;
     } else if (packet->kind == 3) {
         arg = (uint8_t) s->unlink_ids_count;
@@ -8230,6 +8263,23 @@ static bool avm_shim_links_to_remote(struct AvmShimLinks *s, uint8_t slot, struc
     }
     return avm_shim_desc_write_u8(writer, packet->kind) && avm_shim_desc_write_u8(writer, packet->from)
         && avm_shim_desc_write_u8(writer, arg);
+}
+
+static bool avm_shim_links_down_to_remote(struct AvmShimLinks *s, uint8_t ref, struct AvmShimDescWriter *writer)
+{
+    if (!avm_shim_links_receive_packets(s)) {
+        return false;
+    }
+    struct AvmShimLinksPackets *queue = &s->down_to_remote;
+    for (size_t i = queue->first; i < queue->count; i++) {
+        struct AvmShimLinksPacket *packet = &queue->packets[i];
+        if (packet->kind != 0 && packet->id == ref) {
+            const uint8_t out[] = { packet->kind, packet->from, packet->arg };
+            packet->kind = 0; // taken
+            return avm_shim_desc_write(writer, out, sizeof(out));
+        }
+    }
+    return avm_shim_desc_write_u8(writer, 0);
 }
 
 static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struct AvmShimDescWriter *writer)
@@ -8262,7 +8312,9 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
     if (op[0] == 12 || op[0] == 13) {
         return (op[0] == 13 || avm_shim_links_from_remote(s, op)) && avm_shim_desc_write_u8(writer, 1)
             && avm_shim_desc_write_u8(writer, 0) && avm_shim_links_write_answer(s, writer, term_invalid_term())
-            && (op[0] == 13 ? avm_shim_links_to_remote(s, slot, writer) : avm_shim_desc_write_u8(writer, 0));
+            && (op[0] == 12 ? avm_shim_desc_write_u8(writer, 0)
+                    : op[2] ? avm_shim_links_down_to_remote(s, op[3], writer)
+                            : avm_shim_links_to_remote(s, slot, writer));
     }
     if (slot >= AVM_SHIM_LINKS_SLOTS) {
         return false;
@@ -8449,6 +8501,7 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
     *s = (struct AvmShimLinks) {
         .glb = glb,
         .node = globalcontext_make_atom(glb, ATOM_STR("\x3", "r@h")),
+        .unregistered_name = globalcontext_make_atom(glb, ATOM_STR("\x4", "none")),
         .name = {
             globalcontext_make_atom(glb, ATOM_STR("\x2", "p0")),
             globalcontext_make_atom(glb, ATOM_STR("\x2", "p1")),

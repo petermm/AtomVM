@@ -168,12 +168,22 @@ enum Signal {
         from: u8,
         payload: u8,
     },
-    /// Monitor by a process of the other node, and its answer.
+    /// Monitor by a process of the other node.
     RemoteMonitor {
+        reference: u8,
         from: u8,
+        by_name: bool,
+        connection: u32,
+    },
+    RemoteDemonitor {
+        reference: u8,
+        from: u8,
+        by_name: bool,
     },
     RemoteDown {
+        reference: u8,
         from: u8,
+        by_name: bool,
         reason: u8,
     },
 }
@@ -193,6 +203,22 @@ enum Link {
     Unlinking(u32),
 }
 
+/// Monitor of a process of this node by one of the other node.
+struct RemoteMonitor {
+    reference: u8,
+    from: u8,
+    by_name: bool,
+    connection: u32,
+}
+
+/// The same monitor, in the other node.
+struct RemoteReference {
+    slot: u8,
+    target: u8,
+    by_name: bool,
+    active: bool,
+}
+
 #[derive(Default)]
 struct Process {
     trap_exit: bool,
@@ -208,6 +234,7 @@ struct Process {
     /// Target and whether it is monitored by name, by ref.
     monitoring: BTreeMap<u8, (u8, bool)>,
     monitored_by: BTreeMap<u8, u8>,
+    remote_monitors: Vec<RemoteMonitor>,
     aliases: BTreeMap<u8, MonitorAliasMode>,
 }
 
@@ -290,6 +317,10 @@ struct Model {
     remotes: Vec<Option<BTreeMap<u8, Link>>>,
     from_remote: VecDeque<(u8, Signal)>,
     to_remote: Vec<VecDeque<Signal>>,
+    /// By reference: the order of the signals of a process that terminates is not
+    /// defined.
+    down_to_remote: BTreeMap<u8, (u8, Signal)>,
+    remote_references: Vec<RemoteReference>,
     next_remote_unlink_id: u32,
     /// Ids of the unlinks that the other node received.
     received_unlink_ids: Vec<u32>,
@@ -313,6 +344,8 @@ impl Model {
             to_remote: (LINKS_SLOTS..=LINKS_OLD_SLOT)
                 .map(|_| VecDeque::new())
                 .collect(),
+            down_to_remote: BTreeMap::new(),
+            remote_references: Vec::new(),
             next_remote_unlink_id: 0,
             received_unlink_ids: Vec::new(),
         }
@@ -351,6 +384,10 @@ impl Model {
         self.connection_state = Connection::Lost;
         self.from_remote.clear();
         self.to_remote.iter_mut().for_each(VecDeque::clear);
+        self.down_to_remote.clear();
+        for reference in &mut self.remote_references {
+            reference.active = false;
+        }
         self.remotes.iter_mut().flatten().for_each(BTreeMap::clear);
         let connection = self.connection;
         for process in self.processes.iter_mut().flatten() {
@@ -383,7 +420,12 @@ impl Model {
             if self.connection_state == Connection::Lost {
                 return true;
             }
-            self.to_remote[(target - LINKS_SLOTS) as usize].push_back(signal);
+            if let Signal::RemoteDown { reference, .. } = signal {
+                let previous = self.down_to_remote.insert(reference, (target, signal));
+                assert!(previous.is_none(), "two answers to a monitor");
+            } else {
+                self.to_remote[(target - LINKS_SLOTS) as usize].push_back(signal);
+            }
             return true;
         }
         match self.get(target) {
@@ -497,9 +539,23 @@ impl Model {
                 process.answer = Some(answer);
             }
             Signal::Send { payload, .. } => process.messages.push(Message::Payload(payload)),
-            Signal::RemoteMonitor { .. } | Signal::RemoteDown { .. } => {
-                unreachable!("not sent to these processes")
+            Signal::RemoteMonitor {
+                reference,
+                from,
+                by_name,
+                connection,
+            } => process.remote_monitors.push(RemoteMonitor {
+                reference,
+                from,
+                by_name,
+                connection,
+            }),
+            Signal::RemoteDemonitor { reference, .. } => {
+                process
+                    .remote_monitors
+                    .retain(|monitor| monitor.reference != reference);
             }
+            Signal::RemoteDown { .. } => unreachable!("only sent to another node"),
         }
         None
     }
@@ -534,6 +590,22 @@ impl Model {
                 Signal::Demonitor { reference } => {
                     process.monitored_by.remove(&reference);
                 }
+                Signal::RemoteMonitor {
+                    reference,
+                    from,
+                    by_name,
+                    connection,
+                } => process.remote_monitors.push(RemoteMonitor {
+                    reference,
+                    from,
+                    by_name,
+                    connection,
+                }),
+                Signal::RemoteDemonitor { reference, .. } => {
+                    process
+                        .remote_monitors
+                        .retain(|monitor| monitor.reference != reference);
+                }
                 Signal::InfoRequest { from, .. } => {
                     self.send(from, Signal::InfoAnswer(Answer::Undefined));
                 }
@@ -546,6 +618,19 @@ impl Model {
         for (target, link) in process.links {
             if link == Link::Active && self.can_send_on(target, process.connections.get(&target)) {
                 self.send(target, Signal::LinkExit { from: slot, reason });
+            }
+        }
+        for monitor in process.remote_monitors {
+            if self.can_send_on(monitor.from, Some(&monitor.connection)) {
+                self.send(
+                    monitor.from,
+                    Signal::RemoteDown {
+                        reference: monitor.reference,
+                        from: slot,
+                        by_name: monitor.by_name,
+                        reason,
+                    },
+                );
             }
         }
         for (reference, (target, _)) in process.monitoring {
@@ -577,8 +662,26 @@ impl Model {
             Signal::Unlink { from, id } => (3, from, id as u8),
             Signal::UnlinkAck { from, id } => (4, from, id as u8),
             Signal::Send { from, payload } => (5, from, payload),
-            Signal::RemoteMonitor { from } => (6, from, 0),
-            Signal::RemoteDown { from, reason } => (6, from, reason),
+            Signal::RemoteMonitor {
+                reference,
+                from,
+                by_name,
+                ..
+            } => (6 + by_name as u8, from, reference),
+            Signal::RemoteDemonitor {
+                reference,
+                from,
+                by_name,
+            } => (8 + by_name as u8, from, reference),
+            Signal::RemoteDown {
+                reference,
+                from,
+                by_name,
+                reason,
+            } => {
+                let slot = self.remote_references[reference as usize].slot;
+                (6 + by_name as u8, from, reason | slot << 3)
+            }
             _ => unreachable!("not sent to another node"),
         };
         Packet { kind, from, arg }
@@ -591,6 +694,20 @@ impl Model {
 
     fn remote(&mut self, slot: u8) -> Option<&mut BTreeMap<u8, Link>> {
         self.remotes[(slot - LINKS_SLOTS) as usize].as_mut()
+    }
+
+    fn remote_demonitor(&mut self, reference: u8) {
+        let Some(monitor) = self.remote_references.get_mut(reference as usize) else {
+            return;
+        };
+        if std::mem::take(&mut monitor.active) {
+            let signal = Signal::RemoteDemonitor {
+                reference,
+                from: monitor.slot,
+                by_name: monitor.by_name,
+            };
+            self.from_remote.push_back((monitor.target, signal));
+        }
     }
 
     /// Operations of the other node. Returns the packet that it received or
@@ -621,7 +738,7 @@ impl Model {
                 None
             }
             // The other node does not connect by itself
-            LinksOp::RemoteLink(..) | LinksOp::RemoteSend(..) | LinksOp::RemoteMonitorOld(_)
+            LinksOp::RemoteLink(..) | LinksOp::RemoteSend(..) | LinksOp::ToRemoteDown(_)
                 if self.connection_state != Connection::Up =>
             {
                 None
@@ -635,11 +752,38 @@ impl Model {
                 self.from_remote.push_back((target, signal));
                 None
             }
-            LinksOp::RemoteMonitorOld(slot) => {
-                self.remote(slot)?;
-                let signal = Signal::RemoteMonitor { from: slot };
-                self.from_remote.push_back((LINKS_OLD_LOCAL_SLOT, signal));
+            LinksOp::RemoteMonitor {
+                slot,
+                target,
+                by_name,
+            } => {
+                let active = self.connection_state == Connection::Up && self.remote(slot).is_some();
+                let reference = self.remote_references.len() as u8;
+                self.remote_references.push(RemoteReference {
+                    slot,
+                    target,
+                    by_name,
+                    active,
+                });
+                if active {
+                    let signal = Signal::RemoteMonitor {
+                        reference,
+                        from: slot,
+                        by_name,
+                        connection: self.connection,
+                    };
+                    self.from_remote.push_back((target, signal));
+                }
                 None
+            }
+            LinksOp::RemoteDemonitor(reference) => {
+                self.remote_demonitor(reference);
+                None
+            }
+            LinksOp::ToRemoteDown(reference) => {
+                let (slot, signal) = self.down_to_remote.remove(&reference)?;
+                self.remote_references[reference as usize].active = false;
+                Some((slot, self.packet(&signal)))
             }
             LinksOp::ToRemote(_) if self.connection_state != Connection::Up => None,
             LinksOp::RemoteLink(slot, target) => {
@@ -672,6 +816,11 @@ impl Model {
                         self.from_remote.push_back((target, signal));
                     }
                 }
+                for reference in 0..self.remote_references.len() {
+                    if self.remote_references[reference].slot == slot {
+                        self.remote_demonitor(reference as u8);
+                    }
+                }
                 None
             }
             LinksOp::FromRemote => {
@@ -682,8 +831,22 @@ impl Model {
                     (false, Signal::Link { from, .. }) => {
                         self.send(from, Signal::LinkExit { from: dead, reason });
                     }
-                    (false, Signal::RemoteMonitor { from }) => {
-                        self.send(from, Signal::RemoteDown { from: dead, reason });
+                    (
+                        false,
+                        Signal::RemoteMonitor {
+                            reference,
+                            from,
+                            by_name,
+                            ..
+                        },
+                    ) => {
+                        let down = Signal::RemoteDown {
+                            reference,
+                            from: dead,
+                            by_name,
+                            reason,
+                        };
+                        self.send(from, down);
                     }
                     _ => {}
                 }
@@ -752,7 +915,9 @@ impl Model {
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
             | LinksOp::RemoteSend(..)
-            | LinksOp::RemoteMonitorOld(_)
+            | LinksOp::RemoteMonitor { .. }
+            | LinksOp::RemoteDemonitor(_)
+            | LinksOp::ToRemoteDown(_)
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
@@ -977,7 +1142,9 @@ impl Model {
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
             | LinksOp::RemoteSend(..)
-            | LinksOp::RemoteMonitorOld(_)
+            | LinksOp::RemoteMonitor { .. }
+            | LinksOp::RemoteDemonitor(_)
+            | LinksOp::ToRemoteDown(_)
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
@@ -1494,5 +1661,51 @@ fn message_to_previous_instance_is_dropped() {
 #[test]
 fn monitor_of_previous_instance_is_answered() {
     use LinksOp::*;
-    check_ops(&[RemoteMonitorOld(4), FromRemote, ToRemote(4)]);
+    check_ops(&[
+        remote_monitor(LINKS_OLD_LOCAL_SLOT, false),
+        FromRemote,
+        ToRemoteDown(0),
+    ]);
+}
+
+fn remote_monitor(target: u8, by_name: bool) -> LinksOp {
+    LinksOp::RemoteMonitor {
+        slot: 4,
+        target,
+        by_name,
+    }
+}
+
+#[test]
+fn monitor_of_unregistered_name_is_answered() {
+    use LinksOp::*;
+    check_ops(&[
+        remote_monitor(LINKS_OLD_LOCAL_SLOT, true),
+        FromRemote,
+        ToRemoteDown(0),
+        // The name of a process that terminated
+        Exit(0, 1),
+        remote_monitor(0, true),
+        FromRemote,
+        ToRemoteDown(1),
+    ]);
+}
+
+#[test]
+fn monitors_of_other_node_get_the_exit_reason() {
+    use LinksOp::*;
+    check_ops(&[
+        remote_monitor(0, false),
+        remote_monitor(0, true),
+        remote_monitor(0, true),
+        RemoteDemonitor(2),
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        Exit(0, 2),
+        ToRemoteDown(0),
+        ToRemoteDown(1),
+        ToRemoteDown(2),
+    ]);
 }
