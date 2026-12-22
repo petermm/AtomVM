@@ -493,6 +493,11 @@ static Context *jit_call_ext(Context *ctx, JITState *jit_state, int offset, int 
             const struct Nif *nif = EXPORTED_FUNCTION_TO_NIF(func);
             term return_value = nif->nif_ptr(ctx, arity, ctx->x);
             if (UNLIKELY(term_is_invalid_term(return_value))) {
+                if (n_words >= 0 && context_get_flags(ctx, Trap)) {
+                    // The process resumes in the caller, so the frame is removed now
+                    ctx->cp = ctx->e[n_words];
+                    ctx->e += (n_words + 1);
+                }
                 if (n_words == CALL_EXT_NO_DEALLOC_MFA) {
                     // CALL_EXT_NO_DEALLOC_MFA uses MFA enriched error handling
                     // like the emulator's

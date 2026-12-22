@@ -35,6 +35,7 @@ start() ->
     ok = test_message_queue_len_alias(),
     ok = test_links(),
     ok = test_monitored_by(),
+    ok = test_last_call(),
     ok = test_trap_exit(),
 
     ok = test_list_semantics(),
@@ -43,6 +44,27 @@ start() ->
     ok = test_port_badarg(),
 
     0.
+
+% a process that waits for the answer in a last call must resume in the caller
+test_last_call() ->
+    with_other_pid(fun(Pid) ->
+        put(last_calls, 0),
+        {trap_exit, false} = info_last_call(Pid, trap_exit),
+        1 = get(last_calls),
+        {message_queue_len, 0} = info_last_call(self(), message_queue_len),
+        2 = erase(last_calls)
+    end),
+    ok.
+
+info_last_call(Pid, Item) ->
+    ok = nop(),
+    case put(last_calls, get(last_calls) + 1) of
+        N when N < 5 -> process_info(Pid, Item);
+        N -> {called_again, N}
+    end.
+
+nop() ->
+    ok.
 
 with_other_pid(Fun) ->
     {Pid, Ref} = spawn_opt(

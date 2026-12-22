@@ -2053,6 +2053,11 @@ schedule_in:
                     case NIFFunctionType: {
                         const struct Nif *nif = EXPORTED_FUNCTION_TO_NIF(func);
                         term return_value = nif->nif_ptr(ctx, arity, x_regs);
+                        if (UNLIKELY(term_is_invalid_term(return_value) && context_get_flags(ctx, Trap))) {
+                            // The process resumes in the caller, so the frame is removed now
+                            ctx->cp = ctx->e[n_words];
+                            ctx->e += (n_words + 1);
+                        }
                         PROCESS_MAYBE_TRAP_RETURN_VALUE_LAST(return_value);
                         x_regs[0] = return_value;
 

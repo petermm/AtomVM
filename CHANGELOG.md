@@ -95,6 +95,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so `[1,2|3] < [1,2]` like BEAM (the previous scheme inverted it)
 - Fixed `erlang:send_after/3` and `timer:send_after/2,3` returning a timer that could not
   be canceled with `erlang:cancel_timer/1`
+- Fixed a function running again from the wrong place, possibly forever, when its last call was a
+  NIF that waits, such as `process_info/2` on another process
 - Fixed a VM abort (`context_monitors_handle_terminate: Assertion 'target != NULL'`) when a
   crashed process was monitored by a process terminating at the same time: printing the crash
   report could drop or reorder signals still pending in the mailbox
