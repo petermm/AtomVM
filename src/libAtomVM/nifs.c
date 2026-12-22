@@ -3381,6 +3381,7 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
     // aliveness is considered, so a dead pid with an invalid argument is a
     // badarg, not undefined.
     size_t list_len = 0;
+    bool has_queue_len = argv[1] == MESSAGE_QUEUE_LEN_ATOM;
     if (!term_is_list(argv[1])) {
         if (UNLIKELY(!context_is_valid_process_info_key(argv[1]))) {
             RAISE_ERROR(BADARG_ATOM);
@@ -3388,9 +3389,11 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
     } else {
         term l = argv[1];
         for (; term_is_nonempty_list(l); l = term_get_list_tail(l), list_len++) {
-            if (UNLIKELY(!context_is_valid_process_info_key(term_get_list_head(l)))) {
+            term key = term_get_list_head(l);
+            if (UNLIKELY(!context_is_valid_process_info_key(key))) {
                 RAISE_ERROR(BADARG_ATOM);
             }
+            has_queue_len = has_queue_len || key == MESSAGE_QUEUE_LEN_ATOM;
         }
         if (UNLIKELY(!term_is_nil(l))) {
             RAISE_ERROR(BADARG_ATOM);
@@ -3403,10 +3406,14 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
         return UNDEFINED_ATOM;
     }
 
+    // Messages sent to an alias are only counted if the alias is active when they are handled, so
+    // the calling process also sends itself a request to handle them before the count.
+    bool send_request = ctx != target || has_queue_len;
+
     if (!term_is_list(argv[1])) {
         term item = argv[1];
         term ret = term_invalid_term();
-        if (ctx == target) {
+        if (!send_request) {
             size_t term_size;
             // NOLINT(allocations-without-ensure-free) NULL heap call, only computes size
             if (UNLIKELY(!context_get_process_info(ctx, NULL, &term_size, item, NULL))) {
@@ -3459,7 +3466,7 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
     const term *items = items_alloc;
     size_t items_len = list_len;
 
-    if (ctx != target) {
+    if (send_request) {
         if (UNLIKELY(!mailbox_send_process_info_request_signal(
                 target, ctx->process_id, ProcessInfoList, items, items_len))) {
             free(items_alloc);

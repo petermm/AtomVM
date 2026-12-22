@@ -350,6 +350,12 @@ void context_process_process_info_request_signal(
         return;
     }
 
+    if (context_get_flags(ctx, Killed)) {
+        // A signal received before this one terminated the process
+        mailbox_send_term_signal(target, TrapAnswerSignal, UNDEFINED_ATOM);
+        goto done;
+    }
+
     if (signal->mode == ProcessInfoSingle) {
         term atom = signal->atoms[0];
         size_t term_size;

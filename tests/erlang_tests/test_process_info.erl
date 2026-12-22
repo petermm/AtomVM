@@ -33,6 +33,8 @@ start() ->
     ok = test_message_queue_len(),
     ok = test_message_queue_len_signals(),
     ok = test_message_queue_len_alias(),
+    ok = test_message_queue_len_inactive_alias(),
+    ok = test_killed(200),
     ok = test_links(),
     ok = test_monitored_by(),
     ok = test_last_call(),
@@ -303,6 +305,41 @@ alias_queue_receiver() ->
             Third -> Third
         end,
     {message_queue_len, 0} = process_info(Self, message_queue_len).
+
+% messages that an inactive alias drops are not in the queue
+test_message_queue_len_inactive_alias() ->
+    Self = self(),
+    Alias = alias(),
+    true = unalias(Alias),
+    Alias ! dropped,
+    0 = get_item(Self, message_queue_len),
+
+    ReplyAlias = alias([reply]),
+    ReplyAlias ! reply,
+    ReplyAlias ! dropped,
+    1 = get_item(Self, message_queue_len),
+    reply =
+        receive
+            Msg -> Msg
+        end,
+    0 = get_item(Self, message_queue_len),
+    ok.
+
+% the exit signal is always received before the request
+test_killed(0) ->
+    ok;
+test_killed(N) ->
+    Pid = spawn_opt(
+        fun() ->
+            receive
+                quit -> ok
+            end
+        end,
+        []
+    ),
+    true = exit(Pid, kill),
+    undefined = process_info(Pid, trap_exit),
+    test_killed(N - 1).
 
 wait_registered(_Name, 0) ->
     timeout;
