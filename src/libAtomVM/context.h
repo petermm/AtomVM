@@ -481,6 +481,7 @@ bool context_process_signal_set_group_leader(Context *ctx, const struct TermSign
 
 /**
  * @brief Process a link exit signal.
+ * @details The signal is ignored if there is no active link with the process that exited.
  *
  * @param ctx the context being executed
  * @param signal the signal with the exit info tuple
@@ -600,6 +601,16 @@ struct Monitor *monitor_resource_monitor_new(void *resource, uint64_t ref_ticks)
 void monitor_destroy(struct Monitor *monitor);
 
 /**
+ * @brief Activate again a link that is being removed
+ * @details The UnlinkIDAck signal for the previous unlink is ignored when received.
+ *
+ * @param ctx the context being executed
+ * @param link_pid process to link to
+ * @return true if there was an inactive link, so a new link signal must be sent
+ */
+bool context_reactivate_link(Context *ctx, term link_pid);
+
+/**
  * @brief Half-unlink process to another process
  * @details If process is found, an unlink id is generated and the link is
  * deactivated.
@@ -614,8 +625,8 @@ bool context_set_unlink_id(Context *ctx, term link_pid, uint64_t *unlink_id);
 /**
  * @brief Half-unlink process to another process
  * @details Called within the process only when an UnlinkID signal is received.
- * If link is found, remove it and sends an UnlinkIDAck signal to the linked
- * process.
+ * If an active link is found, remove it. An UnlinkIDAck signal is always sent to
+ * the other process.
  *
  * @param ctx the context being executed
  * @param link_pid process to unlink from

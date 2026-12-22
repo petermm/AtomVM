@@ -122,6 +122,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{error, badfile}` instead of raising `out_of_memory`
 - Fixed loading BEAM files from buffers without 4-byte alignment
 - Fixed ESP32 double free crash when closing SPI ports
+- Fixed `link/1` having no effect when called after `unlink/1` and before the other process
+  handled it, or after both processes called `unlink/1`: the exit signal was never received
+- Fixed `unlink/1` leaving the link active when the other process had just terminated, so its
+  exit signal could still terminate the caller
+- Fixed `demonitor/2` with `info` returning `false` for a process that had just terminated, even
+  though the `DOWN` message was not delivered
+- Fixed a process that receives several exit signals terminating with the last reason instead of
+  the first
 - Fixed the VM crashing (`LoadProhibited` on ESP32) when `atomvm:read_priv/2` or a module load
   looked up a name that is not in a truncated or corrupt AVM pack, such as an image larger than
   its flash partition

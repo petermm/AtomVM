@@ -5443,10 +5443,9 @@ static term nif_erlang_demonitor(Context *ctx, int argc, term argv[])
         if (target) {
             mailbox_send_ref_signal(target, DemonitorSignal, ref_ticks);
             globalcontext_get_process_unlock(ctx->global, target);
-            result = true;
-        } else {
-            result = false;
         }
+        // If target is dead, its unprocessed 'DOWN' is dropped now that the monitor is removed
+        result = true;
     }
     if (flush) {
         mailbox_send_ref_signal(ctx, info ? FlushInfoMonitorSignal : FlushMonitorSignal, ref_ticks);
@@ -5483,7 +5482,7 @@ static term nif_erlang_link(Context *ctx, int argc, term argv[])
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
 
-        if (UNLIKELY(!context_add_monitor(ctx, self_link))) {
+        if (UNLIKELY(!context_add_monitor(ctx, self_link) && !context_reactivate_link(ctx, target_pid))) {
             globalcontext_get_process_unlock(ctx->global, target);
             monitor_destroy(other_link);
             return TRUE_ATOM;
@@ -5499,7 +5498,7 @@ static term nif_erlang_link(Context *ctx, int argc, term argv[])
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
 
-        if (UNLIKELY(!context_add_monitor(ctx, self_link))) {
+        if (UNLIKELY(!context_add_monitor(ctx, self_link) && !context_reactivate_link(ctx, target_pid))) {
             return TRUE_ATOM;
         }
 
@@ -5518,14 +5517,15 @@ static term nif_erlang_unlink(Context *ctx, int argc, term argv[])
 
     if (term_is_local_pid_or_port(target_pid)) {
         int local_process_id = term_to_local_process_id(target_pid);
-        Context *target = globalcontext_get_process_lock(ctx->global, local_process_id);
-        if (IS_NULL_PTR(target)) {
+        uint64_t unlink_id;
+        if (UNLIKELY(!context_set_unlink_id(ctx, target_pid, &unlink_id))) {
             return TRUE_ATOM;
         }
 
-        uint64_t unlink_id;
-        if (UNLIKELY(!context_set_unlink_id(ctx, target_pid, &unlink_id))) {
-            globalcontext_get_process_unlock(ctx->global, target);
+        Context *target = globalcontext_get_process_lock(ctx->global, local_process_id);
+        if (IS_NULL_PTR(target)) {
+            // No ack will come. The exit signal may still be unprocessed, and must be ignored.
+            context_unlink_ack(ctx, target_pid, unlink_id);
             return TRUE_ATOM;
         }
 

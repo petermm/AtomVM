@@ -633,6 +633,7 @@ struct Test tests[] = {
     TEST_CASE(test_min_max_guard),
     TEST_CASE(int64_build_binary),
     TEST_CASE(test_link_port),
+    TEST_CASE(test_relink),
 
 #if defined ATOMVM_HAS_MBEDTLS
     TEST_CASE(test_crypto_strong_rand_bytes),

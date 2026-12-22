@@ -28,6 +28,7 @@ start() ->
     ok = test_monitor_noproc(),
     ok = test_monitor_demonitor_flush(),
     ok = test_monitor_demonitor_info(),
+    ok = test_monitor_demonitor_info_dead(100),
     ok = test_monitor_demonitor_flush_info_true(),
     ok = test_monitor_demonitor_flush_info_false(),
     ok = test_monitor_self(),
@@ -234,6 +235,34 @@ test_monitor_demonitor_info() ->
         after 200 -> ok
         end,
     ok.
+
+%% demonitor/2 returns true if and only if the 'DOWN' message was not delivered. The calls race
+%% with the termination of the process, so repeat them.
+test_monitor_demonitor_info_dead(0) ->
+    ok;
+test_monitor_demonitor_info_dead(N) ->
+    Pid = spawn_opt(fun() -> normal_loop() end, []),
+    Ref = monitor(process, Pid),
+    Pid ! {self(), quit},
+    ok =
+        receive
+            {Pid, finished} -> ok
+        after 5000 -> timeout
+        end,
+    ok = wait_dead(Pid),
+    NotDelivered = demonitor(Ref, [info]),
+    NotDelivered =
+        receive
+            {'DOWN', Ref, process, Pid, normal} -> false
+        after 0 -> true
+        end,
+    test_monitor_demonitor_info_dead(N - 1).
+
+wait_dead(Pid) ->
+    case is_process_alive(Pid) of
+        true -> wait_dead(Pid);
+        false -> ok
+    end.
 
 test_monitor_demonitor_flush_info_true() ->
     Pid = spawn_opt(fun() -> normal_loop() end, []),

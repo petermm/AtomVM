@@ -59,6 +59,7 @@
 #define ACTIVE_ALIAS_COUNT_SATURATED 0xFF
 
 static struct Monitor *context_monitors_handle_terminate(Context *ctx);
+static struct Monitor *context_find_link(Context *ctx, term link_pid, uint64_t **unlink_id);
 static void context_distribution_handle_terminate(Context *ctx);
 static void destroy_extended_registers(Context *ctx, unsigned int live);
 
@@ -322,9 +323,12 @@ static inline term term_pid_or_port_from_context(const Context *ctx)
 
 void context_process_kill_signal(Context *ctx, struct TermSignal *signal)
 {
-    // exit_reason is one of the roots when garbage collecting
-    ctx->exit_reason = signal->signal_term;
-    context_update_flags(ctx, ~NoFlags, Killed);
+    // The first signal that terminates the process determines the exit reason
+    if (!context_get_flags(ctx, Killed)) {
+        // exit_reason is one of the roots when garbage collecting
+        ctx->exit_reason = signal->signal_term;
+        context_update_flags(ctx, ~NoFlags, Killed);
+    }
 }
 
 void context_process_process_info_request_signal(
@@ -476,19 +480,17 @@ void context_process_flush_monitor_signal(Context *ctx, uint64_t ref_ticks, bool
 bool context_process_link_exit_signal(Context *ctx, struct TermSignal *signal)
 {
     term link_pid = term_get_tuple_element(signal->signal_term, 1);
-    // Always remove link.
-    struct ListHead *item;
-    LIST_FOR_EACH (item, &ctx->monitors_head) {
-        struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
-        if (monitor->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
-            struct LinkLocalMonitor *link = CONTAINER_OF(monitor, struct LinkLocalMonitor, monitor);
-            if (link->link_local_process_id == link_pid) {
-                // Remove link
-                list_remove(&monitor->monitor_list_head);
-                free(link);
-                break;
-            }
-        }
+    uint64_t *unlink_id;
+    struct Monitor *link = context_find_link(ctx, link_pid, &unlink_id);
+    if (link == NULL) {
+        return false;
+    }
+    bool is_active = *unlink_id == UNLINK_ID_LINK_ACTIVE;
+    list_remove(&link->monitor_list_head);
+    monitor_destroy(link);
+    if (!is_active) {
+        // unlink/1 already returned: the link must not have effects anymore
+        return false;
     }
     // Determine if we are trapping exits
     if (ctx->trap_exit) {
@@ -500,7 +502,8 @@ bool context_process_link_exit_signal(Context *ctx, struct TermSignal *signal)
         return true;
     } else {
         term reason = term_get_tuple_element(signal->signal_term, 2);
-        if (reason != NORMAL_ATOM) {
+        // The first signal that terminates the process determines the exit reason
+        if (reason != NORMAL_ATOM && !context_get_flags(ctx, Killed)) {
             // exit_reason is one of the roots when garbage collecting
             ctx->exit_reason = reason;
             context_update_flags(ctx, ~NoFlags, Killed);
@@ -1184,106 +1187,91 @@ bool context_add_monitor(Context *ctx, struct Monitor *new_monitor)
     return true;
 }
 
-bool context_set_unlink_id(Context *ctx, term link_pid, uint64_t *unlink_id)
+static struct Monitor *context_find_link(Context *ctx, term link_pid, uint64_t **unlink_id)
 {
+    bool is_local = term_is_local_pid_or_port(link_pid);
     struct ListHead *item;
     LIST_FOR_EACH (item, &ctx->monitors_head) {
         struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
-        if (term_is_local_pid_or_port(link_pid) && monitor->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
+        if (is_local && monitor->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
             struct LinkLocalMonitor *link = CONTAINER_OF(monitor, struct LinkLocalMonitor, monitor);
             if (link->link_local_process_id == link_pid) {
-                if (link->unlink_id == UNLINK_ID_LINK_ACTIVE) {
-                    uint64_t new_id = globalcontext_get_ref_ticks(ctx->global);
-                    link->unlink_id = new_id;
-                    *unlink_id = new_id;
-                    return true;
-                } else {
-                    return false;
-                }
+                *unlink_id = &link->unlink_id;
+                return monitor;
             }
-        } else if (term_is_external_pid(link_pid) && monitor->monitor_type == CONTEXT_MONITOR_LINK_REMOTE) {
+        } else if (!is_local && monitor->monitor_type == CONTEXT_MONITOR_LINK_REMOTE) {
             struct LinkRemoteMonitor *link = CONTAINER_OF(monitor, struct LinkRemoteMonitor, monitor);
             if (link->node == term_get_external_node(link_pid)
                 && link->pid_number == term_get_external_pid_process_id(link_pid)
                 && link->pid_serial == term_get_external_pid_serial(link_pid)
                 && link->creation == term_get_external_node_creation(link_pid)) {
-                if (link->unlink_id == UNLINK_ID_LINK_ACTIVE) {
-                    uint64_t new_id = globalcontext_get_ref_ticks(ctx->global);
-                    link->unlink_id = new_id;
-                    *unlink_id = new_id;
-                    return true;
-                } else {
-                    return false;
-                }
+                *unlink_id = &link->unlink_id;
+                return monitor;
             }
         }
     }
-    return false;
+    return NULL;
+}
+
+bool context_reactivate_link(Context *ctx, term link_pid)
+{
+    uint64_t *unlink_id;
+    if (context_find_link(ctx, link_pid, &unlink_id) == NULL || *unlink_id == UNLINK_ID_LINK_ACTIVE) {
+        return false;
+    }
+    *unlink_id = UNLINK_ID_LINK_ACTIVE;
+    return true;
+}
+
+bool context_set_unlink_id(Context *ctx, term link_pid, uint64_t *unlink_id)
+{
+    uint64_t *link_unlink_id;
+    if (context_find_link(ctx, link_pid, &link_unlink_id) == NULL || *link_unlink_id != UNLINK_ID_LINK_ACTIVE) {
+        return false;
+    }
+    *link_unlink_id = globalcontext_get_ref_ticks(ctx->global);
+    *unlink_id = *link_unlink_id;
+    return true;
 }
 
 void context_ack_unlink(Context *ctx, term link_pid, uint64_t unlink_id, bool process_table_locked)
 {
-    struct ListHead *item;
-    LIST_FOR_EACH (item, &ctx->monitors_head) {
-        struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
-        if (term_is_local_pid_or_port(link_pid) && monitor->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
-            struct LinkLocalMonitor *link = CONTAINER_OF(monitor, struct LinkLocalMonitor, monitor);
-            if (link->link_local_process_id == link_pid) {
-                if (link->unlink_id == UNLINK_ID_LINK_ACTIVE) {
-                    // Send ack and remove link
-                    int local_process_id = term_to_local_process_id(link_pid);
-                    Context *target;
-                    if (process_table_locked) {
-                        target = globalcontext_get_process_nolock(ctx->global, local_process_id);
-                    } else {
-                        target = globalcontext_get_process_lock(ctx->global, local_process_id);
-                    }
-                    if (LIKELY(target)) {
-                        term self_pid = term_pid_or_port_from_context(ctx);
-                        mailbox_send_immediate_ref_signal(target, UnlinkIDAckSignal, self_pid, unlink_id);
-                        if (!process_table_locked) {
-                            globalcontext_get_process_unlock(ctx->global, target);
-                        }
-                    }
-                    list_remove(&monitor->monitor_list_head);
-                    free(link);
-                }
-                return;
-            }
-        } else if (term_is_external_pid(link_pid) && monitor->monitor_type == CONTEXT_MONITOR_LINK_REMOTE) {
-            struct LinkRemoteMonitor *link = CONTAINER_OF(monitor, struct LinkRemoteMonitor, monitor);
-            if (link->node == term_get_external_node(link_pid)
-                && link->pid_number == term_get_external_pid_process_id(link_pid)
-                && link->pid_serial == term_get_external_pid_serial(link_pid)
-                && link->creation == term_get_external_node_creation(link_pid)) {
-                if (link->unlink_id == UNLINK_ID_LINK_ACTIVE) {
-                    // Send ack and remove link
-                    dist_send_unlink_id_ack(unlink_id, term_from_local_process_id(ctx->process_id), link_pid, ctx);
-                    list_remove(&monitor->monitor_list_head);
-                    free(link);
-                }
-                return;
-            }
+    uint64_t *link_unlink_id;
+    struct Monitor *link = context_find_link(ctx, link_pid, &link_unlink_id);
+    // If we are also unlinking, the link is removed when our own signal is acknowledged
+    if (link != NULL && *link_unlink_id == UNLINK_ID_LINK_ACTIVE) {
+        list_remove(&link->monitor_list_head);
+        monitor_destroy(link);
+    }
+
+    // Always send ack, otherwise the link of the sender would stay inactive forever
+    if (!term_is_local_pid_or_port(link_pid)) {
+        dist_send_unlink_id_ack(unlink_id, term_from_local_process_id(ctx->process_id), link_pid, ctx);
+        return;
+    }
+    int local_process_id = term_to_local_process_id(link_pid);
+    Context *target;
+    if (process_table_locked) {
+        target = globalcontext_get_process_nolock(ctx->global, local_process_id);
+    } else {
+        target = globalcontext_get_process_lock(ctx->global, local_process_id);
+    }
+    if (LIKELY(target)) {
+        term self_pid = term_pid_or_port_from_context(ctx);
+        mailbox_send_immediate_ref_signal(target, UnlinkIDAckSignal, self_pid, unlink_id);
+        if (!process_table_locked) {
+            globalcontext_get_process_unlock(ctx->global, target);
         }
     }
 }
 
 void context_unlink_ack(Context *ctx, term link_pid, uint64_t unlink_id)
 {
-    struct ListHead *item;
-    LIST_FOR_EACH (item, &ctx->monitors_head) {
-        struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
-        if (monitor->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
-            struct LinkLocalMonitor *link = CONTAINER_OF(monitor, struct LinkLocalMonitor, monitor);
-            if (link->link_local_process_id == link_pid) {
-                if (link->unlink_id == unlink_id) {
-                    // Remove link
-                    list_remove(&monitor->monitor_list_head);
-                    free(link);
-                }
-                return;
-            }
-        }
+    uint64_t *link_unlink_id;
+    struct Monitor *link = context_find_link(ctx, link_pid, &link_unlink_id);
+    if (link != NULL && *link_unlink_id == unlink_id) {
+        list_remove(&link->monitor_list_head);
+        monitor_destroy(link);
     }
 }
 

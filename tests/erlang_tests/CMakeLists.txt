@@ -637,6 +637,7 @@ compile_erlang(test_erlang_loaded)
 compile_erlang(int64_build_binary)
 
 compile_erlang(test_link_port)
+compile_erlang(test_relink)
 
 compile_erlang(test_crypto_strong_rand_bytes)
 compile_erlang(test_atomvm_random)
@@ -1216,6 +1217,7 @@ set(erlang_test_beams
     int64_build_binary.beam
 
     test_link_port.beam
+    test_relink.beam
 
     test_crypto_strong_rand_bytes.beam
     test_atomvm_random.beam
