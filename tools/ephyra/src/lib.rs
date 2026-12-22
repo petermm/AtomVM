@@ -760,6 +760,13 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_bif_registry_has(mfa: *const u8, len: usize) -> bool;
+        pub fn avm_shim_links_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_scheduler_run(
             ops: *const u8,
             ops_len: usize,
@@ -12067,6 +12074,206 @@ pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
         SchedulerCase { ops }
     })
     .with_shrink(shrink_scheduler_case)
+}
+
+// ---------------------------------------------------------------------------
+// links, monitors and aliases
+// ---------------------------------------------------------------------------
+
+pub const LINKS_SLOTS: u8 = 4;
+
+/// Operations of the process in the first field. Refs are indexes, in creation
+/// order, into the refs that `Monitor` and `Alias` return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinksOp {
+    Link(u8, u8),
+    Unlink(u8, u8),
+    TrapExit(u8, bool),
+    Monitor {
+        slot: u8,
+        target: u8,
+        alias: MonitorAliasMode,
+        by_name: bool,
+    },
+    Demonitor {
+        slot: u8,
+        reference: u8,
+        info: bool,
+        flush: bool,
+    },
+    Alias {
+        slot: u8,
+        reply: bool,
+    },
+    Unalias(u8, u8),
+    SendAlias {
+        slot: u8,
+        reference: u8,
+        payload: u8,
+    },
+    /// Handle the received signals.
+    Process(u8),
+    /// Handle the received signals, then take all the messages.
+    Receive(u8),
+    /// Terminate with a reason, 0 is `normal`.
+    Exit(u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorAliasMode {
+    None,
+    ExplicitUnalias,
+    Demonitor,
+    ReplyDemonitor,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinksCase {
+    pub ops: Vec<LinksOp>,
+}
+
+pub fn encode_links_ops(case: &LinksCase) -> Vec<u8> {
+    case.ops
+        .iter()
+        .flat_map(|op| match *op {
+            LinksOp::Link(slot, target) => [0, slot, target, 0, 0],
+            LinksOp::Unlink(slot, target) => [1, slot, target, 0, 0],
+            LinksOp::TrapExit(slot, flag) => [2, slot, flag as u8, 0, 0],
+            LinksOp::Monitor {
+                slot,
+                target,
+                alias,
+                by_name,
+            } => [3, slot, target, alias as u8, by_name as u8],
+            LinksOp::Demonitor {
+                slot,
+                reference,
+                info,
+                flush,
+            } => [4, slot, reference, info as u8 | (flush as u8) << 1, 0],
+            LinksOp::Alias { slot, reply } => [5, slot, reply as u8, 0, 0],
+            LinksOp::Unalias(slot, reference) => [6, slot, reference, 0, 0],
+            LinksOp::SendAlias {
+                slot,
+                reference,
+                payload,
+            } => [7, slot, reference, payload, 0],
+            LinksOp::Process(slot) => [8, slot, 0, 0, 0],
+            LinksOp::Receive(slot) => [9, slot, 0, 0, 0],
+            LinksOp::Exit(slot, reason) => [10, slot, reason, 0, 0],
+        })
+        .collect()
+}
+
+#[ephyra::generator]
+pub fn links_case_support(case: &LinksCase) -> bool {
+    case.ops.len() <= 64
+        && case.ops.iter().all(|op| match *op {
+            // OTP ignores links to self, AtomVM lists them
+            LinksOp::Link(slot, target) | LinksOp::Unlink(slot, target) => {
+                slot != target && slot < LINKS_SLOTS && target < LINKS_SLOTS
+            }
+            LinksOp::Monitor { slot, target, .. } => slot < LINKS_SLOTS && target < LINKS_SLOTS,
+            LinksOp::Exit(slot, reason) => slot < LINKS_SLOTS && reason <= 3,
+            LinksOp::TrapExit(slot, _)
+            | LinksOp::Demonitor { slot, .. }
+            | LinksOp::Alias { slot, .. }
+            | LinksOp::Unalias(slot, _)
+            | LinksOp::SendAlias { slot, .. }
+            | LinksOp::Process(slot)
+            | LinksOp::Receive(slot) => slot < LINKS_SLOTS,
+        })
+}
+
+pub fn links_case_metrics(case: &LinksCase, _size: usize) -> Vec<(&'static str, f64)> {
+    let count = |f: fn(&LinksOp) -> bool| case.ops.iter().filter(|op| f(op)).count() as f64;
+    vec![
+        ("ops", case.ops.len() as f64),
+        ("links", count(|op| matches!(op, LinksOp::Link(..)))),
+        ("unlinks", count(|op| matches!(op, LinksOp::Unlink(..)))),
+        (
+            "monitors",
+            count(|op| matches!(op, LinksOp::Monitor { .. })),
+        ),
+        ("exits", count(|op| matches!(op, LinksOp::Exit(..)))),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_links_case(case: &LinksCase) -> Vec<LinksCase> {
+    let len = case.ops.len();
+    let mut ranges = Vec::new();
+    if len > 3 {
+        ranges.push(len / 2..len);
+        ranges.push(0..len / 2);
+    }
+    ranges.extend((0..len).rev().map(|i| i..i + 1));
+    let mut candidates = Vec::new();
+    for range in ranges {
+        let mut ops = case.ops.clone();
+        ops.drain(range);
+        candidates.push(LinksCase { ops });
+    }
+    candidates
+}
+
+#[ephyra::generator(links_case_support, metrics = links_case_metrics)]
+pub fn links_cases() -> impl Gen<Value = LinksCase> {
+    (|g: &mut Source| {
+        let count = g.int(0usize..=40);
+        // Few processes, so that operations often concern the same pair
+        let slots = g.int(2u8..=LINKS_SLOTS);
+        let mut refs = 0u8;
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let slot = g.int(0u8..slots);
+            let other = (slot + g.int(1u8..slots)) % slots;
+            let reference = if refs == 0 { 0 } else { g.int(0u8..refs) };
+            ops.push(match g.index(20) {
+                0..=2 => LinksOp::Link(slot, other),
+                3..=5 => LinksOp::Unlink(slot, other),
+                6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
+                7..=8 => {
+                    refs += 1;
+                    LinksOp::Monitor {
+                        slot,
+                        target: if g.bool_with(0.1) { slot } else { other },
+                        alias: *g.pick(&[
+                            MonitorAliasMode::None,
+                            MonitorAliasMode::ExplicitUnalias,
+                            MonitorAliasMode::Demonitor,
+                            MonitorAliasMode::ReplyDemonitor,
+                        ]),
+                        by_name: g.bool_with(0.3),
+                    }
+                }
+                9 => {
+                    refs += 1;
+                    LinksOp::Alias {
+                        slot,
+                        reply: g.bool_with(0.5),
+                    }
+                }
+                10..=11 if refs > 0 => LinksOp::Demonitor {
+                    slot,
+                    reference,
+                    info: g.bool_with(0.5),
+                    flush: g.bool_with(0.4),
+                },
+                12 if refs > 0 => LinksOp::Unalias(slot, reference),
+                13 if refs > 0 => LinksOp::SendAlias {
+                    slot,
+                    reference,
+                    payload: g.int(0u8..=9),
+                },
+                14 => LinksOp::Exit(slot, g.int(0u8..=3)),
+                15..=16 => LinksOp::Receive(slot),
+                _ => LinksOp::Process(slot),
+            });
+        }
+        LinksCase { ops }
+    })
+    .with_shrink(shrink_links_case)
 }
 
 // ---------------------------------------------------------------------------

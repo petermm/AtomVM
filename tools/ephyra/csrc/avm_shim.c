@@ -7514,3 +7514,410 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
     free(s);
     return result;
 }
+
+// Links, monitors and aliases between AVM_SHIM_LINKS_SLOTS processes, driven
+// through the NIFs. Signals are only handled by the process and receive
+// operations, like a process that is not scheduled in the meantime.
+// Every op is 5 bytes: opcode, slot of the calling process, and 3 arguments.
+// `ref` arguments are indexes in creation order.
+//   0 link: slot
+//   1 unlink: slot
+//   2 trap_exit: flag
+//   3 monitor: slot, alias (0 none, 1 explicit_unalias, 2 demonitor,
+//     3 reply_demonitor), by registered name
+//   4 demonitor: ref, options (1 info, 2 flush)
+//   5 alias: reply
+//   6 unalias: ref
+//   7 send to alias: ref, payload
+//   8 process signals
+//   9 receive: process signals, then take every message
+//  10 exit: reason
+// Output for each op: result u8 (0 false, 1 true, 2 raised, 3 not applicable),
+// message count u8 and 4 bytes per message (receive only), then for every slot
+// alive u8, and if alive: linked slots mask u8, monitored_by count u8 and slots,
+// alias count u8.
+// Reasons: 0 normal, 1 to 3 other atoms, 4 noproc.
+#define AVM_SHIM_LINKS_SLOTS 4
+#define AVM_SHIM_LINKS_MAX_REFS 256
+#define AVM_SHIM_LINKS_REASONS 5
+
+struct AvmShimLinks
+{
+    GlobalContext *glb;
+    Context *ctx[AVM_SHIM_LINKS_SLOTS]; // NULL once terminated
+    int32_t pid[AVM_SHIM_LINKS_SLOTS];
+    term name[AVM_SHIM_LINKS_SLOTS];
+    term reason[AVM_SHIM_LINKS_REASONS];
+    RefData refs[AVM_SHIM_LINKS_MAX_REFS];
+    uint8_t ref_owner[AVM_SHIM_LINKS_MAX_REFS];
+    size_t refs_count;
+};
+
+static void avm_shim_links_exit(struct AvmShimLinks *s, uint8_t slot)
+{
+    scheduler_terminate(s->ctx[slot]);
+    s->ctx[slot] = NULL;
+}
+
+// Same as PROCESS_SIGNAL_MESSAGES in opcodesswitch.h, for the signals used here
+static bool avm_shim_links_process(struct AvmShimLinks *s, uint8_t slot)
+{
+    Context *ctx = s->ctx[slot];
+    bool ok = true;
+    MailboxMessage *signal = mailbox_process_outer_list(ctx);
+    bool reprocess = false;
+    while (signal) {
+        switch (signal->type) {
+            case FlushMonitorSignal:
+            case FlushInfoMonitorSignal: {
+                struct RefSignal *flush = CONTAINER_OF(signal, struct RefSignal, base);
+                context_process_flush_monitor_signal(
+                    ctx, flush->ref_ticks, signal->type == FlushInfoMonitorSignal);
+                break;
+            }
+            case UnlinkIDSignal: {
+                struct ImmediateRefSignal *unlink = CONTAINER_OF(signal, struct ImmediateRefSignal, base);
+                context_ack_unlink(ctx, unlink->immediate, unlink->ref_ticks, false);
+                break;
+            }
+            case UnlinkIDAckSignal: {
+                struct ImmediateRefSignal *ack = CONTAINER_OF(signal, struct ImmediateRefSignal, base);
+                context_unlink_ack(ctx, ack->immediate, ack->ref_ticks);
+                break;
+            }
+            case LinkExitSignal:
+                if (context_process_link_exit_signal(ctx, CONTAINER_OF(signal, struct TermSignal, base))) {
+                    reprocess = true;
+                }
+                break;
+            case MonitorSignal:
+                context_add_monitor(ctx, CONTAINER_OF(signal, struct MonitorPointerSignal, base)->monitor);
+                break;
+            case DemonitorSignal:
+                context_demonitor(ctx, CONTAINER_OF(signal, struct RefSignal, base)->ref_ticks);
+                break;
+            case MonitorDownSignal:
+                context_process_monitor_down_signal(ctx, CONTAINER_OF(signal, struct TermSignal, base));
+                reprocess = true;
+                break;
+            default:
+                ok = false;
+                break;
+        }
+        MailboxMessage *next = signal->next;
+        mailbox_message_dispose(signal, &ctx->heap);
+        signal = next;
+        if (signal == NULL && reprocess) {
+            reprocess = false;
+            signal = mailbox_process_outer_list(ctx);
+        }
+    }
+    if (context_get_flags(ctx, Killed)) {
+        avm_shim_links_exit(s, slot);
+    }
+    return ok;
+}
+
+static uint8_t avm_shim_links_slot_of(const struct AvmShimLinks *s, term pid)
+{
+    for (uint8_t i = 0; i < AVM_SHIM_LINKS_SLOTS; i++) {
+        if (pid == term_from_local_process_id(s->pid[i])) {
+            return i;
+        }
+    }
+    return UINT8_MAX;
+}
+
+static uint8_t avm_shim_links_reason_of(const struct AvmShimLinks *s, term reason)
+{
+    for (uint8_t i = 0; i < AVM_SHIM_LINKS_REASONS; i++) {
+        if (reason == s->reason[i]) {
+            return i;
+        }
+    }
+    return UINT8_MAX;
+}
+
+// Messages: 'EXIT' as 1, slot, reason, 0; 'DOWN' as 2, ref, slot (plus 128 when
+// monitored by name), reason; alias payload as 3, payload, 0, 0
+static bool avm_shim_links_write_message(
+    const struct AvmShimLinks *s, struct AvmShimDescWriter *writer, term msg)
+{
+    uint8_t out[4] = { 0 };
+    if (term_is_integer(msg)) {
+        out[0] = 3;
+        out[1] = (uint8_t) term_to_int(msg);
+    } else if (!term_is_tuple(msg)) {
+        return false;
+    } else if (term_get_tuple_arity(msg) == 3 && term_get_tuple_element(msg, 0) == EXIT_ATOM) {
+        out[0] = 1;
+        out[1] = avm_shim_links_slot_of(s, term_get_tuple_element(msg, 1));
+        out[2] = avm_shim_links_reason_of(s, term_get_tuple_element(msg, 2));
+    } else if (term_get_tuple_arity(msg) == 5 && term_get_tuple_element(msg, 0) == DOWN_ATOM
+        && term_get_tuple_element(msg, 2) == PROCESS_ATOM) {
+        out[0] = 2;
+        uint64_t ticks = term_to_ref_ticks(term_get_tuple_element(msg, 1));
+        size_t ref = 0;
+        while (ref < s->refs_count && s->refs[ref].ref_ticks != ticks) {
+            ref++;
+        }
+        out[1] = (uint8_t) ref;
+        term object = term_get_tuple_element(msg, 3);
+        if (term_is_tuple(object)) {
+            uint8_t slot = 0;
+            while (slot < AVM_SHIM_LINKS_SLOTS && s->name[slot] != term_get_tuple_element(object, 0)) {
+                slot++;
+            }
+            out[2] = 128 + slot;
+        } else {
+            out[2] = avm_shim_links_slot_of(s, object);
+        }
+        out[3] = avm_shim_links_reason_of(s, term_get_tuple_element(msg, 4));
+    } else {
+        return false;
+    }
+    return avm_shim_desc_write(writer, out, sizeof(out));
+}
+
+static bool avm_shim_links_write_state(const struct AvmShimLinks *s, struct AvmShimDescWriter *writer)
+{
+    bool ok = true;
+    for (uint8_t i = 0; ok && i < AVM_SHIM_LINKS_SLOTS; i++) {
+        Context *ctx = s->ctx[i];
+        ok = avm_shim_desc_write_u8(writer, ctx ? 1 : 0);
+        if (!ctx) {
+            continue;
+        }
+        const term keys[] = { LINKS_ATOM, MONITORED_BY_ATOM };
+        for (size_t k = 0; ok && k < 2; k++) {
+            size_t size;
+            Heap heap;
+            term info;
+            if (!context_get_process_info(ctx, NULL, &size, keys[k], NULL)
+                || memory_init_heap(&heap, size) != MEMORY_GC_OK) {
+                return false;
+            }
+            ok = context_get_process_info(ctx, &info, NULL, keys[k], &heap);
+            uint8_t slots[UINT8_MAX];
+            uint8_t count = 0;
+            uint8_t mask = 0;
+            for (term l = term_get_tuple_element(info, 1); ok && term_is_nonempty_list(l); l = term_get_list_tail(l)) {
+                uint8_t slot = avm_shim_links_slot_of(s, term_get_list_head(l));
+                ok = slot < AVM_SHIM_LINKS_SLOTS && count < UINT8_MAX;
+                if (ok) {
+                    slots[count++] = slot;
+                    // a process must not be in links twice
+                    ok = k == 1 || !(mask & (1 << slot));
+                    mask |= (uint8_t) (1 << slot);
+                }
+            }
+            memory_destroy_heap(&heap, s->glb);
+            if (k == 0) {
+                ok = ok && avm_shim_desc_write_u8(writer, mask);
+            } else {
+                ok = ok && avm_shim_desc_write_u8(writer, count) && avm_shim_desc_write(writer, slots, count);
+            }
+        }
+        ok = ok && avm_shim_desc_write_u8(writer, (uint8_t) ctx->active_alias_count);
+    }
+    return ok;
+}
+
+static term avm_shim_links_call(Context *ctx, const char *mfa, int argc)
+{
+    ctx->exception_reason = term_nil();
+    // Arguments are in x registers, as when called from bytecode
+    return nifs_get(mfa)->nif_ptr(ctx, argc, ctx->x);
+}
+
+static bool avm_shim_links_new_ref(struct AvmShimLinks *s, uint8_t slot, term ref)
+{
+    if (!term_is_local_reference(ref) || s->refs_count >= AVM_SHIM_LINKS_MAX_REFS) {
+        return false;
+    }
+    s->refs[s->refs_count] = (RefData) {
+        .ref_ticks = term_to_ref_ticks(ref),
+        .process_id = term_is_process_reference(ref) ? term_process_ref_to_process_id(ref) : INVALID_PROCESS_ID,
+    };
+    s->ref_owner[s->refs_count++] = slot;
+    return true;
+}
+
+static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struct AvmShimDescWriter *writer)
+{
+    const uint8_t slot = op[1];
+    if (slot >= AVM_SHIM_LINKS_SLOTS) {
+        return false;
+    }
+    Context *ctx = s->ctx[slot];
+    const bool uses_ref = op[0] == 4 || op[0] == 6 || op[0] == 7;
+    // Only alias messages are sent to the refs of other processes
+    if (!ctx || (uses_ref && (op[2] >= s->refs_count || (op[0] != 7 && s->ref_owner[op[2]] != slot)))) {
+        return avm_shim_desc_write_u8(writer, 3) && avm_shim_desc_write_u8(writer, 0);
+    }
+    if (op[0] != 8 && op[0] != 9) {
+        // room for a ref, two options and the list that holds them
+        if (memory_ensure_free(ctx, 64) != MEMORY_GC_OK) {
+            return false;
+        }
+    }
+    if (uses_ref) {
+        ctx->x[0] = term_from_ref_data(&s->refs[op[2]], &ctx->heap);
+    }
+
+    term ret = TRUE_ATOM;
+    bool ok = true;
+    switch (op[0]) {
+        case 0:
+        case 1:
+            if (op[2] >= AVM_SHIM_LINKS_SLOTS) {
+                return false;
+            }
+            ctx->x[0] = term_from_local_process_id(s->pid[op[2]]);
+            ret = avm_shim_links_call(ctx, op[0] == 0 ? "erlang:link/1" : "erlang:unlink/1", 1);
+            break;
+        case 2:
+            ctx->x[0] = TRAP_EXIT_ATOM;
+            ctx->x[1] = op[2] ? TRUE_ATOM : FALSE_ATOM;
+            ret = avm_shim_links_call(ctx, "erlang:process_flag/2", 2);
+            ok = ret == TRUE_ATOM || ret == FALSE_ATOM;
+            ret = TRUE_ATOM;
+            break;
+        case 3: {
+            if (op[2] >= AVM_SHIM_LINKS_SLOTS || op[3] > 3) {
+                return false;
+            }
+            const term types[] = { EXPLICIT_UNALIAS_ATOM, DEMONITOR_ATOM, REPLY_DEMONITOR_ATOM };
+            ctx->x[0] = PROCESS_ATOM;
+            ctx->x[1] = op[4] ? s->name[op[2]] : term_from_local_process_id(s->pid[op[2]]);
+            ctx->x[2] = term_nil();
+            if (op[3]) {
+                term option = term_alloc_tuple(2, &ctx->heap);
+                term_put_tuple_element(option, 0, ALIAS_ATOM);
+                term_put_tuple_element(option, 1, types[op[3] - 1]);
+                ctx->x[2] = term_list_prepend(option, term_nil(), &ctx->heap);
+            }
+            ret = avm_shim_links_call(ctx, "erlang:monitor/3", 3);
+            ok = !term_is_invalid_term(ret) && avm_shim_links_new_ref(s, slot, ret);
+            ret = TRUE_ATOM;
+            break;
+        }
+        case 4: {
+            term options = term_nil();
+            if (op[3] & 1) {
+                options = term_list_prepend(INFO_ATOM, options, &ctx->heap);
+            }
+            if (op[3] & 2) {
+                options = term_list_prepend(FLUSH_ATOM, options, &ctx->heap);
+            }
+            ctx->x[1] = options;
+            ret = avm_shim_links_call(ctx, "erlang:demonitor/2", 2);
+            if (op[3] & 2 && context_get_flags(ctx, Trap)) {
+                ok = avm_shim_links_process(s, slot);
+                ret = s->ctx[slot] ? ctx->x[0] : TRUE_ATOM;
+            }
+            break;
+        }
+        case 5:
+            ctx->x[0] = op[2] ? term_list_prepend(REPLY_ATOM, term_nil(), &ctx->heap) : term_nil();
+            ret = avm_shim_links_call(ctx, "erlang:alias/1", 1);
+            ok = !term_is_invalid_term(ret) && avm_shim_links_new_ref(s, slot, ret);
+            ret = TRUE_ATOM;
+            break;
+        case 6:
+            ret = avm_shim_links_call(ctx, "erlang:unalias/1", 1);
+            break;
+        case 7:
+            ctx->x[1] = term_from_int(op[3]);
+            ret = avm_shim_links_call(ctx, "erlang:send/2", 2);
+            ok = ret == term_from_int(op[3]);
+            ret = TRUE_ATOM;
+            break;
+        case 8:
+        case 9:
+            ok = avm_shim_links_process(s, slot);
+            break;
+        case 10:
+            if (op[2] >= AVM_SHIM_LINKS_REASONS) {
+                return false;
+            }
+            ctx->exit_reason = s->reason[op[2]];
+            avm_shim_links_exit(s, slot);
+            break;
+        default:
+            return false;
+    }
+
+    uint8_t result = term_is_invalid_term(ret) ? 2 : (ret == TRUE_ATOM ? 1 : 0);
+    ok = ok && (result != 0 || ret == FALSE_ATOM) && avm_shim_desc_write_u8(writer, result);
+    if (!ok) {
+        return false;
+    }
+    size_t count_pos = writer->pos;
+    uint8_t count = 0;
+    ok = avm_shim_desc_write_u8(writer, 0);
+    if (op[0] == 9 && s->ctx[slot]) {
+        term msg;
+        mailbox_reset(&ctx->mailbox);
+        while (ok && mailbox_peek(ctx, &msg)) {
+            ok = count < UINT8_MAX && avm_shim_links_write_message(s, writer, msg);
+            count++;
+            mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+        }
+        if (ok) {
+            writer->out[count_pos] = count;
+        }
+    }
+    return ok;
+}
+
+bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len % 5 != 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    struct AvmShimLinks s = {
+        .glb = glb,
+        .name = {
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "p0")),
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "p1")),
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "p2")),
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "p3")),
+        },
+        .reason = {
+            NORMAL_ATOM,
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "r1")),
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "r2")),
+            globalcontext_make_atom(glb, ATOM_STR("\x2", "r3")),
+            NOPROC_ATOM,
+        },
+    };
+    bool ok = true;
+    for (size_t i = 0; ok && i < AVM_SHIM_LINKS_SLOTS; i++) {
+        s.ctx[i] = context_new(glb);
+        ok = s.ctx[i] != NULL;
+        if (ok) {
+            s.pid[i] = s.ctx[i]->process_id;
+            ok = globalcontext_register_process(
+                glb, term_to_atom_index(s.name[i]), term_from_local_process_id(s.pid[i]));
+        }
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    for (size_t pos = 0; ok && pos < ops_len; pos += 5) {
+        ok = avm_shim_links_step(&s, ops + pos, &writer) && avm_shim_links_write_state(&s, &writer);
+    }
+    for (uint8_t i = 0; i < AVM_SHIM_LINKS_SLOTS; i++) {
+        if (s.ctx[i]) {
+            avm_shim_links_exit(&s, i);
+        }
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}

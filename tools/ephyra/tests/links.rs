@@ -1,0 +1,600 @@
+//! Links, monitors and aliases between processes, driven through the NIFs of
+//! `erlang:link/1`, `unlink/1`, `monitor/3`, `demonitor/2`, `alias/1`,
+//! `unalias/1` and `send/2`, and the signal handlers of `context.c`.
+//!
+//! The model follows OTP. For links these are the rules of the "Link Protocol"
+//! section of the distribution protocol documentation, that OTP also uses
+//! between local processes. A process only handles signals when a case says
+//! so, so that every interleaving can happen.
+
+use atomvm_ephyra::{
+    encode_links_ops, ffi, links_cases, LinksCase, LinksOp, MonitorAliasMode, LINKS_SLOTS,
+};
+use std::collections::BTreeMap;
+
+const NORMAL: u8 = 0;
+const NOPROC: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Message {
+    Exit {
+        from: u8,
+        reason: u8,
+    },
+    Down {
+        reference: u8,
+        object: u8,
+        by_name: bool,
+        reason: u8,
+    },
+    Payload(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpResult {
+    False,
+    True,
+    Raised,
+    /// The process is dead, or the ref is not one of its refs.
+    NotApplicable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SlotState {
+    links: Vec<u8>,
+    monitored_by: Vec<u8>,
+    aliases: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Step {
+    result: OpResult,
+    /// Sorted: the order is only defined between messages of one sender.
+    messages: Vec<Message>,
+    slots: Vec<Option<SlotState>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Signal {
+    Message(Message),
+    AliasMessage { reference: u8, payload: u8 },
+    Link { from: u8 },
+    Unlink { from: u8, id: u32 },
+    UnlinkAck { from: u8, id: u32 },
+    LinkExit { from: u8, reason: u8 },
+    Monitor { reference: u8, from: u8 },
+    Demonitor { reference: u8 },
+    Down { reference: u8, from: u8, reason: u8 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Link {
+    Active,
+    /// Waiting for the acknowledgment of the unlink with this id.
+    Unlinking(u32),
+}
+
+#[derive(Default)]
+struct Process {
+    trap_exit: bool,
+    inbox: Vec<Signal>,
+    messages: Vec<Message>,
+    links: BTreeMap<u8, Link>,
+    /// Target and whether it is monitored by name, by ref.
+    monitoring: BTreeMap<u8, (u8, bool)>,
+    monitored_by: BTreeMap<u8, u8>,
+    aliases: BTreeMap<u8, MonitorAliasMode>,
+}
+
+impl Process {
+    /// A monitor and the aliases that live as long as it.
+    fn remove_monitor(&mut self, reference: u8) -> Option<(u8, bool)> {
+        let monitor = self.monitoring.remove(&reference)?;
+        if self.aliases.get(&reference) != Some(&MonitorAliasMode::ExplicitUnalias) {
+            self.aliases.remove(&reference);
+        }
+        Some(monitor)
+    }
+}
+
+struct Model {
+    processes: Vec<Option<Process>>,
+    ref_owners: Vec<u8>,
+    next_unlink_id: u32,
+}
+
+impl Model {
+    fn new() -> Self {
+        Model {
+            processes: (0..LINKS_SLOTS).map(|_| Some(Process::default())).collect(),
+            ref_owners: Vec::new(),
+            next_unlink_id: 0,
+        }
+    }
+
+    fn get(&mut self, slot: u8) -> Option<&mut Process> {
+        self.processes[slot as usize].as_mut()
+    }
+
+    /// Returns false when the target is dead.
+    fn send(&mut self, target: u8, signal: Signal) -> bool {
+        match self.get(target) {
+            Some(process) => {
+                process.inbox.push(signal);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn new_ref(&mut self, owner: u8) -> u8 {
+        self.ref_owners.push(owner);
+        (self.ref_owners.len() - 1) as u8
+    }
+
+    /// Handles all the received signals, returns false if the process died.
+    fn process_signals(&mut self, slot: u8) -> bool {
+        let signals = std::mem::take(&mut self.get(slot).unwrap().inbox);
+        for (i, signal) in signals.iter().enumerate() {
+            if let Some(reason) = self.handle_signal(slot, *signal) {
+                self.get(slot).unwrap().inbox = signals[i + 1..].to_vec();
+                self.exit(slot, reason);
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns the exit reason if the signal terminates the process.
+    fn handle_signal(&mut self, slot: u8, signal: Signal) -> Option<u8> {
+        let process = self.processes[slot as usize].as_mut().unwrap();
+        match signal {
+            Signal::Message(message) => process.messages.push(message),
+            Signal::AliasMessage { reference, payload } => {
+                let mode = *process.aliases.get(&reference)?;
+                process.messages.push(Message::Payload(payload));
+                if mode == MonitorAliasMode::ReplyDemonitor {
+                    process.aliases.remove(&reference);
+                    if let Some((target, _)) = process.remove_monitor(reference) {
+                        self.send(target, Signal::Demonitor { reference });
+                    }
+                }
+            }
+            // Ignored even if there is an outstanding unlink: the sender has
+            // not received that unlink yet
+            Signal::Link { from } => {
+                process.links.entry(from).or_insert(Link::Active);
+            }
+            Signal::Unlink { from, id } => {
+                if process.links.get(&from) == Some(&Link::Active) {
+                    process.links.remove(&from);
+                }
+                self.send(from, Signal::UnlinkAck { from: slot, id });
+            }
+            Signal::UnlinkAck { from, id } => {
+                if process.links.get(&from) == Some(&Link::Unlinking(id)) {
+                    process.links.remove(&from);
+                }
+            }
+            Signal::LinkExit { from, reason } => {
+                if process.links.remove(&from) == Some(Link::Active) {
+                    if process.trap_exit {
+                        process.messages.push(Message::Exit { from, reason });
+                    } else if reason != NORMAL {
+                        return Some(reason);
+                    }
+                }
+            }
+            Signal::Monitor { reference, from } => {
+                process.monitored_by.insert(reference, from);
+            }
+            Signal::Demonitor { reference } => {
+                process.monitored_by.remove(&reference);
+            }
+            Signal::Down {
+                reference,
+                from,
+                reason,
+            } => {
+                if let Some((_, by_name)) = process.remove_monitor(reference) {
+                    process.messages.push(Message::Down {
+                        reference,
+                        object: from,
+                        by_name,
+                        reason,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn exit(&mut self, slot: u8, reason: u8) {
+        let mut process = self.processes[slot as usize].take().unwrap();
+        // Signals that change what other processes must be told
+        for signal in std::mem::take(&mut process.inbox) {
+            match signal {
+                Signal::Link { from } => {
+                    process.links.entry(from).or_insert(Link::Active);
+                }
+                Signal::Unlink { from, id } => {
+                    if process.links.get(&from) == Some(&Link::Active) {
+                        process.links.remove(&from);
+                    }
+                    self.send(from, Signal::UnlinkAck { from: slot, id });
+                }
+                Signal::UnlinkAck { from, id } => {
+                    if process.links.get(&from) == Some(&Link::Unlinking(id)) {
+                        process.links.remove(&from);
+                    }
+                }
+                Signal::Monitor { reference, from } => {
+                    process.monitored_by.insert(reference, from);
+                }
+                Signal::Demonitor { reference } => {
+                    process.monitored_by.remove(&reference);
+                }
+                _ => {}
+            }
+        }
+        for (target, link) in process.links {
+            if link == Link::Active {
+                self.send(target, Signal::LinkExit { from: slot, reason });
+            }
+        }
+        for (reference, (target, _)) in process.monitoring {
+            self.send(target, Signal::Demonitor { reference });
+        }
+        for (reference, target) in process.monitored_by {
+            self.send(
+                target,
+                Signal::Down {
+                    reference,
+                    from: slot,
+                    reason,
+                },
+            );
+        }
+    }
+
+    fn step(&mut self, op: LinksOp) -> (OpResult, Vec<Message>) {
+        let (slot, reference) = match op {
+            LinksOp::Demonitor {
+                slot, reference, ..
+            }
+            | LinksOp::Unalias(slot, reference) => (slot, Some((reference, true))),
+            LinksOp::SendAlias {
+                slot, reference, ..
+            } => (slot, Some((reference, false))),
+            LinksOp::Link(slot, _)
+            | LinksOp::Unlink(slot, _)
+            | LinksOp::TrapExit(slot, _)
+            | LinksOp::Monitor { slot, .. }
+            | LinksOp::Alias { slot, .. }
+            | LinksOp::Process(slot)
+            | LinksOp::Receive(slot)
+            | LinksOp::Exit(slot, _) => (slot, None),
+        };
+        let owner_matches = reference.map_or(true, |(reference, own)| {
+            self.ref_owners
+                .get(reference as usize)
+                .is_some_and(|owner| !own || *owner == slot)
+        });
+        if self.get(slot).is_none() || !owner_matches {
+            return (OpResult::NotApplicable, Vec::new());
+        }
+        let mut messages = Vec::new();
+        let result = match op {
+            LinksOp::Link(_, target) => {
+                if self.get(target).is_none() {
+                    // AtomVM does not send an exit signal like OTP
+                    OpResult::Raised
+                } else {
+                    let previous = self.get(slot).unwrap().links.insert(target, Link::Active);
+                    if previous != Some(Link::Active) {
+                        self.send(target, Signal::Link { from: slot });
+                    }
+                    OpResult::True
+                }
+            }
+            LinksOp::Unlink(_, target) => {
+                if self.get(slot).unwrap().links.get(&target) == Some(&Link::Active) {
+                    let id = self.next_unlink_id;
+                    self.next_unlink_id += 1;
+                    let links = &mut self.get(slot).unwrap().links;
+                    links.insert(target, Link::Unlinking(id));
+                    if !self.send(target, Signal::Unlink { from: slot, id }) {
+                        self.get(slot).unwrap().links.remove(&target);
+                    }
+                }
+                OpResult::True
+            }
+            LinksOp::TrapExit(_, flag) => {
+                self.get(slot).unwrap().trap_exit = flag;
+                OpResult::True
+            }
+            LinksOp::Monitor {
+                target,
+                alias,
+                by_name,
+                ..
+            } => {
+                let reference = self.new_ref(slot);
+                if target != slot {
+                    let from = slot;
+                    let alive = self.send(target, Signal::Monitor { reference, from });
+                    let process = self.get(slot).unwrap();
+                    if alive {
+                        process.monitoring.insert(reference, (target, by_name));
+                    } else {
+                        process.inbox.push(Signal::Message(Message::Down {
+                            reference,
+                            object: target,
+                            by_name,
+                            reason: NOPROC,
+                        }));
+                    }
+                    // The other aliases do not outlive the monitor
+                    if alias == MonitorAliasMode::ExplicitUnalias
+                        || alive && alias != MonitorAliasMode::None
+                    {
+                        process.aliases.insert(reference, alias);
+                    }
+                }
+                OpResult::True
+            }
+            LinksOp::Demonitor {
+                reference,
+                info,
+                flush,
+                ..
+            } => {
+                let monitor = self.get(slot).unwrap().remove_monitor(reference);
+                if let Some((target, _)) = monitor {
+                    self.send(target, Signal::Demonitor { reference });
+                }
+                let mut flushed = false;
+                if flush && self.process_signals(slot) {
+                    self.get(slot).unwrap().messages.retain(|message| {
+                        let down = matches!(message, Message::Down { reference: r, .. } if *r == reference);
+                        flushed |= down;
+                        !down
+                    });
+                }
+                let result = if flush { !flushed } else { monitor.is_some() };
+                if !info || result {
+                    OpResult::True
+                } else {
+                    OpResult::False
+                }
+            }
+            LinksOp::Alias { reply, .. } => {
+                let reference = self.new_ref(slot);
+                let mode = if reply {
+                    MonitorAliasMode::ReplyDemonitor
+                } else {
+                    MonitorAliasMode::ExplicitUnalias
+                };
+                self.get(slot).unwrap().aliases.insert(reference, mode);
+                OpResult::True
+            }
+            LinksOp::Unalias(_, reference) => {
+                if self.get(slot).unwrap().aliases.remove(&reference).is_some() {
+                    OpResult::True
+                } else {
+                    OpResult::False
+                }
+            }
+            LinksOp::SendAlias {
+                reference, payload, ..
+            } => {
+                let owner = self.ref_owners[reference as usize];
+                self.send(owner, Signal::AliasMessage { reference, payload });
+                OpResult::True
+            }
+            LinksOp::Process(_) => {
+                self.process_signals(slot);
+                OpResult::True
+            }
+            LinksOp::Receive(_) => {
+                if self.process_signals(slot) {
+                    messages = std::mem::take(&mut self.get(slot).unwrap().messages);
+                }
+                OpResult::True
+            }
+            LinksOp::Exit(_, reason) => {
+                self.exit(slot, reason);
+                OpResult::True
+            }
+        };
+        (result, messages)
+    }
+
+    fn expected(&mut self, op: LinksOp) -> Step {
+        let (result, mut messages) = self.step(op);
+        messages.sort();
+        let slots = self
+            .processes
+            .iter()
+            .map(|process| {
+                process.as_ref().map(|process| {
+                    let mut monitored_by: Vec<u8> =
+                        process.monitored_by.values().copied().collect();
+                    monitored_by.sort();
+                    SlotState {
+                        links: process
+                            .links
+                            .iter()
+                            .filter(|(_, link)| **link == Link::Active)
+                            .map(|(slot, _)| *slot)
+                            .collect(),
+                        monitored_by,
+                        aliases: process.aliases.len() as u8,
+                    }
+                })
+            })
+            .collect();
+        Step {
+            result,
+            messages,
+            slots,
+        }
+    }
+}
+
+fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
+    let mut next = || bytes.next().expect("truncated shim output");
+    let result = match next() {
+        0 => OpResult::False,
+        1 => OpResult::True,
+        2 => OpResult::Raised,
+        _ => OpResult::NotApplicable,
+    };
+    let mut messages: Vec<Message> = (0..next())
+        .map(|_| match [next(), next(), next(), next()] {
+            [1, from, reason, _] => Message::Exit { from, reason },
+            [2, reference, object, reason] => Message::Down {
+                reference,
+                object: object & 127,
+                by_name: object & 128 != 0,
+                reason,
+            },
+            [_, payload, ..] => Message::Payload(payload),
+        })
+        .collect();
+    messages.sort();
+    let slots = (0..LINKS_SLOTS)
+        .map(|_| {
+            if next() == 0 {
+                return None;
+            }
+            let mask = next();
+            let links = (0..LINKS_SLOTS).filter(|slot| mask & (1 << slot) != 0);
+            let links = links.collect();
+            let mut monitored_by: Vec<u8> = (0..next()).map(|_| next()).collect();
+            monitored_by.sort();
+            Some(SlotState {
+                links,
+                monitored_by,
+                aliases: next(),
+            })
+        })
+        .collect();
+    Step {
+        result,
+        messages,
+        slots,
+    }
+}
+
+fn check(case: &LinksCase) {
+    let ops = encode_links_ops(case);
+    let mut out = vec![0u8; 1 << 17];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_links_run(
+            ops.as_ptr(),
+            ops.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "links shim failed for case={case:?}");
+    let mut bytes = out[..out_len].iter().copied();
+    let mut model = Model::new();
+    for (i, op) in case.ops.iter().enumerate() {
+        let expected = model.expected(*op);
+        let actual = read_step(&mut bytes);
+        assert_eq!(actual, expected, "after op {i} {op:?} of case={case:?}");
+    }
+    assert_eq!(bytes.next(), None, "trailing bytes in shim output");
+}
+
+#[ephyra::test(gen = links_cases())]
+fn links_monitors_and_aliases_match_model(case: LinksCase) {
+    check(&case);
+}
+
+fn check_ops(ops: &[LinksOp]) {
+    check(&LinksCase { ops: ops.to_vec() });
+}
+
+#[test]
+fn link_again_before_unlink_is_acknowledged() {
+    use LinksOp::*;
+    check_ops(&[
+        Link(0, 1),
+        Unlink(0, 1),
+        Link(0, 1),
+        Process(1),
+        Process(0),
+        Exit(1, 1),
+        Process(0),
+    ]);
+}
+
+#[test]
+fn link_again_after_both_processes_unlinked() {
+    use LinksOp::*;
+    check_ops(&[
+        Link(0, 1),
+        Process(1),
+        Unlink(0, 1),
+        Unlink(1, 0),
+        Process(0),
+        Process(1),
+        Process(0),
+        Link(0, 1),
+        Process(1),
+    ]);
+}
+
+#[test]
+fn unlink_from_dead_process_ignores_its_exit_signal() {
+    use LinksOp::*;
+    check_ops(&[Link(0, 1), Process(1), Exit(1, 1), Unlink(0, 1), Process(0)]);
+}
+
+#[test]
+fn first_exit_signal_determines_the_reason() {
+    use LinksOp::*;
+    check_ops(&[
+        Link(2, 0),
+        Link(2, 1),
+        Process(0),
+        Process(1),
+        Monitor {
+            slot: 3,
+            target: 2,
+            alias: MonitorAliasMode::None,
+            by_name: false,
+        },
+        Process(2),
+        Exit(0, 1),
+        Exit(1, 2),
+        Process(2),
+        Receive(3),
+    ]);
+}
+
+#[test]
+fn demonitor_info_is_true_when_down_was_not_delivered() {
+    use LinksOp::*;
+    check_ops(&[
+        Monitor {
+            slot: 0,
+            target: 1,
+            alias: MonitorAliasMode::None,
+            by_name: false,
+        },
+        Exit(1, 1),
+        Demonitor {
+            slot: 0,
+            reference: 0,
+            info: true,
+            flush: false,
+        },
+        Receive(0),
+    ]);
+}

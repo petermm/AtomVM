@@ -144,6 +144,12 @@ existing C test suite.
   ordering, unsent signal disposal, mailbox destruction and GC collection,
   and validates refc binary counts/refcounts/payload bytes around disposal
   and collection.
+- `tests/links.rs` drives four processes through the link, unlink, monitor,
+  demonitor, alias, unalias, send and `process_flag` NIFs, and compares
+  results, messages, links, monitors and alias counts with a model of OTP's
+  link protocol. Processes only handle signals when a case says so, so that
+  unlink acknowledgements, exits and `'DOWN'` signals arrive in every order.
+  Remote links, links to self, and process-info requests are not covered.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
