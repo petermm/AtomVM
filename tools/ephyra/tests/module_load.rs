@@ -7,10 +7,11 @@
 use atomvm_ephyra::{
     beam_cases, encode_module_beam, encode_module_beam_with_line,
     encode_module_beam_with_line_lookup, encode_module_beam_with_literal,
-    encode_module_beam_with_type, ffi, module_line_cases, module_line_lookup_cases,
-    module_line_lookup_expected, module_literal_cases, module_type_cases, module_type_expected,
-    parse_compare_desc_prefix, BeamCase, CompareTerm, ModuleLineCase, ModuleLineEntry,
-    ModuleLineLookupCase, ModuleLiteralCase, ModuleTypeCase,
+    encode_module_beam_with_type, encode_module_table_case, ffi, module_line_cases,
+    module_line_lookup_cases, module_line_lookup_expected, module_literal_cases,
+    module_table_cases, module_type_cases, module_type_expected, parse_compare_desc_prefix,
+    BeamCase, CompareTerm, LiteralChunkKind, ModuleCorruption, ModuleLineCase, ModuleLineEntry,
+    ModuleLineLookupCase, ModuleLiteralCase, ModuleTable, ModuleTableCase, ModuleTypeCase,
 };
 use std::ffi::c_void;
 
@@ -131,6 +132,204 @@ fn module_load_matches_model(case: BeamCase) {
             .unwrap_or(0);
         assert_eq!(loaded.labels[i], expected, "export {i} case={case:?}");
     }
+}
+
+#[ephyra::test(gen = module_table_cases())]
+fn module_load_rejects_corrupt_tables(case: ModuleTableCase) {
+    let loaded = load_beam(&encode_module_table_case(&case)).is_some();
+    assert_eq!(loaded, case.corruption.is_none(), "case={case:?}");
+}
+
+/// Result of `code:load_binary/3`: the returned term, or the exception reason.
+fn code_load_binary(beam: &[u8]) -> Result<CompareTerm, CompareTerm> {
+    let mut out = vec![0u8; 1 << 12];
+    let mut out_len = 0usize;
+    // Exact allocation, so that reads past the end are detected
+    let beam: Box<[u8]> = beam.into();
+    let ok = unsafe {
+        ffi::avm_shim_code_load_binary(
+            beam.as_ptr(),
+            beam.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "code:load_binary/3 shim failed");
+    let (term, used) =
+        parse_compare_desc_prefix(&out[1..out_len]).expect("invalid result descriptor");
+    assert_eq!(used + 1, out_len, "trailing shim output");
+    if out[0] == 1 {
+        Ok(term)
+    } else {
+        Err(term)
+    }
+}
+
+fn atom_pair(first: &[u8], second: &[u8]) -> CompareTerm {
+    CompareTerm::Tuple(vec![
+        CompareTerm::Atom(first.to_vec()),
+        CompareTerm::Atom(second.to_vec()),
+    ])
+}
+
+#[ephyra::test(gen = module_table_cases())]
+fn code_load_binary_returns_badfile_for_corrupt_tables(case: ModuleTableCase) {
+    let expected = if case.corruption.is_none() {
+        atom_pair(b"module", b"loaded")
+    } else {
+        atom_pair(b"error", b"badfile")
+    };
+    let result = code_load_binary(&encode_module_table_case(&case));
+    assert_eq!(result, Ok(expected), "case={case:?}");
+}
+
+#[test]
+fn code_load_binary_returns_badfile_for_malformed_files() {
+    let beam = encode_module_table_case(&table_case(None));
+    assert_eq!(code_load_binary(&beam), Ok(atom_pair(b"module", b"loaded")));
+    let bad_literals = encode_module_beam_with_literal(&ModuleLiteralCase {
+        kind: LiteralChunkKind::LitU,
+        payload: vec![0, 0, 0, 1],
+        expected_terms: None,
+        queries: vec![0],
+    });
+    let mut files = vec![b"FOR1\0\0\0\x04BEAM".to_vec(), bad_literals];
+    // The IFF size says that the file is longer than the binary
+    files.push(beam[..beam.len() / 2].to_vec());
+    for file in files {
+        assert_eq!(
+            code_load_binary(&file),
+            Ok(atom_pair(b"error", b"badfile")),
+            "file={file:?}"
+        );
+    }
+}
+
+fn table_case(corruption: Option<ModuleCorruption>) -> ModuleTableCase {
+    ModuleTableCase {
+        atoms: vec![b"m".to_vec(), b"f".to_vec()],
+        long_format: true,
+        imports: vec![[1, 2, 0]],
+        exports: vec![[2, 0, 1]],
+        locals: Some(vec![[2, 1, 2]]),
+        funs: Some(vec![[2, 0, 2, 0, 0, 42]]),
+        labels_count: 3,
+        code_labels: vec![1, 2],
+        corruption,
+    }
+}
+
+fn assert_rejected(corruption: ModuleCorruption) {
+    assert!(load_beam(&encode_module_table_case(&table_case(None))).is_some());
+    let case = table_case(Some(corruption));
+    assert!(
+        load_beam(&encode_module_table_case(&case)).is_none(),
+        "case={case:?}"
+    );
+}
+
+#[test]
+fn module_load_rejects_label_past_the_labels_count() {
+    assert_rejected(ModuleCorruption::CodeLabel { entry: 1, value: 3 });
+}
+
+#[test]
+fn module_load_rejects_missing_atoms() {
+    assert_rejected(ModuleCorruption::Missing(ModuleTable::Atoms));
+}
+
+#[test]
+fn module_load_rejects_missing_imports() {
+    assert_rejected(ModuleCorruption::Missing(ModuleTable::Imports));
+}
+
+#[test]
+fn module_load_rejects_missing_exports() {
+    assert_rejected(ModuleCorruption::Missing(ModuleTable::Exports));
+}
+
+#[test]
+fn module_load_rejects_missing_code() {
+    assert_rejected(ModuleCorruption::Missing(ModuleTable::Code));
+}
+
+#[test]
+fn module_load_rejects_atoms_count_past_the_table() {
+    assert_rejected(ModuleCorruption::Count {
+        table: ModuleTable::Atoms,
+        value: 3u32.wrapping_neg(),
+    });
+}
+
+// Tables without entries, as any atom index is already invalid without atoms
+#[test]
+fn module_load_rejects_zero_atoms() {
+    let case = ModuleTableCase {
+        imports: vec![],
+        exports: vec![],
+        locals: None,
+        funs: None,
+        corruption: Some(ModuleCorruption::Count {
+            table: ModuleTable::Atoms,
+            value: 0,
+        }),
+        ..table_case(None)
+    };
+    assert!(load_beam(&encode_module_table_case(&case)).is_none());
+}
+
+#[test]
+fn module_load_rejects_imports_count_past_the_table() {
+    assert_rejected(ModuleCorruption::Count {
+        table: ModuleTable::Imports,
+        value: 2,
+    });
+}
+
+#[test]
+fn module_load_rejects_exports_count_past_the_table() {
+    assert_rejected(ModuleCorruption::Count {
+        table: ModuleTable::Exports,
+        value: 2,
+    });
+}
+
+#[test]
+fn module_load_rejects_funs_count_past_the_table() {
+    assert_rejected(ModuleCorruption::Count {
+        table: ModuleTable::Funs,
+        value: 2,
+    });
+}
+
+#[test]
+fn module_load_rejects_import_atom_past_the_atoms() {
+    assert_rejected(ModuleCorruption::AtomIndex {
+        table: ModuleTable::Imports,
+        entry: 0,
+        field: 1,
+        value: 3,
+    });
+}
+
+#[test]
+fn module_load_rejects_export_atom_past_the_atoms() {
+    assert_rejected(ModuleCorruption::AtomIndex {
+        table: ModuleTable::Exports,
+        entry: 0,
+        field: 0,
+        value: 3,
+    });
+}
+
+#[test]
+fn module_load_rejects_export_label_past_the_labels_count() {
+    assert_rejected(ModuleCorruption::EntryLabel {
+        table: ModuleTable::Exports,
+        entry: 0,
+        value: 3,
+    });
 }
 
 #[ephyra::test(gen = module_line_cases())]

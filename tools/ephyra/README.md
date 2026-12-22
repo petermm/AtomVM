@@ -222,6 +222,11 @@ existing C test suite.
   (valid terms, zero literals, truncation, bad counts/sizes, compressed-size
   mismatches and invalid indices), and `module_find_line` over generated
   `Code`/`Line` pairs with multiple line refs, filenames and offsets.
+  `module_table_cases` generates modules with at most one corruption: a
+  missing or truncated chunk, a bad table count, atom length or atom index,
+  or a label past the labels count. The loader must reject exactly the
+  corrupt ones, and `code:load_binary/3`, called through its NIF, must
+  return `{error, badfile}` for them.
 - `tests/float.rs` checks `double_write_to_ascii_buf` and the
   locale-independent float validation/parsing helpers. Short formatting is
   checked for round-trip correctness; known Grisu3 fallback outputs that
