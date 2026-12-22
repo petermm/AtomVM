@@ -154,8 +154,10 @@ existing C test suite.
   the distribution protocol. The connection with that node can be lost and set
   up again, with packets and signals still pending. The test plays `net_kernel`
   too: a link or a message to the node when it is not connected starts an
-  attempt, that can succeed, fail, or end with `net_kernel`. Links to self, the
-  memory and stacktrace items, and the code of `net_kernel.erl` are not covered.
+  attempt, that can succeed, fail, or end with `net_kernel`. The other node can
+  also send packets for a process from before this node was restarted. Links to
+  self, the memory and stacktrace items, and the code of `net_kernel.erl` are
+  not covered.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
