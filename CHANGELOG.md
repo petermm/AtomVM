@@ -106,6 +106,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signal from the caller, instead of `undefined`
 - Fixed messages that drivers send from a task (for example ESP32 network events) arriving in
   reverse order when they went through the global queue, which is always the case without SMP
+- Fixed the VM aborting or locking up when a process that was killed had the last reference to a
+  resource that monitored a process, such as a lost connection with another node
 - Fixed a heap overflow in the generic_unix poll loop when a select event was armed while
   another scheduler rebuilt the poll set, which aborted with `realloc(): invalid next size`
 - Fixed out-of-bounds reads when building a stacktrace that involves a module without the `LocT`

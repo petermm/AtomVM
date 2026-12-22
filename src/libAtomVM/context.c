@@ -913,18 +913,15 @@ static struct Monitor *context_monitors_handle_terminate(Context *ctx)
                 Context *target = globalcontext_get_process_nolock(glb, local_process_id);
                 if (LIKELY(target != NULL)) {
                     // target can be null if we didn't process a LinkExitSignal
-                    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(3)) != MEMORY_GC_OK)) {
-                        // TODO: handle out of memory here
-                        fprintf(stderr, "Cannot handle out of memory.\n");
-                        globalcontext_get_process_unlock(glb, target);
-                        AVM_ABORT();
-                    }
-                    // Prepare the message on ctx's heap which will be freed afterwards.
-                    term info_tuple = term_alloc_tuple(3, &ctx->heap);
+                    // Not on ctx's heap: garbage collecting may destroy a resource, which requires
+                    // the lock of the processes table if it monitors a process
+                    BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3), heap)
+                    term info_tuple = term_alloc_tuple(3, &heap);
                     term_put_tuple_element(info_tuple, 0, EXIT_ATOM);
                     term_put_tuple_element(info_tuple, 1, term_pid_or_port_from_context(ctx));
                     term_put_tuple_element(info_tuple, 2, ctx->exit_reason);
                     mailbox_send_term_signal(target, LinkExitSignal, info_tuple);
+                    END_WITH_STACK_HEAP(heap, glb)
                 }
                 free(link_monitor);
                 break;
@@ -947,27 +944,20 @@ static struct Monitor *context_monitors_handle_terminate(Context *ctx)
                 // Target cannot be NULL as we processed Demonitor signals
                 assert(target != NULL);
                 bool is_monitored_alias = monitor->monitor_type == CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS;
-                int ref_size = is_monitored_alias ? TERM_BOXED_REFERENCE_PROCESS_SIZE : TERM_BOXED_REFERENCE_SHORT_SIZE;
-                int required_terms = ref_size + TUPLE_SIZE(5);
-                if (UNLIKELY(memory_ensure_free(ctx, required_terms) != MEMORY_GC_OK)) {
-                    // TODO: handle out of memory here
-                    fprintf(stderr, "Cannot handle out of memory.\n");
-                    globalcontext_get_process_unlock(glb, target);
-                    AVM_ABORT();
-                }
-                // Prepare the message on ctx's heap, which is freed afterwards.
+                // Not on ctx's heap, as above
+                BEGIN_WITH_STACK_HEAP(TERM_BOXED_REFERENCE_PROCESS_SIZE + TUPLE_SIZE(5), heap)
                 term ref;
                 if (is_monitored_alias) {
-                    ref = term_make_process_reference(local_process_id, monitored_monitor->ref_ticks, &ctx->heap);
+                    ref = term_make_process_reference(local_process_id, monitored_monitor->ref_ticks, &heap);
                 } else {
-                    ref = term_from_ref_ticks(monitored_monitor->ref_ticks, &ctx->heap);
+                    ref = term_from_ref_ticks(monitored_monitor->ref_ticks, &heap);
                 }
 
                 term port_or_process = term_pid_or_port_from_context(ctx);
                 term port_or_process_atom
                     = term_is_local_port(port_or_process) ? PORT_ATOM : PROCESS_ATOM;
 
-                term info_tuple = term_alloc_tuple(5, &ctx->heap);
+                term info_tuple = term_alloc_tuple(5, &heap);
                 term_put_tuple_element(info_tuple, 0, DOWN_ATOM);
                 term_put_tuple_element(info_tuple, 1, ref);
                 term_put_tuple_element(info_tuple, 2, port_or_process_atom);
@@ -975,6 +965,7 @@ static struct Monitor *context_monitors_handle_terminate(Context *ctx)
                 term_put_tuple_element(info_tuple, 4, ctx->exit_reason);
 
                 mailbox_send_term_signal(target, MonitorDownSignal, info_tuple);
+                END_WITH_STACK_HEAP(heap, glb)
                 free(monitored_monitor);
                 break;
             }
