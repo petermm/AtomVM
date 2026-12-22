@@ -103,8 +103,10 @@ struct DistConnection
     int node_atom_index;
     uint32_t node_creation;
     int32_t selecting_process_id;
+    // INVALID_PROCESS_ID while net_kernel is connecting. The reference of enif_alloc_resource is only
+    // released then, as net_kernel may drop its own references without connecting or aborting.
     int32_t connection_process_id;
-    ErlNifMonitor connection_process_monitor;
+    ErlNifMonitor connection_process_monitor; // monitors net_kernel until then
     struct SyncList remote_monitors;
     struct SyncList pending_packets;
 };
@@ -112,8 +114,10 @@ struct DistConnection
 static void dist_connection_dtor(ErlNifEnv *caller_env, void *obj)
 {
     struct DistConnection *conn_obj = (struct DistConnection *) obj;
-    synclist_remove(&caller_env->global->dist_connections, &conn_obj->head);
-    if (conn_obj->connection_process_id != INVALID_PROCESS_ID) {
+    if (!list_is_empty(&conn_obj->head)) {
+        synclist_remove(&caller_env->global->dist_connections, &conn_obj->head);
+    }
+    if (conn_obj->connection_process_monitor.resource_type != NULL) {
         enif_demonitor_process(caller_env, conn_obj, &conn_obj->connection_process_monitor);
     }
     struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
@@ -134,6 +138,37 @@ static void dist_connection_dtor(ErlNifEnv *caller_env, void *obj)
     }
     synclist_unlock(&conn_obj->pending_packets);
     synclist_destroy(&conn_obj->pending_packets);
+}
+
+// Returns a pending connection that is not in the list yet and does not monitor a process
+static struct DistConnection *dist_connection_new(int node_atom_index, GlobalContext *global)
+{
+    struct DistConnection *conn_obj = enif_alloc_resource(global->dist_connection_resource_type, sizeof(struct DistConnection));
+    if (IS_NULL_PTR(conn_obj)) {
+        return NULL;
+    }
+    list_init(&conn_obj->head);
+    conn_obj->id = globalcontext_get_ref_ticks(global);
+    conn_obj->node_atom_index = node_atom_index;
+    conn_obj->node_creation = 0;
+    conn_obj->selecting_process_id = INVALID_PROCESS_ID;
+    conn_obj->connection_process_id = INVALID_PROCESS_ID;
+    conn_obj->connection_process_monitor = (ErlNifMonitor){ 0 };
+    synclist_init(&conn_obj->remote_monitors);
+    synclist_init(&conn_obj->pending_packets);
+    return conn_obj;
+}
+
+static bool dist_connection_is_pending(const struct DistConnection *connection)
+{
+    return connection->connection_process_id == INVALID_PROCESS_ID;
+}
+
+// The creation of the node is not known until it is connected. As in OTP, signals are queued and
+// the node ignores the ones for processes of a previous instance.
+static bool dist_connection_may_reach(const struct DistConnection *connection, uint32_t node_creation)
+{
+    return dist_connection_is_pending(connection) || connection->node_creation == node_creation;
 }
 
 static void dist_enqueue_message(term control_message, term payload, struct DistConnection *connection, GlobalContext *global)
@@ -216,7 +251,7 @@ static void dist_enqueue_exit_message(int32_t local_process_id, struct LinkRemot
     term control_message = term_alloc_tuple(3, &heap);
     term_put_tuple_element(control_message, 0, term_from_int(OPERATION_PAYLOAD_EXIT));
     term_put_tuple_element(control_message, 1, term_from_local_process_id(local_process_id));
-    term external_pid = term_make_external_process_id(term_from_atom_index(connection->node_atom_index), monitor->pid_number, monitor->pid_serial, connection->node_creation, &heap);
+    term external_pid = term_make_external_process_id(monitor->node, monitor->pid_number, monitor->pid_serial, monitor->creation, &heap);
     term_put_tuple_element(control_message, 2, external_pid);
 
     dist_enqueue_message(control_message, reason, connection, global);
@@ -248,13 +283,18 @@ static void dist_enqueue_unlink_id_or_ack_message(int operation_id, uint64_t unl
     END_WITH_STACK_HEAP(heap, global)
 }
 
-static void dist_connection_lost(struct DistConnection *conn_obj, GlobalContext *global)
+// The resource may outlive the connection: remove it from the list so that it is not used anymore
+// and that the node can be connected again. Must be called with the lock of the list. The caller
+// must release a pending connection afterwards.
+static void dist_connection_remove(struct DistConnection *conn_obj)
 {
-    // The resource may outlive the connection: remove it from the list so that it is not used
-    // anymore and that the node can be connected again.
-    synclist_remove(&global->dist_connections, &conn_obj->head);
-    list_init(&conn_obj->head); // dtor also removes it
+    list_remove(&conn_obj->head);
+    list_init(&conn_obj->head);
+}
 
+// Must be called once the connection was removed, without the lock of the list.
+static void dist_connection_break_links(struct DistConnection *conn_obj, GlobalContext *global)
+{
     // Only a process can access its links: tell all of them
     struct ListHead *processes = synclist_rdlock(&global->processes_table);
     struct ListHead *item;
@@ -276,8 +316,23 @@ static void dist_connection_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pi
 
     struct DistConnection *conn_obj = (struct DistConnection *) obj;
 
-    if (enif_compare_monitors(&conn_obj->connection_process_monitor, mon) == 0) {
-        dist_connection_lost(conn_obj, caller_env->global);
+    // setnode/3 changes the monitor with this lock
+    struct ListHead *dist_connections = synclist_wrlock(&caller_env->global->dist_connections);
+    UNUSED(dist_connections);
+    // It may already have been removed by erts_internal:abort_pending_connection/2
+    bool is_lost = !list_is_empty(&conn_obj->head)
+        && enif_compare_monitors(&conn_obj->connection_process_monitor, mon) == 0;
+    bool was_pending = dist_connection_is_pending(conn_obj);
+    if (is_lost) {
+        dist_connection_remove(conn_obj);
+    }
+    synclist_unlock(&caller_env->global->dist_connections);
+
+    if (is_lost) {
+        dist_connection_break_links(conn_obj, caller_env->global);
+        if (was_pending) {
+            enif_release_resource(conn_obj);
+        }
     } else {
         struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
         struct ListHead *item;
@@ -328,6 +383,11 @@ static term nif_erlang_setnode_3(Context *ctx, int argc, term argv[])
     // Ignore flags for now
     uint32_t creation = term_maybe_unbox_int(term_get_tuple_element(argv[2], 1));
     int node_atom_index = term_to_atom_index(argv[0]);
+    ErlNifPid connection_process_id = term_to_local_process_id(argv[1]);
+
+    if (UNLIKELY(memory_ensure_free_opt(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
 
     struct DistConnection *conn_obj = NULL;
 
@@ -337,7 +397,7 @@ static term nif_erlang_setnode_3(Context *ctx, int argc, term argv[])
     LIST_FOR_EACH (item, dist_connections) {
         struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
         if (dist_connection->node_atom_index == node_atom_index) {
-            if (dist_connection->connection_process_id == INVALID_PROCESS_ID) {
+            if (dist_connection_is_pending(dist_connection)) {
                 conn_obj = dist_connection;
                 break;
             } else if (dist_connection->node_creation == creation) {
@@ -350,40 +410,75 @@ static term nif_erlang_setnode_3(Context *ctx, int argc, term argv[])
     // Create a resource object
     bool allocated_resource = false;
     if (conn_obj == NULL) {
-        conn_obj = enif_alloc_resource(ctx->global->dist_connection_resource_type, sizeof(struct DistConnection));
+        conn_obj = dist_connection_new(node_atom_index, ctx->global);
         if (IS_NULL_PTR(conn_obj)) {
             synclist_unlock(&ctx->global->dist_connections);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         allocated_resource = true;
-        conn_obj->id = globalcontext_get_ref_ticks(ctx->global);
-        conn_obj->node_atom_index = node_atom_index;
-        conn_obj->selecting_process_id = INVALID_PROCESS_ID;
-        synclist_init(&conn_obj->remote_monitors);
-        synclist_init(&conn_obj->pending_packets);
-        list_prepend(dist_connections, &conn_obj->head);
     }
 
-    // Finish initialization if connection was created for auto connect
-    conn_obj->node_creation = creation;
-
     ErlNifEnv *env = erl_nif_env_from_context(ctx);
-    conn_obj->connection_process_id = term_to_local_process_id(argv[1]);
-    if (UNLIKELY(enif_monitor_process(env, conn_obj, &conn_obj->connection_process_id, &conn_obj->connection_process_monitor) != 0)) {
+    ErlNifMonitor connection_process_monitor;
+    if (UNLIKELY(enif_monitor_process(env, conn_obj, &connection_process_id, &connection_process_monitor) != 0)) {
+        // A connection created for auto connect is still pending
         synclist_unlock(&ctx->global->dist_connections);
+        if (allocated_resource) {
+            enif_release_resource(conn_obj);
+        }
         RAISE_ERROR(BADARG_ATOM);
+    }
+
+    if (allocated_resource) {
+        list_prepend(dist_connections, &conn_obj->head);
+    } else {
+        // Finish initialization if connection was created for auto connect: stop monitoring net_kernel
+        enif_demonitor_process(env, conn_obj, &conn_obj->connection_process_monitor);
+    }
+    conn_obj->node_creation = creation;
+    conn_obj->connection_process_id = connection_process_id;
+    conn_obj->connection_process_monitor = connection_process_monitor;
+    synclist_unlock(&ctx->global->dist_connections);
+
+    term obj = term_from_resource(conn_obj, &ctx->heap);
+    enif_release_resource(conn_obj); // release after enif_alloc_resource
+    return obj;
+}
+
+// Called by net_kernel when it failed to connect to a node. Returns false if the node was connected
+// in the meantime.
+static term nif_erts_internal_abort_pending_connection(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+
+    VALIDATE_VALUE(argv[0], term_is_atom);
+    void *rsrc_obj_ptr;
+    if (UNLIKELY(!enif_get_resource(erl_nif_env_from_context(ctx), argv[1], ctx->global->dist_connection_resource_type, &rsrc_obj_ptr))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct DistConnection *conn_obj = (struct DistConnection *) rsrc_obj_ptr;
+    if (UNLIKELY(conn_obj->node_atom_index != (int) term_to_atom_index(argv[0]))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
+    struct ListHead *dist_connections = synclist_wrlock(&ctx->global->dist_connections);
+    UNUSED(dist_connections);
+    bool is_current = !list_is_empty(&conn_obj->head);
+    bool is_aborted = is_current && dist_connection_is_pending(conn_obj);
+    if (is_aborted) {
+        dist_connection_remove(conn_obj);
     }
     synclist_unlock(&ctx->global->dist_connections);
 
-    if (UNLIKELY(memory_ensure_free_opt(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-    term obj = term_from_resource(conn_obj, &ctx->heap);
-    if (allocated_resource) {
-        // release after enif_alloc_resource
+    if (is_aborted) {
+        dist_connection_break_links(conn_obj, ctx->global);
+        // Not in the destructor: net_kernel could run it while terminating, with the lock of the
+        // processes table
+        enif_demonitor_process(erl_nif_env_from_context(ctx), conn_obj, &conn_obj->connection_process_monitor);
         enif_release_resource(conn_obj);
     }
-    return obj;
+
+    return is_current && !is_aborted ? FALSE_ATOM : TRUE_ATOM;
 }
 
 static term nif_erlang_dist_ctrl_get_data_notification(Context *ctx, int argc, term argv[])
@@ -755,19 +850,21 @@ static term dist_get_net_kernel_and_create_connection(struct DistConnection **co
     }
 
     // Create a resource object
-    struct DistConnection *new_conn_obj = enif_alloc_resource(ctx->global->dist_connection_resource_type, sizeof(struct DistConnection));
+    struct DistConnection *new_conn_obj = dist_connection_new(node_atom_index, ctx->global);
     if (IS_NULL_PTR(new_conn_obj)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    *conn_obj = new_conn_obj;
-    new_conn_obj->id = globalcontext_get_ref_ticks(ctx->global);
-    new_conn_obj->node_atom_index = node_atom_index;
-    new_conn_obj->node_creation = 0;
-    new_conn_obj->selecting_process_id = INVALID_PROCESS_ID;
-    new_conn_obj->connection_process_id = INVALID_PROCESS_ID;
-    synclist_init(&new_conn_obj->remote_monitors);
-    synclist_init(&new_conn_obj->pending_packets);
+
+    // The attempt also fails if net_kernel terminates
+    ErlNifPid net_kernel_pid = term_to_local_process_id(net_kernel_proc);
+    if (UNLIKELY(enif_monitor_process(erl_nif_env_from_context(ctx), new_conn_obj, &net_kernel_pid, &new_conn_obj->connection_process_monitor) != 0)) {
+        enif_release_resource(new_conn_obj);
+        RAISE_ERROR(NOPROC_ATOM);
+    }
     list_prepend(dist_connections, &new_conn_obj->head);
+    // The attempt can fail as soon as the list is unlocked: dist_net_kernel_send_connect releases this
+    enif_keep_resource(new_conn_obj);
+    *conn_obj = new_conn_obj;
 
     return net_kernel_proc;
 }
@@ -779,7 +876,7 @@ static void dist_net_kernel_send_connect(term net_kernel_proc, struct DistConnec
     term_put_tuple_element(autoconnect_message, 0, CONNECT_ATOM);
     term_put_tuple_element(autoconnect_message, 1, term_from_atom_index(node_atom_index));
     term obj = term_from_resource(new_conn_obj, &heap);
-    enif_release_resource(new_conn_obj); // release after enif_alloc_resource
+    enif_release_resource(new_conn_obj); // release after enif_keep_resource
     term_put_tuple_element(autoconnect_message, 2, obj);
 
     globalcontext_send_message(ctx->global, term_to_local_process_id(net_kernel_proc), autoconnect_message);
@@ -820,7 +917,7 @@ term dist_send_message(term target, term payload, Context *ctx)
                 dist_enqueue_reg_send_message(ctx->process_id, registered_name_atom, payload, dist_connection, ctx->global);
                 synclist_unlock(&ctx->global->dist_connections);
                 return payload;
-            } else if (dist_connection->node_creation == node_creation) {
+            } else if (dist_connection_may_reach(dist_connection, node_creation)) {
                 dist_enqueue_send_sender_message(ctx->process_id, target, payload, dist_connection, ctx->global);
                 synclist_unlock(&ctx->global->dist_connections);
                 return payload;
@@ -901,7 +998,7 @@ term dist_send_link(term from_pid, term to_pid, uint64_t *connection_id, Context
     LIST_FOR_EACH (item, dist_connections) {
         struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
         if (dist_connection->node_atom_index == node_atom_index) {
-            if (dist_connection->node_creation == node_creation) {
+            if (dist_connection_may_reach(dist_connection, node_creation)) {
                 dist_enqueue_link_message(from_pid, to_pid, dist_connection, ctx->global);
                 *connection_id = dist_connection->id;
                 synclist_unlock(&ctx->global->dist_connections);
@@ -977,6 +1074,11 @@ void dist_send_unlink_id_ack(uint64_t unlink_id, term from_pid, term to_pid, Con
 const struct Nif setnode_3_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_erlang_setnode_3
+};
+
+const struct Nif erts_internal_abort_pending_connection_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_erts_internal_abort_pending_connection
 };
 
 const struct Nif dist_ctrl_get_data_notification_nif = {

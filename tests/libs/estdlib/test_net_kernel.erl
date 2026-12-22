@@ -45,6 +45,7 @@ test() ->
             ok = test_link_remote_exit_local(Platform),
             ok = test_link_remote_to_dead(Platform),
             ok = test_link_lost_connection(Platform),
+            ok = test_link_unreachable_node(),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
@@ -520,6 +521,58 @@ test_link_lost_connection(Platform) ->
         end,
     net_kernel:stop(),
     unregister(atomvm),
+    ok.
+
+test_link_unreachable_node() ->
+    {ok, _NetKernelPid} = net_kernel:start(atomvm, #{name_domain => shortnames}),
+    [_, Host] = string:split(atom_to_list(node()), "@"),
+    GhostNode = list_to_binary("ghost@" ++ Host),
+    [Ghost1, Ghost2] = [
+        binary_to_term(
+            <<131, 88, 119, (byte_size(GhostNode)), GhostNode/binary, Number:32, 0:32, 7:32>>
+        )
+     || Number <- [100, 101]
+    ],
+    %% The node is tried again after the first failure
+    ok = link_unreachable(Ghost1, Ghost2),
+    ok = link_unreachable(Ghost1, Ghost2),
+    net_kernel:stop(),
+    ok.
+
+link_unreachable(Ghost1, Ghost2) ->
+    {TrapPid, TrapMonitor} = spawn_opt(
+        fun() ->
+            process_flag(trap_exit, true),
+            true = link(Ghost1),
+            true = link(Ghost2),
+            Reasons = [
+                receive
+                    {'EXIT', Ghost, Reason} -> Reason
+                after 30000 -> timeout
+                end
+             || Ghost <- [Ghost1, Ghost2]
+            ],
+            exit({trapped, Reasons})
+        end,
+        [monitor]
+    ),
+    {LinkedPid, LinkedMonitor} = spawn_opt(
+        fun() ->
+            true = link(Ghost1),
+            receive
+            after 30000 -> exit(timeout)
+            end
+        end,
+        [monitor]
+    ),
+    {trapped, [noconnection, noconnection]} =
+        receive
+            {'DOWN', TrapMonitor, process, TrapPid, TrapReason} -> TrapReason
+        end,
+    noconnection =
+        receive
+            {'DOWN', LinkedMonitor, process, LinkedPid, LinkedReason} -> LinkedReason
+        end,
     ok.
 
 test_link_local_unlink_remote(Platform) ->

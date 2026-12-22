@@ -41,6 +41,7 @@ struct LinkRemoteMonitor;
 extern const ErlNifResourceTypeInit dist_connection_resource_type_init;
 
 extern const struct Nif setnode_3_nif;
+extern const struct Nif erts_internal_abort_pending_connection_nif;
 extern const struct Nif dist_ctrl_get_data_notification_nif;
 extern const struct Nif dist_ctrl_get_data_nif;
 extern const struct Nif dist_ctrl_put_data_nif;
