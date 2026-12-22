@@ -47,6 +47,7 @@ test() ->
             ok = test_link_lost_connection(Platform),
             ok = test_link_unreachable_node(),
             ok = test_pid_of_previous_instance(Platform),
+            ok = test_monitor_unregistered_name(Platform),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
@@ -599,6 +600,19 @@ test_pid_of_previous_instance(Platform) ->
             unexpected -> error
         after 0 -> ok
         end,
+    quit = call_apply_loop(SpawnedPid, {self(), quit}),
+    ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
+    ok.
+
+test_monitor_unregistered_name(Platform) ->
+    {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
+    SpawnedPid = call_apply_loop(BeamMainPid, {self(), spawn}),
+    Name = {not_registered, node()},
+    Ref = call_apply_loop(SpawnedPid, {self(), apply, erlang, monitor, [process, Name]}),
+    %% The answer comes before this request, on the same connection
+    {messages, [{'DOWN', Ref, process, Name, noproc}]} = call_apply_loop(
+        SpawnedPid, {self(), apply, erlang, process_info, [SpawnedPid, messages]}
+    ),
     quit = call_apply_loop(SpawnedPid, {self(), quit}),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.

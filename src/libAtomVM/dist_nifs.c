@@ -550,7 +550,8 @@ term dist_monitor(struct DistConnection *conn_obj, term from_pid, term target_pr
     }
     if (term_is_local_pid(target_process_pid)) {
         target_process_id = term_to_local_process_id(target_process_pid);
-    } else if (UNLIKELY(!dist_is_previous_instance_pid(target_process_pid, ctx->global))) {
+    } else if (UNLIKELY(!term_is_atom(target_proc) && !dist_is_previous_instance_pid(target_proc, ctx->global))) {
+        // As in OTP, a name that is not registered or the name of a port is not an error: reply noproc
         RAISE_ERROR(BADARG_ATOM);
     }
     struct RemoteMonitor *monitor = malloc(sizeof(struct RemoteMonitor));
