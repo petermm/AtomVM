@@ -149,8 +149,10 @@ existing C test suite.
   and compares results, messages, links, monitors and alias counts with a
   model of OTP's link protocol. Processes only handle signals when a case says
   so, so that unlink acknowledgements, exits, `'DOWN'` signals and
-  process-info requests and answers arrive in every order. Remote links, links
-  to self, and the memory and stacktrace items are not covered.
+  process-info requests and answers arrive in every order. The test also plays
+  another node, whose processes link, unlink and exit through the packets of
+  the distribution protocol. Lost connections, links to self, and the memory
+  and stacktrace items are not covered.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
