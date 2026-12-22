@@ -251,6 +251,10 @@ int main(int argc, char **argv)
 
             } else if (ext && (strcmp(ext, ".beam") == 0)) {
                 MappedFile *mapped_file = mapped_file_open_beam(argv[i]);
+                if (IS_NULL_PTR(mapped_file)) {
+                    fprintf(stderr, "Cannot load module: %s\n", argv[i]);
+                    return EXIT_FAILURE;
+                }
                 if (!iff_is_valid_beam(mapped_file->mapped)) {
                     fprintf(stderr, "%s has invalid beam format.\n", argv[i]);
                     return EXIT_FAILURE;
