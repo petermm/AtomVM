@@ -12081,6 +12081,10 @@ pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
 // ---------------------------------------------------------------------------
 
 pub const LINKS_SLOTS: u8 = 4;
+/// The next slots are processes of another node, that can only be linked.
+pub const LINKS_REMOTE_SLOTS: u8 = 2;
+/// A process of a previous instance of the other node.
+pub const LINKS_OLD_SLOT: u8 = LINKS_SLOTS + LINKS_REMOTE_SLOTS;
 
 /// Operations of the process in the first field. Refs are indexes, in creation
 /// order, into the refs that `Monitor` and `Alias` return.
@@ -12118,6 +12122,14 @@ pub enum LinksOp {
     /// Terminate with a reason, 0 is `normal`.
     Exit(u8, u8),
     Info(u8, u8, InfoQuery),
+    /// `link/1` in a process of the other node.
+    RemoteLink(u8, u8),
+    RemoteUnlink(u8, u8),
+    RemoteExit(u8, u8),
+    /// This node handles the next packet of the other node.
+    FromRemote,
+    /// The other node handles the next packet for one of its processes.
+    ToRemote(u8),
 }
 
 /// Second argument of `process_info/2`.
@@ -12151,60 +12163,71 @@ pub struct LinksCase {
     pub ops: Vec<LinksOp>,
 }
 
-pub fn encode_links_ops(case: &LinksCase) -> Vec<u8> {
-    case.ops
-        .iter()
-        .flat_map(|op| match *op {
-            LinksOp::Link(slot, target) => [0, slot, target, 0, 0],
-            LinksOp::Unlink(slot, target) => [1, slot, target, 0, 0],
-            LinksOp::TrapExit(slot, flag) => [2, slot, flag as u8, 0, 0],
-            LinksOp::Monitor {
-                slot,
-                target,
-                alias,
-                by_name,
-            } => [3, slot, target, alias as u8, by_name as u8],
-            LinksOp::Demonitor {
-                slot,
-                reference,
-                info,
-                flush,
-            } => [4, slot, reference, info as u8 | (flush as u8) << 1, 0],
-            LinksOp::Alias { slot, reply } => [5, slot, reply as u8, 0, 0],
-            LinksOp::Unalias(slot, reference) => [6, slot, reference, 0, 0],
-            LinksOp::SendAlias {
-                slot,
-                reference,
-                payload,
-            } => [7, slot, reference, payload, 0],
-            LinksOp::Process(slot) => [8, slot, 0, 0, 0],
-            LinksOp::Receive(slot) => [9, slot, 0, 0, 0],
-            LinksOp::Exit(slot, reason) => [10, slot, reason, 0, 0],
-            LinksOp::Info(slot, target, query) => {
-                let (kind, items) = match query {
-                    InfoQuery::Item(item) => (0, item as u8),
-                    InfoQuery::EmptyList => (1, 0),
-                    InfoQuery::List(item) => (2, item as u8),
-                    InfoQuery::Pair(first, second) => (3, first as u8 | (second as u8) << 4),
-                };
-                [11, slot, target, kind, items]
-            }
-        })
-        .collect()
+/// Operations of the other node do nothing here: the test plays that node and
+/// encodes the packets it sends.
+pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
+    match op {
+        LinksOp::Link(slot, target) => [0, slot, target, 0, 0],
+        LinksOp::Unlink(slot, target) => [1, slot, target, 0, 0],
+        LinksOp::TrapExit(slot, flag) => [2, slot, flag as u8, 0, 0],
+        LinksOp::Monitor {
+            slot,
+            target,
+            alias,
+            by_name,
+        } => [3, slot, target, alias as u8, by_name as u8],
+        LinksOp::Demonitor {
+            slot,
+            reference,
+            info,
+            flush,
+        } => [4, slot, reference, info as u8 | (flush as u8) << 1, 0],
+        LinksOp::Alias { slot, reply } => [5, slot, reply as u8, 0, 0],
+        LinksOp::Unalias(slot, reference) => [6, slot, reference, 0, 0],
+        LinksOp::SendAlias {
+            slot,
+            reference,
+            payload,
+        } => [7, slot, reference, payload, 0],
+        LinksOp::Process(slot) => [8, slot, 0, 0, 0],
+        LinksOp::Receive(slot) => [9, slot, 0, 0, 0],
+        LinksOp::Exit(slot, reason) => [10, slot, reason, 0, 0],
+        LinksOp::Info(slot, target, query) => {
+            let (kind, items) = match query {
+                InfoQuery::Item(item) => (0, item as u8),
+                InfoQuery::EmptyList => (1, 0),
+                InfoQuery::List(item) => (2, item as u8),
+                InfoQuery::Pair(first, second) => (3, first as u8 | (second as u8) << 4),
+            };
+            [11, slot, target, kind, items]
+        }
+        LinksOp::RemoteLink(..)
+        | LinksOp::RemoteUnlink(..)
+        | LinksOp::RemoteExit(..)
+        | LinksOp::FromRemote => [12, 0, 0, 0, 0],
+        LinksOp::ToRemote(slot) => [13, slot, 0, 0, 0],
+    }
 }
 
 #[ephyra::generator]
 pub fn links_case_support(case: &LinksCase) -> bool {
+    let is_remote = |slot| (LINKS_SLOTS..LINKS_OLD_SLOT).contains(&slot);
     case.ops.len() <= 64
         && case.ops.iter().all(|op| match *op {
             // OTP ignores links to self, AtomVM lists them
             LinksOp::Link(slot, target) | LinksOp::Unlink(slot, target) => {
-                slot != target && slot < LINKS_SLOTS && target < LINKS_SLOTS
+                slot != target && slot < LINKS_SLOTS && target <= LINKS_OLD_SLOT
             }
             LinksOp::Monitor { slot, target, .. } | LinksOp::Info(slot, target, _) => {
                 slot < LINKS_SLOTS && target < LINKS_SLOTS
             }
             LinksOp::Exit(slot, reason) => slot < LINKS_SLOTS && reason <= 3,
+            LinksOp::RemoteLink(slot, target) | LinksOp::RemoteUnlink(slot, target) => {
+                is_remote(slot) && target < LINKS_SLOTS
+            }
+            LinksOp::RemoteExit(slot, reason) => is_remote(slot) && reason <= 3,
+            LinksOp::FromRemote => true,
+            LinksOp::ToRemote(slot) => is_remote(slot),
             LinksOp::TrapExit(slot, _)
             | LinksOp::Demonitor { slot, .. }
             | LinksOp::Alias { slot, .. }
@@ -12227,6 +12250,10 @@ pub fn links_case_metrics(case: &LinksCase, _size: usize) -> Vec<(&'static str, 
         ),
         ("exits", count(|op| matches!(op, LinksOp::Exit(..)))),
         ("infos", count(|op| matches!(op, LinksOp::Info(..)))),
+        (
+            "remote",
+            count(|op| matches!(op, LinksOp::FromRemote | LinksOp::ToRemote(_))),
+        ),
     ]
 }
 
@@ -12254,15 +12281,26 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
         let count = g.int(0usize..=40);
         // Few processes, so that operations often concern the same pair
         let slots = g.int(2u8..=LINKS_SLOTS);
+        let has_remote = g.bool_with(0.6);
         let mut refs = 0u8;
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
             let slot = g.int(0u8..slots);
             let other = (slot + g.int(1u8..slots)) % slots;
             let reference = if refs == 0 { 0 } else { g.int(0u8..refs) };
-            ops.push(match g.index(23) {
-                0..=2 => LinksOp::Link(slot, other),
-                3..=5 => LinksOp::Unlink(slot, other),
+            let remote = g.int(LINKS_SLOTS..LINKS_OLD_SLOT);
+            let linked = if has_remote && g.bool_with(0.5) {
+                if g.bool_with(0.05) {
+                    LINKS_OLD_SLOT
+                } else {
+                    remote
+                }
+            } else {
+                other
+            };
+            ops.push(match g.index(if has_remote { 35 } else { 23 }) {
+                0..=2 => LinksOp::Link(slot, linked),
+                3..=5 => LinksOp::Unlink(slot, linked),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
                 7..=8 => {
                     refs += 1;
@@ -12319,6 +12357,11 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                     let target = if g.bool_with(0.3) { slot } else { other };
                     LinksOp::Info(slot, target, query)
                 }
+                23..=24 => LinksOp::RemoteLink(remote, slot),
+                25..=26 => LinksOp::RemoteUnlink(remote, slot),
+                27 => LinksOp::RemoteExit(remote, g.int(0u8..=3)),
+                28..=30 => LinksOp::FromRemote,
+                31..=34 => LinksOp::ToRemote(remote),
                 _ => LinksOp::Process(slot),
             });
             // The caller waits for the answer, let it continue most of the time

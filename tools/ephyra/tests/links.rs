@@ -6,12 +6,16 @@
 //! section of the distribution protocol documentation, that OTP also uses
 //! between local processes. A process only handles signals when a case says
 //! so, so that every interleaving can happen.
+//!
+//! The model also plays another node, whose processes are linked with packets
+//! of the distribution protocol. They trap exits, and handle packets when a
+//! case says so.
 
 use atomvm_ephyra::{
-    encode_links_ops, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
-    LINKS_SLOTS,
+    encode_links_op, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
+    LINKS_OLD_SLOT, LINKS_REMOTE_SLOTS, LINKS_SLOTS,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 const NORMAL: u8 = 0;
 const NOPROC: u8 = 4;
@@ -89,12 +93,22 @@ struct SlotState {
     aliases: u8,
 }
 
+/// A packet for the other node.
+#[derive(Debug, PartialEq, Eq)]
+struct Packet {
+    kind: u8,
+    from: u8,
+    /// Exit reason or unlink id.
+    arg: u8,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Step {
     result: OpResult,
     /// Sorted: the order is only defined between messages of one sender.
     messages: Vec<Message>,
     answer: Option<Answer>,
+    packet: Option<Packet>,
     slots: Vec<Option<SlotState>>,
 }
 
@@ -184,6 +198,12 @@ struct Model {
     processes: Vec<Option<Process>>,
     ref_owners: Vec<u8>,
     next_unlink_id: u32,
+    remotes: Vec<Option<BTreeMap<u8, Link>>>,
+    from_remote: VecDeque<(u8, Signal)>,
+    to_remote: Vec<VecDeque<Signal>>,
+    next_remote_unlink_id: u32,
+    /// Ids of the unlinks that the other node received.
+    received_unlink_ids: Vec<u32>,
 }
 
 impl Model {
@@ -192,6 +212,13 @@ impl Model {
             processes: (0..LINKS_SLOTS).map(|_| Some(Process::default())).collect(),
             ref_owners: Vec::new(),
             next_unlink_id: 0,
+            remotes: (0..LINKS_REMOTE_SLOTS)
+                .map(|_| Some(BTreeMap::new()))
+                .collect(),
+            from_remote: VecDeque::new(),
+            to_remote: (0..LINKS_REMOTE_SLOTS).map(|_| VecDeque::new()).collect(),
+            next_remote_unlink_id: 0,
+            received_unlink_ids: Vec::new(),
         }
     }
 
@@ -201,6 +228,10 @@ impl Model {
 
     /// Returns false when the target is dead.
     fn send(&mut self, target: u8, signal: Signal) -> bool {
+        if target >= LINKS_SLOTS {
+            self.to_remote[(target - LINKS_SLOTS) as usize].push_back(signal);
+            return true;
+        }
         match self.get(target) {
             Some(process) => {
                 process.inbox.push(signal);
@@ -224,7 +255,7 @@ impl Model {
             });
             if let Some(reason) = self.handle_signal(slot, signal.clone(), later.count()) {
                 self.get(slot).unwrap().inbox = signals[i + 1..].to_vec();
-                self.exit(slot, reason);
+                self.exit(slot, reason, true);
                 return false;
             }
         }
@@ -303,7 +334,11 @@ impl Model {
         None
     }
 
-    fn exit(&mut self, slot: u8, reason: u8) {
+    /// `by_signal` is true if one of the received signals terminated the process.
+    /// Then the exit signals received after it still remove links. Otherwise
+    /// AtomVM also sends an exit signal to these processes of the other node,
+    /// that no longer exist.
+    fn exit(&mut self, slot: u8, reason: u8, by_signal: bool) {
         let mut process = self.processes[slot as usize].take().unwrap();
         // Signals that change what other processes must be told
         for signal in std::mem::take(&mut process.inbox) {
@@ -331,6 +366,9 @@ impl Model {
                 Signal::InfoRequest { from, .. } => {
                     self.send(from, Signal::InfoAnswer(Answer::Undefined));
                 }
+                Signal::LinkExit { from, .. } if by_signal => {
+                    process.links.remove(&from);
+                }
                 _ => {}
             }
         }
@@ -354,6 +392,115 @@ impl Model {
         }
     }
 
+    fn packet(&self, signal: &Signal) -> Packet {
+        let (kind, from, arg) = match *signal {
+            Signal::Link { from } => (1, from, 0),
+            Signal::LinkExit { from, reason } => (2, from, reason),
+            // The shim encodes ids of local processes as indexes
+            Signal::Unlink { from, id } if from < LINKS_SLOTS => {
+                (3, from, self.unlink_id_index(id))
+            }
+            Signal::UnlinkAck { from, id } if from >= LINKS_SLOTS => {
+                (4, from, self.unlink_id_index(id))
+            }
+            Signal::Unlink { from, id } => (3, from, id as u8),
+            Signal::UnlinkAck { from, id } => (4, from, id as u8),
+            _ => unreachable!("not sent to another node"),
+        };
+        Packet { kind, from, arg }
+    }
+
+    fn unlink_id_index(&self, id: u32) -> u8 {
+        let mut ids = self.received_unlink_ids.iter();
+        ids.position(|received| *received == id).unwrap() as u8
+    }
+
+    fn remote(&mut self, slot: u8) -> Option<&mut BTreeMap<u8, Link>> {
+        self.remotes[(slot - LINKS_SLOTS) as usize].as_mut()
+    }
+
+    /// Operations of the other node. Returns the packet that it received or
+    /// sent.
+    fn remote_step(&mut self, op: LinksOp) -> Option<(u8, Packet)> {
+        match op {
+            LinksOp::RemoteLink(slot, target) => {
+                if self.remote(slot)?.insert(target, Link::Active) != Some(Link::Active) {
+                    let signal = Signal::Link { from: slot };
+                    self.from_remote.push_back((target, signal));
+                }
+                None
+            }
+            LinksOp::RemoteUnlink(slot, target) => {
+                let id = self.next_remote_unlink_id;
+                let links = self.remote(slot)?;
+                if links.get(&target) == Some(&Link::Active) {
+                    links.insert(target, Link::Unlinking(id));
+                    self.next_remote_unlink_id += 1;
+                    let signal = Signal::Unlink { from: slot, id };
+                    self.from_remote.push_back((target, signal));
+                }
+                None
+            }
+            LinksOp::RemoteExit(slot, reason) => {
+                let links = self.remotes[(slot - LINKS_SLOTS) as usize].take()?;
+                for (target, link) in links {
+                    if link == Link::Active {
+                        let signal = Signal::LinkExit { from: slot, reason };
+                        self.from_remote.push_back((target, signal));
+                    }
+                }
+                None
+            }
+            LinksOp::FromRemote => {
+                let (target, signal) = self.from_remote.pop_front()?;
+                let packet = self.packet(&signal);
+                if let (false, Signal::Link { from }) = (self.send(target, signal.clone()), signal)
+                {
+                    let (reason, dead) = (NOPROC, target);
+                    self.send(from, Signal::LinkExit { from: dead, reason });
+                }
+                Some((target, packet))
+            }
+            LinksOp::ToRemote(slot) => {
+                let signal = self.to_remote[(slot - LINKS_SLOTS) as usize].pop_front()?;
+                if let Signal::Unlink { id, .. } = signal {
+                    self.received_unlink_ids.push(id);
+                }
+                let packet = self.packet(&signal);
+                let answer = match (self.remote(slot), signal) {
+                    (Some(links), Signal::Link { from }) => {
+                        links.entry(from).or_insert(Link::Active);
+                        None
+                    }
+                    (None, Signal::Link { from }) => {
+                        let reason = NOPROC;
+                        Some((from, Signal::LinkExit { from: slot, reason }))
+                    }
+                    (Some(links), Signal::Unlink { from, id }) => {
+                        if links.get(&from) == Some(&Link::Active) {
+                            links.remove(&from);
+                        }
+                        Some((from, Signal::UnlinkAck { from: slot, id }))
+                    }
+                    (Some(links), Signal::UnlinkAck { from, id }) => {
+                        if links.get(&from) == Some(&Link::Unlinking(id)) {
+                            links.remove(&from);
+                        }
+                        None
+                    }
+                    (Some(links), Signal::LinkExit { from, .. }) => {
+                        links.remove(&from);
+                        None
+                    }
+                    _ => None,
+                };
+                self.from_remote.extend(answer);
+                Some((slot, packet))
+            }
+            _ => unreachable!("not an operation of the other node"),
+        }
+    }
+
     fn step(&mut self, op: LinksOp) -> (OpResult, Vec<Message>) {
         let (slot, reference) = match op {
             LinksOp::Demonitor {
@@ -372,6 +519,11 @@ impl Model {
             | LinksOp::Receive(slot)
             | LinksOp::Exit(slot, _)
             | LinksOp::Info(slot, ..) => (slot, None),
+            LinksOp::RemoteLink(..)
+            | LinksOp::RemoteUnlink(..)
+            | LinksOp::RemoteExit(..)
+            | LinksOp::FromRemote
+            | LinksOp::ToRemote(_) => unreachable!("see remote_step"),
         };
         let owner_matches = reference.map_or(true, |(reference, own)| {
             self.ref_owners
@@ -387,7 +539,11 @@ impl Model {
         let mut messages = Vec::new();
         let result = match op {
             LinksOp::Link(_, target) => {
-                if self.get(target).is_none() {
+                let is_missing = match target {
+                    LINKS_OLD_SLOT => true,
+                    _ => target < LINKS_SLOTS && self.get(target).is_none(),
+                };
+                if is_missing {
                     // AtomVM does not send an exit signal like OTP
                     OpResult::Raised
                 } else {
@@ -504,7 +660,7 @@ impl Model {
                 OpResult::True
             }
             LinksOp::Exit(_, reason) => {
-                self.exit(slot, reason);
+                self.exit(slot, reason, false);
                 OpResult::True
             }
             LinksOp::Info(_, target, query) => {
@@ -537,12 +693,31 @@ impl Model {
                     OpResult::True
                 }
             }
+            _ => unreachable!("see remote_step"),
         };
         (result, messages)
     }
 
-    fn expected(&mut self, op: LinksOp) -> Step {
-        let (result, mut messages) = self.step(op);
+    /// Also returns the operation for the shim.
+    fn expected(&mut self, op: LinksOp) -> (Step, [u8; 5]) {
+        let mut encoded = encode_links_op(op);
+        let mut sent = None;
+        let (result, mut messages) = match op {
+            LinksOp::RemoteLink(..)
+            | LinksOp::RemoteUnlink(..)
+            | LinksOp::RemoteExit(..)
+            | LinksOp::FromRemote
+            | LinksOp::ToRemote(_) => {
+                let packet = self.remote_step(op);
+                if let (LinksOp::FromRemote, Some((to, packet))) = (op, &packet) {
+                    encoded = [12, packet.kind, packet.from, *to, packet.arg];
+                } else {
+                    sent = packet.map(|(_, packet)| packet);
+                }
+                (OpResult::True, Vec::new())
+            }
+            _ => self.step(op),
+        };
         messages.sort();
         let answer = self
             .processes
@@ -560,18 +735,20 @@ impl Model {
                 })
             })
             .collect();
-        Step {
+        let step = Step {
             result,
             messages,
             answer,
+            packet: sent,
             slots,
-        }
+        };
+        (step, encoded)
     }
 }
 
 fn read_links(next: &mut impl FnMut() -> u8) -> Vec<u8> {
     let mask = next();
-    (0..LINKS_SLOTS)
+    (0..=LINKS_OLD_SLOT)
         .filter(|slot| mask & (1 << slot) != 0)
         .collect()
 }
@@ -625,6 +802,14 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
             (0..next()).map(|_| read_info(&mut next)).collect(),
         )),
     };
+    let packet = match next() {
+        0 => None,
+        kind => Some(Packet {
+            kind,
+            from: next(),
+            arg: next(),
+        }),
+    };
     let slots = (0..LINKS_SLOTS)
         .map(|_| {
             if next() == 0 {
@@ -641,12 +826,15 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
         result,
         messages,
         answer,
+        packet,
         slots,
     }
 }
 
 fn check(case: &LinksCase) {
-    let ops = encode_links_ops(case);
+    let mut model = Model::new();
+    let steps: Vec<_> = case.ops.iter().map(|op| model.expected(*op)).collect();
+    let ops: Vec<u8> = steps.iter().flat_map(|(_, encoded)| *encoded).collect();
     let mut out = vec![0u8; 1 << 17];
     let mut out_len = 0usize;
     let ok = unsafe {
@@ -660,9 +848,7 @@ fn check(case: &LinksCase) {
     };
     assert!(ok, "links shim failed for case={case:?}");
     let mut bytes = out[..out_len].iter().copied();
-    let mut model = Model::new();
-    for (i, op) in case.ops.iter().enumerate() {
-        let mut expected = model.expected(*op);
+    for (i, (op, (mut expected, _))) in case.ops.iter().zip(steps).enumerate() {
         let actual = read_step(&mut bytes);
         if let (Some(expected), Some(actual)) = (&mut expected.answer, &actual.answer) {
             expected.accept_queue_len(actual);
@@ -790,5 +976,31 @@ fn process_info_is_undefined_after_an_exit_signal() {
         Info(2, 1, InfoQuery::Item(InfoItem::Links)),
         Process(1),
         Process(2),
+    ]);
+}
+
+#[test]
+fn link_from_other_node_to_dead_process_is_answered() {
+    use LinksOp::*;
+    check_ops(&[Exit(0, 1), RemoteLink(4, 0), FromRemote, ToRemote(4)]);
+}
+
+#[test]
+fn failed_link_to_other_node_is_not_kept() {
+    check_ops(&[LinksOp::Link(0, LINKS_OLD_SLOT)]);
+}
+
+#[test]
+fn pending_remote_unlink_is_acknowledged_at_exit() {
+    use LinksOp::*;
+    check_ops(&[
+        RemoteLink(4, 0),
+        FromRemote,
+        Process(0),
+        RemoteUnlink(4, 0),
+        FromRemote,
+        Exit(0, 1),
+        ToRemote(4),
+        ToRemote(4),
     ]);
 }
