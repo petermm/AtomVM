@@ -169,6 +169,8 @@ void context_destroy(Context *ctx)
 
     // Process any link/unlink/monitor/demonitor signal that arrived recently
     // Also process ProcessInfoRequestSignal so caller isn't trapped waiting
+    MailboxMessage *remote_unlinks = NULL;
+    MailboxMessage **last_remote_unlink = &remote_unlinks;
     MailboxMessage *signal_message = mailbox_process_outer_list_native(&ctx->mailbox);
     while (signal_message) {
         switch (signal_message->type) {
@@ -208,7 +210,13 @@ void context_destroy(Context *ctx)
                 uint64_t unlink_id = term_maybe_unbox_int64(term_get_tuple_element(term_signal->signal_term, 0));
                 term remote_pid = term_get_tuple_element(term_signal->signal_term, 1);
                 context_ack_unlink(ctx, remote_pid, unlink_id, true);
-                break;
+                // Sending to another node requires the lock of the processes table: do it later
+                MailboxMessage *next = signal_message->next;
+                signal_message->next = NULL;
+                *last_remote_unlink = signal_message;
+                last_remote_unlink = &signal_message->next;
+                signal_message = next;
+                continue;
             }
             case UnlinkRemoteIDAckSignal: {
                 struct TermSignal *term_signal
@@ -249,6 +257,17 @@ void context_destroy(Context *ctx)
     struct Monitor *remaining_monitors = context_monitors_handle_terminate(ctx);
 
     synclist_unlock(&ctx->global->processes_table);
+
+    // Acknowledgments must be sent before exit signals
+    while (remote_unlinks) {
+        term unlink_info = CONTAINER_OF(remote_unlinks, struct TermSignal, base)->signal_term;
+        uint64_t unlink_id = term_maybe_unbox_int64(term_get_tuple_element(unlink_info, 0));
+        term remote_pid = term_get_tuple_element(unlink_info, 1);
+        dist_send_unlink_id_ack(unlink_id, term_from_local_process_id(ctx->process_id), remote_pid, ctx);
+        MailboxMessage *next = remote_unlinks->next;
+        mailbox_message_dispose(remote_unlinks, &ctx->heap);
+        remote_unlinks = next;
+    }
 
     // Eventually call distribution and resource monitors handlers after the processes table was unlocked
     // The monitors were removed from the list of monitors.
@@ -1246,7 +1265,9 @@ void context_ack_unlink(Context *ctx, term link_pid, uint64_t unlink_id, bool pr
 
     // Always send ack, otherwise the link of the sender would stay inactive forever
     if (!term_is_local_pid_or_port(link_pid)) {
-        dist_send_unlink_id_ack(unlink_id, term_from_local_process_id(ctx->process_id), link_pid, ctx);
+        if (!process_table_locked) {
+            dist_send_unlink_id_ack(unlink_id, term_from_local_process_id(ctx->process_id), link_pid, ctx);
+        }
         return;
     }
     int local_process_id = term_to_local_process_id(link_pid);
