@@ -183,6 +183,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (such as ESP32/newlib)
 - Fixed stacktraces with no line information coming back raw on ESP32, where `malloc(0)`
   returns `NULL`
+- Fixed the errors of `list_to_atom/1` with more than 255 characters: as in OTP, it raises
+  `system_limit` whatever follows them, and `list_to_existing_atom/1` raises `badarg` instead of
+  `system_limit`
 - Fixed `network:sta_rssi/0` waiting forever when the driver does not answer, and consuming any
   other message in the caller's mailbox as `{error, Message}`: it now takes only its own reply,
   and returns `{error, timeout}` after 5 s
