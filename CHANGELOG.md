@@ -157,6 +157,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed integer segments wider than 64 bits being written at the end of the binary under
   construction instead of in their own field when other segments followed them, and raising
   `badarg` instead of being truncated when the field was narrower than the value
+- Fixed `term_reuse_binary` (used by `bs_private_append` and binary comprehensions)
+  reallocating resource-managed binaries instead of copying them, and overflowing its
+  allocation calculation for result sizes above `TERM_MAX_BINARY_SIZE`; resource-managed
+  binaries now take the copy path and oversized sizes return an invalid term
 - Fixed the `bs_add` instruction (binaries built with the `no_bs_create_bin` compiler option)
   scaling the number of bits it is given, which allocated binaries of the wrong size
 - Fixed modules compiled with the `no_bs_create_bin` compiler option failing to load when
