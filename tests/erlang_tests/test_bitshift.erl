@@ -24,7 +24,17 @@
 
 start() ->
     test_shift(64 - 3),
+    % Smallest integers that are not boxed, on 32-bit and 64-bit platforms
+    ok = test_smallest_shift(-(1 bsl 27)),
+    ok = test_smallest_shift(-(1 bsl 59)),
     0.
+
+test_smallest_shift(N) ->
+    0 = ?MODULE:shift_left(5, N),
+    -1 = ?MODULE:shift_left(-5, N),
+    0 = ?MODULE:shift_left(0, N),
+    0 = ?MODULE:shift_right(0, N),
+    ok.
 
 test_shift(M) ->
     test_shift(0, M, 1).
