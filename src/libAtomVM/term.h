@@ -1239,7 +1239,7 @@ static inline int32_t term_to_local_process_id(term t)
  */
 static inline term term_from_int4(int8_t value)
 {
-    return (value << 4) | TERM_INTEGER_TAG;
+    return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
 }
 
 /**
@@ -1251,7 +1251,7 @@ static inline term term_from_int4(int8_t value)
  */
 static inline term term_from_int11(int16_t value)
 {
-    return (value << 4) | TERM_INTEGER_TAG;
+    return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
 }
 
 /**
@@ -1263,7 +1263,7 @@ static inline term term_from_int11(int16_t value)
  */
 static inline term term_from_int28(int32_t value)
 {
-    return (value << 4) | TERM_INTEGER_TAG;
+    return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
 }
 
 /**
@@ -1284,11 +1284,11 @@ static inline term term_from_int32(int32_t value)
         AVM_ABORT();
 
     } else {
-        return (value << 4) | TERM_INTEGER_TAG;
+        return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
     }
 
 #elif TERM_BITS == 64
-    return (value << 4) | TERM_INTEGER_TAG;
+    return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
 
 #else
 #error "Wrong TERM_BITS define"
@@ -1306,7 +1306,7 @@ static inline term term_from_int64(int64_t value)
         AVM_ABORT();
 
     } else {
-        return (value << 4) | TERM_INTEGER_TAG;
+        return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
     }
 
 #elif TERM_BITS == 64
@@ -1317,7 +1317,7 @@ static inline term term_from_int64(int64_t value)
         AVM_ABORT();
 
     } else {
-        return (value << 4) | TERM_INTEGER_TAG;
+        return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
     }
 
 #else
@@ -1327,7 +1327,7 @@ static inline term term_from_int64(int64_t value)
 
 static inline term term_from_int(avm_int_t value)
 {
-    return (value << 4) | TERM_INTEGER_TAG;
+    return (((term) (avm_uint_t) value) << 4) | TERM_INTEGER_TAG;
 }
 
 /**
