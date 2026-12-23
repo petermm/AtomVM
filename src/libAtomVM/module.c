@@ -1718,14 +1718,16 @@ const struct ExportedFunction *module_resolve_function0(Module *mod, int import_
 
 static bool module_check_line_refs(Module *mod, const uint8_t **data, size_t len)
 {
-    // assert pos >= *data
-    const uint8_t *pos = *data;
+    const uint8_t *start = *data;
+    const uint8_t *pos = start;
     size_t i = 0;
     while (i < mod->line_refs_count) {
-        if ((size_t) (pos - *data) > len) {
+        size_t consumed = (size_t) (pos - start);
+        if (consumed >= len) {
             fprintf(stderr, "Invalid line_ref: expected tag.\n");
             return false;
         }
+        size_t remaining = len - consumed;
         uint8_t tag = *pos;
         switch (tag & 0x0F) {
             case COMPACT_INTEGER: {
@@ -1734,10 +1736,13 @@ static bool module_check_line_refs(Module *mod, const uint8_t **data, size_t len
                 break;
             }
             case COMPACT_LARGE_INTEGER: {
-                ++pos;
                 switch (tag & COMPACT_LARGE_IMM_MASK) {
                     case COMPACT_11BITS_VALUE: {
-                        ++pos;
+                        if (remaining < 2) {
+                            fprintf(stderr, "Invalid line_ref: expected extended int.\n");
+                            return false;
+                        }
+                        pos += 2;
                         break;
                     }
                     case COMPACT_NBITS_VALUE: {
@@ -1746,16 +1751,16 @@ static bool module_check_line_refs(Module *mod, const uint8_t **data, size_t len
                             fprintf(stderr, "Invalid line_ref: expected extended int with sz <= 4 (line number <= 2^31)");
                             return false;
                         }
-                        pos += sz;
+                        if (remaining < (size_t) (1 + sz)) {
+                            fprintf(stderr, "Invalid line_ref: expected extended int.\n");
+                            return false;
+                        }
+                        pos += 1 + sz;
                         break;
                     }
                     default:
                         fprintf(stderr, "Invalid line_ref: expected extended int -- tag = %u", (unsigned int) tag);
                         return false;
-                }
-                if ((size_t) (pos - *data) > len) {
-                    fprintf(stderr, "Invalid line_ref: expected extended int.\n");
-                    return false;
                 }
                 ++i;
                 break;
@@ -1775,19 +1780,18 @@ static bool module_check_line_refs(Module *mod, const uint8_t **data, size_t len
                     fprintf(stderr, "Invalid line_ref: location_ix is larger than 2048.\n");
                     return false;
                 }
-                uint16_t high_order_3_bits = (tag & 0xE0);
-                ++pos;
-                if ((size_t) (pos - *data) > len) {
+                if (remaining < 2) {
                     fprintf(stderr, "Invalid line_ref: expected extended atom.\n");
                     return false;
                 }
-                uint8_t next_byte = *pos;
+                uint16_t high_order_3_bits = (tag & 0xE0);
+                uint8_t next_byte = pos[1];
                 uint16_t location_ix = ((high_order_3_bits << 3) | next_byte);
                 if (location_ix > mod->locations_count) {
                     fprintf(stderr, "Invalid line_ref: location_ix = %d is greater than locations_count = %d.\n", (int) location_ix, (int) mod->locations_count);
                     return false;
                 }
-                ++pos;
+                pos += 2;
                 break;
             }
             default:
@@ -1803,24 +1807,27 @@ static bool module_check_line_refs(Module *mod, const uint8_t **data, size_t len
 static bool module_check_locations(Module *mod, const uint8_t *data, size_t len)
 {
     const uint8_t *pos = data;
+    size_t consumed = 0;
     for (size_t i = 1; i <= mod->locations_count; i++) {
-        if ((size_t) ((pos + 2) - data) > len) {
+        if (len - consumed < 2) {
             fprintf(stderr, "Invalid filename: expected 16-bit size.\n");
             return false;
         }
         uint16_t size = READ_16_UNALIGNED(pos);
         pos += 2;
-        if ((size_t) ((pos + size) - data) > len) {
+        consumed += 2;
+        if (len - consumed < size) {
             fprintf(stderr, "Invalid filename: expected filename data (%u bytes).\n", size);
             return false;
         }
         pos += size;
+        consumed += size;
     }
 
     return true;
 }
 
-static bool module_get_line_ref(Module *mod, uint16_t line_ref, uint32_t *out_line, uint16_t *out_location)
+static bool module_get_line_ref(Module *mod, uint32_t line_ref, uint32_t *out_line, uint16_t *out_location)
 {
     // First is undefined
     if (line_ref == 0) {
@@ -2006,7 +2013,7 @@ void module_insert_line_ref_offset(Module *mod, struct ListHead *line_refs, uint
     list_append(line_refs, &ref_offset->head);
 }
 
-static bool module_find_line_ref(Module *mod, uint16_t line_ref, uint32_t *line, size_t *filename_len, const uint8_t **filename)
+static bool module_find_line_ref(Module *mod, uint32_t line_ref, uint32_t *line, size_t *filename_len, const uint8_t **filename)
 {
     uint16_t location_ix;
     if (UNLIKELY(!module_get_line_ref(mod, line_ref, line, &location_ix))) {
