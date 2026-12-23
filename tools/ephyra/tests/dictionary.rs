@@ -3,9 +3,9 @@
 //! A generated operation sequence is encoded as descriptors and executed by
 //! the shim against a real dictionary and `GlobalContext`. Dictionary keys
 //! compare with exact term comparison, so the model is a vector of
-//! key/value pairs searched with the exact ordering model: `1` and `1.0` are
-//! different keys, while `-0.0`/`0.0` and a binary/bitstring with the same
-//! bits are the same key. The shim reports, per operation, whether the key
+//! key/value pairs searched with the exact ordering model: `1` and `1.0`, or
+//! `-0.0` and `0.0`, are different keys, while a binary/bitstring with the same
+//! bits is the same key. The shim reports, per operation, whether the key
 //! was present and the previous value; the undefined atom is a storable
 //! value and must not be confused with absence.
 
@@ -133,7 +133,7 @@ fn dictionary_exact_key_semantics() {
 }
 
 #[test]
-fn dictionary_signed_zero_keys_collide() {
+fn dictionary_signed_zero_keys_differ() {
     let plus_zero = CompareTerm::Float(0.0f64.to_bits());
     let minus_zero = CompareTerm::Float((-0.0f64).to_bits());
     let results = run_single(vec![
@@ -148,7 +148,7 @@ fn dictionary_signed_zero_keys_collide() {
         },
     ]);
     assert_eq!(results[0], None);
-    assert_eq!(results[1], Some(CompareTerm::Int(1)), "-0.0 finds 0.0");
+    assert_eq!(results[1], None, "-0.0 is a different exact key than 0.0");
     assert_eq!(results[2], Some(CompareTerm::Int(1)));
     assert_eq!(results[3], None);
 }

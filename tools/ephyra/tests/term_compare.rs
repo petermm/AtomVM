@@ -115,6 +115,25 @@ fn term_compare_known_orderings() {
     assert_eq!(cmp(&one, &one_float, true), TERM_LESS_THAN);
     assert_eq!(cmp(&one_float, &one, true), TERM_GREATER_THAN);
 
+    // Integers are not rounded to compare them with floats.
+    let limit_float = CompareTerm::Float(((1i64 << 53) as f64).to_bits());
+    for (offset, expected) in [
+        (-1, TERM_LESS_THAN),
+        (0, TERM_EQUALS),
+        (1, TERM_GREATER_THAN),
+    ] {
+        let int = CompareTerm::Int((1i64 << 53) + offset);
+        assert_eq!(cmp(&int, &limit_float, false), expected);
+    }
+
+    // Only exact comparisons, such as those of map keys, distinguish zeros.
+    let zero = CompareTerm::Float(0.0f64.to_bits());
+    let minus_zero = CompareTerm::Float((-0.0f64).to_bits());
+    let map = |key: &CompareTerm| CompareTerm::Map(vec![(key.clone(), one.clone())]);
+    assert_eq!(cmp(&minus_zero, &zero, false), TERM_EQUALS);
+    assert_eq!(cmp(&minus_zero, &zero, true), TERM_LESS_THAN);
+    assert_eq!(cmp(&map(&minus_zero), &map(&zero), false), TERM_LESS_THAN);
+
     assert_eq!(cmp(&CompareTerm::Int(-1), &one, false), TERM_LESS_THAN);
     assert_eq!(
         cmp(

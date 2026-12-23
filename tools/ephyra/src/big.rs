@@ -55,18 +55,18 @@ impl Big {
         i64::try_from(if self.neg { -mag } else { mag }).ok()
     }
 
-    /// Rounds after each limb, like `intn_to_double` and OTP's `big_to_double`.
+    /// The nearest double, ties to even, as in OTP 29. Older versions round
+    /// after each digit.
     pub fn to_f64(&self) -> f64 {
-        let mag = self
-            .mag
-            .iter()
-            .rev()
-            .fold(0.0, |acc, &limb| acc * 4_294_967_296.0 + limb as f64);
-        if self.neg {
-            -mag
-        } else {
-            mag
-        }
+        // Parsing decimal digits rounds only once
+        self.to_string_in_base(10).parse().unwrap()
+    }
+
+    /// Compares with the exact value of a finite double.
+    pub fn cmp_f64(&self, value: f64) -> std::cmp::Ordering {
+        self.cmp_signed(&Self::from_f64_trunc(value))
+            .cmp(&0)
+            .then_with(|| 0.0.partial_cmp(&value.fract()).unwrap())
     }
 
     pub fn from_parts(digits: &[u32], sign: i32) -> Self {
