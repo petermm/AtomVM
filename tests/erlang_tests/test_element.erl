@@ -23,10 +23,26 @@
 -export([start/0, f/2, g/1]).
 
 start() ->
+    ok = test_out_of_range(),
     f({1, hello}, g(0)) + f({1, 2, world}, g(2)) + f({4}, g(0)).
 
 f(X, N) ->
     element(N, X).
+
+test_out_of_range() ->
+    % The last ones have the same low 32 bits as 1, 2 and 1
+    ok = out_of_range([0, -1, 3, (1 bsl 32) + 1, (1 bsl 32) + 2, 1 - (1 bsl 32)]).
+
+out_of_range([]) ->
+    ok;
+out_of_range([N | T]) ->
+    ok =
+        try ?MODULE:f({a, b}, N) of
+            Result -> {unexpected_result, N, Result}
+        catch
+            error:badarg -> ok
+        end,
+    out_of_range(T).
 
 g(0) ->
     1;

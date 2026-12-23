@@ -224,6 +224,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   binaries now take the copy path and oversized sizes return an invalid term
 - Fixed the `bs_add` instruction (binaries built with the `no_bs_create_bin` compiler option)
   scaling the number of bits it is given, which allocated binaries of the wrong size
+- Fixed `element/2` ignoring the high bits of the index on 64-bit platforms, so that
+  `element((1 bsl 32) + 1, {a, b})` returned `a` instead of raising `badarg`
 - Fixed modules compiled with the `no_bs_create_bin` compiler option failing to load when
   `bs_init_bits` or `bs_append` were followed by the creation of funs, and `bs_append` not
   reserving the extra heap words it is given
