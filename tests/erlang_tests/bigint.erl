@@ -1376,6 +1376,16 @@ conv_to_from_float() ->
             ok = expect_overflow(fun() -> trunc(?MODULE:id(-1.157920892373163e77)) end),
 
             true = (trunc(?MODULE:id(1.157920892373160e77)) > ?MODULE:pow(2, 255)),
+            Float = ?MODULE:id(1.0e20),
+            100000000000000000000 = trunc(Float),
+            100000000000000000000 = floor(Float),
+            100000000000000000000 = ceil(Float),
+            100000000000000000000 = round(Float),
+            -100000000000000000000 = floor(-Float),
+            -100000000000000000000 = ceil(-Float),
+            1844674407370955161600000000000000000000 = trunc(
+                Float * ?MODULE:id(18446744073709551616.0)
+            ),
             true = (trunc(?MODULE:id(-1.157920892373160e77)) < ?MODULE:pow(-2, 255));
         4 ->
             ok = expect_overflow(fun() -> trunc(?MODULE:id(1.157920892373163e77)) end),
