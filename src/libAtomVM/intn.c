@@ -824,6 +824,10 @@ size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *ou
     size_t right_shift_n = (32 - digit_left_bit_shift);
 
     size_t counted_digits = intn_count_digits(num, len);
+    if (counted_digits == 0) {
+        out[0] = 0;
+        return 1;
+    }
     size_t ms_digit_bits = 32 - uint32_nlz(num[counted_digits - 1]);
     size_t effective_bits_len = (counted_digits - 1) * INTN_DIGIT_BITS + ms_digit_bits;
     size_t new_bits_len = size_align_up_pow2(effective_bits_len + n, INTN_DIGIT_BITS);
@@ -838,8 +842,8 @@ size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *ou
     memset(out, 0, initial_zeros * sizeof(uint32_t));
 
     if (right_shift_n == 32) {
-        memcpy(out + initial_zeros, num, len * sizeof(uint32_t));
-        return initial_zeros + len;
+        memcpy(out + initial_zeros, num, counted_digits * sizeof(uint32_t));
+        return initial_zeros + counted_digits;
     }
 
     uint32_t last_digit = 0;
@@ -861,40 +865,14 @@ size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *ou
     return initial_zeros + i;
 }
 
-void bsru(
-    const uint32_t num[], size_t effective_bits_len, size_t n, uint32_t last_digit, uint32_t *out)
-{
-    size_t digit_right_bit_shift = n % INTN_DIGIT_BITS;
-    size_t left_shift_n = (INTN_DIGIT_BITS - digit_right_bit_shift);
-
-    size_t len_in_digits
-        = size_align_up_pow2(effective_bits_len, INTN_DIGIT_BITS) / INTN_DIGIT_BITS;
-
-    // caller makes sure that discarded < len_in_digits
-    size_t discarded = n / INTN_DIGIT_BITS;
-
-    if (left_shift_n == 32) {
-        memcpy(out, num + discarded, (len_in_digits - discarded) * sizeof(uint32_t));
-        return;
-    }
-
-    size_t i;
-    for (i = discarded; i < len_in_digits - 1; i++) {
-        uint32_t next_digit = num[i + 1];
-        uint32_t digit = num[i];
-        out[i - discarded] = (digit >> digit_right_bit_shift) | (next_digit << left_shift_n);
-    }
-    uint32_t maybe_last_out = (num[i] >> digit_right_bit_shift) | (last_digit << left_shift_n);
-
-    if (maybe_last_out) {
-        out[i - discarded] = maybe_last_out;
-    }
-}
-
 size_t intn_bsr(
     const intn_digit_t num[], size_t len, intn_integer_sign_t num_sign, size_t n, intn_digit_t *out)
 {
     size_t counted_digits = intn_count_digits(num, len);
+    if (counted_digits == 0) {
+        out[0] = 0;
+        return 1;
+    }
     size_t ms_digit_bits = 32 - uint32_nlz(num[counted_digits - 1]);
     size_t effective_bits_len = (counted_digits - 1) * INTN_DIGIT_BITS + ms_digit_bits;
 
@@ -903,20 +881,44 @@ size_t intn_bsr(
         return 1;
     }
 
-    size_t shifted_len
-        = size_align_up_pow2(effective_bits_len - n, INTN_DIGIT_BITS) / INTN_DIGIT_BITS;
+    size_t discarded_digits = n / INTN_DIGIT_BITS;
+    size_t bits_shifted = n % INTN_DIGIT_BITS;
+    size_t result_len = counted_digits - discarded_digits;
 
-    if (num_sign == IntNPositiveInteger) {
-        bsru(num, effective_bits_len, n, 0, out);
-
-    } else {
-        uint32_t tmp_buf[INTN_MAX_RES_LEN];
-        neg(num, counted_digits, tmp_buf);
-        bsru(tmp_buf, effective_bits_len, n, (uint32_t) -1, out);
-        neg_and_count_in_place(out, shifted_len);
+    for (size_t i = 0; i < result_len; i++) {
+        size_t src = i + discarded_digits;
+        uint32_t digit = num[src] >> bits_shifted;
+        if (bits_shifted != 0 && src + 1 < counted_digits) {
+            digit |= num[src + 1] << (INTN_DIGIT_BITS - bits_shifted);
+        }
+        out[i] = digit;
     }
 
-    return shifted_len;
+    if (num_sign == IntNNegativeInteger) {
+        // Arithmetic shift rounds toward negative infinity. Add one when any
+        // shifted-out magnitude bit was non-zero.
+        bool dropped_bits = false;
+        for (size_t i = 0; i < discarded_digits && !dropped_bits; i++) {
+            dropped_bits = num[i] != 0;
+        }
+        if (!dropped_bits && bits_shifted != 0) {
+            uint32_t mask = ((uint32_t) 1 << bits_shifted) - 1;
+            dropped_bits = (num[discarded_digits] & mask) != 0;
+        }
+        if (dropped_bits) {
+            uint64_t carry = 1;
+            for (size_t i = 0; i < result_len && carry != 0; i++) {
+                uint64_t sum = (uint64_t) out[i] + carry;
+                out[i] = (uint32_t) sum;
+                carry = sum >> 32;
+            }
+            if (carry != 0) {
+                out[result_len++] = (intn_digit_t) carry;
+            }
+        }
+    }
+
+    return intn_count_digits(out, result_len);
 }
 
 size_t intn_count_digits(const intn_digit_t *num, size_t num_len)

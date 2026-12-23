@@ -135,6 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one more digit than the operands, such as `bnot ((1 bsl 128) - 1)`
 - Fixed `rem` returning wrong results on 32-bit builds when an operand is a big integer with
   a 64-bit magnitude, such as `(1 bsl 63) rem 7`
+- Fixed `bsr` returning a wrong result with some negative big integers, such as
+  `-((1 bsl 64) - 1) bsr 32`
 - Fixed `rem` crashing the VM when the most negative boxed integer is divided by `-1`, such as
   `-(1 bsl 63) rem -1` on x86_64
 - Fixed the xtensa JIT losing a value held across a call when few registers were free, for
