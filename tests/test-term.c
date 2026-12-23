@@ -328,6 +328,30 @@ static void test_intn_subu_shorter_minuend(void)
     free(a2);
 }
 
+static void test_intn_is_uint64(void)
+{
+    assert(intn_is_uint64(NULL, 0));
+    const intn_digit_t zero[1] = { 0 };
+    assert(intn_is_uint64(zero, 1));
+
+    const intn_digit_t one[1] = { 1 };
+    assert(intn_is_uint64(one, 1));
+    const intn_digit_t max32[1] = { 0xFFFFFFFF };
+    assert(intn_is_uint64(max32, 1));
+    const intn_digit_t padded1[3] = { 42, 0, 0 };
+    assert(intn_is_uint64(padded1, 3));
+
+    const intn_digit_t max64[2] = { 0xFFFFFFFF, 0xFFFFFFFF };
+    assert(intn_is_uint64(max64, 2));
+    const intn_digit_t padded2[3] = { 0xFFFFFFFF, 0xFFFFFFFF, 0 };
+    assert(intn_is_uint64(padded2, 3));
+
+    const intn_digit_t pow64[3] = { 0, 0, 1 };
+    assert(!intn_is_uint64(pow64, 3));
+    const intn_digit_t over64[3] = { 0xFFFFFFFF, 0xFFFFFFFF, 1 };
+    assert(!intn_is_uint64(over64, 3));
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -337,6 +361,7 @@ int main(int argc, char **argv)
     test_bigint_range_checks();
     test_external_size_over_int_max();
     test_intn_subu_shorter_minuend();
+    test_intn_is_uint64();
 
     return EXIT_SUCCESS;
 }
