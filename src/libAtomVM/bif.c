@@ -526,10 +526,19 @@ term bif_erlang_map_get_2(Context *ctx, uint32_t fail_label, term arg1, term arg
     return term_get_map_value(arg2, pos);
 }
 
-term bif_erlang_unique_integer_0(Context *ctx)
+static term make_unique_integer(Context *ctx, uint32_t fail_label)
 {
+    // This is not a GC BIF: registers are not roots
+    if (UNLIKELY(memory_ensure_free_opt(ctx, BOXED_INT64_SIZE, MEMORY_NO_GC) != MEMORY_GC_OK)) {
+        RAISE_ERROR_BIF(fail_label, OUT_OF_MEMORY_ATOM);
+    }
     int64_t value = globalcontext_get_ref_ticks(ctx->global);
     return term_make_maybe_boxed_int64(value, &ctx->heap);
+}
+
+term bif_erlang_unique_integer_0(Context *ctx)
+{
+    return make_unique_integer(ctx, 0);
 }
 
 term bif_erlang_unique_integer_1(Context *ctx, uint32_t fail_label, term arg1)
@@ -549,8 +558,7 @@ term bif_erlang_unique_integer_1(Context *ctx, uint32_t fail_label, term arg1)
     //
     // Right now the implementation is backed by increasing counter
     // that always covers both options
-    int64_t value = globalcontext_get_ref_ticks(ctx->global);
-    return term_make_maybe_boxed_int64(value, &ctx->heap);
+    return make_unique_integer(ctx, fail_label);
 }
 
 static inline term make_boxed_int(Context *ctx, uint32_t fail_label, uint32_t live, avm_int_t value)

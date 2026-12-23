@@ -238,6 +238,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   255 characters, and both leaking memory with `latin1`
 - Fixed `AVM_MINIMAL_OPCODES` builds aborting with `Undecoded opcode` on modules compiled with
   the `no_ssa_opt` or `beam_debug_info` compiler options, which use `bs_test_tail2`
+- Fixed `unique_integer/0,1` writing past the end of the heap when the integer does not fit in a
+  term without a box
 - Fixed Release builds with `AVM_WARNINGS_ARE_ERRORS=ON` failing on an unused variable in
   `module.h`
 - Fixed a crash on generic_unix when a `.beam` file given at startup is missing or empty
