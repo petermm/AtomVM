@@ -24,6 +24,92 @@
 #include <assert.h>
 #include <math.h>
 
+#ifndef AVM_USE_SINGLE_PRECISION
+// Exact IEEE-754 float32 <-> double bit conversions. Relying on C's float
+// casts loses subnormal float32 values on targets whose libgcc/Pico SDK
+// float-to-double shim flushes denormals (RP2040) or double-to-float
+// conversion rounds differently from the Rust oracle.
+static double bitstring_f32_bits_to_double(uint32_t bits)
+{
+    uint32_t sign = bits >> 31;
+    uint32_t exp = (bits >> 23) & 0xFF;
+    uint32_t frac = bits & 0x7FFFFF;
+    uint64_t dbits;
+    if (exp == 0) {
+        if (frac == 0) {
+            dbits = (uint64_t) sign << 63;
+        } else {
+            int shift = 0;
+            while ((frac & 0x800000u) == 0) {
+                frac <<= 1;
+                shift++;
+            }
+            dbits = ((uint64_t) sign << 63) | ((uint64_t) (897 - shift) << 52)
+                | ((uint64_t) (frac & 0x7FFFFF) << 29);
+        }
+    } else {
+        dbits = ((uint64_t) sign << 63) | ((uint64_t) (exp + 896) << 52)
+            | ((uint64_t) frac << 29);
+    }
+    union
+    {
+        uint64_t u;
+        double d;
+    } out;
+    out.u = dbits;
+    return out.d;
+}
+
+static uint32_t bitstring_double_bits_to_f32_bits(uint64_t bits)
+{
+    uint32_t sign = (uint32_t) (bits >> 63) << 31;
+    uint32_t exp = (uint32_t) ((bits >> 52) & 0x7FF);
+    uint64_t frac = bits & ((UINT64_C(1) << 52) - 1);
+    if (exp == 0) {
+        // Every double subnormal is far below the smallest float32 subnormal.
+        return sign;
+    }
+    if (exp == 0x7FF) {
+        return sign | 0x7F800000u | (frac != 0 ? 0x400000u : 0u);
+    }
+    int32_t unbiased = (int32_t) exp - 1023;
+    uint64_t sig = (UINT64_C(1) << 52) | frac;
+    if (unbiased > 127) {
+        return sign | 0x7F800000u;
+    }
+    if (unbiased >= -126) {
+        uint32_t mant = (uint32_t) (sig >> 29);
+        uint64_t rem = sig & ((UINT64_C(1) << 29) - 1);
+        uint64_t half = UINT64_C(1) << 28;
+        if (rem > half || (rem == half && (mant & 1))) {
+            mant++;
+            if (mant == (1u << 24)) {
+                mant >>= 1;
+                unbiased++;
+            }
+        }
+        if (unbiased > 127) {
+            return sign | 0x7F800000u;
+        }
+        return sign | ((uint32_t) (unbiased + 127) << 23) | (mant & 0x7FFFFF);
+    }
+    if (unbiased < -150) {
+        return sign;
+    }
+    int drop = -97 - unbiased;
+    uint64_t mant = sig >> drop;
+    uint64_t rem = sig & ((UINT64_C(1) << drop) - 1);
+    uint64_t half = UINT64_C(1) << (drop - 1);
+    if (rem > half || (rem == half && (mant & 1))) {
+        mant++;
+    }
+    if (mant >= (UINT64_C(1) << 23)) {
+        return sign | (1u << 23);
+    }
+    return sign | (uint32_t) mant;
+}
+#endif
+
 bool bitstring_extract_any_integer(const uint8_t *src, size_t offset, avm_int_t n,
     enum BitstringFlags bs_flags, union maybe_unsigned_int64 *dst)
 {
@@ -770,14 +856,17 @@ bool bitstring_extract_f16(
         f32_bits = (sign << 31) | (f32_exp << 23) | (f16_mantissa << 13);
     }
 
+#if defined(AVM_USE_SINGLE_PRECISION)
     union
     {
         uint32_t bits;
         float fvalue;
     } f32;
     f32.bits = f32_bits;
-
     *dst = f32.fvalue;
+#else
+    *dst = bitstring_f32_bits_to_double(f32_bits);
+#endif
     return true;
 }
 
@@ -789,19 +878,21 @@ bool bitstring_extract_f32(
         return false;
     }
 
-    _Static_assert(sizeof(float) == 4, "Unsupported float size");
-
+    uint32_t f32_bits = (uint32_t) raw;
+    if (UNLIKELY(((f32_bits >> 23) & 0xFF) == 0xFF)) {
+        return false;
+    }
+#if defined(AVM_USE_SINGLE_PRECISION)
     union
     {
         uint32_t bits;
         float fvalue;
     } f32;
-
-    f32.bits = (uint32_t) raw;
-    if (UNLIKELY(!isfinite(f32.fvalue))) {
-        return false;
-    }
+    f32.bits = f32_bits;
     *dst = f32.fvalue;
+#else
+    *dst = bitstring_f32_bits_to_double(f32_bits);
+#endif
     return true;
 }
 
@@ -853,17 +944,24 @@ bool bitstring_insert_f16(
         return false;
     }
 
-    _Static_assert(sizeof(float) == 4, "Unsupported float size");
-
-    // Convert double to float first
+    // Convert double to float bits first.
+#if defined(AVM_USE_SINGLE_PRECISION)
     union
     {
         uint32_t bits;
         float fvalue;
     } f32;
-
-    f32.fvalue = (float) value;
+    f32.fvalue = value;
     uint32_t f32_bits = f32.bits;
+#else
+    union
+    {
+        uint64_t bits;
+        double d;
+    } f64;
+    f64.d = value;
+    uint32_t f32_bits = bitstring_double_bits_to_f32_bits(f64.bits);
+#endif
 
     // Extract components from float (32-bit)
     uint32_t sign = (f32_bits >> 31) & 0x1;
@@ -914,16 +1012,24 @@ bool bitstring_insert_f32(
         return false;
     }
 
-    _Static_assert(sizeof(float) == 4, "Unsupported float size");
-
+#if defined(AVM_USE_SINGLE_PRECISION)
     union
     {
         uint32_t bits;
         float fvalue;
     } f32;
-
-    f32.fvalue = (float) value;
+    f32.fvalue = value;
     return bitstring_write_float_bits(dst_bin, offset, f32.bits, 32, bs_flags);
+#else
+    union
+    {
+        uint64_t bits;
+        double d;
+    } f64;
+    f64.d = value;
+    uint32_t f32_bits = bitstring_double_bits_to_f32_bits(f64.bits);
+    return bitstring_write_float_bits(dst_bin, offset, f32_bits, 32, bs_flags);
+#endif
 }
 
 bool bitstring_insert_f64(
