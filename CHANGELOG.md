@@ -91,6 +91,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the unresolved export with `badarg`
 - Fixed `binary_to_term/1,2` decoding a zero-length `LIST_EXT` as `[]` and skipping its tail:
   it now decodes to the tail, like OTP
+- Fixed the ordering of improper lists: a scalar tail now compares against nil by term order,
+  so `[1,2|3] < [1,2]` like BEAM (the previous scheme inverted it)
 - Fixed `erlang:send_after/3` and `timer:send_after/2,3` returning a timer that could not
   be canceled with `erlang:cancel_timer/1`
 - Fixed a VM abort (`context_monitors_handle_terminate: Assertion 'target != NULL'`) when a
