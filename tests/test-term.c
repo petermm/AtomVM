@@ -24,6 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "bif.h"
 #include "context.h"
 #include "external_term.h"
 #include "globalcontext.h"
@@ -550,6 +551,50 @@ static void test_int64_parse_ascii_buf_trailing_invalid(void)
 #endif
 }
 
+static void test_unique_integer_boxed_heap_growth(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    glb->ref_ticks = (unsigned long long) MAX_NOT_BOXED_INT;
+
+    // 1. unique_integer/0 with zero free heap words
+    assert(memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    assert(context_avail_free_memory(ctx) == 0);
+    term t0 = bif_erlang_unique_integer_0(ctx);
+    assert(!term_is_invalid_term(t0));
+    assert(term_is_boxed_integer(t0));
+    assert(term_to_int64(t0) == (int64_t) MAX_NOT_BOXED_INT + 1);
+    assert(ctx->heap.heap_ptr <= ctx->heap.heap_end);
+
+    // 2. unique_integer/1 with [] and zero free heap words
+    assert(memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    assert(context_avail_free_memory(ctx) == 0);
+    term t1 = bif_erlang_unique_integer_1(ctx, 0, term_nil());
+    assert(!term_is_invalid_term(t1));
+    assert(term_is_boxed_integer(t1));
+    assert(term_to_int64(t1) == (int64_t) MAX_NOT_BOXED_INT + 2);
+    assert(ctx->heap.heap_ptr <= ctx->heap.heap_end);
+
+    // 3. unique_integer/1 with live [positive] list, 1 free word, and a stack sentinel
+    assert(memory_ensure_free_opt(ctx, 2, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    term opts = term_list_prepend(
+        globalcontext_make_atom(glb, ATOM_STR("\x8", "positive")), term_nil(), &ctx->heap);
+    assert(memory_ensure_free_with_roots(ctx, 2, 1, &opts, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    ctx->e--;
+    *ctx->e = term_from_int(42);
+    assert(context_avail_free_memory(ctx) == 1);
+    term t2 = bif_erlang_unique_integer_1(ctx, 0, opts);
+    assert(!term_is_invalid_term(t2));
+    assert(term_is_boxed_integer(t2));
+    assert(term_to_int64(t2) == (int64_t) MAX_NOT_BOXED_INT + 3);
+    assert(ctx->heap.heap_ptr <= ctx->heap.heap_end);
+    assert(*ctx->e == term_from_int(42));
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -562,6 +607,7 @@ int main(int argc, char **argv)
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();
     test_int64_parse_ascii_buf_trailing_invalid();
+    test_unique_integer_boxed_heap_growth();
 
     return EXIT_SUCCESS;
 }
