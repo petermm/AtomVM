@@ -182,6 +182,9 @@ void context_destroy(Context *ctx)
     list_remove(&ctx->processes_list_head);
     SMP_SPINLOCK_UNLOCK(&ctx->global->processes_spinlock);
 
+    // Tables must be gone before monitors and links tell other processes about the exit.
+    ets_delete_owned_tables(&ctx->global->ets, ctx->process_id, ctx->global);
+
     // Another process can get an access to our mailbox until this point.
     struct ListHead *processes_table_list = synclist_wrlock(&ctx->global->processes_table);
     UNUSED(processes_table_list);
@@ -363,8 +366,6 @@ void context_destroy(Context *ctx)
     // Here, the context can no longer be acquired with
     // globalcontext_get_process_lock, so it's safe to free the pointer.
     free(ctx->platform_data);
-
-    ets_delete_owned_tables(&ctx->global->ets, ctx->process_id, ctx->global);
 
     free(ctx);
 }

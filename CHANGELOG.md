@@ -285,6 +285,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on BSD sockets: datagrams are queued and sent as the socket becomes writable, so
   `gen_udp:recv/2,3` and `gen_udp:close/1` keep working meanwhile, and a pending send fails with
   `{error, closed}` when the socket is closed
+- Fixed processes still finding the ETS tables of a process that terminated after they got its exit
+  signal or `DOWN` message, with SMP
 - Fixed `socket:send/2` reporting any error other than backpressure as `closed` on BSD sockets:
   the actual error (e.g. `epipe`, `enobufs`) is now returned
 - `socket:send/2,3` and `socket:sendto/3,4` on a socket that was closed now return
