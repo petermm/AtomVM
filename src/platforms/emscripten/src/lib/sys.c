@@ -837,7 +837,9 @@ Module *sys_load_module_from_file(GlobalContext *global, const char *path)
         return NULL;
     }
 
-    if (UNLIKELY(!iff_is_valid_beam(data))) {
+    unsigned long offsets[MAX_OFFS];
+    unsigned long sizes[MAX_SIZES];
+    if (UNLIKELY(size < 12 || !iff_is_valid_beam(data) || !scan_beam_module(data, size, offsets, sizes))) {
         fprintf(stderr, "%s is not a valid BEAM file.\n", path);
         if (fetch) {
             emscripten_fetch_close(fetch);
@@ -848,11 +850,7 @@ Module *sys_load_module_from_file(GlobalContext *global, const char *path)
     }
     Module *new_module = module_new_from_iff_binary(global, data, size);
     if (IS_NULL_PTR(new_module)) {
-        if (fetch) {
-            emscripten_fetch_close(fetch);
-        } else {
-            free(data);
-        }
+        // data is not released, as the atom table may already reference it
         return NULL;
     }
     new_module->module_platform_data = NULL;

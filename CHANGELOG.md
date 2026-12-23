@@ -208,6 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   need to implement their own retry/backoff for partial sends or backpressure; `ssl:send/2`,
   `ssl:recv/2` and the TLS handshake/close-notify loops likewise wait for write-readiness instead
   of busy-looping on `want_write`
+- Fixed a use-after-free on the web platform (emscripten) after a `.beam` file failed to load: atoms
+  added by the failed load referenced freed memory
 - Fixed Erlang distribution over sockets (`socket_dist_controller`) silently ignoring
   `socket:send/2` errors on `tick` and outgoing distribution data; the connection is now
   terminated instead of continuing to run against a broken socket
