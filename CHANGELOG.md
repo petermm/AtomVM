@@ -151,6 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `-((1 bsl 64) - 1) bsr 32`
 - Fixed `rem` crashing the VM when the most negative boxed integer is divided by `-1`, such as
   `-(1 bsl 63) rem -1` on x86_64
+- Fixed out-of-bounds reads of truncated or malformed `Type` chunks, and `Type` bitstring entries
+  with unit 256 decoding as unit 0
 - Fixed the xtensa JIT losing a value held across a call when few registers were free, for
   example corrupting a binary built with a `little` utf16 segment followed by other segments
 - Fixed `erlang:list_to_binary/1`, `erlang:iolist_to_binary/1`, `erlang:iolist_size/1` and the

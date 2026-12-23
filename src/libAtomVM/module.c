@@ -1269,8 +1269,10 @@ Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary
 
     if (offsets[TYPE]) {
         mod->types_data = beam_file + offsets[TYPE] + IFF_SECTION_HEADER_SIZE;
+        mod->types_data_size = sizes[TYPE];
     } else {
         mod->types_data = NULL;
+        mod->types_data_size = 0;
     }
 
 #ifndef AVM_NO_JIT
@@ -1423,8 +1425,8 @@ term module_load_literal(Module *mod, int index, Context *ctx)
 
 term module_get_type_by_index(const Module *mod, int type_index, Context *ctx)
 {
-    if (IS_NULL_PTR(mod->types_data)) {
-        // No Type chunk available, return 'any'
+    if (IS_NULL_PTR(mod->types_data) || mod->types_data_size < 8 || type_index < 0) {
+        // No Type chunk available, malformed header, or invalid index
         return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
     }
 
@@ -1440,7 +1442,7 @@ term module_get_type_by_index(const Module *mod, int type_index, Context *ctx)
     }
 
     // Check bounds
-    if (type_index >= (int) count) {
+    if ((uint32_t) type_index >= count) {
         return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
     }
 
@@ -1462,33 +1464,41 @@ term module_get_type_by_index(const Module *mod, int type_index, Context *ctx)
 
     // Skip to type data
     const uint8_t *type_entries = types_data + 8;
+    const uint8_t *end = types_data + mod->types_data_size;
     const uint8_t *pos = type_entries;
 
-    // Skip to the requested type index
-    for (int i = 0; i < type_index; i++) {
-        uint16_t type_bits = READ_16_UNALIGNED(pos);
+    uint16_t type_bits = 0;
+    uint32_t target_index = (uint32_t) type_index;
+    for (uint32_t i = 0; i <= target_index; i++) {
+        if ((size_t) (end - pos) < 2) {
+            return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
+        }
+        type_bits = READ_16_UNALIGNED(pos);
         pos += 2;
 
-        // Skip extra data if present
+        size_t extra_size = 0;
         if (type_bits & has_lower_bound_mask) {
-            pos += 8;
+            extra_size += 8;
         }
         if (type_bits & has_upper_bound_mask) {
-            pos += 8;
+            extra_size += 8;
         }
         if (type_bits & has_unit_mask) {
-            pos += 1;
+            extra_size += 1;
         }
+        if ((size_t) (end - pos) < extra_size) {
+            return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
+        }
+        if (i == target_index) {
+            break;
+        }
+        pos += extra_size;
     }
-
-    // Read the target type
-    uint16_t type_bits = READ_16_UNALIGNED(pos);
-    pos += 2;
 
     // Parse extra data for bounds and unit
     int64_t lower_bound = INT64_MIN;
     int64_t upper_bound = INT64_MAX;
-    uint8_t unit = 1;
+    uint16_t unit = 1;
     bool has_lower = false;
     bool has_upper = false;
 

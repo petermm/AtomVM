@@ -139,6 +139,7 @@ struct Module
     struct LiteralEntry *literals_table;
 
     void *types_data;
+    size_t types_data_size;
 
     atom_index_t *local_atoms_to_global_table;
 
