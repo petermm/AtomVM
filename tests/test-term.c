@@ -29,6 +29,7 @@
 #include "globalcontext.h"
 #include "intn.h"
 #include "memory.h"
+#include "module.h"
 #include "term.h"
 #include "utils.h"
 
@@ -294,6 +295,173 @@ static void test_external_size_over_int_max(void)
 #endif
 }
 
+static void write_be32(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t) (value >> 24);
+    dst[1] = (uint8_t) (value >> 16);
+    dst[2] = (uint8_t) (value >> 8);
+    dst[3] = (uint8_t) value;
+}
+
+static uint8_t *append_iff_chunk(
+    uint8_t *pos, const char name[4], const uint8_t *data, size_t len)
+{
+    memcpy(pos, name, 4);
+    pos += 4;
+    write_be32(pos, (uint32_t) len);
+    pos += 4;
+    if (len > 0) {
+        memcpy(pos, data, len);
+        pos += len;
+    }
+    size_t pad = (4 - (len % 4)) % 4;
+    if (pad > 0) {
+        memset(pos, 0, pad);
+        pos += pad;
+    }
+    return pos;
+}
+
+static uint8_t *build_minimal_beam_with_type(
+    const uint8_t *type_data, size_t type_len, size_t *out_size)
+{
+    static const uint8_t atu8[] = {
+        0, 0, 0, 1,
+        13, 't', 'y', 'p', 'e', '_', 't', 'e', 's', 't', '_', 'm', 'o', 'd'
+    };
+    static const uint8_t code[] = {
+        0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 3
+    };
+    static const uint8_t empty_table[] = { 0, 0, 0, 0 };
+
+    size_t atu8_pad = (4 - (sizeof(atu8) % 4)) % 4;
+    size_t code_pad = (4 - (sizeof(code) % 4)) % 4;
+    size_t type_pad = (type_data != NULL) ? (4 - (type_len % 4)) % 4 : 0;
+
+    size_t total_size = 12 + (8 + sizeof(atu8) + atu8_pad) + (8 + sizeof(code) + code_pad)
+        + (8 + sizeof(empty_table)) + (8 + sizeof(empty_table));
+    if (type_data != NULL) {
+        total_size += 8 + type_len + type_pad;
+    }
+
+    uint8_t *buf = malloc(total_size);
+    assert(buf != NULL);
+
+    uint8_t *pos = buf;
+    memcpy(pos, "FOR1", 4);
+    pos += 4;
+    write_be32(pos, (uint32_t) (total_size - 8));
+    pos += 4;
+    memcpy(pos, "BEAM", 4);
+    pos += 4;
+
+    pos = append_iff_chunk(pos, "AtU8", atu8, sizeof(atu8));
+    pos = append_iff_chunk(pos, "Code", code, sizeof(code));
+    pos = append_iff_chunk(pos, "ImpT", empty_table, sizeof(empty_table));
+    pos = append_iff_chunk(pos, "ExpT", empty_table, sizeof(empty_table));
+    if (type_data != NULL) {
+        pos = append_iff_chunk(pos, "Type", type_data, type_len);
+    }
+
+    assert((size_t) (pos - buf) == total_size);
+    *out_size = total_size;
+    return buf;
+}
+
+static void assert_bs_matchable_unit(GlobalContext *glb, term t, avm_int_t expected_unit)
+{
+    term expected_tag = globalcontext_make_atom(glb, ATOM_STR("\xE", "t_bs_matchable"));
+    assert(term_is_tuple(t));
+    assert(term_get_tuple_arity(t) == 2);
+    assert(term_get_tuple_element(t, 0) == expected_tag);
+    assert(term_get_tuple_element(t, 1) == term_from_int(expected_unit));
+}
+
+static void test_module_type_chunk(void)
+{
+    // 1. Short header (< 8 bytes)
+    {
+        static const uint8_t type_data[] = { 0, 0, 0, 4 };
+        size_t beam_size = 0;
+        uint8_t *beam = build_minimal_beam_with_type(type_data, sizeof(type_data), &beam_size);
+        GlobalContext *glb = globalcontext_new();
+        Context *ctx = context_new(glb);
+        Module *mod = module_new_from_iff_binary(glb, beam, beam_size);
+        assert(mod != NULL);
+
+        term any_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "any"));
+        assert(module_get_type_by_index(mod, 0, ctx) == any_atom);
+
+        module_destroy(mod);
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        free(beam);
+    }
+
+    // 2. Truncated entry payload (v4 integer with lower bound flag, only 2 of 8 bound bytes)
+    {
+        static const uint8_t type_data[] = {
+            0, 0, 0, 4, 0, 0, 0, 1, 0x20, 0x20, 0, 0
+        };
+        size_t beam_size = 0;
+        uint8_t *beam = build_minimal_beam_with_type(type_data, sizeof(type_data), &beam_size);
+        GlobalContext *glb = globalcontext_new();
+        Context *ctx = context_new(glb);
+        Module *mod = module_new_from_iff_binary(glb, beam, beam_size);
+        assert(mod != NULL);
+
+        term any_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "any"));
+        assert(module_get_type_by_index(mod, 0, ctx) == any_atom);
+
+        module_destroy(mod);
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        free(beam);
+    }
+
+    // 3. Truncated entry table (claims 2 entries, only entry 0 present)
+    {
+        static const uint8_t type_data[] = {
+            0, 0, 0, 4, 0, 0, 0, 2, 0x80, 0x02, 7
+        };
+        size_t beam_size = 0;
+        uint8_t *beam = build_minimal_beam_with_type(type_data, sizeof(type_data), &beam_size);
+        GlobalContext *glb = globalcontext_new();
+        Context *ctx = context_new(glb);
+        Module *mod = module_new_from_iff_binary(glb, beam, beam_size);
+        assert(mod != NULL);
+
+        term any_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "any"));
+        assert_bs_matchable_unit(glb, module_get_type_by_index(mod, 0, ctx), 8);
+        assert(module_get_type_by_index(mod, 1, ctx) == any_atom);
+
+        module_destroy(mod);
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        free(beam);
+    }
+
+    // 4. Valid bitstring unit of 256 (stored as 255)
+    {
+        static const uint8_t type_data[] = {
+            0, 0, 0, 4, 0, 0, 0, 1, 0x80, 0x02, 255
+        };
+        size_t beam_size = 0;
+        uint8_t *beam = build_minimal_beam_with_type(type_data, sizeof(type_data), &beam_size);
+        GlobalContext *glb = globalcontext_new();
+        Context *ctx = context_new(glb);
+        Module *mod = module_new_from_iff_binary(glb, beam, beam_size);
+        assert(mod != NULL);
+
+        assert_bs_matchable_unit(glb, module_get_type_by_index(mod, 0, ctx), 256);
+
+        module_destroy(mod);
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        free(beam);
+    }
+}
+
 static void test_intn_subu_shorter_minuend(void)
 {
     intn_digit_t *a = malloc(sizeof(intn_digit_t));
@@ -390,6 +558,7 @@ int main(int argc, char **argv)
     test_int64_range_checks();
     test_bigint_range_checks();
     test_external_size_over_int_max();
+    test_module_type_chunk();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();
     test_int64_parse_ascii_buf_trailing_invalid();

@@ -154,6 +154,7 @@ struct Module
     struct LiteralEntry *literals_table;
 
     void *types_data;
+    size_t types_data_size;
 
     size_t records_count;
     const struct RecordDef *records_table;
