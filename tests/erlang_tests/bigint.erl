@@ -2547,6 +2547,11 @@ test_band() ->
         ?MODULE:id(?MODULE:id(Pattern15) band ?MODULE:id(Pattern16)), 16
     ),
 
+    % The result needs one more digit than the operands
+    <<"-100000000000000000000000000000000">> = erlang:integer_to_binary(
+        ?MODULE:id(?MODULE:id(-16#FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF) band ?MODULE:id(-2)), 16
+    ),
+
     0.
 
 test_bxor() ->
@@ -2622,6 +2627,11 @@ test_bxor() ->
     ),
     <<"-37C187E10391D8152921EF491F323030">> = erlang:integer_to_binary(
         ?MODULE:id(?MODULE:id(Pattern8) bxor ?MODULE:id(Pattern9)), 16
+    ),
+
+    % The result needs one more digit than the operands
+    <<"-100000000000000000000000000000000">> = erlang:integer_to_binary(
+        ?MODULE:id(?MODULE:id(-2) bxor ?MODULE:id(16#FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE)), 16
     ),
 
     0.
@@ -2903,6 +2913,14 @@ test_bnot() ->
     NotPatternMax = integer_to_binary(?MODULE:id(bnot (?MODULE:id(PatternMax))), 16),
     <<"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE">> = integer_to_binary(
         ?MODULE:id(bnot (?MODULE:id(PatternMin))), 16
+    ),
+
+    % The result needs one more digit than the operand
+    <<"-100000000000000000000000000000000">> = integer_to_binary(
+        ?MODULE:id(bnot (?MODULE:id(16#FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF))), 16
+    ),
+    <<"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE">> = integer_to_binary(
+        ?MODULE:id(bnot (?MODULE:id(-16#FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF))), 16
     ),
 
     0.
