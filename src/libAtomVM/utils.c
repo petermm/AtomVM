@@ -253,6 +253,8 @@ static int buf10_to_int64(
     if (uint64_does_overflow_int64(utmp, is_negative)) {
         utmp /= 10;
         pos--;
+    } else if (pos < (int) buf_len && !is_base_10_digit(buf[pos])) {
+        return -1;
     }
     *out = int64_cond_neg_unsigned(is_negative, utmp);
     return pos;
@@ -367,6 +369,8 @@ static int buf16_to_int64(
     if (uint64_does_overflow_int64(utmp, is_negative)) {
         utmp >>= 4;
         pos--;
+    } else if (pos < (int) buf_len && char_to_base_n_digit(buf[pos]) >= 16) {
+        return -1;
     }
     *out = int64_cond_neg_unsigned(is_negative, utmp);
     return pos;
