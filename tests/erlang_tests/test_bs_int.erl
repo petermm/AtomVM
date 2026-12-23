@@ -23,6 +23,7 @@
 -export([start/0]).
 
 start() ->
+    ok = test_not_aligned(),
     Binaries = generate_binaries(10, 64, []),
 
     [
@@ -47,6 +48,18 @@ start() ->
     %    ],
 
     0.
+
+test_not_aligned() ->
+    <<_, X16:16/big, _>> = id(<<16#AA, 16#12, 16#34, 16#55>>),
+    16#1234 = X16,
+    <<_, X32:32/little>> = id(<<16#A5, 0, 0, 0, 16#80>>),
+    16#80000000 = X32,
+    X64 = id(16#0102030405060708),
+    <<16#AA, 1, 2, 3, 4, 5, 6, 7, 8>> = id(<<16#AA, X64:64/big>>),
+    ok.
+
+id(X) ->
+    X.
 
 generate_binaries(0, _Size, Accum) ->
     Accum;
