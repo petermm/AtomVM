@@ -1306,6 +1306,13 @@ test_safe_option() ->
     DecodedPid2 = binary_to_term(PidWithFreshNode2, [safe]),
     true = is_pid(DecodedPid2),
 
+    % The names of an existing module and an existing function of 255 bytes do not fit in the
+    % buffer that is used to look for a NIF
+    LongFunBin = binary:copy(<<"f">>, 255),
+    _ = binary_to_atom(LongFunBin, utf8),
+    LongExport = <<131, 113, 119, 6, "erlang", 119, 255, LongFunBin/binary, 97, 1>>,
+    ok = expect_badarg(fun() -> binary_to_term(LongExport, [safe]) end),
+
     ok.
 
 test_invalid_export_fun_encoding() ->

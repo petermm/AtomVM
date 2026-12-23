@@ -675,10 +675,18 @@ static avm_uint64_t read_bytes(const uint8_t *buf, uint8_t num_bytes)
 static bool safe_export_is_resolvable(
     GlobalContext *glb, atom_index_t m_idx, atom_index_t f_idx, int arity)
 {
-    char mfa[MAX_MFA_NAME_LEN];
-    atom_table_write_mfa(glb->atom_table, mfa, sizeof(mfa), m_idx, f_idx, arity);
-    if (bif_registry_get_handler(mfa) != NULL || nifs_get(mfa) != NULL) {
-        return true;
+    size_t module_len;
+    size_t function_len;
+    atom_table_get_atom_string(glb->atom_table, m_idx, &module_len);
+    atom_table_get_atom_string(glb->atom_table, f_idx, &function_len);
+    // Names too long for the MFA buffer cannot match a registered BIF/NIF;
+    // skip that lookup instead of aborting, then still check loaded modules.
+    if (module_len + function_len + 16 <= MAX_MFA_NAME_LEN) {
+        char mfa[MAX_MFA_NAME_LEN];
+        atom_table_write_mfa(glb->atom_table, mfa, sizeof(mfa), m_idx, f_idx, arity);
+        if (bif_registry_get_handler(mfa) != NULL || nifs_get(mfa) != NULL) {
+            return true;
+        }
     }
     Module *mod = globalcontext_get_module(glb, m_idx);
     return mod != NULL && module_search_exported_function(mod, f_idx, arity) != 0;

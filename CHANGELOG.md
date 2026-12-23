@@ -86,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encoder's key order, which broke `==` and made `=>` updates on an existing key produce
   duplicate keys
 - Fixed `binary_to_term/1,2` accepting maps with duplicate keys instead of raising `badarg`
+- Fixed `binary_to_term/2` with `safe` aborting the VM when decoding an `EXPORT_EXT` whose
+  existing module or function atom names are too long for the MFA lookup buffer; it now rejects
+  the unresolved export with `badarg`
 - Fixed `binary_to_term/1,2` decoding a zero-length `LIST_EXT` as `[]` and skipping its tail:
   it now decodes to the tail, like OTP
 - Fixed `erlang:send_after/3` and `timer:send_after/2,3` returning a timer that could not
