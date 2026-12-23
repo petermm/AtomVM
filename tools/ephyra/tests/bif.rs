@@ -8,7 +8,6 @@
 //! The model follows AtomVM where it differs from OTP on purpose:
 //! - integers have up to 256 bits, larger results raise `overflow`, or lose
 //!   the higher bits with bitwise operators
-//! - integers are converted to floats to compare them with floats
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
@@ -184,7 +183,6 @@ fn float(value: f64) -> Modeled {
 fn as_float(arg: &BifArg) -> Option<f64> {
     match arg {
         BifArg::Term(CompareTerm::Float(bits)) => Some(f64::from_bits(*bits)),
-        // One rounding from 64 bits, as in C
         BifArg::Term(CompareTerm::Int(value)) => Some(*value as f64),
         BifArg::Big(value) => Some(value.to_f64()),
         _ => None,
@@ -286,8 +284,10 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         return a.cmp_signed(&b).cmp(&0);
     }
     if !exact {
-        if let (Some(a), Some(b)) = (as_float(a), as_float(b)) {
-            return a.partial_cmp(&b).unwrap();
+        match (a.as_int(), as_float(a), b.as_int(), as_float(b)) {
+            (Some(a), _, None, Some(b)) => return a.cmp_f64(b),
+            (None, Some(a), Some(b), _) => return b.cmp_f64(a).reverse(),
+            _ => {}
         }
     }
     compare_term_values(&as_term(a), &as_term(b), exact)
@@ -715,6 +715,53 @@ fn min_and_max_of_equal_terms() {
     for name in ["erlang:min/2", "erlang:max/2"] {
         check_call(name, vec![int(1), one.clone()]);
         check_call(name, vec![one.clone(), int(1)]);
+    }
+}
+
+#[test]
+fn compare_integers_with_floats_exactly() {
+    // The first float that is larger than `2^exp - 1` is `2^exp`
+    for exp in [53, 59, 63, 64, 100, 255, 256] {
+        for offset in if exp == 256 { -2..=-1 } else { -1..=1 } {
+            for neg in [false, true] {
+                let sign = |value: Big| if neg { value.negate() } else { value };
+                let integer = BifArg::int(sign(Big::power_of_two(exp, offset)));
+                let float = sign(Big::power_of_two(exp, 0)).to_f64();
+                let float = BifArg::Term(CompareTerm::Float(float.to_bits()));
+                for name in ["==", "/=", "=:=", "=/=", "<", ">", "=<", ">=", "min", "max"] {
+                    let name = format!("erlang:{name}/2");
+                    check_call(&name, vec![integer.clone(), float.clone()]);
+                    check_call(&name, vec![float.clone(), integer.clone()]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn convert_integers_to_nearest_float() {
+    // Halfway between two floats, that rounding digit by digit gets wrong
+    for (exp, offset) in [(96, 1i64 << 43), (96, 3 << 43), (128, 1 << 62), (96, 0)] {
+        for delta in -1..=1 {
+            let value = Big::power_of_two(exp, offset + delta);
+            check_call("erlang:float/1", vec![BifArg::int(value.negate())]);
+            check_call("erlang:float/1", vec![BifArg::int(value)]);
+        }
+    }
+    let value = Big::from_i128(303948059319153011862742238357535483);
+    assert_eq!(value.to_f64(), 3.0394805931915302e35);
+    check_call("erlang:float/1", vec![BifArg::int(value.clone())]);
+    check_call("erlang://2", vec![int(1), BifArg::int(value)]);
+}
+
+#[test]
+fn signed_zeros() {
+    let zeros = [0.0f64, -0.0].map(|z| BifArg::Term(CompareTerm::Float(z.to_bits())));
+    for name in ["==", "/=", "=:=", "=/=", "<", ">", "=<", ">=", "min", "max"] {
+        for (a, b) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+            let args = vec![zeros[a].clone(), zeros[b].clone()];
+            check_call(&format!("erlang:{name}/2"), args);
+        }
     }
 }
 

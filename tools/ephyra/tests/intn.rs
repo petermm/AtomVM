@@ -435,14 +435,9 @@ fn intn_count_digits_and_double_match_reference(case: IntnUnaryCase) {
 
     let actual_double =
         unsafe { ffi::avm_shim_intn_to_double(case.digits.as_ptr(), case.digits.len(), case.sign) };
-    let mut magnitude = 0.0f64;
-    for &limb in a.mag.iter().rev() {
-        magnitude = magnitude * 4_294_967_296.0 + limb as f64;
-    }
-    let expected_double = if a.neg { -magnitude } else { magnitude };
-    let tolerance = expected_double.abs() * f64::EPSILON * 4.0;
+    let expected_double = a.to_f64();
     assert!(
-        (actual_double - expected_double).abs() <= tolerance || actual_double == expected_double,
+        actual_double == expected_double,
         "digits={:?} sign={} got={actual_double} expected={expected_double}",
         case.digits,
         case.sign

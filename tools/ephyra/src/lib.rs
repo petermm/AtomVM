@@ -2730,20 +2730,20 @@ impl CompareTerm {
     }
 }
 
-/// Ordering of two finite float bit patterns, matching `term_compare` (where
-/// `-0.0` and `0.0` compare equal).
-fn compare_float_bits(a: u64, b: u64) -> std::cmp::Ordering {
+/// Ordering of two finite float bit patterns. `-0.0` and `0.0` are equal unless
+/// the comparison is exact, as in OTP since version 27.
+fn compare_float_bits(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
     let a = f64::from_bits(a);
     let b = f64::from_bits(b);
-    a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal)
+    if exact {
+        a.total_cmp(&b)
+    } else {
+        a.partial_cmp(&b).unwrap()
+    }
 }
 
-fn compare_as_float(t: &CompareTerm) -> f64 {
-    match t {
-        CompareTerm::Int(value) => *value as f64,
-        CompareTerm::Float(bits) => f64::from_bits(*bits),
-        _ => unreachable!("not a numeric term"),
-    }
+fn compare_int_with_float(a: i64, b: u64) -> std::cmp::Ordering {
+    Big::from_i128(a as i128).cmp_f64(f64::from_bits(b))
 }
 
 fn compare_bits(a: &[u8], a_bits: usize, b: &[u8], b_bits: usize) -> std::cmp::Ordering {
@@ -2825,11 +2825,14 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
     if a.is_numeric() && b.is_numeric() {
         match (a, b) {
             (CompareTerm::Int(a), CompareTerm::Int(b)) => return a.cmp(b),
-            (CompareTerm::Float(a), CompareTerm::Float(b)) => return compare_float_bits(*a, *b),
-            _ if !exact => {
-                return compare_as_float(a)
-                    .partial_cmp(&compare_as_float(b))
-                    .unwrap_or(Ordering::Equal)
+            (CompareTerm::Float(a), CompareTerm::Float(b)) => {
+                return compare_float_bits(*a, *b, exact)
+            }
+            (CompareTerm::Int(a), CompareTerm::Float(b)) if !exact => {
+                return compare_int_with_float(*a, *b)
+            }
+            (CompareTerm::Float(a), CompareTerm::Int(b)) if !exact => {
+                return compare_int_with_float(*b, *a).reverse()
             }
             _ => {}
         }
@@ -2843,8 +2846,6 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
 
     match (a, b) {
         (CompareTerm::Nil, CompareTerm::Nil) => Ordering::Equal,
-        (CompareTerm::Int(a), CompareTerm::Int(b)) => a.cmp(b),
-        (CompareTerm::Float(a), CompareTerm::Float(b)) => compare_float_bits(*a, *b),
         (CompareTerm::Atom(a), CompareTerm::Atom(b)) => a.cmp(b),
         // Reference words are compared from the last word to the first (Erlang
         // treats them as little-endian limbs), so the low 32 bits of local ref
@@ -3256,6 +3257,7 @@ fn gen_compare_map(g: &mut Source, depth: usize) -> CompareTerm {
         _ => {
             let pool = vec![
                 CompareTerm::Int(-1),
+                CompareTerm::Float((-0.0f64).to_bits()),
                 CompareTerm::Float(0.0f64.to_bits()),
                 CompareTerm::Atom(b"a".to_vec()),
                 CompareTerm::Ref(0x0123_4567_89AB_CDEF),
@@ -3315,6 +3317,15 @@ fn gen_compare_term(g: &mut Source, depth: usize) -> CompareTerm {
 
 fn perturb_compare_leaf(g: &mut Source, term: &CompareTerm) -> CompareTerm {
     match term {
+        // Close to the integer, or equal to it
+        CompareTerm::Int(value) if g.bool_with(0.3) => {
+            let bits = (*value as f64).to_bits();
+            CompareTerm::Float(match g.index(4) {
+                0 if *value != 0 => bits - 1,
+                1 => bits + 1,
+                _ => bits,
+            })
+        }
         CompareTerm::Int(value) => CompareTerm::Int(match g.index(6) {
             0 => value.wrapping_add(1),
             1 => value.wrapping_sub(1),
@@ -3325,8 +3336,12 @@ fn perturb_compare_leaf(g: &mut Source, term: &CompareTerm) -> CompareTerm {
         }),
         CompareTerm::Float(bits) => {
             let value = f64::from_bits(*bits);
-            CompareTerm::Float(match g.index(5) {
+            if g.bool_with(0.3) {
+                return CompareTerm::Int((value as i64).saturating_add(g.int(-1i64..=1)));
+            }
+            CompareTerm::Float(match g.index(6) {
                 0 => *bits,
+                5 => (-value).to_bits(),
                 1 => (value + 1.0).to_bits(),
                 2 => (value - 1.0).to_bits(),
                 3 => 0.0f64.to_bits(),
@@ -6685,7 +6700,7 @@ fn gen_ets_key(g: &mut Source) -> CompareTerm {
     match g.index(7) {
         0 => CompareTerm::Int(*g.pick(&[-1i64, 0, 1, 2, 3])),
         1 => CompareTerm::Int(g.int(0i64..=4)),
-        2 => CompareTerm::Float(1.0f64.to_bits()),
+        2 => CompareTerm::Float(g.pick(&[0.0f64, -0.0, 1.0]).to_bits()),
         3 => CompareTerm::Atom(g.pick(&[&b"a"[..], &b"b"[..]]).to_vec()),
         4 => CompareTerm::Binary(vec![g.int(0u8..=3)]),
         5 => CompareTerm::Tuple(vec![CompareTerm::Int(1)]),
