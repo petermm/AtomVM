@@ -17,13 +17,14 @@
 
 use atomvm_ephyra::{
     encode_links_op, ffi, links_cases, InfoItem, InfoQuery, LinksCase, LinksOp, MonitorAliasMode,
-    LINKS_OLD_LOCAL_SLOT, LINKS_OLD_SLOT, LINKS_REMOTE_SLOTS, LINKS_SLOTS,
+    LINKS_KILL, LINKS_OLD_LOCAL_SLOT, LINKS_OLD_SLOT, LINKS_REMOTE_SLOTS, LINKS_SLOTS,
 };
 use std::collections::{btree_map::Entry, BTreeMap, VecDeque};
 
 const NORMAL: u8 = 0;
 const NOPROC: u8 = 4;
 const NOCONNECTION: u8 = 5;
+const KILLED: u8 = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Message {
@@ -140,6 +141,15 @@ enum Signal {
         id: u32,
     },
     LinkExit {
+        from: u8,
+        reason: u8,
+    },
+    /// Terminates the process, even if it traps exits.
+    Kill {
+        reason: u8,
+    },
+    /// `exit/2` by a process of the other node.
+    Exit2 {
         from: u8,
         reason: u8,
     },
@@ -437,6 +447,20 @@ impl Model {
         }
     }
 
+    /// As for `exit/2` in the same node, AtomVM checks whether the process traps
+    /// exits when it sends the signal.
+    fn exit2(&mut self, from: u8, target: u8, reason: u8) {
+        let live = self.processes.get(target as usize).and_then(Option::as_ref);
+        let trap_exit = live.is_some_and(|process| process.trap_exit);
+        let signal = match reason {
+            LINKS_KILL => Signal::Kill { reason: KILLED },
+            _ if trap_exit => Signal::Message(Message::Exit { from, reason }),
+            NORMAL => return,
+            _ => Signal::Kill { reason },
+        };
+        self.send(target, signal);
+    }
+
     fn new_ref(&mut self, owner: u8) -> u8 {
         self.ref_owners.push(owner);
         (self.ref_owners.len() - 1) as u8
@@ -497,6 +521,8 @@ impl Model {
                     }
                 }
             }
+            Signal::Kill { reason } => return Some(reason),
+            Signal::Exit2 { .. } => unreachable!("replaced by its effect"),
             Signal::ConnectionLost { connection } => {
                 let reason = NOCONNECTION;
                 let lost = process.remove_links_of(connection);
@@ -662,6 +688,7 @@ impl Model {
             Signal::Unlink { from, id } => (3, from, id as u8),
             Signal::UnlinkAck { from, id } => (4, from, id as u8),
             Signal::Send { from, payload } => (5, from, payload),
+            Signal::Exit2 { from, reason } => (10, from, reason),
             Signal::RemoteMonitor {
                 reference,
                 from,
@@ -738,7 +765,10 @@ impl Model {
                 None
             }
             // The other node does not connect by itself
-            LinksOp::RemoteLink(..) | LinksOp::RemoteSend(..) | LinksOp::ToRemoteDown(_)
+            LinksOp::RemoteLink(..)
+            | LinksOp::RemoteSend(..)
+            | LinksOp::RemoteExit2(..)
+            | LinksOp::ToRemoteDown(_)
                 if self.connection_state != Connection::Up =>
             {
                 None
@@ -823,9 +853,19 @@ impl Model {
                 }
                 None
             }
+            LinksOp::RemoteExit2(slot, target, reason) => {
+                self.remote(slot)?;
+                let signal = Signal::Exit2 { from: slot, reason };
+                self.from_remote.push_back((target, signal));
+                None
+            }
             LinksOp::FromRemote => {
                 let (target, signal) = self.from_remote.pop_front()?;
                 let packet = self.packet(&signal);
+                if let Signal::Exit2 { from, reason } = signal {
+                    self.exit2(from, target, reason);
+                    return Some((target, packet));
+                }
                 let (reason, dead) = (NOPROC, target);
                 match (self.send(target, signal.clone()), signal) {
                     (false, Signal::Link { from, .. }) => {
@@ -914,6 +954,7 @@ impl Model {
             LinksOp::RemoteLink(..)
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
+            | LinksOp::RemoteExit2(..)
             | LinksOp::RemoteSend(..)
             | LinksOp::RemoteMonitor { .. }
             | LinksOp::RemoteDemonitor(_)
@@ -1142,6 +1183,7 @@ impl Model {
             LinksOp::RemoteLink(..)
             | LinksOp::RemoteUnlink(..)
             | LinksOp::RemoteExit(..)
+            | LinksOp::RemoteExit2(..)
             | LinksOp::RemoteSend(..)
             | LinksOp::RemoteMonitor { .. }
             | LinksOp::RemoteDemonitor(_)
@@ -1723,5 +1765,69 @@ fn monitors_of_other_node_get_the_exit_reason() {
         ToRemoteDown(0),
         ToRemoteDown(1),
         ToRemoteDown(2),
+    ]);
+}
+
+#[test]
+fn exit_from_other_node_terminates_the_process() {
+    use LinksOp::*;
+    check_ops(&[
+        RemoteLink(5, 0),
+        remote_monitor(0, false),
+        RemoteExit2(4, 0, NORMAL),
+        // The first one determines the reason
+        RemoteExit2(4, 0, 1),
+        RemoteExit2(4, 0, LINKS_KILL),
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        Process(0),
+        FromRemote,
+        FromRemote,
+        Process(0),
+        ToRemote(5),
+        ToRemoteDown(0),
+        // It is dead, as is the process of the previous instance
+        RemoteExit2(4, 0, 1),
+        RemoteExit2(4, LINKS_OLD_LOCAL_SLOT, 1),
+        FromRemote,
+        FromRemote,
+    ]);
+}
+
+#[test]
+fn exit_from_other_node_is_a_message_when_trapping_exits() {
+    use LinksOp::*;
+    check_ops(&[
+        TrapExit(0, true),
+        TrapExit(1, true),
+        Link(1, 0),
+        RemoteExit2(4, 0, NORMAL),
+        RemoteExit2(4, 0, 1),
+        FromRemote,
+        FromRemote,
+        Receive(0),
+        RemoteExit2(4, 0, LINKS_KILL),
+        FromRemote,
+        Process(0),
+        // The reason is killed for linked processes
+        Receive(1),
+    ]);
+}
+
+#[test]
+fn kill_as_exit_reason_of_a_linked_process_can_be_trapped() {
+    use LinksOp::*;
+    check_ops(&[
+        TrapExit(0, true),
+        RemoteLink(4, 0),
+        RemoteLink(4, 1),
+        RemoteExit(4, LINKS_KILL),
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        FromRemote,
+        Receive(0),
+        Process(1),
     ]);
 }

@@ -12088,6 +12088,8 @@ pub const LINKS_REMOTE_SLOTS: u8 = 2;
 pub const LINKS_OLD_SLOT: u8 = LINKS_SLOTS + LINKS_REMOTE_SLOTS;
 /// A process of a previous instance of this node, that only the other node knows.
 pub const LINKS_OLD_LOCAL_SLOT: u8 = LINKS_OLD_SLOT + 1;
+/// Exit reason `kill`.
+pub const LINKS_KILL: u8 = 6;
 
 /// Operations of the process in the first field. Refs are indexes, in creation
 /// order, into the refs that `Monitor` and `Alias` return.
@@ -12129,6 +12131,8 @@ pub enum LinksOp {
     RemoteLink(u8, u8),
     RemoteUnlink(u8, u8),
     RemoteExit(u8, u8),
+    /// `exit/2` in a process of the other node, with a reason.
+    RemoteExit2(u8, u8, u8),
     /// Send a payload from a process of the other node.
     RemoteSend(u8, u8, u8),
     /// `monitor/2` in a process of the other node. By name, the process of the
@@ -12235,6 +12239,7 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::RemoteLink(..)
         | LinksOp::RemoteUnlink(..)
         | LinksOp::RemoteExit(..)
+        | LinksOp::RemoteExit2(..)
         | LinksOp::RemoteSend(..)
         | LinksOp::RemoteMonitor { .. }
         | LinksOp::RemoteDemonitor(_)
@@ -12270,7 +12275,12 @@ pub fn links_case_support(case: &LinksCase) -> bool {
             }
             LinksOp::RemoteSend(slot, target, _) => is_remote(slot) && is_known(target),
             LinksOp::RemoteMonitor { slot, target, .. } => is_remote(slot) && is_known(target),
-            LinksOp::RemoteExit(slot, reason) => is_remote(slot) && reason <= 3,
+            LinksOp::RemoteExit(slot, reason) => {
+                is_remote(slot) && (reason <= 3 || reason == LINKS_KILL)
+            }
+            LinksOp::RemoteExit2(slot, target, reason) => {
+                is_remote(slot) && is_known(target) && (reason <= 3 || reason == LINKS_KILL)
+            }
             LinksOp::FromRemote
             | LinksOp::Disconnect
             | LinksOp::DisconnectReleased
@@ -12372,7 +12382,12 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             } else {
                 slot
             };
-            ops.push(match g.index(if has_remote { 54 } else { 23 }) {
+            let remote_reason = if g.bool_with(0.2) {
+                LINKS_KILL
+            } else {
+                g.int(0u8..=3)
+            };
+            ops.push(match g.index(if has_remote { 56 } else { 23 }) {
                 0..=2 => LinksOp::Link(slot, linked),
                 3..=5 => LinksOp::Unlink(slot, linked),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
@@ -12433,7 +12448,7 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 }
                 23..=24 => LinksOp::RemoteLink(remote, known),
                 25..=26 => LinksOp::RemoteUnlink(remote, known),
-                27 => LinksOp::RemoteExit(remote, g.int(0u8..=3)),
+                27 => LinksOp::RemoteExit(remote, remote_reason),
                 28..=30 => LinksOp::FromRemote,
                 31..=34 => LinksOp::ToRemote(remote_or_old),
                 35 => LinksOp::Disconnect,
@@ -12456,6 +12471,7 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                     }
                 }
                 50 if remote_refs > 0 => LinksOp::RemoteDemonitor(g.int(0u8..remote_refs)),
+                54..=55 => LinksOp::RemoteExit2(remote, known, remote_reason),
                 51..=53 if remote_refs > 0 => LinksOp::ToRemoteDown(g.int(0u8..remote_refs)),
                 _ => LinksOp::Process(slot),
             });
@@ -12471,7 +12487,11 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             // Packets are handled in order: do not leave too many before this one
             if matches!(
                 ops.last(),
-                Some(LinksOp::RemoteMonitor { .. } | LinksOp::RemoteDemonitor(_))
+                Some(
+                    LinksOp::RemoteMonitor { .. }
+                        | LinksOp::RemoteDemonitor(_)
+                        | LinksOp::RemoteExit2(..)
+                )
             ) && ops.len() < count
                 && g.bool_with(0.6)
             {

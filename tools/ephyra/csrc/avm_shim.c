@@ -7551,7 +7551,8 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 // Slot 7 is a process of the previous instance of this node, with the id of slot 0:
 // only packets of the other node can be for it.
 // Packets kinds: 0 none, 1 link, 2 exit, 3 unlink, 4 unlink ack, 5 message, 6 monitor
-// by pid, 7 by name, 8 demonitor by pid, 9 by name, with a ref (from the other node).
+// by pid, 7 by name, 8 demonitor by pid, 9 by name, with a ref (from the other node),
+// 10 exit/2.
 // To the other node, 6 is 'DOWN' of a pid and 7 of a name, with the reason plus 8 times
 // the slot. By name, slot 7 is a name that is not registered. Ids of the
 // unlinks of local processes are indexes, in the order packets were taken.
@@ -7561,10 +7562,10 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 // from slot and id, reason or payload (only the kind if none), then for every slot
 // alive u8, and if alive: linked slots mask u8, monitored_by count u8 and slots,
 // alias count u8. Finally the number of resources that monitor net_kernel, u8.
-// Reasons: 0 normal, 1 to 3 other atoms, 4 noproc, 5 noconnection.
+// Reasons: 0 normal, 1 to 3 other atoms, 4 noproc, 5 noconnection, 6 kill, 7 killed.
 #define AVM_SHIM_LINKS_SLOTS 4
 #define AVM_SHIM_LINKS_MAX_REFS 256
-#define AVM_SHIM_LINKS_REASONS 6
+#define AVM_SHIM_LINKS_REASONS 8
 #define AVM_SHIM_LINKS_REMOTE_SLOTS 2
 #define AVM_SHIM_LINKS_ALL_SLOTS 7
 #define AVM_SHIM_LINKS_OLD_LOCAL_SLOT 7
@@ -7632,6 +7633,9 @@ static bool avm_shim_links_process(struct AvmShimLinks *s, uint8_t slot)
     bool reprocess = false;
     while (signal) {
         switch (signal->type) {
+            case KillSignal:
+                context_process_kill_signal(ctx, CONTAINER_OF(signal, struct TermSignal, base));
+                break;
             case FlushMonitorSignal:
             case FlushInfoMonitorSignal: {
                 struct RefSignal *flush = CONTAINER_OF(signal, struct RefSignal, base);
@@ -8103,13 +8107,14 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
         return true;
     }
     Context *ctx = s->dist_ctrl;
-    if (!ctx || kind > 9 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS
+    if (!ctx || kind > 10 || op[2] >= AVM_SHIM_LINKS_ALL_SLOTS
         || (op[3] >= AVM_SHIM_LINKS_SLOTS && op[3] != AVM_SHIM_LINKS_OLD_LOCAL_SLOT)
         || memory_ensure_free(ctx, 256) != MEMORY_GC_OK) {
         return false;
     }
-    const int operations[] = { 1, 24, 35, 36, 22, 19, 19, 20, 20 };
-    const bool has_ref = kind >= 6;
+    const int operations[] = { 1, 24, 35, 36, 22, 19, 19, 20, 20, 26 };
+    const bool has_ref = kind >= 6 && kind <= 9;
+    const bool is_exit = kind == 2 || kind == 10;
     const bool by_name = kind == 7 || kind == 9;
     const bool has_id = kind == 3 || kind == 4;
     term control = term_alloc_tuple(has_id || has_ref ? 4 : 3, &ctx->heap);
@@ -8140,14 +8145,14 @@ static bool avm_shim_links_from_remote(struct AvmShimLinks *s, const uint8_t *op
     if (external_term_compute_external_size(control, &size, s->glb) != ExternalTermWriteOk) {
         return false;
     }
-    term payload = kind == 2 && op[4] < AVM_SHIM_LINKS_REASONS ? s->reason[op[4]] : term_from_int(op[4]);
+    term payload = is_exit && op[4] < AVM_SHIM_LINKS_REASONS ? s->reason[op[4]] : term_from_int(op[4]);
     if (external_term_compute_external_size(payload, &payload_size, s->glb) != ExternalTermWriteOk
         || 1 + size + payload_size > sizeof(bytes)) {
         return false;
     }
     external_term_serialize_term(control, bytes + 1, s->glb);
     size++;
-    if (kind == 2 || kind == 5) {
+    if (is_exit || kind == 5) {
         external_term_serialize_term(payload, bytes + size, s->glb);
         size += payload_size;
     }
@@ -8524,6 +8529,8 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
             globalcontext_make_atom(glb, ATOM_STR("\x2", "r3")),
             NOPROC_ATOM,
             NOCONNECTION_ATOM,
+            KILL_ATOM,
+            KILLED_ATOM,
         },
     };
     glb->node_name = globalcontext_make_atom(glb, ATOM_STR("\x3", "l@h"));
