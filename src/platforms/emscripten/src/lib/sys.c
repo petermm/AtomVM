@@ -736,6 +736,11 @@ static emscripten_fetch_t *fetch_file(const char *url)
     strcpy(attr.requestMethod, "GET");
     attr.attributes = EMSCRIPTEN_FETCH_LOAD_TO_MEMORY | EMSCRIPTEN_FETCH_SYNCHRONOUS;
     emscripten_fetch_t *fetch = emscripten_fetch(&attr, url);
+    if (IS_NULL_PTR(fetch)) {
+        // Synchronous fetch is not available on the main thread
+        fprintf(stderr, "Unable to open or download %s\n", url);
+        return NULL;
+    }
     if (fetch->status == 200) {
         return fetch;
     } else {
