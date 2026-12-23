@@ -189,6 +189,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `network:sta_rssi/0` waiting forever when the driver does not answer, and consuming any
   other message in the caller's mailbox as `{error, Message}`: it now takes only its own reply,
   and returns `{error, timeout}` after 5 s
+- Fixed a crash when shifting an integer with `bsl` or `bsr` by the smallest integer that is not
+  boxed, such as `1 bsl -(1 bsl 59)`
 - Fixed `esp:nvs_get_binary/1,2` leaking an NVS handle on every read of a missing key, which
   slowly ran the ESP32 out of memory
 - Fixed `bnot`, `band` and `bxor` returning wrong results with big integers when the result needs

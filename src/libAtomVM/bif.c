@@ -1747,6 +1747,14 @@ term bif_erlang_bxor_2(Context *ctx, uint32_t fail_label, int live, term arg1, t
     }
 }
 
+// The opposite of MIN_NOT_BOXED_INT needs a box, but shifting by MAX_NOT_BOXED_INT is the same:
+// both are more than the size of any integer
+static inline term negate_shift_count(term count)
+{
+    avm_int_t n = term_to_int(count);
+    return term_from_int(n == MIN_NOT_BOXED_INT ? MAX_NOT_BOXED_INT : -n);
+}
+
 term bif_erlang_bsl_2(Context *ctx, uint32_t fail_label, int live, term arg1, term arg2)
 {
     if (LIKELY(term_is_any_integer(arg1) && term_is_non_neg_int(arg2))) {
@@ -1780,7 +1788,7 @@ term bif_erlang_bsl_2(Context *ctx, uint32_t fail_label, int live, term arg1, te
         return make_bigint(ctx, fail_label, live, bigres, bigres_len, m_sign);
 
     } else if (term_is_neg_int(arg2)) {
-        term abs_arg2 = term_from_int(-term_to_int(arg2));
+        term abs_arg2 = negate_shift_count(arg2);
         return bif_erlang_bsr_2(ctx, fail_label, live, arg1, abs_arg2);
 
     } else if (UNLIKELY(term_is_any_integer(arg1) && term_is_any_integer(arg2))) {
@@ -1836,7 +1844,7 @@ term bif_erlang_bsr_2(Context *ctx, uint32_t fail_label, int live, term arg1, te
         return make_bigint(ctx, fail_label, live, bigres, bigres_len, m_sign);
 
     } else if (term_is_neg_int(arg2)) {
-        term abs_arg2 = term_from_int(-term_to_int(arg2));
+        term abs_arg2 = negate_shift_count(arg2);
         return bif_erlang_bsl_2(ctx, fail_label, live, arg1, abs_arg2);
 
     } else if (UNLIKELY(term_is_any_integer(arg1) && term_is_any_integer(arg2))) {
