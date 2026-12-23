@@ -134,6 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `proc_lib:start*/5` accepting the `{monitor, _}` spawn option, which is not allowed
 - Fixed a failed `proc_lib:start_monitor/3,4,5` consuming the `DOWN` message of the monitor it
   returns, which callers waiting on that monitor never received
+- Fixed loading modules with no labels or imports on targets where `calloc(0)` returns `NULL`
+  (such as ESP32/newlib)
 - Fixed stacktraces with no line information coming back raw on ESP32, where `malloc(0)`
   returns `NULL`
 - Fixed `network:sta_rssi/0` waiting forever when the driver does not answer, and consuming any
