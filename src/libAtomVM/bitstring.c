@@ -69,12 +69,14 @@ static void insert_bits_msb_first(uint8_t *dst, size_t offset, uint64_t value, s
     for (size_t i = 0; i < n; ++i) {
         size_t k = (n - 1) - i;
         int bit_val = (value & (0x01ULL << k)) >> k;
+        size_t bit_pos = offset + i;
+        size_t byte_pos = bit_pos >> 3; // div 8
+        uint8_t *pos = dst + byte_pos;
+        int shift = 7 - (bit_pos & 7); // mod 8
         if (bit_val) {
-            size_t bit_pos = offset + i;
-            size_t byte_pos = bit_pos >> 3; // div 8
-            uint8_t *pos = dst + byte_pos;
-            int shift = 7 - (bit_pos & 7); // mod 8
-            *pos ^= (0x01 << shift);
+            *pos |= (uint8_t) (0x01 << shift);
+        } else {
+            *pos &= (uint8_t) ~(0x01 << shift);
         }
     }
 }

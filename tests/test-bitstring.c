@@ -458,6 +458,48 @@ void test_bigint_fields(void)
     }
 }
 
+static void test_insert_integer_overwrites_nonzero(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(memory_ensure_free(ctx, term_binary_heap_size(4)) == MEMORY_GC_OK);
+    term bin = term_create_empty_binary(4, &ctx->heap, glb);
+    uint8_t *data = (uint8_t *) term_binary_data(bin);
+
+    // Big-endian unaligned overwrite across byte boundary (bits 3..12)
+    memset(data, 0xFF, 4);
+    static const uint8_t be_first[4] = { 0xF5, 0x2F, 0xFF, 0xFF };
+    assert(bitstring_insert_integer(bin, 3, 0x2A5, 10, BigEndianInteger));
+    assert(memcmp(data, be_first, 4) == 0);
+    // Writing the same value a second time must be idempotent.
+    assert(bitstring_insert_integer(bin, 3, 0x2A5, 10, BigEndianInteger));
+    assert(memcmp(data, be_first, 4) == 0);
+
+    static const uint8_t be_second[4] = { 0xEA, 0xD7, 0xFF, 0xFF };
+    assert(bitstring_insert_integer(bin, 3, 0x15A, 10, BigEndianInteger));
+    assert(memcmp(data, be_second, 4) == 0);
+
+    static const uint8_t be_zero[4] = { 0xE0, 0x07, 0xFF, 0xFF };
+    assert(bitstring_insert_integer(bin, 3, 0x000, 10, BigEndianInteger));
+    assert(memcmp(data, be_zero, 4) == 0);
+
+    // Little-endian unaligned overwrite across byte boundary (bits 5..16)
+    memset(data, 0xFF, 4);
+    static const uint8_t le_first[4] = { 0xFA, 0xD5, 0x7F, 0xFF };
+    assert(bitstring_insert_integer(bin, 5, 0x0A5A, 12, LittleEndianInteger));
+    assert(memcmp(data, le_first, 4) == 0);
+    assert(bitstring_insert_integer(bin, 5, 0x0A5A, 12, LittleEndianInteger));
+    assert(memcmp(data, le_first, 4) == 0);
+
+    static const uint8_t le_zero[4] = { 0xF8, 0x00, 0x7F, 0xFF };
+    assert(bitstring_insert_integer(bin, 5, 0x0000, 12, LittleEndianInteger));
+    assert(memcmp(data, le_zero, 4) == 0);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -469,6 +511,7 @@ int main(int argc, char **argv)
     test_print_bitstring();
     test_slice_shares_byte_aligned_bitstrings();
     test_bigint_fields();
+    test_insert_integer_overwrites_nonzero();
 
     return EXIT_SUCCESS;
 }
