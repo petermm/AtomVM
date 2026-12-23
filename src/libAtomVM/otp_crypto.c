@@ -1764,6 +1764,13 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
                 goto cleanup;
             }
             psa_key_algo = PSA_ALG_HMAC(sub_type_algo);
+            if (UNLIKELY(key_len == 0)) {
+                // PSA rejects zero-length keys, but an empty HMAC key is
+                // equivalent to a zero key padded to the block size.
+                static const uint8_t zero_key = 0;
+                key = &zero_key;
+                key_len = 1;
+            }
             key_bit_size = key_len * 8;
         } break;
         default:
@@ -1945,6 +1952,13 @@ static term nif_crypto_mac_init(Context *ctx, int argc, term argv[])
                 goto cleanup;
             }
             psa_key_algo = PSA_ALG_HMAC(sub_type_algo);
+            if (UNLIKELY(key_len == 0)) {
+                // PSA rejects zero-length keys, but an empty HMAC key is
+                // equivalent to a zero key padded to the block size.
+                static const uint8_t zero_key = 0;
+                key = &zero_key;
+                key_len = 1;
+            }
             key_bit_size = key_len * 8;
         } break;
         default:
