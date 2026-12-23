@@ -267,6 +267,16 @@ struct ExtendedRegister
 Context *context_new(GlobalContext *glb);
 
 /**
+ * @brief Creates a new context for a process that is being spawned
+ *
+ * @details Same as \c context_new, but signals sent to the process, for example by a scheduler that
+ * goes through the processes table, do not schedule it until \c scheduler_init_ready is called.
+ * @param glb The global context of this virtual machine instance.
+ * @returns created context.
+ */
+Context *context_new_spawning(GlobalContext *glb);
+
+/**
  * @brief Destroys a context
  *
  * @details Frees context resources and memory and removes it from the processes table.

@@ -63,7 +63,19 @@ static struct Monitor *context_find_link(Context *ctx, term link_pid, uint64_t *
 static void context_distribution_handle_terminate(Context *ctx);
 static void destroy_extended_registers(Context *ctx, unsigned int live);
 
+static Context *context_new_with_flags(GlobalContext *glb, enum ContextFlags flags);
+
 Context *context_new(GlobalContext *glb)
+{
+    return context_new_with_flags(glb, NoFlags);
+}
+
+Context *context_new_spawning(GlobalContext *glb)
+{
+    return context_new_with_flags(glb, Spawning);
+}
+
+static Context *context_new_with_flags(GlobalContext *glb, enum ContextFlags flags)
 {
     Context *ctx = malloc(sizeof(Context));
     if (IS_NULL_PTR(ctx)) {
@@ -122,7 +134,7 @@ Context *context_new(GlobalContext *glb)
     ctx->trace_receive = 0;
 #endif
 
-    ctx->flags = NoFlags;
+    ctx->flags = flags;
     ctx->platform_data = NULL;
 
     ctx->group_leader = term_from_local_process_id(INVALID_PROCESS_ID);
