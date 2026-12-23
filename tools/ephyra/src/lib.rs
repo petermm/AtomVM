@@ -12081,8 +12081,8 @@ pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
 // ---------------------------------------------------------------------------
 
 pub const LINKS_SLOTS: u8 = 4;
-/// The next slots are processes of another node, that can only be linked and
-/// sent messages.
+/// The next slots are processes of another node, that can only be linked, sent
+/// messages and exited with `exit/2`.
 pub const LINKS_REMOTE_SLOTS: u8 = 2;
 /// A process of a previous instance of the other node.
 pub const LINKS_OLD_SLOT: u8 = LINKS_SLOTS + LINKS_REMOTE_SLOTS;
@@ -12160,6 +12160,8 @@ pub enum LinksOp {
     ConnectDead,
     /// Send a payload to a process of the other node.
     SendRemote(u8, u8, u8),
+    /// `exit/2` with a process that is not on this node, with a reason.
+    Exit2Remote(u8, u8, u8),
     /// `net_kernel` fails to connect. Attempt 0 is the last one, and any of them
     /// may have succeeded or failed already.
     AbortConnect(u8),
@@ -12251,6 +12253,7 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::Connect => [15, 0, 0, 0, 0],
         LinksOp::ConnectDead => [15, 1, 0, 0, 0],
         LinksOp::SendRemote(slot, target, payload) => [16, slot, target, payload, 0],
+        LinksOp::Exit2Remote(slot, target, reason) => [19, slot, target, reason, 0],
         LinksOp::AbortConnect(attempt) => [17, attempt, 0, 0, 0],
         LinksOp::NetKernel(running) => [18, running as u8, 0, 0, 0],
     }
@@ -12292,6 +12295,11 @@ pub fn links_case_support(case: &LinksCase) -> bool {
             | LinksOp::NetKernel(_) => true,
             LinksOp::SendRemote(slot, target, _) => {
                 slot < LINKS_SLOTS && (LINKS_SLOTS..=LINKS_OLD_SLOT).contains(&target)
+            }
+            LinksOp::Exit2Remote(slot, target, reason) => {
+                slot < LINKS_SLOTS
+                    && (LINKS_SLOTS..=LINKS_OLD_LOCAL_SLOT).contains(&target)
+                    && (reason <= 3 || reason == LINKS_KILL)
             }
             LinksOp::ToRemote(slot) => is_remote(slot) || slot == LINKS_OLD_SLOT,
             LinksOp::TrapExit(slot, _)
@@ -12387,7 +12395,7 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             } else {
                 g.int(0u8..=3)
             };
-            ops.push(match g.index(if has_remote { 56 } else { 23 }) {
+            ops.push(match g.index(if has_remote { 58 } else { 23 }) {
                 0..=2 => LinksOp::Link(slot, linked),
                 3..=5 => LinksOp::Unlink(slot, linked),
                 6 => LinksOp::TrapExit(slot, g.bool_with(0.7)),
@@ -12472,6 +12480,14 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 }
                 50 if remote_refs > 0 => LinksOp::RemoteDemonitor(g.int(0u8..remote_refs)),
                 54..=55 => LinksOp::RemoteExit2(remote, known, remote_reason),
+                56..=57 => {
+                    let target = if g.bool_with(0.1) {
+                        LINKS_OLD_LOCAL_SLOT
+                    } else {
+                        remote_or_old
+                    };
+                    LinksOp::Exit2Remote(slot, target, remote_reason)
+                }
                 51..=53 if remote_refs > 0 => LinksOp::ToRemoteDown(g.int(0u8..remote_refs)),
                 _ => LinksOp::Process(slot),
             });

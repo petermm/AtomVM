@@ -7543,13 +7543,15 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 //  16 send to a process of the other node: slot, payload
 //  17 net_kernel aborts a connection attempt: index, 0 is the last one (no slot)
 //  18 net_kernel: 0 terminates, 1 starts again (no slot)
+//  19 exit/2 with a process that is not on this node: slot, reason
 // A process that waits for the answer to process_info can only process signals.
 // Slots 4 and 5 are processes of another node, and slot 6 had the creation of a
-// previous instance of this node. They can only be linked and sent messages. The
-// caller plays the other node, through dist_ctrl_put_data and dist_ctrl_get_data.
-// When this node is not connected, link and send ask net_kernel to connect.
+// previous instance of this node. They can only be linked, sent messages and
+// exited with exit/2. The caller plays the other node, through dist_ctrl_put_data
+// and dist_ctrl_get_data. When this node is not connected, link, send and exit/2
+// ask net_kernel to connect.
 // Slot 7 is a process of the previous instance of this node, with the id of slot 0:
-// only packets of the other node can be for it.
+// only packets of the other node and exit/2 can be for it.
 // Packets kinds: 0 none, 1 link, 2 exit, 3 unlink, 4 unlink ack, 5 message, 6 monitor
 // by pid, 7 by name, 8 demonitor by pid, 9 by name, with a ref (from the other node),
 // 10 exit/2.
@@ -8187,10 +8189,11 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
                 packet.kind = 1;
                 break;
             case 24:
+            case 26:
             case 28: {
-                const bool is_exit = term_to_int(term_get_tuple_element(roots[1], 0)) == 24;
-                packet.kind = is_exit ? 2 : 6;
-                if (!is_exit) {
+                const int operation = term_to_int(term_get_tuple_element(roots[1], 0));
+                packet.kind = operation == 24 ? 2 : (operation == 26 ? 10 : 6);
+                if (operation == 28) {
                     term ref = term_get_tuple_element(roots[1], 3);
                     const uint32_t *words = term_get_external_reference_words(ref);
                     if (term_get_external_reference_len(ref) != 3 || words[1] != 22 || words[2] != 33) {
@@ -8241,7 +8244,7 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
             return false;
         }
         struct AvmShimLinksPackets *queue = &s->to_remote[to - AVM_SHIM_LINKS_SLOTS];
-        if (packet.kind >= 6) {
+        if (packet.kind == 6 || packet.kind == 7) {
             if (packet.arg == UINT8_MAX) {
                 return false;
             }
@@ -8267,7 +8270,7 @@ static bool avm_shim_links_to_remote(struct AvmShimLinks *s, uint8_t slot, struc
     }
     const struct AvmShimLinksPacket *packet = &queue->packets[queue->first++];
     uint8_t arg = 0;
-    if (packet->kind == 2 || packet->kind == 5) {
+    if (packet->kind == 2 || packet->kind == 5 || packet->kind == 10) {
         arg = packet->arg;
     } else if (packet->kind == 3) {
         arg = (uint8_t) s->unlink_ids_count;
@@ -8429,6 +8432,15 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             ret = avm_shim_links_call(ctx, "erlang:send/2", 2);
             ok = term_is_invalid_term(ret) || ret == term_from_int(op[3]);
             ret = term_is_invalid_term(ret) ? ret : TRUE_ATOM;
+            break;
+        case 19:
+            if (op[2] < AVM_SHIM_LINKS_SLOTS || op[2] > AVM_SHIM_LINKS_OLD_LOCAL_SLOT
+                || op[3] >= AVM_SHIM_LINKS_REASONS) {
+                return false;
+            }
+            ctx->x[0] = avm_shim_links_pid(s, op[2], &ctx->heap);
+            ctx->x[1] = s->reason[op[3]];
+            ret = avm_shim_links_call(ctx, "erlang:exit/2", 2);
             break;
         case 8:
         case 9:

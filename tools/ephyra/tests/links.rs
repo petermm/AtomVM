@@ -1,6 +1,7 @@
 //! Links, monitors and aliases between processes, driven through the NIFs of
 //! `erlang:link/1`, `unlink/1`, `monitor/3`, `demonitor/2`, `alias/1`,
-//! `unalias/1`, `send/2` and `process_info/2`, and the signal handlers of `context.c`.
+//! `unalias/1`, `send/2`, `exit/2` and `process_info/2`, and the signal handlers of
+//! `context.c`.
 //!
 //! The model follows OTP. For links these are the rules of the "Link Protocol"
 //! section of the distribution protocol documentation, that OTP also uses
@@ -9,7 +10,8 @@
 //!
 //! The model also plays another node, whose processes are linked with packets
 //! of the distribution protocol. They trap exits, and handle packets when a
-//! case says so. The connection with that node can be lost: linked processes
+//! case says so. They ignore `exit/2`, even with `kill`: only the packet is
+//! checked. The connection with that node can be lost: linked processes
 //! then get an exit signal with reason `noconnection`. This also happens when
 //! `net_kernel`, that the test plays too, cannot connect to that node. The
 //! other node may still use the pid of a process from before this node was
@@ -148,7 +150,7 @@ enum Signal {
     Kill {
         reason: u8,
     },
-    /// `exit/2` by a process of the other node.
+    /// `exit/2` by a process of the other node, or with one of them.
     Exit2 {
         from: u8,
         reason: u8,
@@ -950,6 +952,7 @@ impl Model {
             | LinksOp::Receive(slot)
             | LinksOp::Exit(slot, _)
             | LinksOp::SendRemote(slot, ..)
+            | LinksOp::Exit2Remote(slot, ..)
             | LinksOp::Info(slot, ..) => (slot, None),
             LinksOp::RemoteLink(..)
             | LinksOp::RemoteUnlink(..)
@@ -1042,6 +1045,13 @@ impl Model {
                 } else {
                     OpResult::Raised
                 }
+            }
+            LinksOp::Exit2Remote(_, target, reason) => {
+                // Unlike a message, it does not raise if it cannot connect
+                if target != LINKS_OLD_LOCAL_SLOT && self.connect_to(target) {
+                    self.send(target, Signal::Exit2 { from: slot, reason });
+                }
+                OpResult::True
             }
             LinksOp::TrapExit(_, flag) => {
                 self.get(slot).unwrap().trap_exit = flag;
@@ -1812,6 +1822,70 @@ fn exit_from_other_node_is_a_message_when_trapping_exits() {
         Process(0),
         // The reason is killed for linked processes
         Receive(1),
+    ]);
+}
+
+#[test]
+fn exit_is_sent_to_the_other_node() {
+    use LinksOp::*;
+    check_ops(&[
+        Exit2Remote(0, 4, NORMAL),
+        Exit2Remote(0, 5, 1),
+        // Only the node of the process replaces it with killed
+        Exit2Remote(1, 4, LINKS_KILL),
+        Exit2Remote(0, LINKS_OLD_SLOT, 1),
+        ToRemote(4),
+        ToRemote(4),
+        ToRemote(5),
+        ToRemote(LINKS_OLD_SLOT),
+    ]);
+}
+
+#[test]
+fn exit_waits_for_the_connection() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        Exit2Remote(0, 4, 1),
+        Exit2Remote(0, LINKS_OLD_SLOT, 2),
+        SendRemote(0, 4, 3),
+        Connect,
+        ToRemote(4),
+        ToRemote(4),
+        ToRemote(LINKS_OLD_SLOT),
+        // The next attempt fails
+        Disconnect,
+        Exit2Remote(0, 4, 1),
+        AbortConnect(0),
+        Process(0),
+        Connect,
+        ToRemote(4),
+    ]);
+}
+
+#[test]
+fn exit_without_net_kernel_has_no_effect() {
+    use LinksOp::*;
+    check_ops(&[
+        Disconnect,
+        NetKernel(false),
+        Exit2Remote(0, 4, 1),
+        NetKernel(true),
+        Connect,
+        ToRemote(4),
+    ]);
+}
+
+#[test]
+fn exit_with_process_of_previous_instance_has_no_effect() {
+    use LinksOp::*;
+    check_ops(&[
+        Exit2Remote(1, LINKS_OLD_LOCAL_SLOT, LINKS_KILL),
+        Process(0),
+        Disconnect,
+        // Does not connect either
+        Exit2Remote(1, LINKS_OLD_LOCAL_SLOT, LINKS_KILL),
+        Process(0),
     ]);
 }
 
