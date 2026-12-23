@@ -26,6 +26,7 @@ start() ->
     ok = signed_zero(),
     A = fact(4, 1, 1),
     B = fact(4, 1.0, 1.0),
+    ok = keys_before_values(),
 
     test(not (#{a => A} > #{a => B})) +
         test(not (#{a => A} < #{a => B})) * 2 +
@@ -109,6 +110,25 @@ test(true) ->
     1;
 test(false) ->
     0.
+
+keys_before_values() ->
+    ok = ordered(#{a => 99, b => 0}, #{a => 0, c => 0}),
+    ok = ordered(#{a => 99, b => 99, c => 0}, #{a => 0, b => 0, d => 0}),
+    ok = ordered(#{a => #{x => 9}, b => 0}, #{a => #{x => 0}, c => 0}),
+    ok = ordered(#{#{a => 99, b => 0} => z}, #{#{a => 0, c => 0} => a}),
+    %% When the keys agree, compare values in key order, not insertion order.
+    ok = ordered(#{b => 99, a => 0}, #{a => 1, b => 0}).
+
+ordered(A, B) ->
+    true = A < B,
+    true = A =< B,
+    true = B > A,
+    true = B >= A,
+    false = A > B,
+    false = B < A,
+    false = A == B,
+    false = A =:= B,
+    ok.
 
 fact(N, _D, Acc) when N < 1 ->
     Acc;

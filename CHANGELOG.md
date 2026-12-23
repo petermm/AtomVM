@@ -327,6 +327,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ESP32 NVS writes and erases now commit changes before closing the storage handle.
   Write and erase failures that previously threw an (undocumented)  exception now return
   `{error, {write, Reason}}`; commit failures return `{error, {flush, Reason}}`.
+- Fixed the ordering of maps comparing values before all the keys were compared, so that
+  `#{a => 2, b => 1} < #{a => 1, c => 1}` was false
 - Fixed `code:load_binary/3` crashing the VM when given a binary that is not a BEAM file, such as
   the gzip-compressed output of `beam_lib:strip/1`: it now returns `{error, badfile}`
 - Fixed building with Elixir 1.21 and later, where `elixirc` crashed while compiling exavmlib
