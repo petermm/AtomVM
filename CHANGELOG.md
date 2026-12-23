@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed maps decoded by `binary_to_term/1,2` and received over distribution keeping the
   encoder's key order, which broke `==` and made `=>` updates on an existing key produce
   duplicate keys
+- Fixed `0.0` and `-0.0` being the same in exact comparisons, patterns and keys of maps, ETS tables
+  and the process dictionary: as in OTP 27 and later, they are different
 - Fixed `binary_to_term/1,2` accepting maps with duplicate keys instead of raising `badarg`
 - Fixed `binary_to_term/2` with `safe` aborting the VM when decoding an `EXPORT_EXT` whose
   existing module or function atom names are too long for the MFA lookup buffer; it now rejects

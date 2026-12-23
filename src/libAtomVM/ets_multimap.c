@@ -595,10 +595,6 @@ static uint32_t hash_float(term t, uint32_t h, GlobalContext *global)
 {
     UNUSED(global);
     avm_float_t f = term_to_float(t);
-    // Normalize -0.0 to +0.0 so that hash is consistent with term_compare (-0.0 == +0.0).
-    if (f == 0.0) {
-        f = 0.0;
-    }
     uint8_t *data = (uint8_t *) &f;
     size_t len = sizeof(avm_float_t);
     for (size_t i = 0; i < len; ++i) {
