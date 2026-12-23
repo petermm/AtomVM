@@ -905,6 +905,14 @@ parse_bigint() ->
         )
     end),
 
+    % The first digits are the ones of the minimum 64 bit signed integer
+    <<"-92233720368547758080">> = erlang:integer_to_binary(
+        erlang:binary_to_integer(?MODULE:id(<<"-92233720368547758080">>))
+    ),
+    <<"-80000000000000000">> = erlang:integer_to_binary(
+        erlang:binary_to_integer(?MODULE:id(<<"-80000000000000000">>), 16), 16
+    ),
+
     0.
 
 test_integer_to_list() ->
