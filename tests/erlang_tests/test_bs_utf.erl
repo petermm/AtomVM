@@ -335,6 +335,7 @@ test_get_utf32() ->
     verify_illegal_utf32_encoding(<<255, 255, 255, 255>>),
     verify_illegal_utf32_encoding(<<0, 0, 16#D8, 16#00>>),
     verify_illegal_utf32_encoding(<<0, 0, 16#D8, 16#FF>>),
+    verify_illegal_utf32_encoding(<<16#80, 0, 0, 16#80>>),
 
     ok.
 
