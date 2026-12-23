@@ -145,20 +145,22 @@ existing C test suite.
   and validates refc binary counts/refcounts/payload bytes around disposal
   and collection.
 - `tests/links.rs` drives four processes through the link, unlink, monitor,
-  demonitor, alias, unalias, send, `process_flag` and `process_info/2` NIFs,
-  and compares results, messages, links, monitors and alias counts with a
-  model of OTP's link protocol. Processes only handle signals when a case says
-  so, so that unlink acknowledgements, exits, `'DOWN'` signals and
-  process-info requests and answers arrive in every order. The test also plays
-  another node, whose processes link, unlink and exit through the packets of
-  the distribution protocol. The connection with that node can be lost, whether
-  or not something still has its handle, and set up again, with packets and
-  signals still pending. The test plays `net_kernel` too: a link or a message to
-  the node when it is not connected starts an attempt, that can succeed, fail,
-  or end with `net_kernel`. The other node can also send packets for a process
-  from before this node was restarted, monitor processes by pid or by name,
-  registered or not, and call `exit/2`. Links to self, the memory and stacktrace
-  items, and the code of `net_kernel.erl` are not covered.
+  demonitor, alias, unalias, send, `exit/2`, `process_flag` and
+  `process_info/2` NIFs, and compares results, messages, links, monitors and
+  alias counts with a model of OTP's link protocol. Processes only handle
+  signals when a case says so, so that unlink acknowledgements, exits,
+  `'DOWN'` signals and process-info requests and answers arrive in every
+  order. The test also plays another node, whose processes link, unlink and
+  exit through the packets of the distribution protocol. The connection with
+  that node can be lost, whether or not something still has its handle, and
+  set up again, with packets and signals still pending. The test plays
+  `net_kernel` too: a link, a message or `exit/2` to the node when it is not
+  connected starts an attempt, that can succeed, fail, or end with
+  `net_kernel`. The other node can also send packets for a process from
+  before this node was restarted, monitor processes by pid or by name,
+  registered or not, and call `exit/2`. Links to self, `exit/2` between
+  processes of this node, the memory and stacktrace items, and the code of
+  `net_kernel.erl` are not covered.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
