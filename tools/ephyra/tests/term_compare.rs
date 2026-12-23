@@ -227,6 +227,22 @@ fn term_compare_known_orderings() {
     assert_eq!(cmp(&bits_a, &bits_b, false), TERM_LESS_THAN);
     assert_eq!(cmp(&bits_a, &bin_a, false), TERM_LESS_THAN);
 
+    // All the keys of maps are compared before any value, also in keys.
+    let atom = |name: &str| CompareTerm::Atom(name.as_bytes().to_vec());
+    let pair = |value: i64, key: &str| {
+        CompareTerm::Map(vec![
+            (atom("a"), CompareTerm::Int(value)),
+            (atom(key), CompareTerm::Int(0)),
+        ])
+    };
+    let (less, greater) = (pair(9, "b"), pair(1, "c"));
+    for exact in [false, true] {
+        assert_eq!(cmp(&less, &greater, exact), TERM_LESS_THAN);
+        assert_eq!(cmp(&greater, &less, exact), TERM_GREATER_THAN);
+        assert_eq!(cmp(&map(&less), &map(&greater), exact), TERM_LESS_THAN);
+    }
+    assert_eq!(cmp(&pair(1, "b"), &pair(9, "b"), false), TERM_LESS_THAN);
+
     // Map keys always use exact comparison, including int/float keys.
     let map_int = CompareTerm::Map(vec![(one.clone(), CompareTerm::Nil)]);
     let map_float = CompareTerm::Map(vec![(one_float.clone(), CompareTerm::Nil)]);
