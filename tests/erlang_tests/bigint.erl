@@ -209,6 +209,16 @@ test_div() ->
 
     ok = expect_error(badarith, fun() -> Int1 div ?MODULE:id(0) end),
 
+    % Divisor of a single 16 bit digit
+    Int4 = (?MODULE:id(16#1FFFD) bsl 64) bor (?MODULE:id(16#FFFF0000) bsl 32),
+    36893488143124070398 = ?MODULE:id(Int4) div ?MODULE:id(16#FFFF),
+    65534 = ?MODULE:id(Int4) rem ?MODULE:id(16#FFFF),
+
+    % Divisor with the most significant bit set
+    Int5 = (?MODULE:id(1) bsl 70) * ?MODULE:id(16#90000000) + ?MODULE:id(16#8FFFFFFF),
+    16#400000000000000000 = ?MODULE:id(Int5) div ?MODULE:id(16#90000000),
+    16#8FFFFFFF = ?MODULE:id(Int5) rem ?MODULE:id(16#90000000),
+
     0.
 
 test_rem() ->
