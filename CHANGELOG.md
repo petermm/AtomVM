@@ -251,6 +251,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   raising `overflow` when the result needs from 257 to 352 bits
 - Fixed `binary_to_term/1,2` corrupting the heap when decoding a zero-length `STRING_EXT`
   (OTP never emits one, but it is valid and decodes to `[]`)
+- Fixed resources not being aligned to 8 bytes on 32-bit platforms, which could crash the VM with a
+  bus error on ARM
 - Fixed `unicode:characters_to_list/1,2` and `unicode:characters_to_binary/1,2,3` returning an
   error tuple with an uninitialized value in place of the rest for a top-level argument that is
   not chardata, such as `unicode:characters_to_list(foo)`; they now raise `badarg`

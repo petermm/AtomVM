@@ -158,6 +158,8 @@ void test_resource(void)
     assert(flags == ERL_NIF_RT_CREATE);
 
     void *ptr = enif_alloc_resource(resource_type, sizeof(uint32_t));
+    // Any type must be suitably aligned
+    assert((uintptr_t) ptr % _Alignof(uint64_t) == 0);
     uint32_t *resource = (uint32_t *) ptr;
     *resource = 42;
 

@@ -61,7 +61,8 @@ struct RefcBinary
     size_t ATOMIC ref_count;
     size_t size;
     struct ResourceType *resource_type; // Resource type or NULL for regular refc binaries.
-    uint8_t data[];
+    // Resources can have members of any type, such as uint64_t, also on 32-bit platforms
+    uint8_t data[] __attribute__((aligned(8)));
 };
 
 #define REFC_COUNT_BITS (sizeof(size_t) * 6)
