@@ -281,6 +281,7 @@ struct Test tests[] = {
     TEST_CASE_EXPECTED(tuples_and_list_size2, 10),
 
     TEST_CASE_EXPECTED(nested_tuple_size0, 12),
+    TEST_CASE_ATOMVM_ONLY(test_flat_size_empty_tuple, 0),
     TEST_CASE_EXPECTED(nested_tuple_size1, 44),
     TEST_CASE_EXPECTED(nested_tuple_size2, 76),
     TEST_CASE_EXPECTED(nested_tuple_size3, 80),
