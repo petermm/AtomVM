@@ -343,10 +343,20 @@ static inline term module_address(unsigned int module_index, unsigned int instru
     return (term) ((module_index << 24) | (instruction_index << 2));
 }
 
+static inline uint32_t module_get_funs_count(const Module *this_module)
+{
+    // a module without funs has no FunT chunk
+    if (IS_NULL_PTR(this_module->fun_table)) {
+        return 0;
+    }
+    const uint8_t *table_data = (const uint8_t *) this_module->fun_table;
+    return READ_32_UNALIGNED(table_data + 8);
+}
+
 static inline uint32_t module_get_fun_freeze(const Module *this_module, int fun_index)
 {
     const uint8_t *table_data = (const uint8_t *) this_module->fun_table;
-    int funs_count = READ_32_UNALIGNED(table_data + 8);
+    int funs_count = module_get_funs_count(this_module);
 
     if (UNLIKELY(fun_index >= funs_count)) {
         AVM_ABORT();
@@ -362,23 +372,14 @@ static inline uint32_t module_get_fun_freeze(const Module *this_module, int fun_
     return n_freeze;
 }
 
-static inline uint32_t module_get_funs_count(const Module *this_module)
-{
-    // a module without funs has no FunT chunk
-    if (IS_NULL_PTR(this_module->fun_table)) {
-        return 0;
-    }
-    const uint8_t *table_data = (const uint8_t *) this_module->fun_table;
-    return READ_32_UNALIGNED(table_data + 8);
-}
-
 static inline void module_get_fun_arity_old_index_uniq(const Module *this_module, int fun_index, uint32_t *arity, uint32_t *index, uint32_t *uniq)
 {
     const uint8_t *table_data = (const uint8_t *) this_module->fun_table;
-    int funs_count = READ_32_UNALIGNED(table_data + 8);
+    int funs_count = module_get_funs_count(this_module);
 
-    assert(fun_index < funs_count);
-    UNUSED(funs_count);
+    if (UNLIKELY(fun_index >= funs_count)) {
+        AVM_ABORT();
+    }
 
     // fun atom index
     *arity = READ_32_UNALIGNED(table_data + fun_index * 24 + 4 + 12);
@@ -391,7 +392,7 @@ static inline void module_get_fun_arity_old_index_uniq(const Module *this_module
 static inline void module_get_fun(const Module *this_module, int fun_index, uint32_t *label, uint32_t *arity, uint32_t *n_freeze)
 {
     const uint8_t *table_data = (const uint8_t *) this_module->fun_table;
-    int funs_count = READ_32_UNALIGNED(table_data + 8);
+    int funs_count = module_get_funs_count(this_module);
 
     if (UNLIKELY(fun_index >= funs_count)) {
         AVM_ABORT();

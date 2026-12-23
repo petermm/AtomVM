@@ -1046,7 +1046,7 @@ bool module_get_function_from_label(Module *this_module, int label, atom_index_t
     }
 
     const uint8_t *local_table_data = (const uint8_t *) this_module->local_table;
-    int locals_count = READ_32_UNALIGNED(local_table_data + 8);
+    int locals_count = IS_NULL_PTR(local_table_data) ? 0 : READ_32_UNALIGNED(local_table_data + 8);
     for (int local_index = locals_count - 1; local_index >= 0; local_index--) {
         int fun_atom_index = READ_32_UNALIGNED(local_table_data + (local_index * 12) + 12);
         int fun_arity = READ_32_UNALIGNED(local_table_data + (local_index * 12) + 4 + 12);
@@ -1154,7 +1154,8 @@ Module *module_new_from_iff_binary(GlobalContext *global, const void *iff_binary
     }
     mod->import_table = beam_file + offsets[IMPT];
     mod->export_table = beam_file + offsets[EXPT];
-    mod->local_table = beam_file + offsets[LOCT];
+    // LocT is optional: beam_lib:strip/1 removes it
+    mod->local_table = offsets[LOCT] ? beam_file + offsets[LOCT] : NULL;
     mod->atom_table = beam_file + offsets[AT8U];
     mod->fun_table = offsets[FUNT] ? beam_file + offsets[FUNT] : NULL;
     mod->str_table = beam_file + offsets[STRT];

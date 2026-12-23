@@ -32,10 +32,12 @@ start() ->
     {error, _} = code:ensure_loaded(export_test_module),
     ok = test_invalid_binaries(),
     {error, _} = code:ensure_loaded(export_test_module),
+    % LocT is optional: beam_lib:strip/1 removes it
     {module, export_test_module} = code:load_binary(
-        export_test_module, "export_test_module.beam", Bin
+        export_test_module, "export_test_module.beam", rename_chunks([<<"LocT">>], Bin)
     ),
     {module, export_test_module} = code:ensure_loaded(export_test_module),
+    ok = test_stacktrace(),
     export_test_module:exported_func(4).
 
 test_invalid_binaries() ->
@@ -47,6 +49,43 @@ test_invalid_binaries() ->
         GzipHeader,
         binary:copy(<<"not a beam file">>, 8)
     ]).
+
+rename_chunks(Names, Bin) ->
+    map_chunks(
+        fun(Name, Data) ->
+            case lists:member(Name, Names) of
+                true -> {<<"Xxxx">>, Data};
+                false -> {Name, Data}
+            end
+        end,
+        Bin
+    ).
+
+map_chunks(Fun, <<Header:12/binary, Chunks/binary>>) ->
+    iolist_to_binary([Header | map_chunks0(Fun, Chunks)]).
+
+map_chunks0(_Fun, <<>>) ->
+    [];
+map_chunks0(Fun, <<Name:4/binary, Size:32, Rest/binary>>) ->
+    PaddingSize = (4 - Size rem 4) rem 4,
+    <<Data:Size/binary, _Padding:PaddingSize/binary, Tail/binary>> = Rest,
+    {NewName, NewData} = Fun(Name, Data),
+    [chunk(NewName, NewData) | map_chunks0(Fun, Tail)].
+
+chunk(Name, Data) ->
+    Size = byte_size(Data),
+    [Name, <<Size:32>>, Data, binary:copy(<<0>>, (4 - Size rem 4) rem 4)].
+
+test_stacktrace() ->
+    try
+        export_test_module:exported_func(not_a_number),
+        fail
+    catch
+        error:badarith:Stacktrace ->
+            % undefined when stacktraces are disabled
+            true = is_list(Stacktrace) orelse Stacktrace =:= undefined,
+            ok
+    end.
 
 test_invalid_binaries([]) ->
     ok;
