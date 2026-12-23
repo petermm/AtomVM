@@ -2872,6 +2872,17 @@ test_bsr() ->
     ok = expect_overflow_or_limit(fun() -> ?MODULE:id(?MODULE:id(-1) bsr ?MODULE:id(NLS2)) end),
     0 = ?MODULE:id(?MODULE:id(0) bsr ?MODULE:id(NLS2)),
 
+    % Magnitudes that use all the bits of their digits
+    <<"-100000000">> = erlang:integer_to_binary(
+        ?MODULE:id(?MODULE:id(-16#FFFFFFFFFFFFFFFF) bsr ?MODULE:id(32)), 16
+    ),
+    <<"-10000000000000000">> = erlang:integer_to_binary(
+        ?MODULE:id(
+            ?MODULE:id(-16#FFFFFFFFFFFFFFFF7FFFFFFF37A47E7E) bsr ?MODULE:id(64)
+        ),
+        16
+    ),
+
     0.
 
 test_bnot() ->
