@@ -81,6 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{inet_backend, socket}`) blocking the scheduler
   with BSD sockets (ESP32, generic_unix) while the peer did not answer: the connect is now
   non-blocking, and only the calling process waits
+- Fixed `binary_to_term/1,2` reading out of bounds when decoding a truncated big integer
 - Fixed maps decoded by `binary_to_term/1,2` and received over distribution keeping the
   encoder's key order, which broke `==` and made `=>` updates on an existing key produce
   duplicate keys

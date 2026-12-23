@@ -253,6 +253,10 @@ test_invalid_term_encoding() ->
             binary_to_term(<<"garbage">>)
         end
     ),
+    % Truncated SMALL_BIG_EXT
+    ok = expect_badarg(fun() -> binary_to_term(<<131, 110>>) end),
+    ok = expect_badarg(fun() -> binary_to_term(<<131, 110, 8>>) end),
+    ok = expect_badarg(fun() -> binary_to_term(<<131, 110, 8, 0>>) end),
     ok.
 
 test_mutate_encodings() ->
