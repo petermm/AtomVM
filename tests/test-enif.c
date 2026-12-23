@@ -130,6 +130,17 @@ static void resource_down_acquiring_lock(ErlNifEnv *env, void *resource, ErlNifP
     globalcontext_get_process_unlock(env->global, target);
 }
 
+static int down_select_result = 0;
+
+// Like the down handler of sockets
+static void resource_down_stopping_select(ErlNifEnv *env, void *resource, ErlNifPid *pid, ErlNifMonitor *mon)
+{
+    UNUSED(mon);
+
+    down_pid = *pid;
+    down_select_result = enif_select(env, *((ErlNifEvent *) resource), ERL_NIF_SELECT_STOP, resource, NULL, term_nil());
+}
+
 void test_resource(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -1148,6 +1159,45 @@ void test_resource_select_cancel(void)
     globalcontext_destroy(glb);
 }
 
+// Down handlers can still use the platform when processes are destroyed with the
+// global context. A sanitizer or valgrind is required to detect a use after free.
+void test_resource_down_stops_select_when_global_is_destroyed(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+    ErlNifEnv *env = erl_nif_env_from_context(ctx);
+
+    ErlNifResourceTypeInit init;
+    init.members = 3;
+    init.dtor = NULL;
+    init.stop = NULL;
+    init.down = resource_down_stopping_select;
+    ErlNifResourceFlags flags;
+    ErlNifResourceType *resource_type = enif_init_resource_type(env, "test_resource", &init, ERL_NIF_RT_CREATE, &flags);
+    assert(resource_type != NULL);
+
+    int fds[2];
+    VERIFY(pipe(fds) == 0);
+    ErlNifEvent *resource = enif_alloc_resource(resource_type, sizeof(ErlNifEvent));
+    assert(resource != NULL);
+    *resource = fds[0];
+
+    int32_t pid = ctx->process_id;
+    ErlNifMonitor mon;
+    VERIFY(enif_monitor_process(env, resource, &pid, &mon) == 0);
+    VERIFY(enif_select(env, fds[0], ERL_NIF_SELECT_READ, resource, &pid, UNDEFINED_ATOM) == 0);
+    VERIFY(enif_release_resource(resource));
+
+    down_pid = 0;
+    down_select_result = 0;
+    globalcontext_destroy(glb);
+    assert(down_pid == pid);
+    assert(down_select_result == ERL_NIF_SELECT_STOP_SCHEDULED);
+
+    close(fds[0]);
+    close(fds[1]);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -1169,6 +1219,7 @@ int main(int argc, char **argv)
     test_resource_select_read_write_independent_messages();
     test_resource_select_read_write_independent_refs();
     test_resource_select_cancel();
+    test_resource_down_stops_select_when_global_is_destroyed();
 
     return EXIT_SUCCESS;
 }
