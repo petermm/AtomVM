@@ -224,6 +224,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed Erlang distribution over sockets (`socket_dist_controller`) silently ignoring
   `socket:send/2` errors on `tick` and outgoing distribution data; the connection is now
   terminated instead of continuing to run against a broken socket
+- Fixed the connection with another node being closed when one of its processes called `exit/2` with
+  a pid of this node: the process now gets the exit signal
 - `gen_tcp:send/2` no longer blocks the process serving the socket when the peer does not read:
   sends are queued and completed as the socket becomes writable, so `gen_tcp:recv/2,3`,
   `gen_tcp:close/1` and `gen_tcp:controlling_process/2` keep working meanwhile, and a pending send
