@@ -352,6 +352,36 @@ static void test_intn_is_uint64(void)
     assert(!intn_is_uint64(over64, 3));
 }
 
+static void test_int64_parse_ascii_buf_trailing_invalid(void)
+{
+    int64_t val = 0;
+
+    const char *dec_ok = "1000000000000000000";
+    assert(int64_parse_ascii_buf(dec_ok, strlen(dec_ok), 10, BufToInt64NoOptions, &val) == 19);
+    assert(val == INT64_C(1000000000000000000));
+
+    const char *neg_dec_ok = "-9223372036854775808";
+    assert(
+        int64_parse_ascii_buf(neg_dec_ok, strlen(neg_dec_ok), 10, BufToInt64NoOptions, &val) == 20);
+    assert(val == INT64_MIN);
+
+    const char *hex_ok = "7FFFFFFFFFFFFFFF";
+    assert(int64_parse_ascii_buf(hex_ok, strlen(hex_ok), 16, BufToInt64NoOptions, &val) == 16);
+    assert(val == INT64_MAX);
+
+#if INTPTR_MAX == INT64_MAX
+    const char *dec_bad = "1000000000000000000x";
+    assert(int64_parse_ascii_buf(dec_bad, strlen(dec_bad), 10, BufToInt64NoOptions, &val) == -1);
+
+    const char *neg_dec_bad = "-9223372036854775808x";
+    assert(int64_parse_ascii_buf(neg_dec_bad, strlen(neg_dec_bad), 10, BufToInt64NoOptions, &val)
+        == -1);
+
+    const char *hex_bad = "7FFFFFFFFFFFFFFFG";
+    assert(int64_parse_ascii_buf(hex_bad, strlen(hex_bad), 16, BufToInt64NoOptions, &val) == -1);
+#endif
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -362,6 +392,7 @@ int main(int argc, char **argv)
     test_external_size_over_int_max();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();
+    test_int64_parse_ascii_buf_trailing_invalid();
 
     return EXIT_SUCCESS;
 }
