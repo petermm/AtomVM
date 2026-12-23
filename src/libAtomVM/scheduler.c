@@ -351,10 +351,11 @@ Context *scheduler_next(GlobalContext *global, Context *c)
     return scheduler_run(global);
 }
 
-static void scheduler_make_ready(Context *ctx)
+static void scheduler_update_flags_and_make_ready(Context *ctx, int mask)
 {
     GlobalContext *global = ctx->global;
     SMP_SPINLOCK_LOCK(&global->processes_spinlock);
+    context_update_flags(ctx, mask, NoFlags);
     if (context_get_flags(ctx, Killed | Spawning)) {
         SMP_SPINLOCK_UNLOCK(&global->processes_spinlock);
         return;
@@ -393,6 +394,11 @@ static void scheduler_make_ready(Context *ctx)
 #endif
 }
 
+static void scheduler_make_ready(Context *ctx)
+{
+    scheduler_update_flags_and_make_ready(ctx, ~NoFlags);
+}
+
 #ifdef AVM_TASK_DRIVER_ENABLED
 static void scheduler_make_ready_from_task(Context *ctx)
 {
@@ -412,8 +418,9 @@ static void scheduler_make_ready_from_task(Context *ctx)
 
 void scheduler_init_ready(Context *ctx)
 {
-    context_update_flags(ctx, ~Spawning, NoFlags);
-    scheduler_make_ready(ctx);
+    // Clear the flag with the lock: otherwise, a signal could make the process ready first, and it
+    // could terminate and be freed before this function makes it ready.
+    scheduler_update_flags_and_make_ready(ctx, ~Spawning);
 }
 
 void scheduler_signal_message(Context *c)

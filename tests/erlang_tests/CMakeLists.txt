@@ -257,6 +257,7 @@ compile_erlang(test_open_port_badargs)
 compile_erlang(test_port_to_list)
 compile_erlang(echo)
 compile_erlang(pingpong)
+compile_erlang(test_spawn_connection_lost)
 compile_erlang(prime_ext)
 compile_erlang(prime_smp)
 compile_erlang(test_try_case_end)
@@ -833,6 +834,7 @@ set(erlang_test_beams
     test_port_to_list.beam
     echo.beam
     pingpong.beam
+    test_spawn_connection_lost.beam
     prime_ext.beam
     prime_smp.beam
     test_try_case_end.beam

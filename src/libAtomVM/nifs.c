@@ -1724,8 +1724,7 @@ static term nif_erlang_spawn_fun_opt(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    Context *new_ctx = context_new(ctx->global);
-    context_update_flags(new_ctx, ~Spawning, Spawning);
+    Context *new_ctx = context_new_spawning(ctx->global);
 
     Module *fun_module = (Module *) boxed_value[1];
     term index_or_module = boxed_value[2];
@@ -1787,8 +1786,7 @@ term nif_erlang_spawn_opt(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(args_term, term_is_list);
     VALIDATE_VALUE(opts_term, term_is_list);
 
-    Context *new_ctx = context_new(ctx->global);
-    context_update_flags(new_ctx, ~Spawning, Spawning);
+    Context *new_ctx = context_new_spawning(ctx->global);
 
     Module *found_module = globalcontext_get_module(ctx->global, term_to_atom_index(module_term));
     if (UNLIKELY(!found_module)) {
