@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when a read had already taken the bytes of a pending data event, or when `uart:read/2` counted
   bytes that the other scheduler then took
 - Fixed ESP32 SPI pin typespecs to allow `-1` for unused pins.
+- Fixed out-of-bounds reads and writes, or an endless loop, when loading BEAM files that are
+  truncated, miss a required chunk, or have corrupt chunk sizes, atoms, imports, exports, locals,
+  funs or literals tables, or label numbers: they are now rejected, and `code:load_binary/3` returns
+  `{error, badfile}` instead of raising `out_of_memory`
+- Fixed loading BEAM files from buffers without 4-byte alignment
 - Fixed ESP32 double free crash when closing SPI ports
 - Fixed the VM crashing (`LoadProhibited` on ESP32) when `atomvm:read_priv/2` or a module load
   looked up a name that is not in a truncated or corrupt AVM pack, such as an image larger than

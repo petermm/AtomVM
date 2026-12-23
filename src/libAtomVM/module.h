@@ -135,8 +135,10 @@ struct Module
     const uint8_t **labels;
 
     void *literals_data;
+    size_t literals_data_size;
 
     struct LiteralEntry *literals_table;
+    size_t literals_count;
 
     void *types_data;
     size_t types_data_size;
@@ -249,6 +251,20 @@ void module_destroy(Module *module);
  * @brief Parse a BEAM file and returns a Module
  *
  * @details Parse a BEAM file a returns a newly allocated and initialized Module struct.
+ * @param global the global context.
+ * @param iff_binary the IFF file data.
+ * @param size the size of the buffer containing the IFF data.
+ * @param module the new module, set only when \c MODULE_LOAD_OK is returned.
+ * @return \c MODULE_LOAD_OK, or the reason why the module was not loaded. Atoms of the module may have been
+ * already added to the atom table, that references them, so \c iff_binary must not be freed on failure.
+ */
+enum ModuleLoadResult module_load_from_iff_binary(
+    GlobalContext *global, const void *iff_binary, unsigned long size, Module **module);
+
+/**
+ * @brief Parse a BEAM file and returns a Module
+ *
+ * @details Same as \c module_load_from_iff_binary, but returns \c NULL on any failure.
  * @param global the global context.
  * @param iff_binary the IFF file data.
  * @param size the size of the buffer containing the IFF data.

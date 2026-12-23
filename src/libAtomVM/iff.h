@@ -29,6 +29,7 @@
 #define _IFF_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -74,11 +75,27 @@ extern "C" {
  *
  * @details Read a buffer containing a BEAM module file and set all found IFF sections into offsets array.
  * @param iff_binary is BEAM module data.
- * @param file_size is the BEAM module size in bytes.
+ * @param buf_size is the size in bytes of the buffer holding the BEAM module.
  * @param offsets all the relative offsets, each entry will be set to the offset of a different IFF section.
  * @param sizes the computed sections sizes.
+ * @returns \c true if all the sections are inside the file, otherwise \c false is returned.
  */
-void scan_iff(const void *iff_binary, int file_size, unsigned long *offsets, unsigned long *sizes);
+bool scan_iff(const void *iff_binary, size_t buf_size, unsigned long *offsets, unsigned long *sizes);
+
+/**
+ * @brief parse a BEAM file and check that its tables can be used for loading a module
+ *
+ * @details Same as \c scan_iff, but the file is also rejected when a section required for loading the
+ * module is missing (atoms, imports, exports, and either code or native code), or when an entry of the
+ * atoms, imports, exports, locals or funs tables is not valid. These tables can be read without further
+ * checks. The content of the other sections is not checked.
+ * @param iff_binary is BEAM module data.
+ * @param buf_size is the size in bytes of the buffer holding the BEAM module.
+ * @param offsets all the relative offsets, 0 for sections that are not found.
+ * @param sizes the computed sections sizes, 0 for sections that are not found.
+ * @returns \c true if the module can be loaded, otherwise \c false is returned.
+ */
+bool scan_beam_module(const void *iff_binary, size_t buf_size, unsigned long *offsets, unsigned long *sizes);
 
 /**
  * @brief Returns \c true if pointed binary is valid BEAM IFF.

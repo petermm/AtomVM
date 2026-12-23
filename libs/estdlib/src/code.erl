@@ -76,7 +76,7 @@ load_abs(_Filename) ->
 %% @param   Filename    path to the beam (unused)
 %% @param   Binary      binary of the module to load
 %% @returns A tuple with the name of the module, `{error, badfile}' if
-%% `Binary' is not a BEAM file, or `error' if the module cannot be registered
+%% `Binary' is not a valid BEAM file, or `error' if the module cannot be registered
 %% @doc     Load a module from a binary.
 %% Unlike Erlang/OTP, `error' is returned if the module cannot be registered,
 %% and no check is performed to verify that `Module' matches the name of the

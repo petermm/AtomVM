@@ -6652,6 +6652,17 @@ static term nif_code_load_abs(Context *ctx, int argc, term argv[])
     return result;
 }
 
+static term make_badfile_error(Context *ctx)
+{
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term error = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(error, 0, ERROR_ATOM);
+    term_put_tuple_element(error, 1, BADFILE_ATOM);
+    return error;
+}
+
 static term nif_code_load_binary(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -6670,14 +6681,11 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
     }
 
     size_t bin_size = term_binary_size(binary);
-    if (UNLIKELY(bin_size < 12 || !iff_is_valid_beam(term_binary_data(binary)))) {
-        if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-        }
-        term error = term_alloc_tuple(2, &ctx->heap);
-        term_put_tuple_element(error, 0, ERROR_ATOM);
-        term_put_tuple_element(error, 1, BADFILE_ATOM);
-        return error;
+    unsigned long offsets[MAX_OFFS];
+    unsigned long sizes[MAX_SIZES];
+    if (UNLIKELY(bin_size < 12 || !iff_is_valid_beam(term_binary_data(binary))
+            || !scan_beam_module(term_binary_data(binary), bin_size, offsets, sizes))) {
+        return make_badfile_error(ctx);
     }
 
     const uint8_t *data;
@@ -6696,8 +6704,13 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
         data = allocated_data;
     }
 
-    Module *new_module = module_new_from_iff_binary(ctx->global, data, bin_size);
-    if (IS_NULL_PTR(new_module)) {
+    Module *new_module;
+    enum ModuleLoadResult load_result = module_load_from_iff_binary(ctx->global, data, bin_size, &new_module);
+    if (UNLIKELY(load_result == MODULE_ERROR_INVALID)) {
+        // data is not released, as the atom table may already reference it
+        return make_badfile_error(ctx);
+    }
+    if (UNLIKELY(load_result != MODULE_LOAD_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     new_module->module_platform_data = NULL;
