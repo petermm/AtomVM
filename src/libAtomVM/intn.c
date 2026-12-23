@@ -646,7 +646,10 @@ static size_t prepare_working_buf(const intn_digit_t m[], size_t m_len, intn_int
     }
 
     cond_neg(longest_sign, longest, longest_len, out);
-    return longest_len;
+    // Keep one extra sign-extension digit so full-width negative magnitudes
+    // still have a valid two's complement representation.
+    out[longest_len] = (longest_sign == IntNNegativeInteger) ? UINT32_MAX : 0;
+    return longest_len + 1;
 }
 
 typedef intn_digit_t (*bit_op_t)(intn_digit_t a, intn_digit_t b);
@@ -697,6 +700,20 @@ static inline size_t count_and_normalize_sign(
     return count;
 }
 
+// Signed bitwise results are truncated to INTN_MAX_IN_LEN digits, matching the
+// maximum representable bigint magnitude. In particular, an unrepresentable
+// result of magnitude 2^(INTN_MAX_IN_LEN * 32) has all zero low digits and
+// normalizes to zero (the sign bit is discarded, as for the BEAM difference
+// documented in tests/erlang_tests/bigint.erl).
+static inline size_t count_and_normalize_bitwise(
+    const intn_digit_t num[], size_t len, intn_integer_sign_t sign, intn_integer_sign_t *out_sign)
+{
+    if (len > INTN_MAX_IN_LEN) {
+        len = INTN_MAX_IN_LEN;
+    }
+    return count_and_normalize_sign(num, len, sign, out_sign);
+}
+
 static inline intn_digit_t digit_bor(intn_digit_t a, intn_digit_t b)
 {
     return a | b;
@@ -706,7 +723,7 @@ size_t intn_bor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign
     const intn_digit_t n[], size_t n_len, intn_integer_sign_t n_sign, intn_digit_t out[],
     intn_integer_sign_t *out_sign)
 {
-    intn_digit_t working_buf[INTN_MAX_IN_LEN];
+    intn_digit_t working_buf[INTN_MAX_IN_LEN + 1];
 
     const intn_digit_t *b;
     size_t b_len;
@@ -719,9 +736,7 @@ size_t intn_bor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_bor);
 
     cond_neg(res_sign, working_buf, count, out);
-    *out_sign = res_sign;
-
-    return count;
+    return count_and_normalize_bitwise(out, count, res_sign, out_sign);
 }
 
 static inline intn_digit_t digit_band(intn_digit_t a, intn_digit_t b)
@@ -733,7 +748,7 @@ size_t intn_band(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     const intn_digit_t n[], size_t n_len, intn_integer_sign_t n_sign, intn_digit_t out[],
     intn_integer_sign_t *out_sign)
 {
-    intn_digit_t working_buf[INTN_MAX_IN_LEN];
+    intn_digit_t working_buf[INTN_MAX_IN_LEN + 1];
 
     const intn_digit_t *b;
     size_t b_len;
@@ -746,9 +761,7 @@ size_t intn_band(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_band);
 
     cond_neg(res_sign, working_buf, count, out);
-    size_t res_count = count_and_normalize_sign(out, count, res_sign, out_sign);
-
-    return res_count;
+    return count_and_normalize_bitwise(out, count, res_sign, out_sign);
 }
 
 static inline intn_digit_t digit_bxor(intn_digit_t a, intn_digit_t b)
@@ -760,7 +773,7 @@ size_t intn_bxor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     const intn_digit_t n[], size_t n_len, intn_integer_sign_t n_sign, intn_digit_t out[],
     intn_integer_sign_t *out_sign)
 {
-    intn_digit_t working_buf[INTN_MAX_IN_LEN];
+    intn_digit_t working_buf[INTN_MAX_IN_LEN + 1];
 
     const intn_digit_t *b;
     size_t b_len;
@@ -773,26 +786,36 @@ size_t intn_bxor(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sig
     intn_integer_sign_t res_sign = sign_bitwise(m_sign, n_sign, digit_bxor);
 
     cond_neg(res_sign, working_buf, count, out);
-    size_t res_count = count_and_normalize_sign(out, count, res_sign, out_sign);
-
-    return res_count;
+    return count_and_normalize_bitwise(out, count, res_sign, out_sign);
 }
 
 size_t intn_bnot(const intn_digit_t m[], size_t m_len, intn_integer_sign_t m_sign,
     intn_digit_t out[], intn_integer_sign_t *out_sign)
 {
-    cond_neg(m_sign, m, m_len, out);
-    for (size_t i = 0; i < m_len; i++) {
-        out[i] = ~out[i];
+    size_t i;
+    if (m_sign == IntNPositiveInteger) {
+        // ~m = -(m + 1); the addition may need one extra digit.
+        uint64_t carry = 1;
+        for (i = 0; i < m_len; i++) {
+            uint64_t temp = (uint64_t) m[i] + carry;
+            out[i] = (uint32_t) temp;
+            carry = temp >> 32;
+        }
+        size_t len = m_len;
+        if (carry) {
+            out[len++] = (intn_digit_t) carry;
+        }
+        return count_and_normalize_bitwise(out, len, IntNNegativeInteger, out_sign);
     }
-    intn_integer_sign_t res_sign = intn_negate_sign(m_sign);
 
-    if (res_sign == IntNNegativeInteger) {
-        neg_and_count_in_place(out, m_len);
+    // ~(-m) = m - 1, which is non-negative.
+    uint64_t borrow = 1;
+    for (i = 0; i < m_len; i++) {
+        uint64_t temp = (uint64_t) m[i] - borrow;
+        out[i] = (uint32_t) temp;
+        borrow = (temp >> 63) & 1;
     }
-    size_t res_count = count_and_normalize_sign(out, m_len, res_sign, out_sign);
-
-    return res_count;
+    return count_and_normalize_bitwise(out, m_len, IntNPositiveInteger, out_sign);
 }
 
 size_t intn_bsl(const intn_digit_t num[], size_t len, size_t n, intn_digit_t *out)
