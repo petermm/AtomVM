@@ -714,7 +714,7 @@ impl Model {
     /// sent.
     fn remote_step(&mut self, op: LinksOp) -> Option<(u8, Packet)> {
         match op {
-            LinksOp::Disconnect => {
+            LinksOp::Disconnect | LinksOp::DisconnectReleased => {
                 if self.connection_state == Connection::Up {
                     self.lose_connection();
                 }
@@ -921,6 +921,7 @@ impl Model {
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
+            | LinksOp::DisconnectReleased
             | LinksOp::Connect
             | LinksOp::ConnectDead
             | LinksOp::AbortConnect(_)
@@ -1148,6 +1149,7 @@ impl Model {
             | LinksOp::FromRemote
             | LinksOp::ToRemote(_)
             | LinksOp::Disconnect
+            | LinksOp::DisconnectReleased
             | LinksOp::Connect
             | LinksOp::NetKernel(_) => {
                 let packet = self.remote_step(op);
@@ -1466,6 +1468,20 @@ fn lost_connection_sends_noconnection_to_linked_processes() {
         Process(1),
         Process(2),
         Process(3),
+    ]);
+}
+
+#[test]
+fn lost_connection_without_handle_sends_noconnection() {
+    use LinksOp::*;
+    check_ops(&[
+        TrapExit(0, true),
+        Link(0, 4),
+        RemoteLink(5, 1),
+        FromRemote,
+        DisconnectReleased,
+        Receive(0),
+        Process(1),
     ]);
 }
 

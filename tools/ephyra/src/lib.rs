@@ -12148,6 +12148,8 @@ pub enum LinksOp {
     ToRemoteDown(u8),
     /// Lose the connection, and the packets that were not handled.
     Disconnect,
+    /// Same, when nothing has a reference to the handle of the connection.
+    DisconnectReleased,
     /// Connect again, the processes of the other node are still the same.
     Connect,
     /// The process that handles the connection is dead before `setnode/3`.
@@ -12240,6 +12242,7 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::ToRemote(slot) => [13, slot, 0, 0, 0],
         LinksOp::ToRemoteDown(reference) => [13, 0, 1, reference, 0],
         LinksOp::Disconnect => [14, 0, 0, 0, 0],
+        LinksOp::DisconnectReleased => [14, 1, 0, 0, 0],
         LinksOp::Connect => [15, 0, 0, 0, 0],
         LinksOp::ConnectDead => [15, 1, 0, 0, 0],
         LinksOp::SendRemote(slot, target, payload) => [16, slot, target, payload, 0],
@@ -12270,6 +12273,7 @@ pub fn links_case_support(case: &LinksCase) -> bool {
             LinksOp::RemoteExit(slot, reason) => is_remote(slot) && reason <= 3,
             LinksOp::FromRemote
             | LinksOp::Disconnect
+            | LinksOp::DisconnectReleased
             | LinksOp::Connect
             | LinksOp::ConnectDead
             | LinksOp::AbortConnect(_)
@@ -12306,7 +12310,10 @@ pub fn links_case_metrics(case: &LinksCase, _size: usize) -> Vec<(&'static str, 
             "remote",
             count(|op| matches!(op, LinksOp::FromRemote | LinksOp::ToRemote(_))),
         ),
-        ("disconnects", count(|op| matches!(op, LinksOp::Disconnect))),
+        (
+            "disconnects",
+            count(|op| matches!(op, LinksOp::Disconnect | LinksOp::DisconnectReleased)),
+        ),
         ("aborts", count(|op| matches!(op, LinksOp::AbortConnect(_)))),
     ]
 }
@@ -12429,7 +12436,8 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 27 => LinksOp::RemoteExit(remote, g.int(0u8..=3)),
                 28..=30 => LinksOp::FromRemote,
                 31..=34 => LinksOp::ToRemote(remote_or_old),
-                35..=36 => LinksOp::Disconnect,
+                35 => LinksOp::Disconnect,
+                36 => LinksOp::DisconnectReleased,
                 37..=39 => LinksOp::Connect,
                 40..=41 => LinksOp::SendRemote(slot, remote_or_old, g.int(0u8..=9)),
                 42..=43 => LinksOp::AbortConnect(if g.bool_with(0.7) { 0 } else { g.int(1u8..=2) }),
@@ -12452,8 +12460,10 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 _ => LinksOp::Process(slot),
             });
             // Connect again while signals about the lost connection are pending
-            if matches!(ops.last(), Some(LinksOp::Disconnect))
-                && ops.len() < count
+            if matches!(
+                ops.last(),
+                Some(LinksOp::Disconnect | LinksOp::DisconnectReleased)
+            ) && ops.len() < count
                 && g.bool_with(0.4)
             {
                 ops.push(LinksOp::Connect);

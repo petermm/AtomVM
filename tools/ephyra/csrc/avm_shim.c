@@ -8068,10 +8068,19 @@ static bool avm_shim_links_connect(struct AvmShimLinks *s)
         && avm_shim_links_dist_call(s, "erlang:dist_ctrl_get_data_notification/1", 1) == OK_ATOM;
 }
 
-static void avm_shim_links_disconnect(struct AvmShimLinks *s)
+static void avm_shim_links_disconnect(struct AvmShimLinks *s, bool release_handle)
 {
     if (!s->dist_ctrl) {
         return;
+    }
+    if (release_handle) {
+        // Nothing has a reference to the handle anymore, except possibly the attempts
+        context_clean_registers(s->dist_ctrl, 0);
+        if (memory_ensure_free_opt(s->dist_ctrl, 0, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK) {
+            AVM_ABORT();
+        }
+        enif_release_resource(s->connection);
+        s->connection = NULL;
     }
     scheduler_terminate(s->dist_ctrl);
     s->dist_ctrl = NULL;
@@ -8288,7 +8297,7 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
     if (op[0] == 14 || op[0] == 15 || op[0] == 17 || op[0] == 18) {
         uint8_t result = 1;
         if (op[0] == 14) {
-            avm_shim_links_disconnect(s);
+            avm_shim_links_disconnect(s, op[1] != 0);
         } else if (op[0] == 17) {
             result = avm_shim_links_abort(s, op[1]);
         } else if (op[0] == 18) {
@@ -8545,7 +8554,7 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
             avm_shim_links_exit(s, i);
         }
     }
-    avm_shim_links_disconnect(s);
+    avm_shim_links_disconnect(s, false);
     if (s->lost_connection) {
         enif_release_resource(s->lost_connection);
     }
