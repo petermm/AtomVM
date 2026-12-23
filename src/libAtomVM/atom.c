@@ -69,15 +69,11 @@ static void utoa10(unsigned int int_value, char *integer_string)
 
     // let's avoid divisions
     size_t integer_string_len = 1;
-    if (UNLIKELY(integer_string_len >= 1000)) {
-        integer_string_len = 4;
-    } else if (UNLIKELY(integer_string_len >= 100)) {
-        integer_string_len = 3;
-    } else if (integer_string_len >= 10) {
-        integer_string_len = 2;
+    for (unsigned int v = int_value; v >= 10; v /= 10) {
+        integer_string_len++;
     }
 
-    int ix = 1;
+    size_t ix = 1;
     do {
         unsigned int digit = int_value % 10;
         integer_string[integer_string_len - ix] = '0' + digit;
@@ -89,16 +85,19 @@ static void utoa10(unsigned int int_value, char *integer_string)
 
 void atom_write_mfa(char *buf, size_t buf_size, size_t module_name_len, const void *module_data, size_t function_name_len, const void *function_data, unsigned int arity)
 {
+    char arity_string[11];
+    utoa10(arity, arity_string);
+    size_t arity_len = strlen(arity_string);
+    if (UNLIKELY(module_name_len + 1 + function_name_len + 1 + arity_len + 1 > buf_size)) {
+        fprintf(stderr, "Insufficient room to write mfa.\n");
+        AVM_ABORT();
+    }
     memcpy(buf, module_data, module_name_len);
 
     buf[module_name_len] = ':';
 
-    if (UNLIKELY((module_name_len + 1 + function_name_len + 1 + 4 + 1 > buf_size))) {
-        fprintf(stderr, "Insufficient room to write mfa.\n");
-        AVM_ABORT();
-    }
     memcpy(buf + module_name_len + 1, function_data, function_name_len);
 
     buf[module_name_len + function_name_len + 1] = '/';
-    utoa10(arity, buf + module_name_len + 1 + function_name_len + 1);
+    memcpy(buf + module_name_len + 1 + function_name_len + 1, arity_string, arity_len + 1);
 }

@@ -110,6 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed the VM crashing (`LoadProhibited` on ESP32) when `atomvm:read_priv/2` or a module load
   looked up a name that is not in a truncated or corrupt AVM pack, such as an image larger than
   its flash partition
+- Fixed a null dereference when loading a module whose imports are neither BIFs nor NIFs
+- Fixed `atom_write_mfa` copying the module name before its bounds check, which could
+  overflow the caller's buffer for long module atoms; module imports whose MFA string
+  does not fit now stay unresolved instead of aborting the load
 - Fixed `code:get_object_code/1` returning extra bytes after the module (the start of the next
   pack entry) for modules loaded from an AVM pack
 - Fixed truncated AVM packs, such as an image larger than its flash partition, being accepted at
