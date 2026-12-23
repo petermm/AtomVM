@@ -214,6 +214,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a crash with the JIT when a process was spawned while another one was being killed: the new
   process could run the code of the killed one
 - Fixed the x86_64 JIT failing to compile a float segment of variable size
+- Fixed `binary:part/3` and `binary_part/3` writing past the end of the heap with a negative length
 - Fixed integer segments wider than 64 bits being written at the end of the binary under
   construction instead of in their own field when other segments followed them, and raising
   `badarg` instead of being truncated when the field was narrower than the value
