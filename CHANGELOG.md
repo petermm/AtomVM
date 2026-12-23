@@ -317,6 +317,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   import; a one-byte zero key is substituted, which pads identically
 - Fixed TLS connections with `verify_none` being limited to TLS 1.2 when built
   with MbedTLS 3.6.1 or later and TLS 1.3 support enabled
+- Fixed integers of more than 64 bits not always being converted to the nearest float, for example by
+  `float/1` and `/`
 - Fixed `erlang:list_to_binary/1` and `erlang:iolist_to_binary/1` writing through a NULL
   pointer when the resulting refc binary could not be allocated: they now raise
   `out_of_memory`, and only the calling process crashes
