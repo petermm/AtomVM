@@ -114,12 +114,7 @@ struct DistConnection
 static void dist_connection_dtor(ErlNifEnv *caller_env, void *obj)
 {
     struct DistConnection *conn_obj = (struct DistConnection *) obj;
-    if (!list_is_empty(&conn_obj->head)) {
-        synclist_remove(&caller_env->global->dist_connections, &conn_obj->head);
-    }
-    if (conn_obj->connection_process_monitor.resource_type != NULL) {
-        enif_demonitor_process(caller_env, conn_obj, &conn_obj->connection_process_monitor);
-    }
+    // It was already removed from the list, that has a reference to its connections
     struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
     struct ListHead *item;
     struct ListHead *tmp;
@@ -293,7 +288,7 @@ static void dist_enqueue_unlink_id_or_ack_message(int operation_id, uint64_t unl
 
 // The resource may outlive the connection: remove it from the list so that it is not used anymore
 // and that the node can be connected again. Must be called with the lock of the list. The caller
-// must release a pending connection afterwards.
+// must release the connection afterwards, as the list has a reference to it.
 static void dist_connection_remove(struct DistConnection *conn_obj)
 {
     list_remove(&conn_obj->head);
@@ -330,7 +325,6 @@ static void dist_connection_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pi
     // It may already have been removed by erts_internal:abort_pending_connection/2
     bool is_lost = !list_is_empty(&conn_obj->head)
         && enif_compare_monitors(&conn_obj->connection_process_monitor, mon) == 0;
-    bool was_pending = dist_connection_is_pending(conn_obj);
     if (is_lost) {
         dist_connection_remove(conn_obj);
     }
@@ -338,9 +332,7 @@ static void dist_connection_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pi
 
     if (is_lost) {
         dist_connection_break_links(conn_obj, caller_env->global);
-        if (was_pending) {
-            enif_release_resource(conn_obj);
-        }
+        enif_release_resource(conn_obj);
     } else {
         struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
         struct ListHead *item;
@@ -446,10 +438,11 @@ static term nif_erlang_setnode_3(Context *ctx, int argc, term argv[])
     conn_obj->node_creation = creation;
     conn_obj->connection_process_id = connection_process_id;
     conn_obj->connection_process_monitor = connection_process_monitor;
+    // The list keeps the reference of enif_alloc_resource until the connection process terminates.
+    // Otherwise, the connection could be destroyed just before, without breaking the links.
+    term obj = term_from_resource(conn_obj, &ctx->heap);
     synclist_unlock(&ctx->global->dist_connections);
 
-    term obj = term_from_resource(conn_obj, &ctx->heap);
-    enif_release_resource(conn_obj); // release after enif_alloc_resource
     return obj;
 }
 
