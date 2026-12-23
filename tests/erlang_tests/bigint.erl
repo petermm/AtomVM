@@ -2810,6 +2810,8 @@ test_bsl() ->
     end),
     0 = ?MODULE:id(?MODULE:id(0) bsl ?MODULE:id(LS2)),
 
+    ok = test_bsl_overflow(256),
+
     % Negative bsl is bsr
     Pattern3 = erlang:binary_to_integer(?MODULE:id(<<"CAFE1234AABBCCDD98765432987654321">>), 16),
     <<"CAFE1234AABBCCDD98765432987">> = erlang:integer_to_binary(Pattern3 bsl ?MODULE:id(-24), 16),
@@ -2827,6 +2829,13 @@ test_bsl() ->
     0 = ?MODULE:id(?MODULE:id(0) bsl ?MODULE:id(NLS2)),
 
     0.
+
+test_bsl_overflow(400) ->
+    ok;
+test_bsl_overflow(N) ->
+    ok = ?MODULE:expect_overflow(fun() -> ?MODULE:id(1) bsl ?MODULE:id(N) end),
+    ok = ?MODULE:expect_overflow(fun() -> ?MODULE:id(-1) bsr ?MODULE:id(-N) end),
+    test_bsl_overflow(N + 1).
 
 test_bsr() ->
     Pattern1 = erlang:binary_to_integer(?MODULE:id(<<"CAFE1234AABBCCDD98765432987654321">>), 16),

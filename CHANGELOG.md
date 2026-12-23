@@ -245,6 +245,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a crash on generic_unix when a `.beam` file given at startup is missing or empty
 - Fixed the empty binary being printed as `<<"">>` instead of `<<>>` by `erlang:display/1`,
   crash reports and `io_lib:format/2` with `~p`
+- Fixed `bsl`, and `bsr` with a negative shift, reading uninitialized memory instead of always
+  raising `overflow` when the result needs from 257 to 352 bits
 - Fixed `binary_to_term/1,2` corrupting the heap when decoding a zero-length `STRING_EXT`
   (OTP never emits one, but it is valid and decodes to `[]`)
 - Fixed `unicode:characters_to_list/1,2` and `unicode:characters_to_binary/1,2,3` returning an
