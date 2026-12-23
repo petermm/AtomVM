@@ -24,6 +24,7 @@
 
 start() ->
     ok = test_more_than_255_bytes(),
+    ok = test_empty_atom(),
     f(i(h(g(2)))) + f(i(h(g(10)))) + f(i(h(g(20)))).
 
 f(not_an_atom) ->
@@ -81,6 +82,13 @@ test_more_than_255_bytes() ->
 
 id(X) ->
     X.
+
+test_empty_atom() ->
+    Empty = binary_to_atom(id(<<>>), utf8),
+    true = is_atom(Empty),
+    <<>> = atom_to_binary(Empty, utf8),
+    Empty = binary_to_existing_atom(<<>>, utf8),
+    ok.
 
 duplicate(_Binary, 0, Acc) -> Acc;
 duplicate(Binary, N, Acc) -> duplicate(Binary, N - 1, <<Binary/binary, Acc/binary>>).

@@ -43,6 +43,8 @@
 #define DEFAULT_SIZE 8
 #define CAPACITY_INCREASE 8
 #define MAX_ATOM_LEN ((1 << 12) - 1)
+// HNode stores the index in a 20 bit bitfield.
+#define MAX_ATOM_COUNT ((atom_index_t) 1 << 20)
 
 #define ATOM_TABLE_THRESHOLD(capacity) (capacity + (capacity >> 2))
 #define ATOM_TABLE_NEW_CAPACITY(new_count) (new_count + CAPACITY_INCREASE)
@@ -52,14 +54,15 @@ struct HNode
     struct HNode *next;
     const uint8_t *key;
     uint32_t index : 20;
-    uint32_t bytes_len : 10;
+    uint32_t bytes_len : 12;
+    bool key_owned;
 };
 
 struct HNodeGroup
 {
     struct HNodeGroup *next;
     atom_index_t first_index;
-    uint16_t len;
+    uint32_t len;
 
     struct HNode nodes[];
 };
@@ -68,7 +71,7 @@ struct AtomTable
 {
     size_t capacity;
     size_t count;
-    int last_node_group_avail;
+    uint32_t last_node_group_avail;
 #ifndef AVM_NO_SMP
     RWLock *lock;
 #endif
@@ -78,7 +81,7 @@ struct AtomTable
     struct HNodeGroup *last_node_group;
 };
 
-static struct HNodeGroup *new_node_group(struct AtomTable *table, int len);
+static struct HNodeGroup *new_node_group(struct AtomTable *table, uint32_t len);
 
 struct AtomTable *atom_table_new(void)
 {
@@ -96,7 +99,13 @@ struct AtomTable *atom_table_new(void)
     htable->capacity = DEFAULT_SIZE;
 
     htable->last_node_group = NULL;
+    htable->last_node_group_avail = 0;
     htable->first_node_group = new_node_group(htable, DEFAULT_SIZE);
+    if (IS_NULL_PTR(htable->first_node_group)) {
+        free(htable->buckets);
+        free(htable);
+        return NULL;
+    }
 
 #ifndef AVM_NO_SMP
     htable->lock = smp_rwlock_create();
@@ -110,6 +119,16 @@ void atom_table_destroy(struct AtomTable *table)
     struct HNodeGroup *node_group = table->first_node_group;
     while (node_group) {
         struct HNodeGroup *next_group = node_group->next;
+        uint32_t group_count = node_group->len;
+        if (node_group == table->last_node_group) {
+            group_count -= table->last_node_group_avail;
+        }
+        for (uint32_t i = 0; i < group_count; i++) {
+            struct HNode *node = &node_group->nodes[i];
+            if (node->key_owned) {
+                free((void *) node->key);
+            }
+        }
         free(node_group);
         node_group = next_group;
     }
@@ -129,7 +148,7 @@ size_t atom_table_count(struct AtomTable *table)
     return count;
 }
 
-static struct HNodeGroup *new_node_group(struct AtomTable *table, int len)
+static struct HNodeGroup *new_node_group(struct AtomTable *table, uint32_t len)
 {
     struct HNodeGroup *new_group = malloc(sizeof(struct HNodeGroup) + sizeof(struct HNode) * len);
     if (IS_NULL_PTR(new_group)) {
@@ -269,25 +288,15 @@ int atom_table_cmp_using_atom_index(struct AtomTable *table, atom_index_t t_atom
 
 atom_ref_t atom_table_get_atom_ptr_and_len(struct AtomTable *table, atom_index_t index, size_t *out_len)
 {
-    SMP_RDLOCK(table);
-
-    struct HNode *node = get_node_using_index(table, index);
-    if (IS_NULL_PTR(node)) {
-        SMP_RDLOCK(table);
-        return NULL;
-    }
-
-    *out_len = atom_string_len(node->key);
-
-    SMP_UNLOCK(table);
-    return node;
+    return (atom_ref_t) atom_table_get_atom_string(table, index, out_len);
 }
 
-static inline void init_node(struct HNode *node, const uint8_t *atom_data, size_t atom_len, long index)
+static inline void init_node(struct HNode *node, const uint8_t *atom_data, size_t atom_len, long index, bool key_owned)
 {
     node->key = atom_data;
-    node->bytes_len = atom_len;
+    node->bytes_len = (uint32_t) atom_len;
     node->index = index;
+    node->key_owned = key_owned;
 }
 
 static inline void insert_node_into_bucket(
@@ -299,14 +308,14 @@ static inline void insert_node_into_bucket(
 }
 
 static inline atom_index_t insert_node(struct AtomTable *table, struct HNodeGroup *node_group,
-    unsigned long bucket_index, const uint8_t *atom_data, size_t atom_len)
+    unsigned long bucket_index, const uint8_t *atom_data, size_t atom_len, bool key_owned)
 {
     atom_index_t new_index = table->count;
     table->count++;
 
     struct HNode *node = &node_group->nodes[new_index - node_group->first_index];
     table->last_node_group_avail--;
-    init_node(node, atom_data, atom_len, new_index);
+    init_node(node, atom_data, atom_len, new_index, key_owned);
     insert_node_into_bucket(table, bucket_index, node);
 
     return new_index;
@@ -327,14 +336,14 @@ static bool do_rehash(struct AtomTable *table, int new_capacity)
     struct HNodeGroup *group = table->first_node_group;
 
     while (group) {
-        int group_count;
+        uint32_t group_count;
         if (group == table->last_node_group) {
             group_count = group->len - table->last_node_group_avail;
         } else {
             group_count = group->len;
         }
 
-        for (int i = 0; i < group_count; i++) {
+        for (uint32_t i = 0; i < group_count; i++) {
             struct HNode *node = &group->nodes[i];
             unsigned long hash = sdbm_hash(node->key, node->bytes_len);
             unsigned long bucket_index = hash % table->capacity;
@@ -362,6 +371,10 @@ static inline bool maybe_rehash(struct AtomTable *table, int new_entries)
 
 enum AtomTableEnsureAtomResult atom_table_ensure_atom(struct AtomTable *table, const uint8_t *atom_data, size_t atom_len, enum AtomTableCopyOpt opts, atom_index_t *result)
 {
+    if (UNLIKELY(atom_len > MAX_ATOM_LEN)) {
+        return AtomTableEnsureAtomInvalidLen;
+    }
+
     unsigned long hash = sdbm_hash(atom_data, atom_len);
     SMP_WRLOCK(table);
     unsigned long bucket_index = hash % table->capacity;
@@ -377,6 +390,11 @@ enum AtomTableEnsureAtomResult atom_table_ensure_atom(struct AtomTable *table, c
         return AtomTableEnsureAtomNotFound;
     }
 
+    if (UNLIKELY(table->count >= MAX_ATOM_COUNT)) {
+        SMP_UNLOCK(table);
+        return AtomTableEnsureAtomAllocFail;
+    }
+
     struct HNodeGroup *node_group = table->last_node_group;
     if (!table->last_node_group_avail) {
         node_group = new_node_group(table, DEFAULT_SIZE);
@@ -387,12 +405,13 @@ enum AtomTableEnsureAtomResult atom_table_ensure_atom(struct AtomTable *table, c
     }
 
     if (opts & AtomTableCopyAtom) {
-        uint8_t *buf = malloc(atom_len);
+        size_t alloc_len = atom_len > 0 ? atom_len : 1;
+        uint8_t *buf = malloc(alloc_len);
+        if (IS_NULL_PTR(buf)) {
+            SMP_UNLOCK(table);
+            return AtomTableEnsureAtomAllocFail;
+        }
         if (atom_len > 0) {
-            if (IS_NULL_PTR(buf)) {
-                SMP_UNLOCK(table);
-                return AtomTableEnsureAtomAllocFail;
-            }
             memcpy(buf, atom_data, atom_len);
         }
         atom_data = buf;
@@ -402,7 +421,7 @@ enum AtomTableEnsureAtomResult atom_table_ensure_atom(struct AtomTable *table, c
         bucket_index = hash % table->capacity;
     }
 
-    *result = insert_node(table, node_group, bucket_index, atom_data, atom_len);
+    *result = insert_node(table, node_group, bucket_index, atom_data, atom_len, (opts & AtomTableCopyAtom) != 0);
 
     SMP_UNLOCK(table);
     return AtomTableEnsureAtomOk;
@@ -465,10 +484,15 @@ enum AtomTableEnsureAtomResult atom_table_ensure_atoms(struct AtomTable *table, 
         }
     }
 
+    if (UNLIKELY((size_t) new_atoms_count > MAX_ATOM_COUNT - table->count)) {
+        SMP_UNLOCK(table);
+        return AtomTableEnsureAtomAllocFail;
+    }
+
     maybe_rehash(table, new_atoms_count);
 
     current_atom = atoms;
-    int remaining_atoms = new_atoms_count;
+    size_t remaining_atoms = new_atoms_count;
     struct HNodeGroup *node_group = table->last_node_group;
     for (size_t i = 0; i < count; i++) {
         size_t atom_len;
@@ -481,6 +505,19 @@ enum AtomTableEnsureAtomResult atom_table_ensure_atoms(struct AtomTable *table, 
         }
 
         if (translate_table[i] == ATOM_TABLE_NOT_FOUND_MARKER) {
+            unsigned long hash = sdbm_hash(current_atom, atom_len);
+            unsigned long bucket_index = hash % table->capacity;
+
+            // The same atom can occur more than once in a batch, and the first
+            // pass only sees the table as it was before the batch was added.
+            // Look the atom up again so that duplicates share a single entry.
+            struct HNode *node = get_node_from_bucket(table, bucket_index, current_atom, atom_len);
+            if (node) {
+                translate_table[i] = node->index;
+                current_atom += atom_len;
+                continue;
+            }
+
             if (!table->last_node_group_avail) {
                 node_group = new_node_group(table, remaining_atoms);
                 if (IS_NULL_PTR(node_group)) {
@@ -489,10 +526,7 @@ enum AtomTableEnsureAtomResult atom_table_ensure_atoms(struct AtomTable *table, 
                 }
             }
 
-            unsigned long hash = sdbm_hash(current_atom, atom_len);
-            unsigned long bucket_index = hash % table->capacity;
-
-            translate_table[i] = insert_node(table, node_group, bucket_index, current_atom, atom_len);
+            translate_table[i] = insert_node(table, node_group, bucket_index, current_atom, atom_len, false);
             remaining_atoms--;
             if (remaining_atoms == 0) {
                 break;
