@@ -2804,12 +2804,14 @@ fn compare_map_entries(
     if ordering != Ordering::Equal {
         return ordering;
     }
-    for ((a_key, a_value), (b_key, b_value)) in a.iter().zip(b.iter()) {
-        // Map keys are always compared with exact semantics.
+    // All keys are compared before any value, and always with exact semantics.
+    for ((a_key, _), (b_key, _)) in a.iter().zip(b.iter()) {
         let ordering = compare_term_values(a_key, b_key, true);
         if ordering != Ordering::Equal {
             return ordering;
         }
+    }
+    for ((_, a_value), (_, b_value)) in a.iter().zip(b.iter()) {
         let ordering = compare_term_values(a_value, b_value, exact);
         if ordering != Ordering::Equal {
             return ordering;
@@ -3482,13 +3484,18 @@ fn mutate_compare_term(g: &mut Source, term: &CompareTerm) -> CompareTerm {
             if entries.is_empty() {
                 return gen_compare_leaf(g);
             }
-            match g.index(3) {
+            match g.index(4) {
                 0 => {
                     let i = g.int(0usize..entries.len());
                     entries[i].1 = mutate_compare_term(g, &entries[i].1);
                 }
                 1 if entries.len() > 1 => {
                     entries.pop();
+                }
+                2 => {
+                    // An early value and the last key, that must stay the largest
+                    entries[0].1 = mutate_compare_term(g, &entries[0].1);
+                    entries.last_mut().unwrap().0 = CompareTerm::Binary(vec![0, 0]);
                 }
                 _ => {}
             }
