@@ -48,6 +48,7 @@ test() ->
             ok = test_link_unreachable_node(),
             ok = test_pid_of_previous_instance(Platform),
             ok = test_monitor_unregistered_name(Platform),
+            ok = test_exit_to_beam(Platform),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
@@ -538,7 +539,10 @@ test_link_unreachable_node() ->
     %% The node is tried again after the first failure
     ok = link_unreachable(Ghost1, Ghost2),
     ok = link_unreachable(Ghost1, Ghost2),
+    %% Unlike link/1, exit/2 does not tell
+    true = exit(Ghost1, some_reason),
     net_kernel:stop(),
+    true = exit(Ghost1, some_reason),
     ok.
 
 link_unreachable(Ghost1, Ghost2) ->
@@ -616,6 +620,44 @@ test_monitor_unregistered_name(Platform) ->
     quit = call_apply_loop(SpawnedPid, {self(), quit}),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.
+
+test_exit_to_beam(Platform) ->
+    {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
+    Self = self(),
+    %% Processes that do not trap exits ignore normal
+    Target1 = call_apply_loop(BeamMainPid, {self(), spawn}),
+    true = exit(Target1, normal),
+    Target1 = call_apply_loop(Target1, {self(), apply, erlang, self, []}),
+    {trapped, {shutdown, <<"reason">>}} = exit_linked(Target1, {shutdown, <<"reason">>}),
+    %% The process is dead
+    true = exit(Target1, ignored),
+    %% Processes that trap exits get a message, except with kill
+    Target2 = call_apply_loop(BeamMainPid, {self(), spawn}),
+    false = call_apply_loop(Target2, {self(), apply, erlang, process_flag, [trap_exit, true]}),
+    true = exit(Target2, normal),
+    {exit, Self, normal} = call_apply_loop(Target2, {self(), flush_exit}),
+    true = exit(Target2, {shutdown, <<"reason">>}),
+    {exit, Self, {shutdown, <<"reason">>}} = call_apply_loop(Target2, {self(), flush_exit}),
+    {trapped, killed} = exit_linked(Target2, kill),
+    %% The connection is still up
+    ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
+    ok.
+
+%% Returns the reason that a process linked to the target gets
+exit_linked(Target, Reason) ->
+    {LinkedPid, LinkedMonitor} = spawn_opt(
+        fun() ->
+            process_flag(trap_exit, true),
+            true = link(Target),
+            true = exit(Target, Reason),
+            receive
+                {'EXIT', Target, TrappedReason} -> exit({trapped, TrappedReason})
+            after 30000 -> exit(timeout)
+            end
+        end,
+        [monitor]
+    ),
+    wait_exit_reason(LinkedPid, LinkedMonitor).
 
 test_link_local_unlink_remote(Platform) ->
     {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),

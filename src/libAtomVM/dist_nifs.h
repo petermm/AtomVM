@@ -103,6 +103,17 @@ void dist_send_payload_exit(struct LinkRemoteMonitor *monitor, term reason, Cont
 term dist_send_link(term from_pid, term to_pid, uint64_t *connection_id, Context *ctx);
 
 /**
+ * @brief Send the exit signal of exit/2 (PAYLOAD_EXIT2)
+ * @details Silently do nothing if the process is from a previous instance of its
+ * node, or if this node is not alive.
+ * @param to_pid the external pid to send the signal to
+ * @param reason reason to send as the payload
+ * @param ctx process that calls exit/2
+ * @return true, or term_invalid if an error was raised (oom)
+ */
+term dist_send_exit2(term to_pid, term reason, Context *ctx);
+
+/**
  * @brief Send an unlink id signal (UNLINK_ID), silently do nothing if the
  * connection that the link was set up on was lost
  * @param unlink_id unique id of the unlink operation

@@ -261,6 +261,18 @@ static void dist_enqueue_exit_message(term from_pid, struct LinkRemoteMonitor *m
     END_WITH_STACK_HEAP(heap, global)
 }
 
+static void dist_enqueue_exit2_message(int32_t local_process_id, term remote_process_id, term reason, struct DistConnection *connection, GlobalContext *global)
+{
+    BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3), heap)
+    term control_message = term_alloc_tuple(3, &heap);
+    term_put_tuple_element(control_message, 0, term_from_int(OPERATION_PAYLOAD_EXIT2));
+    term_put_tuple_element(control_message, 1, term_from_local_process_id(local_process_id));
+    term_put_tuple_element(control_message, 2, remote_process_id);
+
+    dist_enqueue_message(control_message, reason, connection, global);
+    END_WITH_STACK_HEAP(heap, global)
+}
+
 static void dist_enqueue_link_message(term from_pid, term to_pid, struct DistConnection *connection, GlobalContext *global)
 {
     BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3), heap)
@@ -853,25 +865,27 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
     return OK_ATOM;
 }
 
+// Returns the pid of net_kernel, or the reason of the error as an atom: noproc if net_kernel is not
+// running, or out_of_memory.
 static term dist_get_net_kernel_and_create_connection(struct DistConnection **conn_obj, int node_atom_index, struct ListHead *dist_connections, Context *ctx)
 {
     // Ensure net_kernel process can be found to autoconnect
     term net_kernel_proc = globalcontext_get_registered_process(ctx->global, NET_KERNEL_ATOM_INDEX);
     if (UNLIKELY(!term_is_local_pid(net_kernel_proc))) {
-        RAISE_ERROR(NOPROC_ATOM);
+        return NOPROC_ATOM;
     }
 
     // Create a resource object
     struct DistConnection *new_conn_obj = dist_connection_new(node_atom_index, ctx->global);
     if (IS_NULL_PTR(new_conn_obj)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        return OUT_OF_MEMORY_ATOM;
     }
 
     // The attempt also fails if net_kernel terminates
     ErlNifPid net_kernel_pid = term_to_local_process_id(net_kernel_proc);
     if (UNLIKELY(enif_monitor_process(erl_nif_env_from_context(ctx), new_conn_obj, &net_kernel_pid, &new_conn_obj->connection_process_monitor) != 0)) {
         enif_release_resource(new_conn_obj);
-        RAISE_ERROR(NOPROC_ATOM);
+        return NOPROC_ATOM;
     }
     list_prepend(dist_connections, &new_conn_obj->head);
     // The attempt can fail as soon as the list is unlocked: dist_net_kernel_send_connect releases this
@@ -944,9 +958,9 @@ term dist_send_message(term target, term payload, Context *ctx)
 
     struct DistConnection *new_conn_obj;
     term net_kernel_proc = dist_get_net_kernel_and_create_connection(&new_conn_obj, node_atom_index, dist_connections, ctx);
-    if (UNLIKELY(term_is_invalid_term(net_kernel_proc))) {
+    if (UNLIKELY(term_is_atom(net_kernel_proc))) {
         synclist_unlock(&ctx->global->dist_connections);
-        return term_invalid_term();
+        RAISE_ERROR(net_kernel_proc);
     }
 
     // Enqueue message
@@ -1025,14 +1039,61 @@ term dist_send_link(term from_pid, term to_pid, uint64_t *connection_id, Context
 
     struct DistConnection *new_conn_obj;
     term net_kernel_proc = dist_get_net_kernel_and_create_connection(&new_conn_obj, node_atom_index, dist_connections, ctx);
-    if (UNLIKELY(term_is_invalid_term(net_kernel_proc))) {
+    if (UNLIKELY(term_is_atom(net_kernel_proc))) {
         synclist_unlock(&ctx->global->dist_connections);
-        return term_invalid_term();
+        RAISE_ERROR(net_kernel_proc);
     }
 
     // Enqueue message
     dist_enqueue_link_message(from_pid, to_pid, new_conn_obj, ctx->global);
     *connection_id = new_conn_obj->id;
+
+    // We can unlock list now
+    synclist_unlock(&ctx->global->dist_connections);
+
+    // Eventually, tell kernel to connect
+    dist_net_kernel_send_connect(net_kernel_proc, new_conn_obj, node_atom_index, ctx);
+
+    return TRUE_ATOM;
+}
+
+term dist_send_exit2(term to_pid, term reason, Context *ctx)
+{
+    if (dist_is_previous_instance_pid(to_pid, ctx->global)) {
+        return TRUE_ATOM;
+    }
+
+    int node_atom_index = term_to_atom_index(term_get_external_node(to_pid));
+    uint32_t node_creation = term_get_external_node_creation(to_pid);
+
+    // Search for dhandle.
+    struct ListHead *dist_connections = synclist_wrlock(&ctx->global->dist_connections);
+    struct ListHead *item;
+    LIST_FOR_EACH (item, dist_connections) {
+        struct DistConnection *dist_connection = GET_LIST_ENTRY(item, struct DistConnection, head);
+        if (dist_connection->node_atom_index == node_atom_index) {
+            if (dist_connection_may_reach(dist_connection, node_creation)) {
+                dist_enqueue_exit2_message(ctx->process_id, to_pid, reason, dist_connection, ctx->global);
+            }
+            // Creation doesn't match, so pid no longer exists
+            synclist_unlock(&ctx->global->dist_connections);
+            return TRUE_ATOM;
+        }
+    }
+
+    struct DistConnection *new_conn_obj;
+    term net_kernel_proc = dist_get_net_kernel_and_create_connection(&new_conn_obj, node_atom_index, dist_connections, ctx);
+    if (UNLIKELY(term_is_atom(net_kernel_proc))) {
+        synclist_unlock(&ctx->global->dist_connections);
+        if (net_kernel_proc == NOPROC_ATOM) {
+            // As in OTP, there is no error if this node is not alive
+            return TRUE_ATOM;
+        }
+        RAISE_ERROR(net_kernel_proc);
+    }
+
+    // Enqueue message
+    dist_enqueue_exit2_message(ctx->process_id, to_pid, reason, new_conn_obj, ctx->global);
 
     // We can unlock list now
     synclist_unlock(&ctx->global->dist_connections);
