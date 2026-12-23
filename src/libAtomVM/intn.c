@@ -1130,9 +1130,13 @@ int intn_parse(
         // or sign, but on first iteration we are not going use it
         int parsed_digits = int64_parse_ascii_buf(
             buf + pos, MIN(buf_len - pos, max_digits), base, buf_to_int64_opts, &parsed_chunk);
-        if (parsed_chunk < 0) {
-            parsed_chunk = -parsed_chunk;
+        bool parsed_negative = parsed_chunk < 0;
+        uint64_t parsed_magnitude;
+        if (parsed_negative) {
+            parsed_magnitude = (uint64_t) (-(parsed_chunk + 1)) + 1;
             *out_sign = IntNNegativeInteger;
+        } else {
+            parsed_magnitude = (uint64_t) parsed_chunk;
         }
 
         if (UNLIKELY(parsed_digits <= 0)) {
@@ -1160,9 +1164,8 @@ int intn_parse(
             }
         }
 
-        intn_integer_sign_t ignored_sign;
         intn_digit_t parsed_as_intn[2];
-        intn_from_int64(parsed_chunk, parsed_as_intn, &ignored_sign);
+        intn_from_uint64(parsed_magnitude, parsed_as_intn);
 
         out_len = intn_addu(new_out, new_out_len, parsed_as_intn, 2, out);
         if (UNLIKELY(out_len > INTN_MAX_IN_LEN)) {
