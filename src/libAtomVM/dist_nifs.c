@@ -634,7 +634,8 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             nif_erlang_spawn_opt(ctx, 4, roots);
             break;
         }
-        case OPERATION_PAYLOAD_EXIT: {
+        case OPERATION_PAYLOAD_EXIT:
+        case OPERATION_PAYLOAD_EXIT2: {
             if (UNLIKELY(arity != 3)) {
                 RAISE_ERROR(BADARG_ATOM);
             }
@@ -655,11 +656,26 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             term payload = roots[3];
             Context *target = globalcontext_get_process_lock(ctx->global, term_to_local_process_id(to_pid));
             if (LIKELY(target)) {
-                term info_tuple = term_alloc_tuple(3, &ctx->heap);
-                term_put_tuple_element(info_tuple, 0, EXIT_ATOM);
-                term_put_tuple_element(info_tuple, 1, from_pid);
-                term_put_tuple_element(info_tuple, 2, payload);
-                mailbox_send_term_signal(target, LinkExitSignal, info_tuple);
+                // Unlike the exit of a linked process, exit/2 does not require a link and kill cannot be
+                // trapped. The rules are the same as in nif_erlang_exit.
+                const bool is_exit2 = term_to_int(operation) == OPERATION_PAYLOAD_EXIT2;
+                if (is_exit2 && payload == KILL_ATOM) {
+                    mailbox_send_term_signal(target, KillSignal, KILLED_ATOM);
+                } else if (is_exit2 && !target->trap_exit) {
+                    if (payload != NORMAL_ATOM) {
+                        mailbox_send_term_signal(target, KillSignal, payload);
+                    }
+                } else {
+                    term info_tuple = term_alloc_tuple(3, &ctx->heap);
+                    term_put_tuple_element(info_tuple, 0, EXIT_ATOM);
+                    term_put_tuple_element(info_tuple, 1, from_pid);
+                    term_put_tuple_element(info_tuple, 2, payload);
+                    if (is_exit2) {
+                        mailbox_send(target, info_tuple);
+                    } else {
+                        mailbox_send_term_signal(target, LinkExitSignal, info_tuple);
+                    }
+                }
             }
             globalcontext_get_process_unlock(ctx->global, target);
             break;

@@ -46,6 +46,7 @@ test() ->
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
             ok = test_alias_send_from_beam(Platform),
+            ok = test_exit_from_beam(Platform),
             ok = test_is_alive(),
             ok = test_ping_with_avm_dist_opts(Platform),
             ok;
@@ -542,6 +543,60 @@ test_link_local_unlink_local(Platform) ->
     quit = call_apply_loop(SpawnedPid, {self(), quit}),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.
+
+test_exit_from_beam(Platform) ->
+    {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
+    SpawnedPid = call_apply_loop(BeamMainPid, {self(), spawn}),
+    Exit = fun(Target, Reason) ->
+        true = call_apply_loop(SpawnedPid, {self(), apply, erlang, exit, [Target, Reason]})
+    end,
+    %% Processes that do not trap exits ignore normal
+    {Target1, Monitor1} = spawn_opt(fun() -> exit_target_loop(false) end, [monitor]),
+    Exit(Target1, normal),
+    [] = exit_target_messages(Target1),
+    Exit(Target1, {shutdown, <<"reason">>}),
+    {shutdown, <<"reason">>} = wait_exit_reason(Target1, Monitor1),
+    %% The process is dead
+    Exit(Target1, ignored),
+    %% Processes that trap exits get a message, except with kill
+    {Target2, Monitor2} = spawn_opt(fun() -> exit_target_loop(true) end, [monitor]),
+    [] = exit_target_messages(Target2),
+    Exit(Target2, normal),
+    Exit(Target2, {shutdown, <<"reason">>}),
+    [{'EXIT', SpawnedPid, normal}, {'EXIT', SpawnedPid, {shutdown, <<"reason">>}}] =
+        exit_target_messages(Target2),
+    Exit(Target2, kill),
+    killed = wait_exit_reason(Target2, Monitor2),
+    %% The connection is still up
+    quit = call_apply_loop(SpawnedPid, {self(), quit}),
+    ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
+    ok.
+
+exit_target_loop(TrapExit) ->
+    process_flag(trap_exit, TrapExit),
+    exit_target_loop0([]).
+
+exit_target_loop0(Messages) ->
+    receive
+        {From, messages} ->
+            From ! {self(), lists:reverse(Messages)},
+            exit_target_loop0([]);
+        Message ->
+            exit_target_loop0([Message | Messages])
+    end.
+
+exit_target_messages(Pid) ->
+    Pid ! {self(), messages},
+    receive
+        {Pid, Messages} -> Messages
+    after 30000 -> timeout
+    end.
+
+wait_exit_reason(Pid, Monitor) ->
+    receive
+        {'DOWN', Monitor, process, Pid, Reason} -> Reason
+    after 30000 -> timeout
+    end.
 
 test_alias_send_from_beam(Platform) ->
     {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
