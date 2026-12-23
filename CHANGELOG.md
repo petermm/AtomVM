@@ -207,6 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with unit 256 decoding as unit 0
 - Fixed the xtensa JIT losing a value held across a call when few registers were free, for
   example corrupting a binary built with a `little` utf16 segment followed by other segments
+- Fixed integers that a float cannot represent comparing as equal to the closest float, such as
+  `(1 bsl 53) + 1 == float(1 bsl 53)`: they are now compared exactly, as in OTP
 - Fixed `erlang:list_to_binary/1`, `erlang:iolist_to_binary/1`, `erlang:iolist_size/1` and the
   `unicode:characters_to_*` functions accepting an integer improper tail, such as `[1 | 2]`
 - Fixed float32 bitstring extraction and construction losing or mis-rounding subnormal values
