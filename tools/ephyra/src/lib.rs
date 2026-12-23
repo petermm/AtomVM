@@ -7,7 +7,10 @@
 //! Keep all generators in this crate, marked with `#[ephyra::generator]`, so
 //! `ephyra check` can verify their support, shrinkers and mutators.
 
+use big::Big;
 use ephyra::{Gen, GenExt, Source};
+
+pub mod big;
 
 pub mod ffi {
     unsafe extern "C" {
@@ -760,6 +763,14 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_bif_registry_has(mfa: *const u8, len: usize) -> bool;
+        pub fn avm_shim_bif_run(
+            ops: *const u8,
+            ops_len: usize,
+            ref_ticks: u64,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_links_run(
             ops: *const u8,
             ops_len: usize,
@@ -11967,6 +11978,498 @@ pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
         BifLookupCase { names }
     })
     .with_shrink(shrink_bif_lookup_case)
+}
+
+// ---------------------------------------------------------------------------
+// BIF calls
+// ---------------------------------------------------------------------------
+
+/// Largest magnitude of an AtomVM integer, in `u32` limbs.
+pub const BIF_MAX_INT_LIMBS: usize = 8;
+
+/// `BIF_DESC_FUN` in the shim.
+const BIF_DESC_FUN: u8 = 13;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BifArg {
+    Term(CompareTerm),
+    /// An integer that does not fit in 64 bits, others are `CompareTerm::Int`.
+    Big(Big),
+    /// `fun erlang:self/Arity`
+    Fun(u8),
+}
+
+impl BifArg {
+    pub fn int(value: Big) -> Self {
+        match value.to_i64() {
+            Some(value) => BifArg::Term(CompareTerm::Int(value)),
+            None => BifArg::Big(value),
+        }
+    }
+
+    pub fn atom(name: &[u8]) -> Self {
+        BifArg::Term(CompareTerm::Atom(name.to_vec()))
+    }
+
+    pub fn as_int(&self) -> Option<Big> {
+        match self {
+            BifArg::Term(CompareTerm::Int(value)) => Some(Big::from_i128(*value as i128)),
+            BifArg::Big(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        match self {
+            BifArg::Term(term) => encode_compare_term(term, out),
+            BifArg::Big(value) => encode_bif_big(value, out),
+            BifArg::Fun(arity) => out.extend_from_slice(&[BIF_DESC_FUN, *arity]),
+        }
+    }
+}
+
+/// Appends the descriptor of an integer that does not fit in 64 bits.
+pub fn encode_bif_big(value: &Big, out: &mut Vec<u8>) {
+    let mut bytes: Vec<u8> = value.mag.iter().flat_map(|limb| limb.to_le_bytes()).collect();
+    while bytes.last() == Some(&0) {
+        bytes.pop();
+    }
+    out.extend_from_slice(&[EXT_DESC_BIGINT, bytes.len() as u8, u8::from(value.neg)]);
+    out.extend_from_slice(&bytes);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BifCall {
+    /// Name in `bifs.gperf`, such as `erlang:+/2`.
+    pub name: String,
+    /// Called from a guard, where errors must not raise.
+    pub fail_label: bool,
+    pub args: Vec<BifArg>,
+}
+
+impl BifCall {
+    pub fn new(name: &str, args: Vec<BifArg>) -> Self {
+        BifCall {
+            name: name.to_string(),
+            fail_label: false,
+            args,
+        }
+    }
+}
+
+/// Calls to BIFs from the same process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BifCase {
+    /// Last value of the counter behind references and unique integers.
+    pub ref_ticks: u64,
+    pub calls: Vec<BifCall>,
+}
+
+pub fn encode_bif_calls(case: &BifCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for call in &case.calls {
+        out.push(call.name.len() as u8);
+        out.extend_from_slice(call.name.as_bytes());
+        out.push(u8::from(call.fail_label));
+        out.push(call.args.len() as u8);
+        for arg in &call.args {
+            arg.encode(&mut out);
+        }
+    }
+    out
+}
+
+pub fn bif_arity(name: &str) -> usize {
+    (name.as_bytes()[name.len() - 1] - b'0') as usize
+}
+
+fn bif_list_len(term: &CompareTerm) -> usize {
+    match term {
+        CompareTerm::List(heads, tail) => heads.len() + bif_list_len(tail),
+        _ => 0,
+    }
+}
+
+#[ephyra::generator]
+pub fn bif_case_support(case: &BifCase) -> bool {
+    case.calls.len() <= 16
+        && case.calls.iter().all(|call| {
+            registered_bif_names().contains(&call.name)
+                && call.args.len() == bif_arity(&call.name)
+                && call.args.iter().all(|arg| match arg {
+                    BifArg::Term(term) => bif_list_len(term) <= 256,
+                    BifArg::Big(value) => {
+                        value.to_i64().is_none()
+                            && value.mag.len() <= BIF_MAX_INT_LIMBS
+                            && value.mag.last() != Some(&0)
+                    }
+                    BifArg::Fun(_) => true,
+                })
+        })
+}
+
+pub fn bif_case_metrics(case: &BifCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("calls", case.calls.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_bif_case(case: &BifCase) -> Vec<BifCase> {
+    // Calls are independent, apart from the atoms they create
+    let with_calls = |calls: Vec<BifCall>| BifCase {
+        ref_ticks: case.ref_ticks,
+        calls,
+    };
+    let mut candidates = Vec::new();
+    if case.calls.len() > 1 {
+        candidates.extend(case.calls.iter().map(|call| with_calls(vec![call.clone()])));
+        for i in 0..case.calls.len() {
+            let mut calls = case.calls.clone();
+            calls.remove(i);
+            candidates.push(with_calls(calls));
+        }
+    }
+    candidates
+}
+
+/// Atoms that exist in every node.
+pub fn default_atom_names() -> &'static Vec<Vec<u8>> {
+    use std::sync::OnceLock;
+    static NAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        include_str!("../../../src/libAtomVM/defaultatoms.def")
+            .lines()
+            .filter(|line| line.starts_with("X("))
+            .map(|line| line.split('"').nth(3).unwrap().as_bytes().to_vec())
+            .collect()
+    })
+}
+
+fn gen_bif_big(g: &mut Source) -> Big {
+    // Limits of integers without a box, boxed integers and big integers, on
+    // 32 and 64 bit platforms
+    const EXPONENTS: [usize; 14] = [27, 28, 31, 32, 53, 59, 60, 63, 64, 96, 127, 128, 255, 256];
+    let mut value = match g.index(6) {
+        0 => Big::from_i128(g.int(-3i64..=3) as i128),
+        1 => Big::from_i128(g.int(-1000i64..=1000) as i128),
+        2 => Big::from_i128(draw_u64(g) as i64 as i128),
+        3 => {
+            let len = g.int(1usize..=BIF_MAX_INT_LIMBS);
+            let limbs: Vec<u32> = (0..len)
+                .map(|_| match g.index(4) {
+                    0 => 0,
+                    1 => u32::MAX,
+                    _ => g.int(0u32..=u32::MAX),
+                })
+                .collect();
+            Big::from_parts(&limbs, INTN_POSITIVE)
+        }
+        _ => Big::power_of_two(*g.pick(&EXPONENTS), g.int(-2i64..=2)),
+    };
+    if value.mag.len() > BIF_MAX_INT_LIMBS {
+        value.mag = vec![u32::MAX; BIF_MAX_INT_LIMBS];
+    }
+    if g.bool_with(0.5) {
+        value.negate()
+    } else {
+        value
+    }
+}
+
+fn gen_bif_float(g: &mut Source) -> CompareTerm {
+    let value = match g.index(4) {
+        0 => f64::from_bits(draw_finite_float_bits(g)),
+        1 => g.int(-10i32..=10) as f64 / 4.0,
+        2 => gen_bif_big(g).to_f64() + *g.pick(&[-0.5, 0.0, 0.5]),
+        _ => {
+            // Next to an integer
+            let bits = gen_bif_big(g).to_f64().to_bits();
+            f64::from_bits(match g.index(3) {
+                0 => bits.saturating_sub(1),
+                1 => bits,
+                _ => bits + 1,
+            })
+        }
+    };
+    CompareTerm::Float(if value.is_finite() { value } else { f64::MAX }.to_bits())
+}
+
+fn gen_bif_number(g: &mut Source) -> BifArg {
+    if g.bool_with(0.6) {
+        BifArg::int(gen_bif_big(g))
+    } else {
+        BifArg::Term(gen_bif_float(g))
+    }
+}
+
+fn gen_bif_any(g: &mut Source) -> BifArg {
+    match g.index(8) {
+        0 => BifArg::Fun(g.int(0u8..=3)),
+        1 => gen_bif_number(g),
+        _ => BifArg::Term(gen_compare_term(g, 0)),
+    }
+}
+
+fn gen_bif_shift(g: &mut Source) -> BifArg {
+    match g.index(4) {
+        0 => BifArg::int(gen_bif_big(g)),
+        1 => BifArg::Term(CompareTerm::Int(*g.pick(&[
+            -(1i64 << 59),
+            -(1i64 << 59) + 1,
+            -(1i64 << 59) - 1,
+            (1i64 << 59) - 1,
+            1i64 << 59,
+        ]))),
+        _ => BifArg::Term(CompareTerm::Int(g.int(-300i64..=300))),
+    }
+}
+
+/// Another term, that is often equal to `term` or close to it.
+fn gen_bif_similar(g: &mut Source, term: &BifArg) -> BifArg {
+    match (g.index(4), term) {
+        (0, _) => term.clone(),
+        (1, BifArg::Term(CompareTerm::Float(bits))) => {
+            let mut value = Big::from_f64_trunc(f64::from_bits(*bits));
+            value.mag.truncate(BIF_MAX_INT_LIMBS);
+            BifArg::int(Big::from_parts(
+                &value.mag,
+                if value.neg { INTN_NEGATIVE } else { INTN_POSITIVE },
+            ))
+        }
+        (1, _) if term.as_int().is_some() => {
+            BifArg::Term(CompareTerm::Float(term.as_int().unwrap().to_f64().to_bits()))
+        }
+        (2, BifArg::Term(term)) => BifArg::Term(mutate_compare_term(g, term)),
+        (2, BifArg::Big(value)) => {
+            let mut value = value.clone();
+            value.mag[0] ^= 1;
+            BifArg::int(value)
+        }
+        _ => gen_bif_any(g),
+    }
+}
+
+/// Text of an atom, as UTF-8, that may be too long.
+fn gen_bif_atom_text(g: &mut Source) -> String {
+    match g.index(4) {
+        0 => {
+            let names = default_atom_names();
+            String::from_utf8(names[g.int(0usize..names.len())].clone()).unwrap()
+        }
+        1 => (*g.pick(&["", "a", "b", "no such atom", "\u{e9}", "\u{1f311}"])).to_string(),
+        _ => {
+            let count = *g.pick(&[1usize, 2, 31, 254, 255, 256]);
+            (*g.pick(&["a", "\u{ff}", "\u{30a2}", "\u{1f311}"])).repeat(count)
+        }
+    }
+}
+
+fn gen_bif_boolean(g: &mut Source) -> BifArg {
+    BifArg::atom(*g.pick(&[&b"true"[..], &b"false"[..]]))
+}
+
+fn gen_bif_binary_part(g: &mut Source) -> Vec<BifArg> {
+    let size = match g.index(3) {
+        0 => g.int(0usize..=8),
+        1 => g.int(0usize..=200),
+        _ => *g.pick(&[15usize, 16, 17, 63, 64, 65]),
+    } as i64;
+    let mut pos = g.int(0i64..=size);
+    let mut len = g.int(-pos..=size - pos);
+    match g.index(8) {
+        0 => len += *g.pick(&[-1i64, 1]),
+        1 => pos += *g.pick(&[-1i64, 1]),
+        2 => len = *g.pick(&[i64::MIN, -(1i64 << 59), (1i64 << 59) - 1, i64::MAX]),
+        _ => {}
+    }
+    vec![
+        BifArg::Term(CompareTerm::Binary(draw_bytes(g, size as usize))),
+        BifArg::Term(CompareTerm::Int(pos)),
+        BifArg::Term(CompareTerm::Int(len)),
+    ]
+}
+
+/// Arguments that the BIF mostly accepts.
+fn gen_bif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
+    let function = &name["erlang:".len()..name.len() - "/1".len()];
+    match (function, bif_arity(name)) {
+        ("+" | "-" | "*" | "/", 2) => vec![gen_bif_number(g), gen_bif_number(g)],
+        ("div" | "rem" | "band" | "bor" | "bxor", _) => {
+            vec![BifArg::int(gen_bif_big(g)), BifArg::int(gen_bif_big(g))]
+        }
+        ("bsl" | "bsr", _) => vec![BifArg::int(gen_bif_big(g)), gen_bif_shift(g)],
+        ("bnot", _) => vec![BifArg::int(gen_bif_big(g))],
+        ("+" | "-" | "abs" | "float", 1) => vec![gen_bif_number(g)],
+        ("ceil" | "floor" | "round" | "trunc", _) => vec![if g.bool_with(0.8) {
+            BifArg::Term(gen_bif_float(g))
+        } else {
+            BifArg::int(gen_bif_big(g))
+        }],
+        ("not", _) => vec![gen_bif_boolean(g)],
+        ("and" | "or" | "xor", _) => vec![gen_bif_boolean(g), gen_bif_boolean(g)],
+        ("==" | "/=" | "=:=" | "=/=" | "<" | ">" | "=<" | ">=" | "min" | "max", _) => {
+            let a = if g.bool_with(0.5) {
+                gen_bif_number(g)
+            } else {
+                gen_bif_any(g)
+            };
+            let b = gen_bif_similar(g, &a);
+            vec![a, b]
+        }
+        ("is_integer", 3) => {
+            let value = BifArg::int(gen_bif_big(g));
+            vec![
+                value.clone(),
+                gen_bif_similar(g, &value),
+                gen_bif_similar(g, &value),
+            ]
+        }
+        ("is_function", 2) => vec![
+            BifArg::Fun(g.int(0u8..=3)),
+            if g.bool_with(0.7) {
+                BifArg::Term(CompareTerm::Int(g.int(-1i64..=3)))
+            } else {
+                BifArg::int(gen_bif_big(g))
+            },
+        ],
+        ("is_record", _) | ("element", _) | ("tuple_size", _) => {
+            let arity = g.int(0usize..=4);
+            let mut items: Vec<CompareTerm> = (0..arity).map(|_| gen_compare_term(g, 1)).collect();
+            if function == "tuple_size" {
+                return vec![BifArg::Term(CompareTerm::Tuple(items))];
+            }
+            if function == "is_record" {
+                let tag = gen_compare_atom(g);
+                if arity > 0 && g.bool_with(0.6) {
+                    items[0] = tag.clone();
+                }
+                return vec![BifArg::Term(CompareTerm::Tuple(items)), BifArg::Term(tag)];
+            }
+            let index = g.int(-1i64..=5);
+            let index = match g.index(6) {
+                // Same low 32 bits as an index in the tuple
+                0 => index + (1i64 << 32),
+                1 => index - (1i64 << 32),
+                2 => return vec![
+                    BifArg::int(gen_bif_big(g)),
+                    BifArg::Term(CompareTerm::Tuple(items)),
+                ],
+                _ => index,
+            };
+            vec![
+                BifArg::Term(CompareTerm::Int(index)),
+                BifArg::Term(CompareTerm::Tuple(items)),
+            ]
+        }
+        ("map_size", _) => vec![BifArg::Term(gen_compare_map(g, 0))],
+        ("map_get" | "is_map_key", _) => {
+            let map = gen_compare_map(g, 0);
+            let key = match &map {
+                CompareTerm::Map(entries) if !entries.is_empty() && g.bool_with(0.7) => {
+                    BifArg::Term(entries[g.int(0usize..entries.len())].0.clone())
+                }
+                _ => gen_bif_any(g),
+            };
+            vec![key, BifArg::Term(map)]
+        }
+        ("hd" | "tl" | "length", _) => {
+            let count = g.int(1usize..=5);
+            let heads = (0..count).map(|_| gen_compare_term(g, 1)).collect();
+            let tail = if g.bool_with(0.8) {
+                CompareTerm::Nil
+            } else {
+                gen_compare_term(g, 1)
+            };
+            vec![BifArg::Term(CompareTerm::List(heads, Box::new(tail)))]
+        }
+        ("byte_size" | "bit_size" | "size", _) => {
+            let len = g.int(1usize..=80);
+            let bytes = draw_bytes(g, len);
+            vec![BifArg::Term(match g.int(0usize..=7) {
+                0 => CompareTerm::Binary(bytes),
+                trailing => CompareTerm::Bitstring {
+                    bytes,
+                    bits: (len - 1) * 8 + trailing,
+                },
+            })]
+        }
+        ("binary_part", _) => gen_bif_binary_part(g),
+        ("list_to_atom" | "list_to_existing_atom", _) => {
+            let mut chars: Vec<CompareTerm> = gen_bif_atom_text(g)
+                .chars()
+                .map(|c| CompareTerm::Int(c as i64))
+                .collect();
+            if chars.is_empty() {
+                return vec![BifArg::Term(CompareTerm::Nil)];
+            }
+            let mut tail = CompareTerm::Nil;
+            match g.index(8) {
+                0 => {
+                    let i = g.int(0usize..chars.len());
+                    chars[i] = CompareTerm::Int(*g.pick(&[
+                        -1i64,
+                        0,
+                        0xD7FF,
+                        0xD800,
+                        0xDFFF,
+                        0xE000,
+                        0x10FFFF,
+                        0x110000,
+                        (1i64 << 32) + 97,
+                        i64::MAX,
+                    ]));
+                }
+                1 => tail = gen_compare_leaf(g),
+                _ => {}
+            }
+            vec![BifArg::Term(CompareTerm::List(chars, Box::new(tail)))]
+        }
+        ("binary_to_atom" | "binary_to_existing_atom", _) => {
+            let text = gen_bif_atom_text(g);
+            let bytes = match g.index(4) {
+                0 => {
+                    let len = *g.pick(&[1usize, 2, 8, 255, 256]);
+                    draw_bytes(g, len)
+                }
+                1 => text.chars().map(|c| c as u32 as u8).collect(),
+                _ => text.into_bytes(),
+            };
+            let encoding = *g.pick(&[&b"latin1"[..], &b"utf8"[..], &b"unicode"[..], &b"utf16"[..]]);
+            vec![
+                BifArg::Term(CompareTerm::Binary(bytes)),
+                BifArg::atom(encoding),
+            ]
+        }
+        (_, arity) => (0..arity).map(|_| gen_bif_any(g)).collect(),
+    }
+}
+
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn bif_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let names = registered_bif_names();
+        let count = g.int(0usize..=16);
+        let calls = (0..count)
+            .map(|_| {
+                let name = &names[g.int(0usize..names.len())];
+                let mut args = gen_bif_args(g, name);
+                if !args.is_empty() && g.bool_with(0.1) {
+                    let i = g.int(0usize..args.len());
+                    args[i] = gen_bif_any(g);
+                }
+                BifCall {
+                    name: name.clone(),
+                    fail_label: g.bool_with(0.3),
+                    args,
+                }
+            })
+            .collect();
+        BifCase {
+            // Around the largest integers without a box
+            ref_ticks: *g.pick(&[0u64, (1 << 27) - 2, (1 << 59) - 2]),
+            calls,
+        }
+    })
+    .with_shrink(shrink_bif_case)
 }
 
 // ---------------------------------------------------------------------------

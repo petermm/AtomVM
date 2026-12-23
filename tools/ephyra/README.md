@@ -207,6 +207,13 @@ existing C test suite.
   against the name list parsed at compile time from the same
   `bifs.gperf` source the word set is generated from (registered names,
   arity/case mutations, truncations, and random names).
+- `tests/bif.rs` calls every BIF of `bifs.gperf` as bytecode does, with and
+  without a fail label, and compares results and errors with a model of the
+  Erlang functions. The heap has no free term when a BIF is called, so one
+  that asks for less memory than it needs writes past its end. It also checks
+  that arguments do not change and that looking up an existing atom frees its
+  memory. Pinned cases cover shifts by the smallest integer without a box,
+  `binary_part/3` with a negative length and `element/2` indexes above 32 bits.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.
@@ -268,7 +275,7 @@ existing C test suite.
 - `tests/intn.rs` checks AtomVM's multi-precision integer arithmetic,
   bitwise and shift operations, byte conversions, decimal/string round trips,
   double conversion and inline width/range helpers against a small
-  arbitrary-precision reference model.
+  arbitrary-precision reference model, in `src/big.rs`.
 - `tests/regressions.rs` pins deterministic regression cases for the bugs
   found and fixed while adding these properties: signed-shift overflow in
   UTF-32 decoding and `divmnu16`, out-of-bounds reads in `intn_subu` and

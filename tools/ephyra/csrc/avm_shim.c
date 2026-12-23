@@ -34,6 +34,13 @@
 #ifndef AVM_SHIM_NO_ZLIB
 #include <zlib.h>
 #endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <pthread.h>
+#include <sanitizer/allocator_interface.h>
+#define AVM_SHIM_HAS_MALLOC_HOOKS
+#endif
+#endif
 
 #include "atom.h"
 #include "atom_table.h"
@@ -2231,6 +2238,24 @@ static bool avm_shim_write_term_desc(
     }
     if (term_is_nil(t)) {
         return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_NIL);
+    } else if (term_is_bigint(t)) {
+        const intn_digit_t *digits;
+        size_t len;
+        intn_integer_sign_t sign;
+        term_to_bigint(t, &digits, &len, &sign);
+        uint8_t bytes[INTN_MAX_UNSIGNED_BYTES_SIZE];
+        size_t bytes_len = 0;
+        len = intn_count_digits(digits, len);
+        for (size_t i = 0; i < len * 4; i++) {
+            bytes[i] = (uint8_t) (digits[i / 4] >> (i % 4 * 8));
+            if (bytes[i] != 0) {
+                bytes_len = i + 1;
+            }
+        }
+        return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_BIGINT)
+            && avm_shim_desc_write_u8(writer, (uint8_t) bytes_len)
+            && avm_shim_desc_write_u8(writer, sign == IntNNegativeInteger ? 1 : 0)
+            && avm_shim_desc_write(writer, bytes, bytes_len);
     } else if (term_is_any_integer(t)) {
         if (!avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_INT)) {
             return false;
@@ -7159,6 +7184,220 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
     memcpy(buf, mfa, len);
     buf[len] = '\0';
     return bif_registry_get_handler(buf) != NULL;
+}
+
+// Calls of BIFs, as from bytecode. The stream is a sequence of:
+//   name length u8, name, fail_label u8, argument count u8, arguments
+// Arguments are term descriptors or AVM_SHIM_BIF_DESC_FUN and an arity, for
+// fun erlang:self/Arity. The heap of the process has no free term when the BIF
+// is called, so that one that needs more memory than it asked for writes past
+// the end of the heap. Each call appends:
+//   0 and the result, 1 and the reason of the error, 2 when the BIF failed
+//   with a fail label, or 3 when it also raised with a fail label
+//   1 if a BIF that looks up an existing atom did not free memory, 0 otherwise
+//   a tuple with the arguments, that must be unchanged after the call, or []
+//   if it raised
+// where terms are the length of a descriptor as u16le and the descriptor.
+#define AVM_SHIM_BIF_DESC_FUN 13
+#define AVM_SHIM_BIF_MAX_ARGS 3
+
+// Number of blocks allocated and not freed by the current thread during a call.
+// Tests run in several threads, so counters of the whole process do not work.
+#ifdef AVM_SHIM_HAS_MALLOC_HOOKS
+// Not _Thread_local, as the first access could allocate
+static pthread_key_t avm_shim_block_count_key;
+
+static void avm_shim_malloc_hook(const volatile void *ptr, size_t size)
+{
+    (void) ptr;
+    (void) size;
+    int *count = pthread_getspecific(avm_shim_block_count_key);
+    if (count) {
+        (*count)++;
+    }
+}
+
+static void avm_shim_free_hook(const volatile void *ptr)
+{
+    int *count = pthread_getspecific(avm_shim_block_count_key);
+    if (count && ptr) {
+        (*count)--;
+    }
+}
+
+__attribute__((constructor)) static void avm_shim_install_malloc_hooks(void)
+{
+    if (pthread_key_create(&avm_shim_block_count_key, NULL) != 0
+        || __sanitizer_install_malloc_and_free_hooks(avm_shim_malloc_hook, avm_shim_free_hook) == 0) {
+        abort();
+    }
+}
+
+static void avm_shim_count_blocks(int *count)
+{
+    if (pthread_setspecific(avm_shim_block_count_key, count) != 0) {
+        abort();
+    }
+}
+#else
+static void avm_shim_count_blocks(int *count)
+{
+    (void) count;
+}
+#endif
+
+static bool avm_shim_bif_write_term(struct AvmShimDescWriter *writer, term t, GlobalContext *glb)
+{
+    size_t start = writer->pos;
+    if (!avm_shim_desc_write_u16le(writer, 0) || !avm_shim_write_term_desc(writer, t, glb, 0)) {
+        return false;
+    }
+    size_t len = writer->pos - start - 2;
+    writer->out[start] = (uint8_t) len;
+    writer->out[start + 1] = (uint8_t) (len >> 8);
+    return len <= UINT16_MAX;
+}
+
+static term avm_shim_bif_call(Context *ctx, const struct ExportedFunction *func, uint32_t fail_label,
+    uint8_t argc, int live)
+{
+    const term *x = ctx->x;
+    if (func->type == GCBIFFunctionType) {
+        const struct GCBif *gcbif = EXPORTED_FUNCTION_TO_GCBIF(func);
+        switch (argc) {
+            case 1:
+                return gcbif->gcbif1_ptr(ctx, fail_label, live, x[0]);
+            case 2:
+                return gcbif->gcbif2_ptr(ctx, fail_label, live, x[0], x[1]);
+            default:
+                return gcbif->gcbif3_ptr(ctx, fail_label, live, x[0], x[1], x[2]);
+        }
+    }
+    const struct Bif *bif = EXPORTED_FUNCTION_TO_BIF(func);
+    switch (argc) {
+        case 0:
+            return bif->bif0_ptr(ctx);
+        case 1:
+            return bif->bif1_ptr(ctx, fail_label, x[0]);
+        case 2:
+            return bif->bif2_ptr(ctx, fail_label, x[0], x[1]);
+        default:
+            return bif->bif3_ptr(ctx, fail_label, x[0], x[1], x[2]);
+    }
+}
+
+static bool avm_shim_bif_step(
+    Context *ctx, const uint8_t **p, const uint8_t *end, struct AvmShimDescWriter *writer)
+{
+    GlobalContext *glb = ctx->global;
+    uint8_t name_len;
+    uint8_t fail_label;
+    uint8_t argc;
+    char name[UINT8_MAX + 1];
+    if (!avm_shim_take_u8(p, end, &name_len) || (size_t) (end - *p) < name_len) {
+        return false;
+    }
+    memcpy(name, *p, name_len);
+    name[name_len] = '\0';
+    *p += name_len;
+    const struct ExportedFunction *func = bif_registry_get_handler(name);
+    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &fail_label)
+        || !avm_shim_take_u8(p, end, &argc) || argc > AVM_SHIM_BIF_MAX_ARGS
+        || name[name_len - 1] != '0' + argc) {
+        return false;
+    }
+
+    const uint8_t *scan = *p;
+    size_t heap_words = TUPLE_SIZE(argc);
+    for (uint8_t i = 0; i < argc; i++) {
+        if (scan < end && *scan == AVM_SHIM_BIF_DESC_FUN) {
+            scan += 2;
+            heap_words += FUNCTION_REFERENCE_SIZE;
+        } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
+            return false;
+        }
+    }
+    if (scan > end || memory_ensure_free(ctx, heap_words) != MEMORY_GC_OK) {
+        return false;
+    }
+    term args = term_alloc_tuple(argc, &ctx->heap);
+    for (uint8_t i = 0; i < argc; i++) {
+        if (**p == AVM_SHIM_BIF_DESC_FUN) {
+            term self = globalcontext_make_atom(glb, ATOM_STR("\x4", "self"));
+            ctx->x[i] = term_make_function_reference(
+                globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang")), self, term_from_int((*p)[1]), &ctx->heap);
+            *p += 2;
+        } else {
+            ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
+            if (term_is_invalid_term(ctx->x[i])) {
+                return false;
+            }
+        }
+        term_put_tuple_element(args, i, ctx->x[i]);
+    }
+    ctx->x[argc] = args;
+    int live = argc + 1;
+    if (memory_ensure_free_with_roots(ctx, 0, live, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK
+        || context_avail_free_memory(ctx) != 0) {
+        return false;
+    }
+
+    ctx->exception_class = 0;
+    ctx->exception_reason = term_nil();
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    term result = avm_shim_bif_call(ctx, func, fail_label, argc, live);
+    avm_shim_count_blocks(NULL);
+    // Other BIFs can allocate a new heap, or atoms
+    bool leaked = strstr(name, "_existing_atom") && block_count > 0;
+
+    bool failed = term_is_invalid_term(result);
+    bool raised = ctx->exception_class != 0;
+    uint8_t kind = !failed ? 0 : !fail_label ? 1 : !raised ? 2 : 3;
+    if (raised != (failed && !fail_label) && kind != 3) {
+        return false;
+    }
+    if (kind == 1 && context_exception_class(ctx) != ERROR_ATOM) {
+        return false;
+    }
+    // Registers are no longer live after an error
+    ctx->x[0] = kind == 1 ? term_nil() : ctx->x[argc];
+    ctx->x[1] = failed ? ctx->exception_reason : result;
+    // A garbage collection also checks that these terms are well formed
+    if (memory_ensure_free_with_roots(ctx, 0, 2, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK) {
+        return false;
+    }
+    return avm_shim_desc_write_u8(writer, kind)
+        && (kind > 1 || avm_shim_bif_write_term(writer, ctx->x[1], glb))
+        && avm_shim_desc_write_u8(writer, leaked ? 1 : 0)
+        && avm_shim_bif_write_term(writer, ctx->x[0], glb);
+}
+
+bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    glb->ref_ticks = ref_ticks;
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    while (ok && p < end) {
+        ok = avm_shim_bif_step(ctx, &p, end, &writer);
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    *out_len = writer.pos;
+    return ok;
 }
 
 // Scheduler lifecycle operations over fresh process contexts. The stream

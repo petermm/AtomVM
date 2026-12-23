@@ -1,0 +1,770 @@
+//! Properties for the BIFs of `src/libAtomVM/bif.c`, called through the
+//! registry as bytecode does, against a model of their OTP documentation.
+//!
+//! The process that calls them has no free memory, so a BIF that needs more
+//! than it asks for writes past the end of the heap, that AddressSanitizer
+//! reports. The arguments are live registers, that must survive the call.
+//!
+//! The model follows AtomVM where it differs from OTP on purpose:
+//! - integers have up to 256 bits, larger results raise `overflow`, or lose
+//!   the higher bits with bitwise operators
+//! - integers are converted to floats to compare them with floats
+
+use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
+use atomvm_ephyra::{
+    bif_cases, compare_term_values, default_atom_names, encode_bif_big, encode_bif_calls,
+    encode_compare_desc, ffi, registered_bif_names, BifArg, BifCall, BifCase, CompareTerm,
+    BIF_MAX_INT_LIMBS,
+};
+use std::cmp::Ordering;
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Outcome {
+    Value(Vec<u8>),
+    Raise(Vec<u8>),
+    /// Failed with a fail label
+    Fail,
+    FailAndRaise,
+}
+
+#[derive(Debug)]
+struct CallResult {
+    outcome: Outcome,
+    leaked: bool,
+    args: Vec<u8>,
+}
+
+fn run(case: &BifCase) -> Vec<CallResult> {
+    let ops = encode_bif_calls(case);
+    let mut out = vec![0u8; 1 << 18];
+    let mut out_len = 0;
+    let ok = unsafe {
+        ffi::avm_shim_bif_run(
+            ops.as_ptr(),
+            ops.len(),
+            case.ref_ticks,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "BIF shim failed for case={case:?}");
+
+    let mut rest = &out[..out_len];
+    let mut take = |len: usize| {
+        let (taken, after) = rest.split_at(len);
+        rest = after;
+        taken.to_vec()
+    };
+    let mut results = Vec::new();
+    for _ in &case.calls {
+        let take_term = |take: &mut dyn FnMut(usize) -> Vec<u8>| {
+            let len = take(2);
+            take(u16::from_le_bytes([len[0], len[1]]) as usize)
+        };
+        let outcome = match take(1)[0] {
+            0 => Outcome::Value(take_term(&mut take)),
+            1 => Outcome::Raise(take_term(&mut take)),
+            2 => Outcome::Fail,
+            _ => Outcome::FailAndRaise,
+        };
+        let leaked = take(1)[0] != 0;
+        let args = take_term(&mut take);
+        results.push(CallResult {
+            outcome,
+            leaked,
+            args,
+        });
+    }
+    assert!(rest.is_empty(), "trailing bytes in shim output");
+    results
+}
+
+/// The descriptor that the shim writes for a term: lists are flat.
+fn canonical(term: &CompareTerm) -> CompareTerm {
+    match term {
+        CompareTerm::Tuple(items) => CompareTerm::Tuple(items.iter().map(canonical).collect()),
+        CompareTerm::Map(entries) => CompareTerm::Map(
+            entries
+                .iter()
+                .map(|(key, value)| (canonical(key), canonical(value)))
+                .collect(),
+        ),
+        CompareTerm::List(heads, tail) => {
+            let mut heads: Vec<CompareTerm> = heads.iter().map(canonical).collect();
+            match canonical(tail) {
+                CompareTerm::List(more, tail) => {
+                    heads.extend(more);
+                    CompareTerm::List(heads, tail)
+                }
+                tail => CompareTerm::List(heads, Box::new(tail)),
+            }
+        }
+        _ => term.clone(),
+    }
+}
+
+fn atom(name: &str) -> CompareTerm {
+    CompareTerm::Atom(name.as_bytes().to_vec())
+}
+
+fn encode(arg: &BifArg) -> Vec<u8> {
+    match arg {
+        BifArg::Term(term) => encode_compare_desc(&canonical(term)),
+        BifArg::Big(value) => {
+            let mut out = Vec::new();
+            encode_bif_big(value, &mut out);
+            out
+        }
+        BifArg::Fun(arity) => encode_compare_desc(&CompareTerm::Tuple(vec![
+            atom("ext_fun"),
+            atom("erlang"),
+            atom("self"),
+            CompareTerm::Int(*arity as i64),
+        ])),
+    }
+}
+
+fn encode_tuple(items: &[Vec<u8>]) -> Vec<u8> {
+    // The tag and arity, as for a tuple of any other elements
+    let mut out = encode_compare_desc(&CompareTerm::Tuple(vec![CompareTerm::Nil; items.len()]));
+    out.truncate(3);
+    out.extend(items.concat());
+    out
+}
+
+type Modeled = Result<BifArg, Vec<u8>>;
+
+fn error(reason: &str) -> Modeled {
+    Err(encode_compare_desc(&atom(reason)))
+}
+
+fn error_with(reason: &str, term: &BifArg) -> Modeled {
+    Err(encode_tuple(&[
+        encode_compare_desc(&atom(reason)),
+        encode(term),
+    ]))
+}
+
+fn value(term: CompareTerm) -> Modeled {
+    Ok(BifArg::Term(term))
+}
+
+fn boolean(value: bool) -> Modeled {
+    Ok(BifArg::atom(if value { b"true" } else { b"false" }))
+}
+
+fn small(value: usize) -> Modeled {
+    Ok(BifArg::Term(CompareTerm::Int(value as i64)))
+}
+
+fn integer(value: Big) -> Modeled {
+    if value.mag.len() > BIF_MAX_INT_LIMBS {
+        return error("overflow");
+    }
+    Ok(BifArg::int(value))
+}
+
+fn bitwise_integer(mut value: Big) -> Modeled {
+    value.mag.truncate(BIF_MAX_INT_LIMBS);
+    value.mag = normalize(value.mag);
+    value.neg &= !value.mag.is_empty();
+    integer(value)
+}
+
+fn float(value: f64) -> Modeled {
+    if value.is_finite() {
+        Ok(BifArg::Term(CompareTerm::Float(value.to_bits())))
+    } else {
+        error("badarith")
+    }
+}
+
+fn as_float(arg: &BifArg) -> Option<f64> {
+    match arg {
+        BifArg::Term(CompareTerm::Float(bits)) => Some(f64::from_bits(*bits)),
+        // One rounding from 64 bits, as in C
+        BifArg::Term(CompareTerm::Int(value)) => Some(*value as f64),
+        BifArg::Big(value) => Some(value.to_f64()),
+        _ => None,
+    }
+}
+
+fn arithmetic(
+    a: &BifArg,
+    b: &BifArg,
+    int_op: impl Fn(&Big, &Big) -> Big,
+    float_op: impl Fn(f64, f64) -> f64,
+) -> Modeled {
+    if let (Some(a), Some(b)) = (a.as_int(), b.as_int()) {
+        return integer(int_op(&a, &b));
+    }
+    match (as_float(a), as_float(b)) {
+        (Some(a), Some(b)) => float(float_op(a, b)),
+        _ => error("badarith"),
+    }
+}
+
+fn divide(a: &BifArg, b: &BifArg, remainder: bool) -> Modeled {
+    let (Some(a), Some(b)) = (a.as_int(), b.as_int()) else {
+        return error("badarith");
+    };
+    if b.is_zero() {
+        return error("badarith");
+    }
+    let (quotient, rem) = a.div_rem_mag(&b);
+    let (mag, neg) = if remainder {
+        (rem, a.neg)
+    } else {
+        (quotient, a.neg != b.neg)
+    };
+    integer(Big {
+        neg: neg && !mag.is_empty(),
+        mag,
+    })
+}
+
+fn shift(a: &BifArg, b: &BifArg, left: bool) -> Modeled {
+    let (Some(a), Some(b)) = (a.as_int(), b.as_int()) else {
+        return error("badarith");
+    };
+    // More than the size of the largest integer has the effect of any
+    // larger count
+    let count = match b.abs().to_i64() {
+        Some(count) => count.min(1000) as usize,
+        None => 1000,
+    };
+    if left != b.neg {
+        let mut shifted = a;
+        shifted.shl_bits(count);
+        integer(shifted)
+    } else {
+        integer(arithmetic_shift_right(&a, count))
+    }
+}
+
+fn round_float(arg: &BifArg, op: impl Fn(f64) -> f64) -> Modeled {
+    match arg {
+        BifArg::Term(CompareTerm::Float(bits)) => {
+            integer(Big::from_f64_trunc(op(f64::from_bits(*bits))))
+        }
+        _ if arg.as_int().is_some() => Ok(arg.clone()),
+        _ => error("badarg"),
+    }
+}
+
+fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
+    // Numbers are less than atoms, that are less than references, less than
+    // functions, less than other terms
+    let as_term = |arg: &BifArg| match arg {
+        BifArg::Term(term) => term.clone(),
+        BifArg::Big(value) if value.neg => CompareTerm::Int(i64::MIN),
+        BifArg::Big(_) => CompareTerm::Int(i64::MAX),
+        BifArg::Fun(_) => unreachable!("compared before"),
+    };
+    let before_fun = |arg: &BifArg| {
+        as_float(arg).is_some()
+            || matches!(
+                arg,
+                BifArg::Term(CompareTerm::Atom(_) | CompareTerm::Ref(_))
+            )
+    };
+    match (a, b) {
+        (BifArg::Fun(a), BifArg::Fun(b)) => return a.cmp(b),
+        (BifArg::Fun(_), _) => {
+            return if before_fun(b) {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (_, BifArg::Fun(_)) => return compare(b, a, exact).reverse(),
+        _ => {}
+    }
+    if let (Some(a), Some(b)) = (a.as_int(), b.as_int()) {
+        return a.cmp_signed(&b).cmp(&0);
+    }
+    if !exact {
+        if let (Some(a), Some(b)) = (as_float(a), as_float(b)) {
+            return a.partial_cmp(&b).unwrap();
+        }
+    }
+    compare_term_values(&as_term(a), &as_term(b), exact)
+}
+
+/// Heads of a list and its tail.
+fn as_list(arg: &BifArg) -> Option<(Vec<CompareTerm>, CompareTerm)> {
+    match arg {
+        BifArg::Term(CompareTerm::Nil) => Some((Vec::new(), CompareTerm::Nil)),
+        BifArg::Term(term @ CompareTerm::List(_, _)) => match canonical(term) {
+            CompareTerm::List(heads, tail) => Some((heads, *tail)),
+            _ => unreachable!(),
+        },
+        _ => None,
+    }
+}
+
+fn map_lookup<'a>(
+    key: &BifArg,
+    entries: &'a [(CompareTerm, CompareTerm)],
+) -> Option<&'a CompareTerm> {
+    entries
+        .iter()
+        .find(|(k, _)| compare(key, &BifArg::Term(k.clone()), true) == Ordering::Equal)
+        .map(|(_, value)| value)
+}
+
+/// Makes an atom from the characters of its name, or `None` for the first
+/// invalid one. Characters after the maximum length are not checked.
+fn make_atom(
+    mut chars: impl Iterator<Item = Option<char>>,
+    existing: bool,
+    atoms: &mut HashSet<Vec<u8>>,
+) -> Modeled {
+    let mut name = String::new();
+    for _ in 0..255 {
+        match chars.next() {
+            Some(Some(c)) => name.push(c),
+            Some(None) => return error("badarg"),
+            None => break,
+        }
+    }
+    if chars.next().is_some() {
+        return error(if existing { "badarg" } else { "system_limit" });
+    }
+    let name = name.into_bytes();
+    if existing && !atoms.contains(&name) {
+        return error("badarg");
+    }
+    atoms.insert(name.clone());
+    value(CompareTerm::Atom(name))
+}
+
+/// Characters of UTF-8 text, up to the first invalid one.
+fn utf8_chars(bytes: &[u8]) -> Vec<Option<char>> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.chars().map(Some).collect(),
+        Err(error) => {
+            let mut chars = utf8_chars(&bytes[..error.valid_up_to()]);
+            chars.push(None);
+            chars
+        }
+    }
+}
+
+fn bit_size(arg: &BifArg) -> Option<usize> {
+    match arg {
+        BifArg::Term(CompareTerm::Binary(bytes)) => Some(bytes.len() * 8),
+        BifArg::Term(CompareTerm::Bitstring { bits, .. }) => Some(*bits),
+        _ => None,
+    }
+}
+
+fn binary_part(binary: &BifArg, pos: &BifArg, len: &BifArg) -> Modeled {
+    let (
+        BifArg::Term(CompareTerm::Binary(bytes)),
+        BifArg::Term(CompareTerm::Int(pos)),
+        BifArg::Term(CompareTerm::Int(len)),
+    ) = (binary, pos, len)
+    else {
+        return error("badarg");
+    };
+    let (pos, end) = (*pos as i128, *pos as i128 + *len as i128);
+    let size = bytes.len() as i128;
+    if !(0..=size).contains(&pos) || !(0..=size).contains(&end) {
+        return error("badarg");
+    }
+    value(CompareTerm::Binary(
+        bytes[pos.min(end) as usize..pos.max(end) as usize].to_vec(),
+    ))
+}
+
+fn model(
+    name: &str,
+    args: &[BifArg],
+    atoms: &mut HashSet<Vec<u8>>,
+    ref_ticks: &mut u64,
+) -> Modeled {
+    use CompareTerm::{Atom, Binary, Float, List, Map, Nil, Pid, Port, Ref, Tuple};
+    let is = |matches: fn(&CompareTerm) -> bool| {
+        boolean(matches!(&args[0], BifArg::Term(term) if matches(term)))
+    };
+    let ordering = |exact| compare(&args[0], &args[1], exact);
+    let bool_of = |arg: &BifArg| match arg {
+        BifArg::Term(Atom(name)) if name == b"true" => Some(true),
+        BifArg::Term(Atom(name)) if name == b"false" => Some(false),
+        _ => None,
+    };
+    let logical = |op: fn(bool, bool) -> bool| match (bool_of(&args[0]), bool_of(&args[1])) {
+        (Some(a), Some(b)) => boolean(op(a, b)),
+        _ => error("badarg"),
+    };
+    let bitwise = |op: char| match (args[0].as_int(), args[1].as_int()) {
+        (Some(a), Some(b)) => bitwise_integer(a.bitwise(&b, op)),
+        _ => error("badarith"),
+    };
+    match name.strip_prefix("erlang:").unwrap() {
+        // The only process of the node
+        "self/0" => value(Pid(1)),
+        "node/0" => value(atom("nonode@nohost")),
+        "node/1" => match &args[0] {
+            BifArg::Term(Pid(_) | Port(_) | Ref(_)) => value(atom("nonode@nohost")),
+            _ => error("badarg"),
+        },
+        "get/1" => value(atom("undefined")),
+        "unique_integer/0" => {
+            *ref_ticks += 1;
+            small(*ref_ticks as usize)
+        }
+        "unique_integer/1" => match as_list(&args[0]) {
+            Some((_, Nil)) => {
+                *ref_ticks += 1;
+                small(*ref_ticks as usize)
+            }
+            _ => error("badarg"),
+        },
+
+        "is_atom/1" => is(|t| matches!(t, Atom(_))),
+        "is_binary/1" => is(|t| matches!(t, Binary(_))),
+        "is_bitstring/1" => boolean(bit_size(&args[0]).is_some()),
+        "is_boolean/1" => boolean(bool_of(&args[0]).is_some()),
+        "is_float/1" => is(|t| matches!(t, Float(_))),
+        "is_integer/1" => boolean(args[0].as_int().is_some()),
+        "is_list/1" => is(|t| matches!(t, Nil | List(_, _))),
+        "is_map/1" => is(|t| matches!(t, Map(_))),
+        "is_number/1" => boolean(as_float(&args[0]).is_some()),
+        "is_pid/1" => is(|t| matches!(t, Pid(_))),
+        "is_port/1" => is(|t| matches!(t, Port(_))),
+        "is_reference/1" => is(|t| matches!(t, Ref(_))),
+        "is_tuple/1" => is(|t| matches!(t, Tuple(_))),
+        "is_function/1" => boolean(matches!(args[0], BifArg::Fun(_))),
+        "is_function/2" => match (&args[0], args[1].as_int()) {
+            (_, None) => error("badarg"),
+            (_, Some(arity)) if arity.neg => error("badarg"),
+            (BifArg::Fun(arity), Some(expected)) => {
+                boolean(expected.to_i64() == Some(*arity as i64))
+            }
+            _ => boolean(false),
+        },
+        "is_integer/3" => match (args[0].as_int(), args[1].as_int(), args[2].as_int()) {
+            (_, None, _) | (_, _, None) => error("badarg"),
+            (None, _, _) => boolean(false),
+            (Some(value), Some(min), Some(max)) => {
+                boolean(min.cmp_signed(&value) <= 0 && value.cmp_signed(&max) <= 0)
+            }
+        },
+        "is_record/2" => match (&args[0], &args[1]) {
+            (BifArg::Term(Tuple(items)), BifArg::Term(tag @ Atom(_))) => {
+                boolean(items.first() == Some(tag))
+            }
+            (_, BifArg::Term(Atom(_))) => boolean(false),
+            _ => error("badarg"),
+        },
+
+        "is_map_key/2" => match &args[1] {
+            BifArg::Term(Map(entries)) => boolean(map_lookup(&args[0], entries).is_some()),
+            other => error_with("badmap", other),
+        },
+        "map_get/2" => match &args[1] {
+            BifArg::Term(Map(entries)) => match map_lookup(&args[0], entries) {
+                Some(found) => value(found.clone()),
+                None => error_with("badkey", &args[0]),
+            },
+            other => error_with("badmap", other),
+        },
+        "map_size/1" => match &args[0] {
+            BifArg::Term(Map(entries)) => small(entries.len()),
+            other => error_with("badmap", other),
+        },
+        "length/1" => match as_list(&args[0]) {
+            Some((heads, Nil)) => small(heads.len()),
+            _ => error("badarg"),
+        },
+        "hd/1" => match as_list(&args[0]) {
+            Some((heads, _)) if !heads.is_empty() => value(heads[0].clone()),
+            _ => error("badarg"),
+        },
+        "tl/1" => match as_list(&args[0]) {
+            Some((heads, tail)) if heads.len() == 1 => value(tail),
+            Some((heads, tail)) if !heads.is_empty() => {
+                value(List(heads[1..].to_vec(), Box::new(tail)))
+            }
+            _ => error("badarg"),
+        },
+        "element/2" => match (&args[0], &args[1]) {
+            (BifArg::Term(CompareTerm::Int(index)), BifArg::Term(Tuple(items)))
+                if (1..=items.len() as i64).contains(index) =>
+            {
+                value(items[*index as usize - 1].clone())
+            }
+            _ => error("badarg"),
+        },
+        "tuple_size/1" => match &args[0] {
+            BifArg::Term(Tuple(items)) => small(items.len()),
+            _ => error("badarg"),
+        },
+        "size/1" => match (&args[0], bit_size(&args[0])) {
+            (BifArg::Term(Tuple(items)), _) => small(items.len()),
+            (_, Some(bits)) => small(bits / 8),
+            _ => error("badarg"),
+        },
+        "byte_size/1" => match bit_size(&args[0]) {
+            Some(bits) => small(bits.div_ceil(8)),
+            None => error("badarg"),
+        },
+        "bit_size/1" => match bit_size(&args[0]) {
+            Some(bits) => small(bits),
+            None => error("badarg"),
+        },
+        "binary_part/3" => binary_part(&args[0], &args[1], &args[2]),
+
+        "not/1" => match bool_of(&args[0]) {
+            Some(value) => boolean(!value),
+            None => error("badarg"),
+        },
+        "and/2" => logical(|a, b| a && b),
+        "or/2" => logical(|a, b| a || b),
+        "xor/2" => logical(|a, b| a != b),
+
+        "==/2" => boolean(ordering(false).is_eq()),
+        "/=/2" => boolean(ordering(false).is_ne()),
+        "=:=/2" => boolean(ordering(true).is_eq()),
+        "=/=/2" => boolean(ordering(true).is_ne()),
+        "</2" => boolean(ordering(false).is_lt()),
+        ">/2" => boolean(ordering(false).is_gt()),
+        "=</2" => boolean(ordering(false).is_le()),
+        ">=/2" => boolean(ordering(false).is_ge()),
+        // The first one if they compare equal
+        "min/2" => Ok(args[usize::from(ordering(false).is_gt())].clone()),
+        "max/2" => Ok(args[usize::from(ordering(false).is_lt())].clone()),
+
+        "+/2" => arithmetic(&args[0], &args[1], Big::add, |a, b| a + b),
+        "-/2" => arithmetic(&args[0], &args[1], Big::sub, |a, b| a - b),
+        "*/2" => arithmetic(&args[0], &args[1], Big::mul, |a, b| a * b),
+        "//2" => match (as_float(&args[0]), as_float(&args[1])) {
+            // Division by zero is not finite
+            (Some(a), Some(b)) => float(a / b),
+            _ => error("badarith"),
+        },
+        "div/2" => divide(&args[0], &args[1], false),
+        "rem/2" => divide(&args[0], &args[1], true),
+        "+/1" => match as_float(&args[0]) {
+            Some(_) => Ok(args[0].clone()),
+            None => error("badarith"),
+        },
+        "-/1" => match (args[0].as_int(), as_float(&args[0])) {
+            (Some(value), _) => integer(value.negate()),
+            (_, Some(value)) => float(-value),
+            _ => error("badarith"),
+        },
+        "abs/1" => match (args[0].as_int(), as_float(&args[0])) {
+            (Some(value), _) => integer(value.abs()),
+            (_, Some(value)) => float(value.abs()),
+            _ => error("badarg"),
+        },
+        "ceil/1" => round_float(&args[0], f64::ceil),
+        "floor/1" => round_float(&args[0], f64::floor),
+        "round/1" => round_float(&args[0], f64::round),
+        "trunc/1" => round_float(&args[0], f64::trunc),
+        "float/1" => match as_float(&args[0]) {
+            Some(value) => float(value),
+            None => error("badarg"),
+        },
+        "bor/2" => bitwise('|'),
+        "band/2" => bitwise('&'),
+        "bxor/2" => bitwise('^'),
+        "bnot/1" => match args[0].as_int() {
+            Some(value) => bitwise_integer(value.bnot()),
+            None => error("badarith"),
+        },
+        "bsl/2" => shift(&args[0], &args[1], true),
+        "bsr/2" => shift(&args[0], &args[1], false),
+
+        "list_to_atom/1" | "list_to_existing_atom/1" => {
+            let Some((heads, tail)) = as_list(&args[0]) else {
+                return error("badarg");
+            };
+            let chars = heads.iter().map(|head| match head {
+                CompareTerm::Int(c) => u32::try_from(*c).ok().and_then(char::from_u32),
+                _ => None,
+            });
+            // An improper tail is read after the characters
+            if heads.len() <= 255 && tail != Nil {
+                return error("badarg");
+            }
+            make_atom(chars, name.contains("existing"), atoms)
+        }
+        "binary_to_atom/2" | "binary_to_existing_atom/2" => {
+            let (BifArg::Term(Binary(bytes)), BifArg::Term(Atom(encoding))) = (&args[0], &args[1])
+            else {
+                return error("badarg");
+            };
+            let chars = match &encoding[..] {
+                b"latin1" => bytes.iter().map(|&b| Some(b as char)).collect(),
+                b"utf8" | b"unicode" => utf8_chars(bytes),
+                _ => return error("badarg"),
+            };
+            make_atom(chars.into_iter(), name.contains("existing"), atoms)
+        }
+        _ => panic!("no model for {name}, add one"),
+    }
+}
+
+fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
+    match term {
+        CompareTerm::Atom(name) => {
+            atoms.insert(name.clone());
+        }
+        CompareTerm::Tuple(items) => items.iter().for_each(|item| insert_atoms(item, atoms)),
+        CompareTerm::List(heads, tail) => {
+            heads.iter().for_each(|head| insert_atoms(head, atoms));
+            insert_atoms(tail, atoms);
+        }
+        CompareTerm::Map(entries) => entries.iter().for_each(|(key, value)| {
+            insert_atoms(key, atoms);
+            insert_atoms(value, atoms);
+        }),
+        _ => {}
+    }
+}
+
+fn check(case: &BifCase) {
+    let mut atoms: HashSet<Vec<u8>> = default_atom_names().iter().cloned().collect();
+    let mut ref_ticks = case.ref_ticks;
+    for (call, actual) in case.calls.iter().zip(run(case)) {
+        for arg in &call.args {
+            match arg {
+                BifArg::Term(term) => insert_atoms(term, &mut atoms),
+                BifArg::Fun(_) => {
+                    atoms.insert(b"self".to_vec());
+                }
+                BifArg::Big(_) => {}
+            }
+        }
+        let expected = match model(&call.name, &call.args, &mut atoms, &mut ref_ticks) {
+            Ok(value) => Outcome::Value(encode(&value)),
+            Err(_) if call.fail_label => Outcome::Fail,
+            Err(reason) => Outcome::Raise(reason),
+        };
+        assert_eq!(actual.outcome, expected, "call={call:?}");
+        assert!(!actual.leaked, "memory not freed, call={call:?}");
+        let args: Vec<Vec<u8>> = call.args.iter().map(encode).collect();
+        let args = match actual.outcome {
+            Outcome::Raise(_) => encode_compare_desc(&CompareTerm::Nil),
+            _ => encode_tuple(&args),
+        };
+        assert_eq!(
+            actual.args,
+            args,
+            "arguments changed, call={call:?}"
+        );
+    }
+}
+
+#[ephyra::test(gen = bif_cases())]
+fn bifs_match_model(case: BifCase) {
+    check(&case);
+}
+
+fn check_call(name: &str, args: Vec<BifArg>) {
+    for fail_label in [false, true] {
+        let mut call = BifCall::new(name, args.clone());
+        call.fail_label = fail_label;
+        check(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+    }
+}
+
+fn int(value: i64) -> BifArg {
+    BifArg::Term(CompareTerm::Int(value))
+}
+
+#[test]
+fn every_registered_bif_has_a_model() {
+    for name in registered_bif_names() {
+        let arity = name[name.len() - 1..].parse().unwrap();
+        check_call(name, vec![int(1); arity]);
+    }
+}
+
+#[test]
+fn shift_by_smallest_integer_without_a_box() {
+    // Its opposite is an integer with a box
+    for name in ["erlang:bsl/2", "erlang:bsr/2"] {
+        for value in [-5, 0, 1] {
+            check_call(name, vec![int(value), int(-(1 << 59))]);
+            check_call(name, vec![int(value), int(-(1 << 27))]);
+        }
+    }
+}
+
+#[test]
+fn element_index_is_not_truncated() {
+    let tuple = BifArg::Term(CompareTerm::Tuple(vec![atom("a"), atom("b")]));
+    for index in [(1 << 32) + 1, (1 << 32) + 2, 1 - (1 << 32)] {
+        check_call("erlang:element/2", vec![int(index), tuple.clone()]);
+    }
+}
+
+#[test]
+fn min_and_max_of_equal_terms() {
+    let one = BifArg::Term(CompareTerm::Float(1.0f64.to_bits()));
+    for name in ["erlang:min/2", "erlang:max/2"] {
+        check_call(name, vec![int(1), one.clone()]);
+        check_call(name, vec![one.clone(), int(1)]);
+    }
+}
+
+#[test]
+fn binary_part_with_negative_length() {
+    for size in [40, 63, 64, 100] {
+        let binary = BifArg::Term(CompareTerm::Binary((0..size as u8).collect()));
+        for len in 1..=size {
+            check_call(
+                "erlang:binary_part/3",
+                vec![binary.clone(), int(size), int(-len)],
+            );
+        }
+    }
+}
+
+#[test]
+fn unique_integer_with_a_box() {
+    for name in ["erlang:unique_integer/0", "erlang:unique_integer/1"] {
+        let args = vec![BifArg::Term(CompareTerm::Nil); name.ends_with('1') as usize];
+        check(&BifCase {
+            ref_ticks: (1 << 59) - 2,
+            calls: vec![BifCall::new(name, args); 4],
+        });
+    }
+}
+
+#[test]
+fn existing_atoms() {
+    for (text, encoding) in [
+        (&b"error"[..], &b"latin1"[..]),
+        (b"no such atom", b"utf8"),
+        (b"\xe9t\xe9", b"latin1"),
+        (&[b'a'; 256], b"utf8"),
+        (&[0xff; 256], b"latin1"),
+    ] {
+        check_call(
+            "erlang:binary_to_existing_atom/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(text.to_vec())),
+                BifArg::atom(encoding),
+            ],
+        );
+        let chars = text.iter().map(|&c| CompareTerm::Int(c as i64)).collect();
+        check_call(
+            "erlang:list_to_existing_atom/1",
+            vec![BifArg::Term(CompareTerm::List(
+                chars,
+                Box::new(CompareTerm::Nil),
+            ))],
+        );
+    }
+}
