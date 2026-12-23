@@ -566,18 +566,15 @@ size_t intn_subu(
     const intn_digit_t a[], size_t a_len, const intn_digit_t b[], size_t b_len, intn_digit_t out[])
 {
     uint32_t borrow = 0;
+    size_t max_len = MAX_LEN(a_len, b_len);
     size_t i;
 
-    for (i = 0; i < b_len; i++) {
-        uint64_t temp = (uint64_t) a[i] - (uint64_t) b[i] - (uint64_t) borrow;
+    for (i = 0; i < max_len; i++) {
+        uint64_t a_i = (i < a_len) ? a[i] : 0;
+        uint64_t b_i = (i < b_len) ? b[i] : 0;
+        uint64_t temp = a_i - b_i - (uint64_t) borrow;
         out[i] = (uint32_t) temp; // Lower 32 bits
         borrow = (temp >> 63) & 1; // Check if result was negative (borrow needed)
-    }
-
-    for (; i < a_len; i++) {
-        uint64_t temp = (uint64_t) a[i] - (uint64_t) borrow;
-        out[i] = (uint32_t) temp;
-        borrow = (temp >> 63) & 1;
     }
 
     return i;

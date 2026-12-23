@@ -294,6 +294,40 @@ static void test_external_size_over_int_max(void)
 #endif
 }
 
+static void test_intn_subu_shorter_minuend(void)
+{
+    intn_digit_t *a = malloc(sizeof(intn_digit_t));
+    assert(a != NULL);
+    a[0] = 5;
+    const intn_digit_t b[3] = { 2, 0, 0 };
+    intn_digit_t out[3] = { 0, 0, 0 };
+    assert(intn_subu(a, 1, b, 3, out) == 3);
+    assert(out[0] == 3);
+    assert(out[1] == 0);
+    assert(out[2] == 0);
+    free(a);
+
+    const intn_digit_t a_sent[3] = { 5, 0x12345678, 0x9ABCDEF0 };
+    memset(out, 0, sizeof(out));
+    assert(intn_subu(a_sent, 1, b, 3, out) == 3);
+    assert(out[0] == 3);
+    assert(out[1] == 0);
+    assert(out[2] == 0);
+
+    intn_digit_t *a2 = malloc(2 * sizeof(intn_digit_t));
+    assert(a2 != NULL);
+    a2[0] = 0;
+    a2[1] = 1;
+    const intn_digit_t b2[4] = { 1, 0, 0, 0 };
+    intn_digit_t out2[4] = { 0, 0, 0, 0 };
+    assert(intn_subu(a2, 2, b2, 4, out2) == 4);
+    assert(out2[0] == 0xFFFFFFFF);
+    assert(out2[1] == 0);
+    assert(out2[2] == 0);
+    assert(out2[3] == 0);
+    free(a2);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -302,6 +336,7 @@ int main(int argc, char **argv)
     test_int64_range_checks();
     test_bigint_range_checks();
     test_external_size_over_int_max();
+    test_intn_subu_shorter_minuend();
 
     return EXIT_SUCCESS;
 }
