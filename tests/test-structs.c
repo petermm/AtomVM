@@ -23,6 +23,7 @@
 #include <string.h>
 
 #include "atom_table.h"
+#include "unicode.h"
 #include "utils.h"
 #include "valueshashtable.h"
 
@@ -538,6 +539,19 @@ static void test_atom_table_bulk_grow(void)
 #undef PER_BATCH
 }
 
+static void test_unicode_is_valid_codepoint(void)
+{
+    assert(unicode_is_valid_codepoint(0x0000));
+    assert(unicode_is_valid_codepoint(0xD7FF));
+    assert(!unicode_is_valid_codepoint(0xD800));
+    assert(!unicode_is_valid_codepoint(0xD801));
+    assert(!unicode_is_valid_codepoint(0xDFFE));
+    assert(!unicode_is_valid_codepoint(0xDFFF));
+    assert(unicode_is_valid_codepoint(0xE000));
+    assert(unicode_is_valid_codepoint(0x10FFFF));
+    assert(!unicode_is_valid_codepoint(0x110000));
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -546,6 +560,7 @@ int main(int argc, char **argv)
     test_valueshashtable();
     test_atom_table();
     test_atom_table_bulk_grow();
+    test_unicode_is_valid_codepoint();
 
     return EXIT_SUCCESS;
 }
