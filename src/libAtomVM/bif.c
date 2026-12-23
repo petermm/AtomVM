@@ -1788,8 +1788,8 @@ term bif_erlang_bsl_2(Context *ctx, uint32_t fail_label, int live, term arg1, te
 
         intn_digit_t bigres[INTN_MAX_RES_LEN];
         size_t bigres_len = intn_bsl(m, m_len, b, bigres);
-        // this check is required in order to avoid out-of-bounds read in make_bigint
-        if (UNLIKELY(bigres_len > INTN_MAX_RES_LEN)) {
+        // this check is required since intn_bsl doesn't write bigres when the result is too big
+        if (UNLIKELY(bigres_len > INTN_BSL_MAX_RES_LEN)) {
             RAISE_ERROR_BIF(fail_label, OVERFLOW_ATOM);
         }
 
