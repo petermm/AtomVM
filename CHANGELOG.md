@@ -233,6 +233,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table or extended location tag
 - Fixed `avm_pubsub` keeping subscribers after they exit, and `avm_pubsub:unsub/2,3` on a
   topic with no subscribers subscribing the caller instead
+- Fixed `binary_to_atom/2` raising `badarg` instead of `system_limit` with invalid UTF-8 after 255
+  characters, `binary_to_existing_atom/2` raising `system_limit` instead of `badarg` with more than
+  255 characters, and both leaking memory with `latin1`
 - Fixed `AVM_MINIMAL_OPCODES` builds aborting with `Undecoded opcode` on modules compiled with
   the `no_ssa_opt` or `beam_debug_info` compiler options, which use `bs_test_tail2`
 - Fixed Release builds with `AVM_WARNINGS_ARE_ERRORS=ON` failing on an unused variable in
