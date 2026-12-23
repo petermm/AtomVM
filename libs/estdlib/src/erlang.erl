@@ -1775,6 +1775,8 @@ exit(_Reason) ->
 %%     <li>If traget process is trapping exits, it receives a message
 %%         ``{'EXIT', From, normal}'' where `From' is the caller of `exit/2'.</li>
 %% </ul>
+%% `Process' can be a process of another node. The result is also `true' if
+%% that node cannot be reached or if the process does not exist.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec exit(Process :: pid(), Reason :: any()) -> true.

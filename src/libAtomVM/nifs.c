@@ -5063,8 +5063,11 @@ static term nif_erlang_exit(Context *ctx, int argc, term argv[])
         RAISE(LOWERCASE_EXIT_ATOM, reason);
     } else {
         term target_process = argv[0];
-        VALIDATE_VALUE(target_process, term_is_local_pid_or_port);
         term reason = argv[1];
+        if (term_is_external_pid(target_process)) {
+            return dist_send_exit2(target_process, reason, ctx);
+        }
+        VALIDATE_VALUE(target_process, term_is_local_pid_or_port);
         GlobalContext *glb = ctx->global;
         Context *target = globalcontext_get_process_lock(glb, term_to_local_process_id(target_process));
         bool self_is_signaled = false;
