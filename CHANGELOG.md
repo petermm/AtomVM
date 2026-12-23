@@ -196,6 +196,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `unicode:characters_to_list/1,2` and `unicode:characters_to_binary/1,2,3` returning an
   error tuple with an uninitialized value in place of the rest for a top-level argument that is
   not chardata, such as `unicode:characters_to_list(foo)`; they now raise `badarg`
+- Fixed a crash on the web platform (emscripten) when a `.beam` file given at startup cannot be
+  loaded: the VM now prints an error and exits with a failure status
+- Fixed a NULL pointer dereference on the web platform (emscripten) when a missing file cannot be
+  downloaded because the VM runs on the main thread, such as with Node.js
 - `socket:send/2,3` now correctly distinguishes transient send backpressure (lwIP `ERR_MEM` / BSD
   `EAGAIN`|`EWOULDBLOCK`) from a closed connection at the NIF level, returning `{error, closed}`
   (rather than `{ok, Data}`) when the peer has closed the connection, and waits for the socket to
