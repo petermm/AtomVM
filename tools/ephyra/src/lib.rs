@@ -12,6 +12,7 @@ use ephyra::{Gen, GenExt, Source};
 
 pub mod big;
 pub mod bytecode;
+pub mod jit;
 
 pub mod ffi {
     unsafe extern "C" {

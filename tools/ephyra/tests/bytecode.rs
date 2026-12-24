@@ -12,7 +12,7 @@ use atomvm_ephyra::bytecode::calls::{
     calls_cases, calls_expected, encode_calls_module, CallsCase,
 };
 use atomvm_ephyra::bytecode::data::{data_cases, data_expected, encode_data_module, DataCase};
-use atomvm_ephyra::{ffi, parse_compare_desc_prefix, CompareTerm};
+use atomvm_ephyra::{ffi, jit, parse_compare_desc_prefix, CompareTerm};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
@@ -24,10 +24,41 @@ fn run(beam: &[u8], other_beam: &[u8], description: String) -> CompareTerm {
     value
 }
 
+/// Runs `start/0` of a module in the interpreter and then as native code, and
+/// returns the descriptor of its value, that must be the same. The module must
+/// compile for every target.
+fn run_desc(beam: &[u8], other_beam: &[u8], description: String) -> Vec<u8> {
+    let interpreted = run_module(beam, other_beam, &description);
+    let native = compile(beam, &description);
+    let other_native = match other_beam {
+        [] => Some(Vec::new()),
+        _ => compile(other_beam, &description),
+    };
+    if let (Some(native), Some(other_native)) = (native, other_native) {
+        let result = run_module(&native, &other_native, &description);
+        assert_eq!(result, interpreted, "native code (left), interpreter (right), {description}");
+    }
+    interpreted
+}
+
+/// Compiles a module for every target, and returns the one that can run here.
+fn compile(beam: &[u8], description: &str) -> Option<Vec<u8>> {
+    let mut native = None;
+    for (target, compiled) in jit::TARGETS.iter().zip(jit::compile(beam)) {
+        match compiled {
+            Ok(module) if Some(*target) == jit::HOST_TARGET => native = Some(module),
+            Ok(_) => {}
+            Err(error) => panic!("failed to compile for {target}: {error}, {description}"),
+        }
+    }
+    native
+}
+
 /// Runs `start/0` of a module and returns the descriptor of its value. A
 /// process that waits forever cannot be stopped, so that aborts all the tests.
-fn run_desc(beam: &[u8], other_beam: &[u8], description: String) -> Vec<u8> {
+fn run_module(beam: &[u8], other_beam: &[u8], description: &str) -> Vec<u8> {
     let (_done, finished) = channel::<()>();
+    let description = description.to_string();
     std::thread::spawn(move || {
         if finished.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout) {
             eprintln!("the process did not exit: {description}");
