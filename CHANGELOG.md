@@ -203,6 +203,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `proc_lib:start*/5` accepting the `{monitor, _}` spawn option, which is not allowed
 - Fixed a race with SMP that crashed the VM when a process got a signal while it was being spawned,
   such as a message from another node that requested the spawn
+- Fixed instructions that may collect garbage writing their result to freed memory when its register
+  is the 17th or a later one
 - Fixed a failed `proc_lib:start_monitor/3,4,5` consuming the `DOWN` message of the monitor it
   returns, which callers waiting on that monitor never received
 - Fixed loading modules with no labels or imports on targets where `calloc(0)` returns `NULL`
