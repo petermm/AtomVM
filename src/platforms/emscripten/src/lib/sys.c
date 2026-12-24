@@ -737,6 +737,13 @@ uint64_t sys_monotonic_time_u64_to_ms(uint64_t t)
 
 static emscripten_fetch_t *fetch_file(const char *url)
 {
+    // emscripten_fetch throws when XMLHttpRequest is missing, as with Node.js
+    int has_xhr = EM_ASM_INT({ return typeof XMLHttpRequest == 'function' });
+    if (!has_xhr) {
+        fprintf(stderr, "Unable to open or download %s\n", url);
+        return NULL;
+    }
+
     emscripten_fetch_attr_t attr;
     emscripten_fetch_attr_init(&attr);
     strcpy(attr.requestMethod, "GET");
