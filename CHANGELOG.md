@@ -72,6 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   future release
 - Stopped CI testing on macOS 14, whose GitHub Actions runner image is being retired;
   existing macOS 15 coverage is unchanged
+- `binary:match/3` now raises `badarg` for an invalid scope that is followed by another scope
 - `erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2` now process nested lists, tuples
   and maps iteratively
 - The `network` process keeps the `psk` of its `sta` and `ap` options in closures, so printing its
