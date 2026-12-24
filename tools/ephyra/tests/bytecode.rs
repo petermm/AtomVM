@@ -5,13 +5,22 @@ use atomvm_ephyra::bytecode::{
     encode_external_fun, encode_fun_call_module, encode_receive_module, fun_call_cases,
     fun_call_expected, receive_cases, receive_expected, Arg, FunCallCase, Module, ReceiveCase,
 };
+use atomvm_ephyra::bytecode::data::{data_cases, data_expected, encode_data_module, DataCase};
 use atomvm_ephyra::{ffi, parse_compare_desc_prefix, CompareTerm};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
-/// Runs `start/0` of a module and returns its value. A process that waits
-/// forever cannot be stopped, so that aborts all the tests.
+/// Runs `start/0` of a module and returns its value.
 fn run(beam: &[u8], other_beam: &[u8], description: String) -> CompareTerm {
+    let desc = run_desc(beam, other_beam, description);
+    let (value, consumed) = parse_compare_desc_prefix(&desc).expect("invalid term");
+    assert_eq!(consumed, desc.len());
+    value
+}
+
+/// Runs `start/0` of a module and returns the descriptor of its value. A
+/// process that waits forever cannot be stopped, so that aborts all the tests.
+fn run_desc(beam: &[u8], other_beam: &[u8], description: String) -> Vec<u8> {
     let (_done, finished) = channel::<()>();
     std::thread::spawn(move || {
         if finished.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout) {
@@ -33,9 +42,8 @@ fn run(beam: &[u8], other_beam: &[u8], description: String) -> CompareTerm {
         )
     };
     assert!(ok, "module shim failed");
-    let (value, consumed) = parse_compare_desc_prefix(&out[..out_len]).expect("invalid term");
-    assert_eq!(consumed, out_len);
-    value
+    out.truncate(out_len);
+    out
 }
 
 fn atom(name: &str) -> CompareTerm {
@@ -62,6 +70,20 @@ fn fun_calls_match_model(case: FunCallCase) {
     assert_eq!(actual, fun_call_expected(&case), "case={case:?}");
 }
 
+#[ephyra::test(gen = data_cases())]
+fn data_instructions_match_model(case: DataCase) {
+    let actual = run(&encode_data_module(&case), &[], format!("{case:?}"));
+    let expected = data_expected(&case).unwrap();
+    let (CompareTerm::Tuple(actual), CompareTerm::Tuple(expected)) = (&actual, &expected) else {
+        panic!("not a tuple: {actual:?}");
+    };
+    assert_eq!(actual.len(), expected.len());
+    // X and then Y registers
+    for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual, expected, "register={i} case={case:?}");
+    }
+}
+
 /// `erlang` with `apply/2`, for a fun without arguments.
 fn erlang_module() -> Vec<u8> {
     use Arg::U;
@@ -84,7 +106,7 @@ fn spawn_reason(make_fun: impl FnOnce(&mut Module, Arg)) -> CompareTerm {
     let check = m.function("check", 3);
     let bad = m.new_label();
     for i in 0..3 {
-        m.op(43, &[bad, X(i), Int(i + 1)]); // is_eq_exact
+        m.op(43, &[bad, X(i), Int(i as i64 + 1)]); // is_eq_exact
     }
     m.op(64, &[Atom("ok"), X(0)]); // move
     m.op(19, &[]); // return
@@ -165,7 +187,7 @@ fn spawn_local_funs() {
         let reason = spawn_reason(|m, check| {
             let fun = m.fun(check, 3 - free, free);
             let mut args = vec![fun, Arg::X(0), Arg::List(free)];
-            args.extend((4 - free..=3).map(Arg::Int));
+            args.extend((4 - free as i64..=3).map(Arg::Int));
             m.op(16, &[Arg::U(3 + free), Arg::U(0)]); // test_heap
             m.op(171, &args); // make_fun3
         });
