@@ -5218,6 +5218,47 @@ bool avm_shim_code_load_binary(const uint8_t *beam, size_t beam_len, uint8_t *ou
     return ok;
 }
 
+// Runs start/0 of a module and writes a descriptor of the value it returns.
+// The other module, if any, is loaded before, so that both can call it.
+bool avm_shim_module_run(const uint8_t *beam, size_t beam_len, const uint8_t *other_beam,
+    size_t other_beam_len, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+#ifndef AVM_NO_SMP
+    // Run in the thread of the test
+    glb->online_schedulers = 1;
+#endif
+    const uint8_t *beams[] = { other_beam, beam };
+    const size_t beam_lens[] = { other_beam_len, beam_len };
+    Module *mod = NULL;
+    for (size_t i = 0; i < 2; i++) {
+        if (beam_lens[i] == 0) {
+            continue;
+        }
+        mod = module_new_from_iff_binary(glb, beams[i], beam_lens[i]);
+        if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+            globalcontext_destroy(glb);
+            return false;
+        }
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(mod) || IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->leader = 1;
+    context_execute_loop(ctx, mod, "start", 0);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_write_term_desc(&writer, ctx->x[0], glb, 0);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    *out_len = writer.pos;
+    return ok;
+}
+
 // Loads a BEAM binary, queries module_get_type_by_index for every index in
 // the input array, and writes: a load success byte, then one term descriptor
 // per query. A failed module load writes a single 0 byte.

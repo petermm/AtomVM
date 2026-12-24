@@ -11,6 +11,7 @@ use big::Big;
 use ephyra::{Gen, GenExt, Source};
 
 pub mod big;
+pub mod bytecode;
 
 pub mod ffi {
     unsafe extern "C" {
@@ -675,6 +676,15 @@ pub mod ffi {
         pub fn avm_shim_code_load_binary(
             beam: *const u8,
             beam_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_module_run(
+            beam: *const u8,
+            beam_len: usize,
+            other_beam: *const u8,
+            other_beam_len: usize,
             out: *mut u8,
             out_cap: usize,
             out_len: *mut usize,
