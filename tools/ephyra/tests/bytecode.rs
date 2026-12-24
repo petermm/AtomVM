@@ -5,6 +5,9 @@ use atomvm_ephyra::bytecode::{
     encode_external_fun, encode_fun_call_module, encode_receive_module, fun_call_cases,
     fun_call_expected, receive_cases, receive_expected, Arg, FunCallCase, Module, ReceiveCase,
 };
+use atomvm_ephyra::bytecode::binary::{
+    binary_cases, binary_expected, encode_binary_module, BinaryCase,
+};
 use atomvm_ephyra::bytecode::data::{data_cases, data_expected, encode_data_module, DataCase};
 use atomvm_ephyra::{ffi, parse_compare_desc_prefix, CompareTerm};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -82,6 +85,13 @@ fn data_instructions_match_model(case: DataCase) {
     for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         assert_eq!(actual, expected, "register={i} case={case:?}");
     }
+}
+
+#[ephyra::test(gen = binary_cases())]
+fn binary_instructions_match_model(case: BinaryCase) {
+    let actual = run_desc(&encode_binary_module(&case), &[], format!("{case:?}"));
+    let expected = binary_expected(&case);
+    assert_eq!(actual, expected, "case={case:?}");
 }
 
 /// `erlang` with `apply/2`, for a fun without arguments.

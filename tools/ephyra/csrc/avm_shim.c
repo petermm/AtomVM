@@ -2175,6 +2175,9 @@ struct AvmShimDescWriter
     uint8_t *out;
     size_t cap;
     size_t pos;
+    // Clear the bits of a bitstring after the last one, that are not a part of
+    // the term
+    bool clear_unused_bits;
 };
 
 static bool avm_shim_desc_write(
@@ -2366,10 +2369,15 @@ static bool avm_shim_write_term_desc(
         if (len > 65535) {
             return false;
         }
+        uint8_t last = (uint8_t) data[len - 1];
+        if (writer->clear_unused_bits) {
+            last &= (uint8_t) (0xFF << (8 - bits % 8));
+        }
         return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_BITSTRING)
             && avm_shim_desc_write_u8(writer, (uint8_t) (bits % 8))
             && avm_shim_desc_write_u16le(writer, (uint16_t) len)
-            && avm_shim_desc_write(writer, data, len);
+            && avm_shim_desc_write(writer, data, len - 1)
+            && avm_shim_desc_write_u8(writer, last);
     } else if (term_is_tuple(t)) {
         int arity = term_get_tuple_arity(t);
         if (arity < 0 || arity > 1024) {
@@ -5271,7 +5279,9 @@ bool avm_shim_module_run(const uint8_t *beam, size_t beam_len, const uint8_t *ot
     // No more free memory than instructions ask for
     ctx->heap_growth_strategy = MinimumHeapGrowth;
     context_execute_loop(ctx, mod, "start", 0);
-    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    struct AvmShimDescWriter writer = {
+        .out = out, .cap = out_cap, .pos = 0, .clear_unused_bits = true
+    };
     bool ok = avm_shim_write_term_desc(&writer, ctx->x[0], glb, 0);
     context_destroy(ctx);
     globalcontext_destroy(glb);
