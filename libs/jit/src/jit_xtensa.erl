@@ -4116,7 +4116,7 @@ rewrite_cp_offset(
 ) ->
     NewOffset = StreamModule:offset(Stream0) - CodeOffset,
     CPValue = NewOffset bsl 2,
-    NewMoveInstr = mov_immediate(TempReg, CPValue),
+    NewMoveInstr = mov_cp_offset(TempReg, CPValue),
     %% We reserved 15 bytes for the li instruction
     %% li generates 3 bytes (movi for small) or 6 bytes (movi+addmi) or more for large
     %% Pad with nops to fill 15 bytes
@@ -4132,6 +4132,20 @@ rewrite_cp_offset(
     EntryInstr = jit_xtensa_asm:entry(a1, ?ENTRY_FRAME_SIZE),
     Stream2 = StreamModule:append(Stream1, EntryInstr),
     State0#state{stream = Stream2}.
+
+%% The generic sequence takes 21 bytes from 2 MB of code on. Offsets in cp have
+%% 24 bits, so the upper byte fits in movi and 12 bytes are enough.
+mov_cp_offset(Reg, CPValue) when CPValue < 16#7F0000 ->
+    mov_immediate(Reg, CPValue);
+mov_cp_offset(Reg, CPValue) ->
+    {B0, R1} = split_signed_byte(CPValue),
+    {B1, B2} = split_signed_byte(R1),
+    <<
+        (jit_xtensa_asm:movi(Reg, B2))/binary,
+        (jit_xtensa_asm:slli(Reg, Reg, 16))/binary,
+        (jit_xtensa_asm:addmi(Reg, Reg, B1 * 256))/binary,
+        (jit_xtensa_asm:addi(Reg, Reg, B0))/binary
+    >>.
 
 set_bs(
     #state{stream_module = StreamModule, stream = Stream0, regs = Regs0} = State0,

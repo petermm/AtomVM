@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added aarch64 JIT support for returns more than 1 MiB after the start of the native code
 - Added `{ipv4, {Address, Netmask, Gateway}}` to the Ethernet configuration on ESP32: a fixed
   address instead of DHCP, for a cable to a field network while STA or PPP carry the default route
+- Added xtensa JIT support for modules with more than 2 MiB of native code
 - Added PPP over a UART to the `network` module on ESP32 (opt-in with `CONFIG_AVM_ENABLE_PPP=y`,
   which needs `CONFIG_LWIP_PPP_SUPPORT=y`): `{ppp, [...]}` in `network:start/1` runs the link on a
   UART whose other end is ready for it, such as a cellular modem the application has dialed
