@@ -2060,7 +2060,7 @@ static term build_datetime_from_tm(Context *ctx, struct tm *broken_down_time)
     term time_tuple = term_alloc_tuple(3, &ctx->heap);
     term date_time_tuple = term_alloc_tuple(2, &ctx->heap);
 
-    term_put_tuple_element(date_tuple, 0, term_from_int11(1900 + broken_down_time->tm_year));
+    term_put_tuple_element(date_tuple, 0, term_from_int((avm_int_t) 1900 + broken_down_time->tm_year));
     term_put_tuple_element(date_tuple, 1, term_from_int11(broken_down_time->tm_mon + 1));
     term_put_tuple_element(date_tuple, 2, term_from_int11(broken_down_time->tm_mday));
 
@@ -2232,35 +2232,41 @@ term nif_erlang_timestamp_0(Context *ctx, int argc, term argv[])
 
 term nif_calendar_system_time_to_universal_time_2(Context *ctx, int argc, term argv[])
 {
-    UNUSED(ctx);
     UNUSED(argc);
 
-    struct timespec ts;
+    VALIDATE_VALUE(argv[0], term_is_int64);
+    int64_t value = term_to_int64(argv[0]);
 
-    avm_int64_t value = term_maybe_unbox_int64(argv[0]);
-
+    int64_t units_per_second;
     if (argv[1] == SECOND_ATOM) {
-        ts.tv_sec = (time_t) value;
-        ts.tv_nsec = 0;
-
+        units_per_second = 1;
     } else if (argv[1] == MILLISECOND_ATOM) {
-        ts.tv_sec = (time_t) (value / 1000);
-        ts.tv_nsec = (value % 1000) * 1000000;
-
+        units_per_second = 1000;
     } else if (argv[1] == MICROSECOND_ATOM) {
-        ts.tv_sec = (time_t) (value / 1000000);
-        ts.tv_nsec = (value % 1000000) * 1000;
-
+        units_per_second = 1000000;
     } else if (argv[1] == NANOSECOND_ATOM || argv[1] == NATIVE_ATOM) {
-        ts.tv_sec = (time_t) (value / INT64_C(1000000000));
-        ts.tv_nsec = value % INT64_C(1000000000);
-
+        units_per_second = INT64_C(1000000000);
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
 
+    // Round down, also before 1970
+    int64_t seconds = value / units_per_second;
+    if (value % units_per_second < 0) {
+        seconds--;
+    }
+    time_t time = (time_t) seconds;
     struct tm broken_down_time;
-    return build_datetime_from_tm(ctx, gmtime_r(&ts.tv_sec, &broken_down_time));
+    // gmtime_r fails if the year does not fit
+    if (UNLIKELY((int64_t) time != seconds || IS_NULL_PTR(gmtime_r(&time, &broken_down_time)))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    int64_t year = INT64_C(1900) + broken_down_time.tm_year;
+    if (UNLIKELY(year < MIN_NOT_BOXED_INT || year > MAX_NOT_BOXED_INT)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
+    return build_datetime_from_tm(ctx, &broken_down_time);
 }
 
 static term nif_os_getenv_1(Context *ctx, int argc, term argv[])

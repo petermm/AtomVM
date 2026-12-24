@@ -126,11 +126,37 @@ test_system_time_to_universal_time() ->
     {{2023, 7, 8}, {20, 19, 39}} = calendar:system_time_to_universal_time(1688847579, second),
 
     {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1, second),
+    % Times before 1970 are rounded down too
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1, millisecond),
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1000, millisecond),
+    {{1969, 12, 31}, {23, 59, 58}} = calendar:system_time_to_universal_time(-1001, millisecond),
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1, microsecond),
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1, nanosecond),
+
+    ok = test_universal_time_large_year(),
+    ok = test_universal_time_badarg(),
 
     ok = test_nanosecond_universal_time(),
     ok = test_native_universal_time(),
 
     ok.
+
+test_universal_time_large_year() ->
+    % The year does not fit in 16 bits. Platforms with a 32-bit time_t raise badarg.
+    try calendar:system_time_to_universal_time(id(971890963200), second) of
+        {{32768, 1, 1}, {0, 0, 0}} -> ok
+    catch
+        error:badarg -> ok
+    end.
+
+test_universal_time_badarg() ->
+    ok = expect(fun() -> calendar:system_time_to_universal_time(id(1.5), second) end, badarg),
+    ok = expect(fun() -> calendar:system_time_to_universal_time(id(foo), second) end, badarg),
+    ok = expect(fun() -> calendar:system_time_to_universal_time(id({1}), second) end, badarg),
+    ok = expect(fun() -> calendar:system_time_to_universal_time(0, id(foo)) end, badarg),
+    ok.
+
+id(X) -> X.
 
 test_nanosecond_system_time() ->
     ok = test_system_time(nanosecond, 1).

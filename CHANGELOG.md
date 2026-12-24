@@ -300,6 +300,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `badarg`, as Erlang/OTP does
 - `socket:send/2,3` and `socket:sendto/3,4` on a socket that was closed now return
   `{error, closed}`, as in OTP, instead of `{error, ebadf}`
+- Fixed `calendar:system_time_to_universal_time/2` crashing the VM, or returning a wrong date, when
+  the time is not an integer or is out of range, and rounding times before 1970 up
 - Fixed a use-after-free in `socket:shutdown/2` with `read_write` on lwIP (Raspberry Pi Pico W):
   lwIP can free the pcb right away, e.g. when there is unread data, and its callbacks were
   detached afterwards
