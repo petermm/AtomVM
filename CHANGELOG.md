@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{error, econnreset}` because lwIP reports a RST during the handshake as a reset. It may also
   return `{error, econnreset}` when the peer accepts and immediately resets, where it previously
   returned `ok` and the error surfaced on the first `recv` or `send`; this is the OTP behaviour
+- `lists:keyfind/3` and `lists:keymember/3` now compare keys with `==`, as in OTP: `1` finds
+  `{1.0}`
 - Functions that report a POSIX error (such as `socket` and `atomvm:posix_*`) return
   `econnrefused`, `econnreset`, `econnaborted`, `etimedout`, `ehostunreach`, `enetunreach`,
   `enetdown`, `eaddrnotavail`, `ealready` and `eisconn` as atoms instead of the errno number
