@@ -106,12 +106,10 @@ test_external_funs() ->
         [
             begin
                 {BadPid, BadRef} = spawn_opt(Fun, [monitor]),
-                {Reason, Stack} = child_down(BadPid, BadRef),
-                % AtomVM does not add the fun and its arguments to the reason
-                true = Reason =:= badarity orelse Reason =:= {badarity, {Fun, []}},
+                {{badarity, {Fun, []}}, Stack} = child_down(BadPid, BadRef),
                 true = is_list(Stack)
             end
-         || Fun <- [fun(X) -> {Captured, X} end, fun ?MODULE:f/1]
+         || Fun <- [fun(X) -> {Captured, X} end, fun ?MODULE:f/1, fun erlang:abs/1]
         ],
         ok
     after
