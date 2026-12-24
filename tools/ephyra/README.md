@@ -217,6 +217,11 @@ existing C test suite.
   Some NIFs are called in the same way: `make_tuple/2`, `delete_element/2`,
   `binary:copy/1,2`, `atom_to_binary/1,2` and
   `calendar:system_time_to_universal_time/2`.
+- `tests/bytecode.rs` runs generated modules in the interpreter. Processes
+  receive messages with valid and invalid timeouts, and the results and the
+  order of the messages left are compared with a model. Other tests spawn
+  external and local funs, with and without arguments. The native code of the
+  JIT is not covered.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.
