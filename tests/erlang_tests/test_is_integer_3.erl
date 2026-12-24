@@ -44,6 +44,7 @@ start() ->
     ok = test_known_bounds(),
     ok = test_bigint(),
     ok = test_errors(),
+    ok = test_dynamic(),
     0.
 
 test_small_int_interval() ->
@@ -329,6 +330,21 @@ test_errors() ->
         end,
     ok.
 
+test_dynamic() ->
+    Mod = ?MODULE:id(erlang),
+    Fun = ?MODULE:id(is_integer),
+    true = erlang:apply(Mod, Fun, [5, 0, 10]),
+    false = erlang:apply(Mod, Fun, [-1, 0, 10]),
+    false = erlang:apply(Mod, Fun, [<<"not_int">>, 0, 10]),
+    true = Mod:Fun(16#FFFFFFFFFFFFFFFF, 0, 16#FFFFFFFFFFFFFFFFFFFFFFFF),
+    exp_err =
+        try
+            erlang:apply(Mod, Fun, [5, bad, 10])
+        catch
+            error:badarg -> exp_err
+        end,
+    ok.
+
 is_integer_helper(I, A, B) when is_integer(I, A, B) ->
     _ = ?MODULE:id(I),
     true;
@@ -339,9 +355,40 @@ id(X) ->
     X.
 -else.
 
--export([start/0]).
+-export([start/0, id/1, call_only/3, call_last/3]).
 
+% Older compilers do not know that is_integer/3 is a BIF: they generate regular
+% calls to it.
 start() ->
+    case erlang:system_info(machine) of
+        "BEAM" -> ok;
+        _ -> ok = test_calls()
+    end,
     0.
+
+test_calls() ->
+    true = ?MODULE:id(erlang:is_integer(?MODULE:id(5), 0, 10)),
+    false = ?MODULE:id(erlang:is_integer(?MODULE:id(11), 0, 10)),
+    true = ?MODULE:call_only(5, 0, 10),
+    false = ?MODULE:call_only(-1, 0, 10),
+    true = ?MODULE:call_last(5, 0, 10),
+    false = ?MODULE:call_last(a, 0, 10),
+    exp_err =
+        try
+            ?MODULE:call_last(5, bad, 10)
+        catch
+            error:badarg -> exp_err
+        end,
+    ok.
+
+call_only(I, A, B) ->
+    erlang:is_integer(I, A, B).
+
+call_last(I, A, B) ->
+    ?MODULE:id(I),
+    erlang:is_integer(I, A, B).
+
+id(X) ->
+    X.
 
 -endif.
