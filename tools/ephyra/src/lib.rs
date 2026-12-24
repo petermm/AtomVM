@@ -6969,13 +6969,18 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
                             CompareTerm::Int(g.int(-5i64..=5)),
                             CompareTerm::Int(g.int(-5i64..=5)),
                         ]),
-                        3 => CompareTerm::List(
-                            vec![
-                                CompareTerm::Tuple(vec![gen_pos(g), gen_incr(g)]),
-                                CompareTerm::Tuple(vec![gen_pos(g), gen_incr(g)]),
-                            ],
-                            Box::new(CompareTerm::Nil),
-                        ),
+                        3 => {
+                            let gen_item = |g: &mut Source| match g.index(6) {
+                                0 => gen_compare_leaf(g),
+                                _ => CompareTerm::Tuple(vec![gen_pos(g), gen_incr(g)]),
+                            };
+                            let items = vec![gen_item(g), gen_item(g)];
+                            let tail = match g.index(6) {
+                                0 => CompareTerm::Atom(b"x".to_vec()),
+                                _ => CompareTerm::Nil,
+                            };
+                            CompareTerm::List(items, Box::new(tail))
+                        }
                         _ => CompareTerm::Atom(b"x".to_vec()),
                     };
                     let default = if g.bool_with(0.5) {
