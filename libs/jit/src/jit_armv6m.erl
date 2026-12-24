@@ -4213,6 +4213,20 @@ return_labels_and_lines(
     ),
     State#state{stream = Stream1}.
 
+%% Load the byte offset of a y register. movs only takes 8-bit immediates.
+y_reg_offset(Reg, Y) when Y * 4 =< 255 ->
+    jit_armv6m_asm:movs(Reg, Y * 4);
+y_reg_offset(Reg, Y) when Y =< 255 ->
+    I1 = jit_armv6m_asm:movs(Reg, Y),
+    I2 = jit_armv6m_asm:lsls(Reg, Reg, 2),
+    <<I1/binary, I2/binary>>;
+y_reg_offset(Reg, Y) ->
+    I1 = jit_armv6m_asm:movs(Reg, Y bsr 8),
+    I2 = jit_armv6m_asm:lsls(Reg, Reg, 8),
+    I3 = jit_armv6m_asm:adds(Reg, Y band 16#FF),
+    I4 = jit_armv6m_asm:lsls(Reg, Reg, 2),
+    <<I1/binary, I2/binary, I3/binary, I4/binary>>.
+
 %% Helper function to generate str instruction with y_reg offset, handling large offsets
 str_y_reg(SrcReg, Y, TempReg, _AvailMask) when Y * 4 =< 124 ->
     % Small offset - use immediate addressing
@@ -4222,18 +4236,16 @@ str_y_reg(SrcReg, Y, TempReg, _AvailMask) when Y * 4 =< 124 ->
 str_y_reg(SrcReg, Y, TempReg1, AvailMask) when AvailMask =/= 0 ->
     % Large offset - use register arithmetic with second available register
     TempReg2 = first_avail(AvailMask),
-    Offset = Y * 4,
     I1 = jit_armv6m_asm:ldr(TempReg1, ?Y_REGS),
-    I2 = jit_armv6m_asm:movs(TempReg2, Offset),
+    I2 = y_reg_offset(TempReg2, Y),
     I3 = jit_armv6m_asm:add(TempReg2, TempReg1),
     I4 = jit_armv6m_asm:str(SrcReg, {TempReg2, 0}),
     <<I1/binary, I2/binary, I3/binary, I4/binary>>;
 str_y_reg(SrcReg, Y, TempReg1, 0) ->
     % Large offset - no additional registers available, use IP_REG as second temp
-    Offset = Y * 4,
     I1 = jit_armv6m_asm:ldr(TempReg1, ?Y_REGS),
     I2 = jit_armv6m_asm:mov(?IP_REG, TempReg1),
-    I3 = jit_armv6m_asm:movs(TempReg1, Offset),
+    I3 = y_reg_offset(TempReg1, Y),
     I4 = jit_armv6m_asm:add(TempReg1, ?IP_REG),
     I5 = jit_armv6m_asm:str(SrcReg, {TempReg1, 0}),
     <<I1/binary, I2/binary, I3/binary, I4/binary, I5/binary>>.
@@ -4261,9 +4273,8 @@ ldr_y_reg(
 ) when AvailMask =/= 0 ->
     % Large offset - use DstReg as second temp register for arithmetic
     TempReg = first_avail(AvailMask),
-    Offset = Y * 4,
     I1 = jit_armv6m_asm:ldr(TempReg, ?Y_REGS),
-    I2 = jit_armv6m_asm:movs(DstReg, Offset),
+    I2 = y_reg_offset(DstReg, Y),
     I3 = jit_armv6m_asm:add(DstReg, TempReg),
     I4 = jit_armv6m_asm:ldr(DstReg, {DstReg, 0}),
     Code = <<I1/binary, I2/binary, I3/binary, I4/binary>>,
@@ -4287,10 +4298,9 @@ ldr_y_reg(
 ) ->
     % Large offset, no registers available - use IP_REG as temp register
     % Note: IP_REG (r12) can only be used with mov, not ldr directly
-    Offset = Y * 4,
     I1 = jit_armv6m_asm:ldr(DstReg, ?Y_REGS),
     I2 = jit_armv6m_asm:mov(?IP_REG, DstReg),
-    I3 = jit_armv6m_asm:movs(DstReg, Offset),
+    I3 = y_reg_offset(DstReg, Y),
     I4 = jit_armv6m_asm:add(DstReg, ?IP_REG),
     I5 = jit_armv6m_asm:ldr(DstReg, {DstReg, 0}),
     Code = <<I1/binary, I2/binary, I3/binary, I4/binary, I5/binary>>,
