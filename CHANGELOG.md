@@ -60,6 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `.avm` files, binaries and the pack embedded in an escript must now end exactly with the pack
   terminator: data after the end of the pack (for example a padded partition dump passed to
   `atomvm:add_avm_pack_binary/2`) is rejected when loaded
+- `base64:decode/2` with `padding => false` now raises `badarg` for too many or too few characters
+  before `=`, and no longer adds a zero byte when only one of two `=` is missing
 - ESP32, STM32 and RP2 builds now enable `AVM_MINIMAL_OPCODES` by default: modules compiled with
   the `no_bs_create_bin`, `no_bs_match` or `no_ssa_opt_bs_ensure` compiler options can abort with
   `Undecoded opcode` unless the VM is built with `-DAVM_MINIMAL_OPCODES=OFF`
