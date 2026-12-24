@@ -1053,3 +1053,51 @@ bool bitstring_insert_f64(
     f64.fvalue = value;
     return bitstring_write_float_bits(dst_bin, offset, f64.bits, 64, bs_flags);
 }
+
+// Convert an integer that is not boxed to float32 with a single rounding, as
+// OTP does.
+static bool bitstring_insert_int_f32(
+    term dst_bin, size_t offset, avm_int_t value, enum BitstringFlags bs_flags)
+{
+#ifndef AVM_USE_SINGLE_PRECISION
+    uint64_t magnitude = value < 0 ? -(uint64_t) value : (uint64_t) value;
+    if (magnitude > (UINT64_C(1) << 53)) {
+        // Keep only bits that fit in a double, so that converting to it is
+        // exact. Bit 11 is far below the last bit of a float32: setting it when
+        // lower bits are lost still rounds to the right side of a tie.
+        bool inexact = (magnitude & 0x7FF) != 0;
+        magnitude = (magnitude & ~UINT64_C(0x7FF)) | ((uint64_t) inexact << 11);
+        double rounded = (double) magnitude;
+        return bitstring_insert_f32(dst_bin, offset, value < 0 ? -rounded : rounded, bs_flags);
+    }
+#endif
+    return bitstring_insert_f32(dst_bin, offset, (avm_float_t) value, bs_flags);
+}
+
+bool bitstring_insert_float(
+    term dst_bin, size_t offset, term value, size_t size_bits, enum BitstringFlags bs_flags)
+{
+    if (size_bits == 32 && term_is_int(value)) {
+        return bitstring_insert_int_f32(dst_bin, offset, term_to_int(value), bs_flags);
+    }
+
+    avm_float_t float_value = 0;
+    if (term_is_float(value)) {
+        float_value = term_to_float(value);
+    } else if (term_is_any_integer(value)) {
+        float_value = term_conv_to_float(value);
+    } else {
+        return false;
+    }
+
+    switch (size_bits) {
+        case 16:
+            return bitstring_insert_f16(dst_bin, offset, float_value, bs_flags);
+        case 32:
+            return bitstring_insert_f32(dst_bin, offset, float_value, bs_flags);
+        case 64:
+            return bitstring_insert_f64(dst_bin, offset, float_value, bs_flags);
+        default:
+            return false;
+    }
+}

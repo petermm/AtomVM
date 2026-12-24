@@ -246,6 +246,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   on targets whose float conversion shims flush denormals (such as RP2040)
 - Fixed `:16/float` segments rounding ties away from zero and truncating subnormals, instead of
   rounding to the nearest value and ties to even
+- Fixed `:32/float` segments rounding integers above 2^53 twice
 - Fixed float segments at a bit offset that is not a multiple of 8, which raised `badarg` on
   construction and did not match
 - Fixed a crash with the JIT when a process was spawned while another one was being killed: the new
