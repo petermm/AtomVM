@@ -1515,6 +1515,40 @@ int context_get_catch_label(Context *ctx, Module **mod)
     return 0;
 }
 
+term context_make_badarity(Context *ctx, term fun, unsigned int args_count)
+{
+    // Extended registers are always roots. There is a register more than MAX_REG for the fun.
+    unsigned int live = MINI(args_count, MAX_REG);
+    ctx->x[live] = fun;
+    size_t heap_size = LIST_SIZE(args_count, 0) + 2 * TUPLE_SIZE(2);
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, heap_size, live + 1, ctx->x, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        return OUT_OF_MEMORY_ATOM;
+    }
+
+    term args = term_nil();
+    for (unsigned int i = args_count; i > MAX_REG; i--) {
+        struct ListHead *item;
+        LIST_FOR_EACH (item, &ctx->extended_x_regs) {
+            struct ExtendedRegister *ext_reg = GET_LIST_ENTRY(item, struct ExtendedRegister, head);
+            if (ext_reg->index == i - 1) {
+                args = term_list_prepend(ext_reg->value, args, &ctx->heap);
+                break;
+            }
+        }
+    }
+    for (unsigned int i = live; i > 0; i--) {
+        args = term_list_prepend(ctx->x[i - 1], args, &ctx->heap);
+    }
+
+    term call = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(call, 0, ctx->x[live]);
+    term_put_tuple_element(call, 1, args);
+    term reason = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(reason, 0, BADARITY_ATOM);
+    term_put_tuple_element(reason, 1, call);
+    return reason;
+}
+
 COLD_FUNC void context_dump(Context *ctx)
 {
     GlobalContext *glb = ctx->global;
