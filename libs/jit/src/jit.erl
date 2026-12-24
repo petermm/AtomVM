@@ -2769,7 +2769,7 @@ first_pass_bs_create_bin_compute_size(
     {MSt3, SizeValue} = term_to_int(Size, 0, MMod, MSt2),
     MSt5 =
         if
-            is_integer(SizeValue) andalso SizeValue > 0 ->
+            is_integer(SizeValue) andalso SizeValue >= 0 ->
                 MSt3;
             is_integer(SizeValue) andalso Fail =:= 0 ->
                 MMod:call_primitive_last(MSt3, ?PRIM_RAISE_ERROR, [
@@ -2797,7 +2797,7 @@ first_pass_bs_create_bin_compute_size(
     {MSt3, SizeValue} = term_to_int(Size, 0, MMod, MSt2),
     MSt5 =
         if
-            is_integer(SizeValue) andalso SizeValue > 0 ->
+            is_integer(SizeValue) andalso SizeValue >= 0 ->
                 MSt3;
             is_integer(SizeValue) andalso Fail =:= 0 ->
                 MMod:call_primitive_last(MSt3, ?PRIM_RAISE_ERROR, [
@@ -2893,10 +2893,14 @@ first_pass_bs_create_bin_insert_value(
 ) ->
     % term_to_int can raise a badarg and use a temp register for this, start
     % with it.
-    {MSt1, SizeValue} = term_to_int(Size, Fail, MMod, MSt0),
-    {MSt2, SrcReg} = MMod:move_to_native_register(MSt1, Src),
-    {MSt3, FlagsValue} = decode_flags_list(Flags, MMod, MSt2),
-    MSt4 = MMod:mul(MSt3, SizeValue, SegmentUnit),
+    {MSt1, RawSize} = term_to_int(Size, Fail, MMod, MSt0),
+    {MSt2, SizeValue} =
+        if
+            is_integer(RawSize) -> {MSt1, RawSize * SegmentUnit};
+            true -> {MMod:mul(MSt1, RawSize, SegmentUnit), RawSize}
+        end,
+    {MSt3, SrcReg} = MMod:move_to_native_register(MSt2, Src),
+    {MSt4, FlagsValue} = decode_flags_list(Flags, MMod, MSt3),
     {MSt5, BoolResult} = MMod:call_primitive(MSt4, ?PRIM_BITSTRING_INSERT_INTEGER, [
         CreatedBin, Offset, {free, SrcReg}, SizeValue, {free, FlagsValue}
     ]),
