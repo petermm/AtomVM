@@ -1484,6 +1484,9 @@ static bool avm_shim_take_u64le(const uint8_t **p, const uint8_t *end, uint64_t 
     return true;
 }
 
+// More nested lists than TempStack stores without allocating memory
+#define AVM_SHIM_MAX_DESC_DEPTH 24
+
 static bool avm_shim_add_heap_bound(size_t *bound, size_t add)
 {
     if (add > AVM_SHIM_MAX_TERM_HEAP_TERMS || *bound > AVM_SHIM_MAX_TERM_HEAP_TERMS - add) {
@@ -1496,7 +1499,7 @@ static bool avm_shim_add_heap_bound(size_t *bound, size_t add)
 static bool avm_shim_external_desc_heap_bound(
     const uint8_t **p, const uint8_t *end, int depth, size_t *bound, bool allow_special)
 {
-    if (depth > 8) {
+    if (depth > AVM_SHIM_MAX_DESC_DEPTH) {
         return false;
     }
     uint8_t tag;
@@ -1647,7 +1650,7 @@ static term avm_shim_build_bigint(
 static term avm_shim_build_external_desc(
     const uint8_t **p, const uint8_t *end, Heap *heap, GlobalContext *glb, int depth)
 {
-    if (depth > 8) {
+    if (depth > AVM_SHIM_MAX_DESC_DEPTH) {
         return term_invalid_term();
     }
     uint8_t tag;
@@ -2233,7 +2236,7 @@ static bool avm_shim_write_ext_tuple_prefix(
 static bool avm_shim_write_term_desc(
     struct AvmShimDescWriter *writer, term t, GlobalContext *glb, int depth)
 {
-    if (depth > 8) {
+    if (depth > AVM_SHIM_MAX_DESC_DEPTH) {
         return false;
     }
     if (term_is_nil(t)) {
@@ -2389,7 +2392,7 @@ static bool avm_shim_write_term_desc(
         for (term cell = t; term_is_nonempty_list(cell); cell = term_get_list_tail(cell)) {
             count++;
             tail = term_get_list_tail(cell);
-            if (count > 256) {
+            if (count > 4096) {
                 return false;
             }
         }
@@ -7252,12 +7255,12 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 // the end of the heap. Each call appends:
 //   0 and the result, 1 and the reason of the error, 2 when the BIF failed
 //   with a fail label, or 3 when it also raised with a fail label
-//   1 if a BIF that looks up an existing atom did not free memory, 0 otherwise
+//   1 if a call that should not keep memory did not free it, 0 otherwise
 //   a tuple with the arguments, that must be unchanged after the call, or []
 //   if it raised or is a NIF
 // where terms are the length of a descriptor as u16le and the descriptor.
 #define AVM_SHIM_BIF_DESC_FUN 13
-#define AVM_SHIM_BIF_MAX_ARGS 3
+#define AVM_SHIM_BIF_MAX_ARGS 4
 
 // Number of blocks allocated and not freed by the current thread during a call.
 // Tests run in several threads, so counters of the whole process do not work.
@@ -7412,10 +7415,6 @@ static bool avm_shim_bif_step(
     int block_count = 0;
     avm_shim_count_blocks(&block_count);
     term result = avm_shim_bif_call(ctx, func, fail_label, argc, live);
-    avm_shim_count_blocks(NULL);
-    // Other BIFs can allocate a new heap, or atoms
-    bool leaked = strstr(name, "_existing_atom") && block_count > 0;
-
     bool failed = term_is_invalid_term(result);
     bool raised = ctx->exception_class != 0;
     uint8_t kind = !failed ? 0 : !fail_label ? 1 : !raised ? 2 : 3;
@@ -7429,9 +7428,14 @@ static bool avm_shim_bif_step(
     ctx->x[0] = kind == 1 || func->type == NIFFunctionType ? term_nil() : ctx->x[argc];
     ctx->x[1] = failed ? ctx->exception_reason : result;
     // A garbage collection also checks that these terms are well formed
-    if (memory_ensure_free_with_roots(ctx, 0, 2, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK) {
+    bool gc_ok = memory_ensure_free_with_roots(ctx, 0, 2, ctx->x, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK;
+    avm_shim_count_blocks(NULL);
+    if (!gc_ok) {
         return false;
     }
+    // Other calls can allocate atoms, or a binary that is not on the heap
+    bool leaked = block_count > 0
+        && (kind == 1 || strstr(name, "_existing_atom") || strncmp(name, "lists:", 6) == 0);
     return avm_shim_desc_write_u8(writer, kind)
         && (kind > 1 || avm_shim_bif_write_term(writer, ctx->x[1], glb))
         && avm_shim_desc_write_u8(writer, leaked ? 1 : 0)

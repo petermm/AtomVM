@@ -3093,7 +3093,7 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
             }
         }
         CompareTerm::List(heads, tail) => {
-            debug_assert!(!heads.is_empty() && heads.len() <= 256);
+            debug_assert!(!heads.is_empty() && heads.len() <= 4096);
             out.push(EXT_DESC_LIST);
             out.extend_from_slice(&(heads.len() as u16).to_le_bytes());
             for head in heads {
@@ -12511,15 +12511,251 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 7] = [
+pub const NIF_NAMES: [&str; 47] = [
+    "base64:decode/1",
+    "base64:decode/2",
+    "base64:decode_to_string/1",
+    "base64:decode_to_string/2",
+    "base64:encode/1",
+    "base64:encode/2",
+    "base64:encode_to_string/1",
+    "base64:encode_to_string/2",
+    "binary:at/2",
     "binary:copy/1",
     "binary:copy/2",
+    "binary:first/1",
+    "binary:last/1",
+    "binary:longest_common_prefix/1",
+    "binary:match/2",
+    "binary:match/3",
+    "binary:part/3",
+    "binary:replace/3",
+    "binary:replace/4",
+    "binary:split/2",
+    "binary:split/3",
     "calendar:system_time_to_universal_time/2",
+    "erlang:++/2",
+    "erlang:--/2",
     "erlang:atom_to_binary/1",
     "erlang:atom_to_binary/2",
+    "erlang:binary_to_list/1",
+    "erlang:bitstring_to_list/1",
+    "erlang:crc32/1",
+    "erlang:crc32/2",
+    "erlang:crc32_combine/3",
     "erlang:delete_element/2",
+    "erlang:insert_element/3",
+    "erlang:iolist_size/1",
+    "erlang:iolist_to_binary/1",
+    "erlang:list_to_binary/1",
+    "erlang:list_to_tuple/1",
     "erlang:make_tuple/2",
+    "erlang:setelement/3",
+    "erlang:split_binary/2",
+    "erlang:tuple_to_list/1",
+    "lists:flatten/1",
+    "lists:keyfind/3",
+    "lists:keymember/3",
+    "lists:member/2",
+    "lists:reverse/1",
+    "lists:reverse/2",
 ];
+
+fn nif_list(items: Vec<CompareTerm>, tail: CompareTerm) -> CompareTerm {
+    if items.is_empty() {
+        tail
+    } else {
+        CompareTerm::List(items, Box::new(tail))
+    }
+}
+
+/// Mostly the end of a proper list.
+fn gen_nif_tail(g: &mut Source) -> CompareTerm {
+    if g.bool_with(0.1) {
+        gen_compare_leaf(g)
+    } else {
+        CompareTerm::Nil
+    }
+}
+
+/// Text with many matches of the patterns of `gen_nif_pattern`.
+fn gen_nif_text(g: &mut Source) -> Vec<u8> {
+    let len = if g.bool_with(0.7) {
+        g.int(0usize..=12)
+    } else {
+        g.int(60usize..=140)
+    };
+    (0..len).map(|_| *g.pick(b"aaab")).collect()
+}
+
+fn gen_nif_pattern(g: &mut Source) -> CompareTerm {
+    let len = if g.bool_with(0.05) { 0 } else { g.int(1usize..=4) };
+    CompareTerm::Binary((0..len).map(|_| *g.pick(b"aab")).collect())
+}
+
+fn gen_nif_patterns(g: &mut Source) -> CompareTerm {
+    if g.bool_with(0.5) {
+        return gen_nif_pattern(g);
+    }
+    let count = g.int(0usize..=4);
+    let patterns = (0..count).map(|_| gen_nif_pattern(g)).collect();
+    nif_list(patterns, gen_nif_tail(g))
+}
+
+/// A position and a length, mostly in a binary of this size.
+fn gen_nif_range(g: &mut Source, size: usize) -> [CompareTerm; 2] {
+    let size = size as i64;
+    let pos = g.int(0i64..=size);
+    let len = g.int(-pos..=size - pos);
+    let (pos, len) = match g.index(8) {
+        0 => (pos + g.int(-2i64..=2), len + g.int(-2i64..=2)),
+        1 => (pos, *g.pick(&[-(1i64 << 59), (1 << 59) - 1, i64::MIN, i64::MAX])),
+        _ => (pos, len),
+    };
+    [CompareTerm::Int(pos), CompareTerm::Int(len)]
+}
+
+fn gen_nif_options(g: &mut Source, names: &[&str]) -> CompareTerm {
+    let count = g.int(0usize..=3);
+    let options = (0..count)
+        .map(|_| CompareTerm::Atom(g.pick(names).as_bytes().to_vec()))
+        .collect();
+    nif_list(options, gen_nif_tail(g))
+}
+
+fn gen_nif_iolist(g: &mut Source, depth: usize) -> CompareTerm {
+    let count = g.int(0usize..=4);
+    let piece = |g: &mut Source| {
+        let len = if g.bool_with(0.1) { 64 } else { g.int(0usize..=5) };
+        CompareTerm::Binary(draw_bytes(g, len))
+    };
+    let items = (0..count)
+        .map(|_| match g.index(16) {
+            0 => CompareTerm::Int(*g.pick(&[-1i64, 256, 1 << 32])),
+            1..=3 if depth < 3 => gen_nif_iolist(g, depth + 1),
+            4..=8 => piece(g),
+            _ => CompareTerm::Int(g.int(0i64..=255)),
+        })
+        .collect();
+    let tail = match g.index(8) {
+        0 => piece(g),
+        1 => gen_nif_tail(g),
+        _ => CompareTerm::Nil,
+    };
+    nif_list(items, tail)
+}
+
+fn gen_nif_iodata(g: &mut Source) -> CompareTerm {
+    if g.bool_with(0.5) {
+        let len = g.int(0usize..=100);
+        CompareTerm::Binary(draw_bytes(g, len))
+    } else {
+        gen_nif_iolist(g, 0)
+    }
+}
+
+fn gen_nif_crc(g: &mut Source) -> i64 {
+    match g.index(8) {
+        0 => *g.pick(&[-1i64, 0, u32::MAX as i64, 1 << 32]),
+        _ => g.int(0i64..=u32::MAX as i64),
+    }
+}
+
+/// Encoded data, with the right number of `=` most of the time.
+fn gen_nif_base64(g: &mut Source) -> CompareTerm {
+    let len = if g.bool_with(0.7) { g.int(0usize..=9) } else { g.int(80usize..=100) };
+    let urlsafe = g.bool_with(0.3);
+    let mut text: Vec<u8> = (0..len)
+        .map(|_| *g.pick(if urlsafe { b"ABgz09-_" } else { b"ABgz09+/" }))
+        .collect();
+    if g.bool_with(0.1) && len > 0 {
+        let i = g.int(0usize..len);
+        text[i] = *g.pick(b"= %\xff\0");
+    }
+    let padding = match g.index(4) {
+        0 => g.int(0usize..=4),
+        1 => 0,
+        _ => (4 - len % 4) % 4,
+    };
+    text.extend(vec![b'='; padding]);
+    if g.bool_with(0.6) {
+        return CompareTerm::Binary(text);
+    }
+    let split = g.int(0usize..=text.len());
+    let mut items: Vec<CompareTerm> =
+        text[..split].iter().map(|&c| CompareTerm::Int(c as i64)).collect();
+    items.push(CompareTerm::Binary(text[split..].to_vec()));
+    nif_list(items, gen_nif_tail(g))
+}
+
+fn gen_nif_base64_options(g: &mut Source) -> CompareTerm {
+    if g.bool_with(0.05) {
+        return gen_compare_leaf(g);
+    }
+    let atom = |name: &str| CompareTerm::Atom(name.as_bytes().to_vec());
+    // Keys in order
+    let mut entries = Vec::new();
+    if g.bool_with(0.5) {
+        let mode = *g.pick(&["standard", "urlsafe", "other"]);
+        entries.push((atom("mode"), atom(mode)));
+    }
+    if g.bool_with(0.7) {
+        let padding = *g.pick(&["true", "false", "false", "other"]);
+        entries.push((atom("padding"), atom(padding)));
+    }
+    CompareTerm::Map(entries)
+}
+
+/// A list with nested lists. Each level can have elements after the next one,
+/// that a traversal has to remember.
+fn gen_nif_deep_list(g: &mut Source) -> CompareTerm {
+    let levels = if g.bool_with(0.3) { g.int(8usize..=20) } else { g.int(0usize..=4) };
+    let items = |g: &mut Source| -> Vec<CompareTerm> {
+        let count = g.int(0usize..=2);
+        (0..count)
+            .map(|_| match g.index(4) {
+                0 => CompareTerm::Nil,
+                1 => gen_compare_term(g, 2),
+                _ => gen_compare_leaf(g),
+            })
+            .collect()
+    };
+    // Improper lists are errors, so there must be few of them
+    let tail = |g: &mut Source| {
+        if g.bool_with(0.02) {
+            gen_compare_leaf(g)
+        } else {
+            CompareTerm::Nil
+        }
+    };
+    let mut list = nif_list(items(g), tail(g));
+    for _ in 0..levels {
+        let mut level = items(g);
+        level.push(list);
+        level.extend(items(g));
+        list = nif_list(level, tail(g));
+    }
+    list
+}
+
+/// Elements that often are equal, or only differ in their type.
+fn gen_nif_similar_items(g: &mut Source, key: &CompareTerm, max: usize) -> Vec<CompareTerm> {
+    let count = g.int(0usize..=max);
+    (0..count)
+        .map(|_| match gen_bif_similar(g, &BifArg::Term(key.clone())) {
+            BifArg::Term(term) => term,
+            _ => key.clone(),
+        })
+        .collect()
+}
+
+fn gen_nif_key(g: &mut Source) -> CompareTerm {
+    match g.index(3) {
+        0 => CompareTerm::Int(g.int(-2i64..=2)),
+        1 => gen_bif_float(g),
+        _ => gen_compare_term(g, 1),
+    }
+}
 
 /// A number of elements or an index, also of tuples with too many elements.
 fn gen_nif_count(g: &mut Source) -> i64 {
@@ -12553,6 +12789,145 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 BifArg::Term(CompareTerm::Tuple(items)),
             ]
         }
+        "erlang:setelement/3" | "erlang:insert_element/3" => {
+            let arity = g.int(0usize..=8);
+            let items = (0..arity).map(|_| gen_compare_leaf(g)).collect();
+            vec![
+                int(gen_nif_count(g)),
+                BifArg::Term(CompareTerm::Tuple(items)),
+                BifArg::Term(gen_compare_term(g, 0)),
+            ]
+        }
+        "erlang:tuple_to_list/1" | "erlang:list_to_tuple/1" | "lists:reverse/1"
+        | "lists:reverse/2" | "erlang:++/2" => {
+            let count = g.int(0usize..=8);
+            let items = (0..count).map(|_| gen_compare_term(g, 1)).collect();
+            let first = if name == "erlang:tuple_to_list/1" {
+                CompareTerm::Tuple(items)
+            } else {
+                nif_list(items, gen_nif_tail(g))
+            };
+            vec![BifArg::Term(first), BifArg::Term(gen_compare_term(g, 0))]
+        }
+        "erlang:--/2" | "lists:member/2" => {
+            let key = gen_nif_key(g);
+            let first = if name == "lists:member/2" {
+                key.clone()
+            } else {
+                nif_list(gen_nif_similar_items(g, &key, 8), gen_nif_tail(g))
+            };
+            let second = nif_list(gen_nif_similar_items(g, &key, 5), gen_nif_tail(g));
+            vec![BifArg::Term(first), BifArg::Term(second)]
+        }
+        "lists:keyfind/3" | "lists:keymember/3" => {
+            let key = gen_nif_key(g);
+            let items = gen_nif_similar_items(g, &key, 6)
+                .into_iter()
+                .map(|item| match g.index(8) {
+                    0 => item,
+                    1 => CompareTerm::Tuple(vec![]),
+                    2 => CompareTerm::Tuple(vec![gen_compare_leaf(g), item]),
+                    _ => CompareTerm::Tuple(vec![item, gen_compare_leaf(g)]),
+                })
+                .collect();
+            let index = if g.bool_with(0.8) { g.int(1i64..=2) } else { gen_nif_count(g) };
+            vec![
+                BifArg::Term(key),
+                int(index),
+                BifArg::Term(nif_list(items, gen_nif_tail(g))),
+            ]
+        }
+        "lists:flatten/1" => vec![BifArg::Term(gen_nif_deep_list(g))],
+        "binary:first/1" | "binary:last/1" | "binary:at/2" | "binary:part/3"
+        | "erlang:split_binary/2" | "erlang:binary_to_list/1" | "erlang:bitstring_to_list/1" => {
+            let mut bytes = gen_nif_text(g);
+            let [pos, len] = gen_nif_range(g, bytes.len());
+            let bitstring = matches!(name, "erlang:split_binary/2" | "erlang:bitstring_to_list/1");
+            let trailing = if g.bool_with(if bitstring { 0.5 } else { 0.05 }) {
+                g.int(1usize..=7)
+            } else {
+                0
+            };
+            let first = if trailing == 0 {
+                CompareTerm::Binary(bytes)
+            } else {
+                let bits = bytes.len() * 8 + trailing;
+                bytes.push(0xa5);
+                CompareTerm::Bitstring { bytes, bits }
+            };
+            vec![BifArg::Term(first), BifArg::Term(pos), BifArg::Term(len)]
+        }
+        "binary:longest_common_prefix/1" => {
+            let mut text = gen_nif_text(g);
+            let count = g.int(0usize..=4);
+            let items = (0..count)
+                .map(|_| {
+                    if !text.is_empty() && g.bool_with(0.4) {
+                        let i = g.int(0usize..text.len());
+                        text[i] ^= 1;
+                    }
+                    let len = g.int(0usize..=text.len());
+                    CompareTerm::Binary(text[..len].to_vec())
+                })
+                .collect();
+            vec![BifArg::Term(nif_list(items, gen_nif_tail(g)))]
+        }
+        "binary:match/2" | "binary:match/3" => {
+            let text = gen_nif_text(g);
+            let count = g.int(0usize..=2);
+            let scopes = (0..count)
+                .map(|_| {
+                    CompareTerm::Tuple(vec![
+                        CompareTerm::Atom(b"scope".to_vec()),
+                        if g.bool_with(0.95) {
+                            CompareTerm::Tuple(gen_nif_range(g, text.len()).to_vec())
+                        } else {
+                            gen_compare_term(g, 1)
+                        },
+                    ])
+                })
+                .collect();
+            let options = nif_list(scopes, gen_nif_tail(g));
+            vec![
+                BifArg::Term(CompareTerm::Binary(text)),
+                BifArg::Term(gen_nif_patterns(g)),
+                BifArg::Term(options),
+            ]
+        }
+        "binary:split/2" | "binary:split/3" => vec![
+            BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
+            BifArg::Term(gen_nif_patterns(g)),
+            BifArg::Term(gen_nif_options(
+                g,
+                &["global", "global", "global", "global", "trim", "trim", "trim_all", "other"],
+            )),
+        ],
+        "binary:replace/3" | "binary:replace/4" => vec![
+            BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
+            BifArg::Term(gen_nif_pattern(g)),
+            BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
+            BifArg::Term(gen_nif_options(g, &["global", "global", "global", "trim"])),
+        ],
+        "erlang:iolist_size/1" | "erlang:iolist_to_binary/1" | "erlang:list_to_binary/1"
+        | "erlang:crc32/1" => vec![BifArg::Term(gen_nif_iodata(g))],
+        "erlang:crc32/2" => vec![int(gen_nif_crc(g)), BifArg::Term(gen_nif_iodata(g))],
+        "erlang:crc32_combine/3" => {
+            let size = match g.index(4) {
+                0 => *g.pick(&[-1i64, 1 << 32, i64::MAX]),
+                _ => g.int(0i64..=1000),
+            };
+            vec![int(gen_nif_crc(g)), int(gen_nif_crc(g)), int(size)]
+        }
+        "base64:encode/1" | "base64:encode/2" | "base64:encode_to_string/1"
+        | "base64:encode_to_string/2" => vec![
+            BifArg::Term(gen_nif_iodata(g)),
+            BifArg::Term(gen_nif_base64_options(g)),
+        ],
+        "base64:decode/1" | "base64:decode/2" | "base64:decode_to_string/1"
+        | "base64:decode_to_string/2" => vec![
+            BifArg::Term(gen_nif_base64(g)),
+            BifArg::Term(gen_nif_base64_options(g)),
+        ],
         "binary:copy/1" | "binary:copy/2" => {
             // Either small, or a large count of an empty binary or of one that is
             // large enough for the size to overflow

@@ -214,9 +214,11 @@ existing C test suite.
   that arguments do not change and that looking up an existing atom frees its
   memory. Pinned cases cover shifts by the smallest integer without a box,
   `binary_part/3` with a negative length and `element/2` indexes above 32 bits.
-  Some NIFs are called in the same way: `make_tuple/2`, `delete_element/2`,
-  `binary:copy/1,2`, `atom_to_binary/1,2` and
-  `calendar:system_time_to_universal_time/2`.
+  The NIFs of `NIF_NAMES` are called in the same way: functions on tuples,
+  lists, binaries and iolists of the `erlang`, `lists` and `binary` modules,
+  CRC, `base64` and `calendar:system_time_to_universal_time/2`. Functions of
+  `lists`, and any call that raises, must free the memory they allocate. The
+  differences with OTP that the model accepts are listed in the test.
 - `tests/bytecode.rs` runs generated modules in the interpreter. Processes
   receive messages with valid and invalid timeouts, and the results and the
   order of the messages left are compared with a model. Another model covers

@@ -9,6 +9,11 @@
 //! The model follows AtomVM where it differs from OTP on purpose:
 //! - integers have up to 256 bits, larger results raise `overflow`, or lose
 //!   the higher bits with bitwise operators
+//! - `base64` also accepts iolists, but no white space, and always raises
+//!   `badarg`
+//! - `lists:reverse/1` always raises `badarg`
+//! - `binary:split/3` has no `scope` option, and `binary:replace/3,4` takes
+//!   a single pattern
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
@@ -659,6 +664,318 @@ fn model(
                 _ => error("badarg"),
             }
         }
+        "setelement/3" | "insert_element/3" => match (small_int(&args[0]), &args[1], &args[2]) {
+            (Some(index), BifArg::Term(Tuple(items)), BifArg::Term(item)) => {
+                let insert = name.contains("insert");
+                if !(1..=items.len() as i64 + i64::from(insert)).contains(&index) {
+                    return error("badarg");
+                }
+                let mut items = items.clone();
+                let index = index as usize - 1;
+                items.splice(index..index + usize::from(!insert), [item.clone()]);
+                value(Tuple(items))
+            }
+            _ => error("badarg"),
+        },
+        "tuple_to_list/1" => match &args[0] {
+            BifArg::Term(Tuple(items)) => value(list(items.clone(), Nil)),
+            _ => error("badarg"),
+        },
+        "list_to_tuple/1" => match as_list(&args[0]) {
+            Some((heads, Nil)) => value(Tuple(heads)),
+            _ => error("badarg"),
+        },
+        "++/2" | "lists:reverse/1" | "lists:reverse/2" => match as_list(&args[0]) {
+            Some((mut heads, Nil)) => {
+                if name != "erlang:++/2" {
+                    heads.reverse();
+                }
+                match args.get(1) {
+                    None => value(list(heads, Nil)),
+                    Some(BifArg::Term(tail)) => value(list(heads, tail.clone())),
+                    Some(_) => unreachable!("only terms are generated"),
+                }
+            }
+            _ => error("badarg"),
+        },
+        "--/2" => match (as_list(&args[0]), as_list(&args[1])) {
+            (Some((mut heads, Nil)), Some((removed, Nil))) => {
+                for item in removed {
+                    if let Some(i) =
+                        heads.iter().position(|head| compare_term_values(head, &item, true).is_eq())
+                    {
+                        heads.remove(i);
+                    }
+                }
+                value(list(heads, Nil))
+            }
+            _ => error("badarg"),
+        },
+        "lists:member/2" => match as_list(&args[1]) {
+            Some((heads, tail)) => {
+                let found = heads
+                    .iter()
+                    .any(|head| compare(&BifArg::Term(head.clone()), &args[0], true).is_eq());
+                if !found && tail != Nil {
+                    return error("badarg");
+                }
+                boolean(found)
+            }
+            None => error("badarg"),
+        },
+        "lists:keyfind/3" | "lists:keymember/3" => {
+            let (Some(index @ 1..), Some((heads, tail))) = (small_int(&args[1]), as_list(&args[2]))
+            else {
+                return error("badarg");
+            };
+            let found = heads.into_iter().find(|head| match head {
+                Tuple(items) => items.get(index as usize - 1).is_some_and(|item| {
+                    compare(&BifArg::Term(item.clone()), &args[0], false).is_eq()
+                }),
+                _ => false,
+            });
+            match found {
+                Some(_) if name.contains("keymember") => boolean(true),
+                Some(tuple) => value(tuple),
+                None if tail == Nil => boolean(false),
+                None => error("badarg"),
+            }
+        }
+        "lists:flatten/1" => {
+            let mut items = Vec::new();
+            match &args[0] {
+                BifArg::Term(term @ (Nil | List(..))) if flatten(term, &mut items) => {
+                    value(list(items, Nil))
+                }
+                _ => error("function_clause"),
+            }
+        }
+
+        "binary:first/1" | "binary:last/1" => match &args[0] {
+            BifArg::Term(Binary(bytes)) if !bytes.is_empty() => {
+                let index = if name.contains("first") { 0 } else { bytes.len() - 1 };
+                small(bytes[index] as usize)
+            }
+            _ => error("badarg"),
+        },
+        "binary:at/2" => match (&args[0], small_int(&args[1])) {
+            (BifArg::Term(Binary(bytes)), Some(pos)) if (0..bytes.len() as i64).contains(&pos) => {
+                small(bytes[pos as usize] as usize)
+            }
+            _ => error("badarg"),
+        },
+        "binary:part/3" => binary_part(&args[0], &args[1], &args[2]),
+        "split_binary/2" => {
+            let (Some(bits), Some(pos)) = (bit_size(&args[0]), small_int(&args[1])) else {
+                return error("badarg");
+            };
+            if !(0..=bits as i64 / 8).contains(&pos) {
+                return error("badarg");
+            }
+            let (first, second) = match &args[0] {
+                BifArg::Term(Binary(bytes)) => {
+                    let (first, second) = bytes.split_at(pos as usize);
+                    (first, Binary(second.to_vec()))
+                }
+                BifArg::Term(CompareTerm::Bitstring { bytes, bits }) => {
+                    let (first, second) = bytes.split_at(pos as usize);
+                    let bits = bits - pos as usize * 8;
+                    (first, CompareTerm::Bitstring { bytes: second.to_vec(), bits })
+                }
+                _ => unreachable!(),
+            };
+            value(Tuple(vec![Binary(first.to_vec()), second]))
+        }
+        "binary_to_list/1" | "bitstring_to_list/1" => match &args[0] {
+            BifArg::Term(Binary(bytes)) => value(byte_list(bytes)),
+            BifArg::Term(CompareTerm::Bitstring { bytes, bits }) if name.contains("bitstring") => {
+                let (last, bytes) = bytes.split_last().unwrap();
+                let last = CompareTerm::Bitstring { bytes: vec![*last], bits: bits % 8 };
+                let mut items: Vec<_> = bytes.iter().map(|&b| CompareTerm::Int(b as i64)).collect();
+                items.push(last);
+                value(list(items, Nil))
+            }
+            _ => error("badarg"),
+        },
+        "binary:longest_common_prefix/1" => {
+            let binaries: Option<Vec<Vec<u8>>> = match as_list(&args[0]) {
+                Some((heads, Nil)) if !heads.is_empty() => heads.iter().map(as_bytes).collect(),
+                _ => None,
+            };
+            let Some(binaries) = binaries else {
+                return error("badarg");
+            };
+            let len = (0..binaries[0].len())
+                .take_while(|&i| binaries.iter().all(|b| b.get(i) == binaries[0].get(i)))
+                .count();
+            small(len)
+        }
+        "binary:match/2" | "binary:match/3" => {
+            let (BifArg::Term(Binary(bytes)), Some(patterns)) = (&args[0], patterns(&args[1]))
+            else {
+                return error("badarg");
+            };
+            let nil = BifArg::Term(Nil);
+            // The tail of the options is ignored
+            let Some((options, _)) = as_list(args.get(2).unwrap_or(&nil)) else {
+                return error("badarg");
+            };
+            // The last scope is used, but all must be valid
+            let mut scope = (0, bytes.len());
+            for option in options {
+                let Tuple(option) = option else {
+                    return error("badarg");
+                };
+                let (Some(Atom(key)), Some(Tuple(range)), 2) =
+                    (option.first(), option.get(1), option.len())
+                else {
+                    return error("badarg");
+                };
+                let [CompareTerm::Int(pos), CompareTerm::Int(len)] = range[..] else {
+                    return error("badarg");
+                };
+                let (pos, end) = (pos as i128, pos as i128 + len as i128);
+                let valid = 0..=bytes.len() as i128;
+                if key != b"scope" || !valid.contains(&pos) || !valid.contains(&end) {
+                    return error("badarg");
+                }
+                scope = (pos.min(end) as usize, pos.max(end) as usize);
+            }
+            match find_pattern(&bytes[scope.0..scope.1], &patterns) {
+                Some((pos, len)) => value(Tuple(vec![
+                    CompareTerm::Int((scope.0 + pos) as i64),
+                    CompareTerm::Int(len as i64),
+                ])),
+                None => value(atom("nomatch")),
+            }
+        }
+        "binary:split/2" | "binary:split/3" => {
+            let (BifArg::Term(Binary(bytes)), Some(patterns)) = (&args[0], patterns(&args[1]))
+            else {
+                return error("badarg");
+            };
+            let nil = BifArg::Term(Nil);
+            // The tail of the options is ignored
+            let Some((options, _)) = as_list(args.get(2).unwrap_or(&nil)) else {
+                return error("badarg");
+            };
+            let known = ["global", "trim", "trim_all"].map(atom);
+            if !options.iter().all(|option| known.contains(option)) {
+                return error("badarg");
+            }
+            let [global, trim, trim_all] = known.map(|option| options.contains(&option));
+            let mut parts = Vec::new();
+            let mut rest = &bytes[..];
+            while let Some((pos, len)) = find_pattern(rest, &patterns) {
+                parts.push(rest[..pos].to_vec());
+                rest = &rest[pos + len..];
+                if !global {
+                    break;
+                }
+            }
+            parts.push(rest.to_vec());
+            if trim_all {
+                parts.retain(|part| !part.is_empty());
+            } else if trim {
+                while parts.last().is_some_and(Vec::is_empty) {
+                    parts.pop();
+                }
+            }
+            value(list(parts.into_iter().map(Binary).collect(), Nil))
+        }
+        "binary:replace/3" | "binary:replace/4" => {
+            let (
+                BifArg::Term(Binary(bytes)),
+                BifArg::Term(Binary(pattern)),
+                BifArg::Term(Binary(replacement)),
+            ) = (&args[0], &args[1], &args[2])
+            else {
+                return error("badarg");
+            };
+            let nil = BifArg::Term(Nil);
+            let options = match as_list(args.get(3).unwrap_or(&nil)) {
+                Some((options, Nil)) => options,
+                _ => return error("badarg"),
+            };
+            if pattern.is_empty() || options.iter().any(|option| *option != atom("global")) {
+                return error("badarg");
+            }
+            let mut result = Vec::new();
+            let mut rest = &bytes[..];
+            while let Some((pos, len)) = find_pattern(rest, &[pattern.clone()]) {
+                result.extend(&rest[..pos]);
+                result.extend(replacement);
+                rest = &rest[pos + len..];
+                if options.is_empty() {
+                    break;
+                }
+            }
+            result.extend(rest);
+            value(Binary(result))
+        }
+
+        "iolist_size/1" => match iodata(&args[0]) {
+            Some(bytes) => small(bytes.len()),
+            None => error("badarg"),
+        },
+        "iolist_to_binary/1" | "list_to_binary/1" => match (iodata(&args[0]), &args[0]) {
+            (Some(_), BifArg::Term(Binary(_))) if name.contains(":list") => error("badarg"),
+            (Some(bytes), _) => value(Binary(bytes)),
+            (None, _) => error("badarg"),
+        },
+        "crc32/1" | "crc32/2" => {
+            let crc = match &args[..args.len() - 1] {
+                [] => Some(0),
+                [BifArg::Term(CompareTerm::Int(crc)), ..] => u32::try_from(*crc).ok(),
+                _ => None,
+            };
+            match (crc, iodata(args.last().unwrap())) {
+                (Some(crc), Some(bytes)) => small(crc32(crc, &bytes) as usize),
+                _ => error("badarg"),
+            }
+        }
+        "crc32_combine/3" => {
+            let uint32 = |arg: &BifArg| match arg {
+                BifArg::Term(CompareTerm::Int(value)) => u32::try_from(*value).ok(),
+                _ => None,
+            };
+            match (uint32(&args[0]), uint32(&args[1]), uint32(&args[2])) {
+                // The initial and final inversions of the two CRC cancel out
+                (Some(first), Some(second), Some(size)) => {
+                    let zeros = vec![0; size as usize];
+                    small((!crc32(!first, &zeros) ^ second) as usize)
+                }
+                _ => error("badarg"),
+            }
+        }
+        _ if name.starts_with("base64:") => {
+            let (mut padding, mut urlsafe) = (true, false);
+            match args.get(1) {
+                None => {}
+                Some(BifArg::Term(Map(entries))) => {
+                    for (key, option) in entries {
+                        if *key == atom("padding") {
+                            padding = *option != atom("false");
+                        } else {
+                            urlsafe = *option == atom("urlsafe");
+                        }
+                    }
+                }
+                Some(_) => return error("badarg"),
+            }
+            let result = iodata(&args[0]).and_then(|bytes| {
+                if name.contains("encode") {
+                    Some(base64_encode(&bytes, padding, urlsafe))
+                } else {
+                    base64_decode(&bytes, padding, urlsafe)
+                }
+            });
+            match result {
+                Some(bytes) if name.contains("to_string") => value(byte_list(&bytes)),
+                Some(bytes) => value(Binary(bytes)),
+                None => error("badarg"),
+            }
+        }
         "calendar:system_time_to_universal_time/2" => {
             let (BifArg::Term(CompareTerm::Int(time)), BifArg::Term(Atom(unit))) =
                 (&args[0], &args[1])
@@ -679,6 +996,159 @@ fn model(
         }
         _ => panic!("no model for {name}, add one"),
     }
+}
+
+fn list(items: Vec<CompareTerm>, tail: CompareTerm) -> CompareTerm {
+    if items.is_empty() {
+        tail
+    } else {
+        canonical(&CompareTerm::List(items, Box::new(tail)))
+    }
+}
+
+fn byte_list(bytes: &[u8]) -> CompareTerm {
+    let items = bytes.iter().map(|&b| CompareTerm::Int(b as i64)).collect();
+    list(items, CompareTerm::Nil)
+}
+
+fn as_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
+    match term {
+        CompareTerm::Binary(bytes) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
+/// Appends the elements that are not lists, or returns false if one of the
+/// lists is improper.
+fn flatten(term: &CompareTerm, items: &mut Vec<CompareTerm>) -> bool {
+    match term {
+        CompareTerm::Nil => true,
+        CompareTerm::List(heads, tail) => {
+            heads.iter().all(|head| match head {
+                CompareTerm::Nil | CompareTerm::List(..) => flatten(head, items),
+                _ => {
+                    items.push(head.clone());
+                    true
+                }
+            }) && matches!(**tail, CompareTerm::Nil | CompareTerm::List(..))
+                && flatten(tail, items)
+        }
+        _ => false,
+    }
+}
+
+/// Bytes of a binary or an iolist.
+fn iodata(arg: &BifArg) -> Option<Vec<u8>> {
+    fn append(term: &CompareTerm, out: &mut Vec<u8>) -> Option<()> {
+        match term {
+            CompareTerm::Nil => {}
+            CompareTerm::Binary(bytes) => out.extend(bytes),
+            CompareTerm::List(heads, tail) => {
+                for head in heads {
+                    match head {
+                        // Only an element can be a byte, the tail can not
+                        CompareTerm::Int(byte) => out.push(u8::try_from(*byte).ok()?),
+                        _ => append(head, out)?,
+                    }
+                }
+                append(tail, out)?;
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+    let BifArg::Term(term) = arg else {
+        return None;
+    };
+    let mut out = Vec::new();
+    append(term, &mut out)?;
+    Some(out)
+}
+
+/// One pattern or a list of them, that must not be empty.
+fn patterns(arg: &BifArg) -> Option<Vec<Vec<u8>>> {
+    let patterns: Vec<Vec<u8>> = match arg {
+        BifArg::Term(term @ CompareTerm::Binary(_)) => vec![as_bytes(term)?],
+        _ => match as_list(arg)? {
+            (heads, CompareTerm::Nil) => heads.iter().map(as_bytes).collect::<Option<_>>()?,
+            _ => return None,
+        },
+    };
+    let valid = !patterns.is_empty() && patterns.iter().all(|pattern| !pattern.is_empty());
+    valid.then_some(patterns)
+}
+
+/// Position and length of the first match, the longest one if there are several.
+fn find_pattern(bytes: &[u8], patterns: &[Vec<u8>]) -> Option<(usize, usize)> {
+    (0..bytes.len()).find_map(|pos| {
+        patterns
+            .iter()
+            .filter(|pattern| bytes[pos..].starts_with(pattern))
+            .map(|pattern| (pos, pattern.len()))
+            .max()
+    })
+}
+
+fn crc32(crc: u32, bytes: &[u8]) -> u32 {
+    !bytes.iter().fold(!crc, |crc, byte| {
+        (0..8).fold(crc ^ *byte as u32, |crc, _| {
+            (crc >> 1) ^ if crc & 1 == 1 { 0xedb8_8320 } else { 0 }
+        })
+    })
+}
+
+fn base64_alphabet(urlsafe: bool) -> Vec<u8> {
+    let last = if urlsafe { b"-_" } else { b"+/" };
+    (b'A'..=b'Z').chain(b'a'..=b'z').chain(b'0'..=b'9').chain(*last).collect()
+}
+
+fn base64_encode(bytes: &[u8], padding: bool, urlsafe: bool) -> Vec<u8> {
+    let alphabet = base64_alphabet(urlsafe);
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(3) {
+        let bits = (0..3).fold(0, |bits, i| bits << 8 | *chunk.get(i).unwrap_or(&0) as usize);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(alphabet[bits >> (18 - 6 * i) & 63]);
+            } else if padding {
+                out.push(b'=');
+            }
+        }
+    }
+    out
+}
+
+fn base64_decode(text: &[u8], padding: bool, urlsafe: bool) -> Option<Vec<u8>> {
+    let alphabet = base64_alphabet(urlsafe);
+    let mut out = Vec::new();
+    for (i, chunk) in text.chunks(4).enumerate() {
+        let last = (i + 1) * 4 >= text.len();
+        let chars = chunk.iter().take_while(|&&c| c != b'=').count();
+        let equals = chunk.len() - chars;
+        let valid = match chars {
+            4 => true,
+            // Without padding, some or all of the `=` can be missing
+            2 | 3 => {
+                last && chunk[chars..].iter().all(|&c| c == b'=')
+                    && (chunk.len() == 4 || !padding)
+                    && chars + equals <= 4
+            }
+            _ => false,
+        };
+        if !valid {
+            return None;
+        }
+        let mut bits = 0;
+        for i in 0..4 {
+            let digit = match chunk.get(i).filter(|_| i < chars) {
+                Some(c) => alphabet.iter().position(|a| a == c)?,
+                None => 0,
+            };
+            bits = bits << 6 | digit;
+        }
+        out.extend(&(bits as u32).to_be_bytes()[1..chars]);
+    }
+    Some(out)
 }
 
 /// An integer without a box. AtomVM does not accept others as a count, that
@@ -933,6 +1403,54 @@ fn existing_atoms() {
             ))],
         );
     }
+}
+
+fn binary(bytes: &[u8]) -> BifArg {
+    BifArg::Term(CompareTerm::Binary(bytes.to_vec()))
+}
+
+fn check_nif(name: &str, args: Vec<BifArg>) {
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(name, args)],
+    });
+}
+
+#[test]
+fn base64_padding() {
+    for chars in 0..=8 {
+        for equals in 0..=4 {
+            let text = [vec![b'z'; chars], vec![b'='; equals]].concat();
+            for padding in ["true", "false"] {
+                let options = CompareTerm::Map(vec![(atom("padding"), atom(padding))]);
+                for name in ["base64:decode/2", "base64:decode_to_string/2"] {
+                    check_nif(name, vec![binary(&text), BifArg::Term(options.clone())]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flatten_deep_lists() {
+    for levels in 0..=20 {
+        for innermost in [CompareTerm::Nil, atom("improper")] {
+            let mut term = CompareTerm::List(vec![atom("a")], Box::new(innermost));
+            for level in 0..levels {
+                term = list(vec![term, CompareTerm::Int(level)], CompareTerm::Nil);
+            }
+            check_nif("lists:flatten/1", vec![BifArg::Term(term)]);
+        }
+    }
+}
+
+#[test]
+fn empty_data() {
+    let nil = BifArg::Term(CompareTerm::Nil);
+    check_nif("erlang:crc32/2", vec![int(5), nil]);
+    check_nif("erlang:crc32/2", vec![int(5), binary(b"")]);
+    check_nif("binary:replace/3", vec![binary(b""), binary(b"a"), binary(b"b")]);
+    check_nif("binary:split/2", vec![binary(b""), binary(b"a")]);
 }
 
 #[test]
