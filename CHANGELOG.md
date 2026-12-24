@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added support for native records introduced with OTP29
 - Added support for native record instructions introduced with OTP30
 - Added support for non-byte-aligned bitstrings
+- Added support for units in float segments, and for a size of 0, when binaries are matched
 - Added `ap_authmode` to the network AP configuration: on the ESP32, WPA2 only, WPA2/WPA3 or WPA3
   instead of the fixed WPA/WPA2; on the Pico W, only `wpa_wpa2_psk`, as its driver cannot enforce
   WPA2 only
