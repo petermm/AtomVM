@@ -224,11 +224,13 @@ existing C test suite.
   order of the messages left are compared with a model. Another model covers
   calls to local and external funs with a right or wrong number of arguments,
   also when there are more than registers. Other tests spawn external and local
-  funs, with and without arguments. Two more models cover sequences of
+  funs, with and without arguments. Three more models cover sequences of
   instructions: `src/bytecode/data.rs` moves, tests, compares and selects
   terms, and works with maps, records, floats and exceptions in more registers
-  than a process has; and `src/bytecode/binary.rs` constructs, appends to and
-  matches binaries and bitstrings. The model of segments was compared with OTP 26 to 29;
+  than a process has; `src/bytecode/binary.rs` constructs, appends to and
+  matches binaries and bitstrings; and `src/bytecode/calls.rs` makes local,
+  external, tail and `apply` calls, with frames that are trimmed and processes
+  that are scheduled out. The model of segments was compared with OTP 26 to 29;
   unlike OTP, a size in a register can be `all`. The instructions of modules
   compiled with `no_bs_create_bin` and the native code of the JIT are not
   covered.
