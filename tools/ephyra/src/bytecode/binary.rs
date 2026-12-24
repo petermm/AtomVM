@@ -538,6 +538,12 @@ fn flags_list(m: &mut Module, flags: u32) -> Arg {
     literal(m, &BifArg::Term(CompareTerm::List(names, Box::new(CompareTerm::Nil))))
 }
 
+/// OTP replaces segments that have another literal as a size by an exception.
+/// The JIT compiler does not support literal sizes that no memory can hold.
+fn is_literal_size(size: &BifArg) -> bool {
+    matches!(size, BifArg::Term(CompareTerm::Int(0..=0xff_ffff)))
+}
+
 fn emit_build(m: &mut Module, i: usize, build: &Build, end: Arg) {
     use Arg::{Atom, Int, List, Nil, U, X, Y};
     let result = Y(i as u32);
@@ -558,9 +564,9 @@ fn emit_build(m: &mut Module, i: usize, build: &Build, end: Arg) {
             Kind::Binary | Kind::WholeBinary => "binary",
             Kind::String(_) => "string",
         };
-        let mut operand = |m: &mut Module, value: &BifArg| {
+        let mut operand = |m: &mut Module, value: &BifArg, literal_allowed: bool| {
             let value = literal(m, value);
-            if !segment.in_registers {
+            if literal_allowed && !segment.in_registers {
                 return value;
             }
             m.op(64, &[value, X(live)]); // move
@@ -569,11 +575,12 @@ fn emit_build(m: &mut Module, i: usize, build: &Build, end: Arg) {
         };
         let (value, size) = match &segment.kind {
             Kind::String(bytes) => (U(m.string(bytes)), Int(bytes.len() as i64)),
-            Kind::WholeBinary => (operand(m, &segment.value), Atom("all")),
+            Kind::WholeBinary => (operand(m, &segment.value, true), Atom("all")),
             Kind::Integer | Kind::Float | Kind::Binary => {
-                (operand(m, &segment.value), operand(m, &segment.size))
+                let value = operand(m, &segment.value, true);
+                (value, operand(m, &segment.size, is_literal_size(&segment.size)))
             }
-            _ => (operand(m, &segment.value), Atom("undefined")),
+            _ => (operand(m, &segment.value, true), Atom("undefined")),
         };
         let unit = match segment.kind {
             Kind::String(_) => 8,

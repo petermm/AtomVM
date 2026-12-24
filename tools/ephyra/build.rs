@@ -87,6 +87,31 @@ fn run(command: &mut Command, what: &str) {
     }
 }
 
+/// Compiles the JIT compiler, and the module that runs it for the tests.
+fn build_jit(manifest_dir: &Path, atomvm_root: &Path) {
+    let source_dir = atomvm_root.join("libs/jit/src");
+    let server = manifest_dir.join("erlang/ephyra_jit.erl");
+    println!("cargo:rerun-if-changed={}", source_dir.display());
+    println!("cargo:rerun-if-changed={}", server.display());
+    let mut sources: Vec<PathBuf> = fs::read_dir(&source_dir)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", source_dir.display()))
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "erl"))
+        .collect();
+    sources.push(server);
+    let beams = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("jit");
+    fs::create_dir_all(&beams).expect("failed to create the directory of the JIT compiler");
+    let mut erlc = Command::new("erlc");
+    // Fail on native registers that are never freed
+    erlc.arg("-DJIT_ASSERT");
+    erlc.arg("-I").arg(atomvm_root.join("libs/jit/include"));
+    erlc.arg("-I").arg(atomvm_root.join("libs/include"));
+    erlc.arg("-o").arg(&beams).args(&sources);
+    run(&mut erlc, "erlc");
+    println!("cargo:rustc-env=EPHYRA_JIT_BEAMS={}", beams.display());
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let atomvm_root = manifest_dir
@@ -117,6 +142,7 @@ fn main() {
         atomvm_root.join("src/platforms/emscripten/src").display()
     );
     println!("cargo:rustc-check-cfg=cfg(emscripten_shim)");
+    build_jit(&manifest_dir, &atomvm_root);
     for var in [
         "CC",
         "EPHYRA_ATOMVM_BUILD_DIR",
@@ -177,6 +203,8 @@ fn main() {
         .arg("-DCMAKE_BUILD_TYPE=Debug")
         .arg("-DAVM_BUILD_RUNTIME_ONLY=ON")
         .arg("-DAVM_DISABLE_JIT=ON")
+        // Modules run in the interpreter, or as native code if they have it
+        .arg("-DAVM_ENABLE_PRECOMPILED=ON")
         .arg("-DAVM_DISABLE_JIT_DWARF=ON")
         .arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
         .arg(format!("-DCMAKE_C_COMPILER={compiler}"))

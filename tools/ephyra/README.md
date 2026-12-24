@@ -219,21 +219,23 @@ existing C test suite.
   CRC, `base64` and `calendar:system_time_to_universal_time/2`. Functions of
   `lists`, and any call that raises, must free the memory they allocate. The
   differences with OTP that the model accepts are listed in the test.
-- `tests/bytecode.rs` runs generated modules in the interpreter. Processes
-  receive messages with valid and invalid timeouts, and the results and the
-  order of the messages left are compared with a model. Another model covers
-  calls to local and external funs with a right or wrong number of arguments,
-  also when there are more than registers. Other tests spawn external and local
-  funs, with and without arguments. Three more models cover sequences of
-  instructions: `src/bytecode/data.rs` moves, tests, compares and selects
-  terms, and works with maps, records, floats and exceptions in more registers
-  than a process has; `src/bytecode/binary.rs` constructs, appends to and
-  matches binaries and bitstrings; and `src/bytecode/calls.rs` makes local,
-  external, tail and `apply` calls, with frames that are trimmed and processes
-  that are scheduled out. The model of segments was compared with OTP 26 to 29;
-  unlike OTP, a size in a register can be `all`. The instructions of modules
-  compiled with `no_bs_create_bin` and the native code of the JIT are not
-  covered.
+- `tests/bytecode.rs` runs generated modules in the interpreter, and then as
+  native code on aarch64 and x86_64, with the same result. The JIT must
+  compile them for each of its targets, and free all the native registers
+  after each instruction. Processes receive messages with valid and invalid
+  timeouts, and the results and the order of the messages left are compared
+  with a model. Another model covers calls to local and external funs with a
+  right or wrong number of arguments, also when there are more than registers.
+  Other tests spawn external and local funs, with and without arguments. Three
+  more models cover sequences of instructions: `src/bytecode/data.rs` moves,
+  tests, compares and selects terms, and works with maps, records, floats and
+  exceptions in more registers than a process has; `src/bytecode/binary.rs`
+  constructs, appends to and matches binaries and bitstrings; and
+  `src/bytecode/calls.rs` makes local, external, tail and `apply` calls, with
+  frames that are trimmed and processes that are scheduled out. The model of
+  segments was compared with OTP 26 to 29; unlike OTP, a size in a register
+  can be `all`. The instructions of modules compiled with `no_bs_create_bin`
+  are not covered.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.
@@ -338,6 +340,7 @@ existing C test suite.
 
 ## Requirements
 
+- Erlang/OTP, with `erl` and `erlc` in `PATH`, to run the JIT compiler.
 - CMake 3.13+, a C compiler (clang recommended; required for coverage), and
   Ninja or Unix Makefiles so CMake exports `compile_commands.json` (Ninja is
   used automatically when available).
