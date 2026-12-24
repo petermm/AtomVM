@@ -1538,12 +1538,15 @@ spawn(Module, Function, Args) ->
 %%-----------------------------------------------------------------------------
 %% @param   Function    function to create a process from
 %% @returns pid of the new process
-%% @doc     Create a new process and link it.
+%% @doc     Create a new process and link it. Raises `badarg' if Function has
+%%          arguments, as Erlang/OTP does since version 29.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec spawn_link(Function :: function()) -> pid().
-spawn_link(Function) ->
-    erlang:spawn_opt(Function, [link]).
+spawn_link(Function) when erlang:is_function(Function, 0) ->
+    erlang:spawn_opt(Function, [link]);
+spawn_link(_Function) ->
+    erlang:error(badarg).
 
 %%-----------------------------------------------------------------------------
 %% @param   Module      module of the function to create a process from
@@ -1561,12 +1564,15 @@ spawn_link(Module, Function, Args) ->
 %%-----------------------------------------------------------------------------
 %% @param   Function    function to create a process from
 %% @returns pid of the new process
-%% @doc     Create a new process and monitor it.
+%% @doc     Create a new process and monitor it. Raises `badarg' if Function has
+%%          arguments.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec spawn_monitor(Function :: function()) -> pid().
-spawn_monitor(Function) ->
-    erlang:spawn_opt(Function, [monitor]).
+spawn_monitor(Function) when erlang:is_function(Function, 0) ->
+    erlang:spawn_opt(Function, [monitor]);
+spawn_monitor(_Function) ->
+    erlang:error(badarg).
 
 %%-----------------------------------------------------------------------------
 %% @param   Module      module of the function to create a process from

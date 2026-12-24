@@ -176,6 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed the connection with another node being closed when it monitored a name that is not
   registered, for example with `gen_server:call/2`: the monitor is now answered with `noproc`
 - Fixed a failed named `gen_server` start leaving a stray `EXIT` or `DOWN` in the caller's mailbox
+- Fixed `spawn_link/1` and `spawn_monitor/1` starting a process that fails, instead of raising
+  `badarg` as in Erlang/OTP 29, when the fun has arguments
 - Fixed `proc_lib:start/5` killing a linked caller when a start passing `{spawn_opt, [link]}`
   timed out, and `proc_lib:start_link/5,start_monitor/5` hanging when the child died before
   acknowledging

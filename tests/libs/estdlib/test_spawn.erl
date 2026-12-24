@@ -26,6 +26,7 @@
 
 test() ->
     ok = test_spawn(),
+    ok = test_spawn_badarg(),
     ok = test_spawn_link(),
     ok = test_external_funs(),
     ok.
@@ -48,6 +49,32 @@ test_spawn() ->
         after 500 -> timeout
         end,
     ok.
+
+test_spawn_badarg() ->
+    Funs = [fun(X) -> X end, fun ?MODULE:f/1, fun erlang:abs/1],
+    [ok = expect_badarg(fun() -> spawn_monitor(Fun) end) || Fun <- [not_a_fun | Funs]],
+    ok = expect_badarg(fun() -> spawn_link(id(not_a_fun)) end),
+    case spawn_link_checks_arity() of
+        true -> [ok = expect_badarg(fun() -> spawn_link(Fun) end) || Fun <- Funs];
+        false -> ok
+    end,
+    ok.
+
+% With OTP before 29 the new process fails instead
+spawn_link_checks_arity() ->
+    case erlang:system_info(machine) of
+        "BEAM" -> list_to_integer(erlang:system_info(otp_release)) >= 29;
+        _ -> true
+    end.
+
+expect_badarg(Fun) ->
+    try Fun() of
+        Result -> {unexpected, Result}
+    catch
+        error:badarg -> ok
+    end.
+
+id(X) -> X.
 
 test_spawn_link() ->
     Parent = self(),
