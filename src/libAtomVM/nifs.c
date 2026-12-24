@@ -1724,27 +1724,41 @@ static term nif_erlang_spawn_fun_opt(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    Context *new_ctx = context_new_spawning(ctx->global);
-
-    Module *fun_module = (Module *) boxed_value[1];
-    term index_or_module = boxed_value[2];
-    if (term_is_atom(index_or_module)) {
-        // it is not possible to spawn a function reference except for those having
-        // 0 arity, however right now they are not supported.
-        // TODO: implement for funs having arity 0.
-        AVM_ABORT();
-    }
-    uint32_t fun_index = term_to_int32(index_or_module);
-
+    Module *fun_module;
     uint32_t label;
     uint32_t arity;
     uint32_t n_freeze;
-    module_get_fun(fun_module, fun_index, &label, &arity, &n_freeze);
+    bool use_apply = term_is_external_fun(fun_term);
+    if (!use_apply) {
+        fun_module = (Module *) boxed_value[1];
+        module_get_fun(fun_module, term_to_int32(boxed_value[2]), &label, &arity, &n_freeze);
+        use_apply = arity != n_freeze;
+    }
+    if (use_apply) {
+        // The new process calls erlang:apply(Fun, []), so that it is the one that fails if the
+        // function is not defined or if it has arguments. It also supports BIFs and NIFs.
+        term erlang_atom = globalcontext_make_atom(ctx->global, ATOM_STR("\x6", "erlang"));
+        term apply_atom = globalcontext_make_atom(ctx->global, ATOM_STR("\x5", "apply"));
+        fun_module = globalcontext_get_module(ctx->global, term_to_atom_index(erlang_atom));
+        if (IS_NULL_PTR(fun_module)) {
+            RAISE_ERROR(UNDEF_ATOM);
+        }
+        arity = 2;
+        n_freeze = 2;
+        label = module_search_exported_function(fun_module, term_to_atom_index(apply_atom), arity);
+        if (UNLIKELY(label == 0)) {
+            RAISE_ERROR(UNDEF_ATOM);
+        }
+    }
 
-    // TODO: new process should fail with badarity if arity != 0
-
-    for (uint32_t i = 0; i < n_freeze; i++) {
-        new_ctx->x[i + arity - n_freeze] = boxed_value[i + 3];
+    Context *new_ctx = context_new_spawning(ctx->global);
+    if (use_apply) {
+        new_ctx->x[0] = fun_term;
+        new_ctx->x[1] = term_nil();
+    } else {
+        for (uint32_t i = 0; i < n_freeze; i++) {
+            new_ctx->x[i] = boxed_value[i + 3];
+        }
     }
 
     new_ctx->saved_module = fun_module;

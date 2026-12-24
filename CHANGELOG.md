@@ -316,6 +316,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a tuple with the wrong arity or wrote past the allocated heap. It now raises `badarg`
 - Fixed `socket:send/2` busy looping on lwIP when `tcp_write` fails for lack of memory while the
   send buffer has room (Raspberry Pi Pico W)
+- Fixed `spawn/1`, `spawn_link/1`, `spawn_monitor/1` and `spawn_opt/2` aborting the VM with an
+  external fun, such as `fun erlang:self/0`, and calling a fun that has arguments with undefined
+  ones: with `spawn/1` and `spawn_opt/2` the new process now fails with `badarity`
 - Fixed a race on the write select flag between the `tcp_sent` callback and
   `socket:nif_select_write/2` on SMP builds (Raspberry Pi Pico W)
 - Fixed selecting for read or write on a socket closed by another process raising `badarg` on
