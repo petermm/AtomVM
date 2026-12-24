@@ -20,7 +20,7 @@
 
 -module(test_erlang_builtins).
 
--export([start/0, id/1]).
+-export([start/0, id/1, guard_is_function2/2]).
 
 start() ->
     ok = test_abs(),
@@ -122,7 +122,23 @@ test_is_function2() ->
     true = erlang:is_function(id(fun id/1), id(1)),
     false = erlang:is_function(id(fun id/1), id(2)),
     false = erlang:is_function(id(42), id(1)),
+    [{yes, 1}, {no, 0}, {no, 2}, {no, 255}, {no, 256}, {no, -1}, {no, a}] =
+        [guard_is_function2(id(fun id/1), id(Arity)) || Arity <- [1, 0, 2, 255, 256, -1, a]],
+    N = id(5),
+    [{yes, 2}, {no, 1}, {no, 3}] =
+        [guard_is_function2(id(fun(A, B) -> A + B + N end), id(Arity)) || Arity <- [2, 1, 3]],
+    [{yes, 2}, {no, 1}, {no, 3}] =
+        [guard_is_function2(id(fun ?MODULE:guard_is_function2/2), id(Arity)) || Arity <- [2, 1, 3]],
+    {no, 1} = guard_is_function2(id(42), id(1)),
     ok.
+
+%% With an arity between 0 and 255, this is compiled to an is_function2 test with a register
+guard_is_function2(Fun, Arity) when
+    is_integer(Arity), Arity >= 0, Arity < 256, is_function(Fun, Arity)
+->
+    {yes, Arity};
+guard_is_function2(_Fun, Arity) ->
+    {no, Arity}.
 
 test_is_integer() ->
     true = erlang:is_integer(id(42)),

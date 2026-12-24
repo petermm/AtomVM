@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same event at the same time
 - Added `socket:nif_select_write/2`; sockets now keep one selecting process per direction, so a
   process blocked in `socket:send/2` no longer disturbs another process blocked in `socket:recv/2,3`
+- Added JIT support for guards such as `is_function(F, A)` where `A` is a variable known to be between
+  0 and 255: modules with them failed to load, or to be precompiled
 - Added `socket:send/3` and `socket:sendto/4`, taking a timeout, `nowait` or a select handle, so
   that a send on a socket whose peer does not read can be bounded in time (`{error, timeout}` or
   `{error, {timeout, RestData}}`) or made asynchronous (`{select, SelectInfo}` or
