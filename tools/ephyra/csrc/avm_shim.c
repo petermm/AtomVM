@@ -2325,7 +2325,22 @@ static bool avm_shim_write_term_desc(
             && avm_shim_write_term_desc(writer, a, glb, depth + 1);
     } else if (term_is_fun(t)) {
         const term *boxed = term_to_const_term_ptr(t);
-        if (!term_is_atom(boxed[1]) || !avm_shim_write_ext_tuple_prefix(writer, "fun", 3, 4)
+        if (!term_is_atom(boxed[1])) {
+            // A fun of a loaded module: its index and its free variables
+            size_t free_count = term_boxed_size(t) - 2;
+            if (!avm_shim_write_ext_tuple_prefix(writer, "local_fun", 9, (uint16_t) (3 + free_count))
+                || !avm_shim_write_term_desc(writer, module_get_name((Module *) boxed[1]), glb, depth + 1)
+                || !avm_shim_write_term_desc(writer, boxed[2], glb, depth + 1)) {
+                return false;
+            }
+            for (size_t i = 0; i < free_count; i++) {
+                if (!avm_shim_write_term_desc(writer, boxed[3 + i], glb, depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if ( !avm_shim_write_ext_tuple_prefix(writer, "fun", 3, 4)
             || !avm_shim_write_term_desc(writer, boxed[1], glb, depth + 1)
             || !avm_shim_write_term_desc(writer, boxed[2], glb, depth + 1)
             || !avm_shim_write_term_desc(writer, boxed[3], glb, depth + 1)) {
@@ -5250,6 +5265,8 @@ bool avm_shim_module_run(const uint8_t *beam, size_t beam_len, const uint8_t *ot
         return false;
     }
     ctx->leader = 1;
+    // No more free memory than instructions ask for
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
     context_execute_loop(ctx, mod, "start", 0);
     struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
     bool ok = avm_shim_write_term_desc(&writer, ctx->x[0], glb, 0);

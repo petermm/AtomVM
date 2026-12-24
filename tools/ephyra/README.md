@@ -219,9 +219,10 @@ existing C test suite.
   `calendar:system_time_to_universal_time/2`.
 - `tests/bytecode.rs` runs generated modules in the interpreter. Processes
   receive messages with valid and invalid timeouts, and the results and the
-  order of the messages left are compared with a model. Other tests spawn
-  external and local funs, with and without arguments. The native code of the
-  JIT is not covered.
+  order of the messages left are compared with a model. Another model covers
+  calls to local and external funs with a right or wrong number of arguments,
+  also when there are more than registers. Other tests spawn external and local
+  funs, with and without arguments. The native code of the JIT is not covered.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.

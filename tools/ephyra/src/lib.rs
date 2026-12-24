@@ -9177,7 +9177,7 @@ impl LiteralSpec {
         }
     }
 
-    fn encode_etf_body(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode_etf_body(&self, out: &mut Vec<u8>) {
         match self {
             LiteralSpec::Nil => out.push(106),
             LiteralSpec::Int(value) => {
@@ -9225,7 +9225,7 @@ impl LiteralSpec {
     }
 }
 
-fn literal_spec_support(term: &LiteralSpec, depth: usize, total: &mut usize) -> bool {
+pub(crate) fn literal_spec_support(term: &LiteralSpec, depth: usize, total: &mut usize) -> bool {
     if depth > 4 {
         return false;
     }
@@ -9406,7 +9406,7 @@ fn shrink_module_literal_case(case: &ModuleLiteralCase) -> Vec<ModuleLiteralCase
     out
 }
 
-fn gen_literal_spec(g: &mut Source, depth: usize) -> LiteralSpec {
+pub(crate) fn gen_literal_spec(g: &mut Source, depth: usize) -> LiteralSpec {
     let tuple_ok = depth < 3;
     let choice = g.index(if tuple_ok { 7 } else { 6 });
     match choice {
