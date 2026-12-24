@@ -1357,9 +1357,9 @@ static term large_integer_to_term(Context *ctx, int num_bytes, const uint8_t **e
 
         case 4: {
             *encoded += 4;
-            int32_t ret_val32;
-            ret_val32 = ((int32_t) compact_term[0]) << 24 | ((int32_t) compact_term[1] << 16)
-                | ((int32_t) compact_term[2] << 8) | compact_term[3];
+            int32_t ret_val32 = (int32_t) (((uint32_t) compact_term[0]) << 24
+                | ((uint32_t) compact_term[1] << 16) | ((uint32_t) compact_term[2] << 8)
+                | compact_term[3]);
             return maybe_alloc_boxed_integer_fragment_helper(ctx, ret_val32, 4);
         }
 
@@ -1396,11 +1396,11 @@ static term large_integer_to_term(Context *ctx, int num_bytes, const uint8_t **e
 
         case 8: {
             *encoded += 8;
-            int64_t ret_val64;
-            ret_val64 = ((int64_t) compact_term[0]) << 56 | ((int64_t) compact_term[1] << 48)
-                | ((int64_t) compact_term[2] << 40) | ((int64_t) compact_term[3] << 32)
-                | ((int64_t) compact_term[4] << 24) | ((int64_t) compact_term[5] << 16)
-                | ((int64_t) compact_term[6] << 8) | (int64_t) compact_term[7];
+            int64_t ret_val64 = (int64_t) (((uint64_t) compact_term[0]) << 56
+                | ((uint64_t) compact_term[1] << 48) | ((uint64_t) compact_term[2] << 40)
+                | ((uint64_t) compact_term[3] << 32) | ((uint64_t) compact_term[4] << 24)
+                | ((uint64_t) compact_term[5] << 16) | ((uint64_t) compact_term[6] << 8)
+                | (uint64_t) compact_term[7]);
 
             return maybe_alloc_boxed_integer_fragment_helper(ctx, ret_val64, 8);
         }
