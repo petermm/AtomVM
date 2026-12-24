@@ -244,6 +244,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `unicode:characters_to_*` functions accepting an integer improper tail, such as `[1 | 2]`
 - Fixed float32 bitstring extraction and construction losing or mis-rounding subnormal values
   on targets whose float conversion shims flush denormals (such as RP2040)
+- Fixed `:16/float` segments rounding ties away from zero and truncating subnormals, instead of
+  rounding to the nearest value and ties to even
 - Fixed float segments at a bit offset that is not a multiple of 8, which raised `badarg` on
   construction and did not match
 - Fixed a crash with the JIT when a process was spawned while another one was being killed: the new
