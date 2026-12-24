@@ -75,6 +75,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `binary:match/3` now raises `badarg` for an invalid scope that is followed by another scope
 - `erlang:term_to_binary/1,2` and `erlang:binary_to_term/1,2` now process nested lists, tuples
   and maps iteratively
+- `erlang:crc32/2` with an empty iolist now returns the previous CRC instead of 0, and
+  `erlang:crc32_combine/3` raises `badarg` for sizes of 2^32 or more, as in OTP
+- Fixed `erlang:crc32_combine/3` hanging or returning a wrong CRC for sizes of 2^31 or more on
+  32-bit platforms with zlib
 - The `network` process keeps the `psk` of its `sta` and `ap` options in closures, so printing its
   stored configuration (for example in a crash report of that process) no longer exposes those
   passwords. Driver messages still carry them in plaintext, and this does not redact credentials in
