@@ -325,6 +325,9 @@ struct Model {
     net_kernel: bool,
     /// Numbers of the connections that `net_kernel` was asked for.
     attempts: Vec<u32>,
+    /// Whether the pending connection was asked for a process of the previous
+    /// instance.
+    connecting_to_old: bool,
     /// The last one is the process of the previous instance, that is dead.
     remotes: Vec<Option<BTreeMap<u8, Link>>>,
     from_remote: VecDeque<(u8, Signal)>,
@@ -348,6 +351,7 @@ impl Model {
             connection: 0,
             net_kernel: true,
             attempts: Vec::new(),
+            connecting_to_old: false,
             remotes: (0..LINKS_REMOTE_SLOTS)
                 .map(|_| Some(BTreeMap::new()))
                 .chain([None])
@@ -386,6 +390,7 @@ impl Model {
                     self.connection_state = Connection::Pending;
                     self.connection += 1;
                     self.attempts.push(self.connection);
+                    self.connecting_to_old = target == LINKS_OLD_SLOT;
                 }
                 self.net_kernel
             }
@@ -430,6 +435,13 @@ impl Model {
         }
         if target >= LINKS_SLOTS {
             if self.connection_state == Connection::Lost {
+                return true;
+            }
+            if self.connection_state == Connection::Pending
+                && matches!(signal, Signal::UnlinkAck { .. })
+                && self.connecting_to_old != (target == LINKS_OLD_SLOT)
+            {
+                // The connection of the link is lost, so nobody waits for it
                 return true;
             }
             if let Signal::RemoteDown { reference, .. } = signal {
@@ -1568,6 +1580,22 @@ fn unlink_is_not_sent_on_another_connection() {
         Process(0),
         Exit(0, 1),
         ToRemote(4),
+    ]);
+}
+
+#[test]
+fn unlink_is_not_acknowledged_on_connection_for_previous_instance() {
+    use LinksOp::*;
+    check_ops(&[
+        RemoteLink(5, 1),
+        RemoteUnlink(5, 1),
+        FromRemote,
+        FromRemote,
+        Disconnect,
+        SendRemote(0, LINKS_OLD_SLOT, 5),
+        Process(1),
+        Connect,
+        ToRemote(5),
     ]);
 }
 
