@@ -940,7 +940,9 @@ static ets_result_t apply_spec(term tuple, term spec, size_t key_index)
 
 static ets_result_t apply_op(term tuple, term op, avm_int_t *ret, size_t key_index)
 {
-    assert(term_is_tuple(op));
+    if (!term_is_tuple(op)) {
+        return EtsBadEntry;
+    }
 
     int arity = term_get_tuple_arity(op);
 

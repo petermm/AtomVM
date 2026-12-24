@@ -622,6 +622,12 @@ test_update_counter() ->
     assert_badarg(fun() -> ets:update_counter(TErr, key, [{1, 10}, {not_number, 10}]) end),
     assert_badarg(fun() -> ets:update_counter(TErr, key, {1, 10, not_number, 30}) end),
     assert_badarg(fun() -> ets:update_counter(TErr, key, {1, 10, 20, not_number}) end),
+    % An operation of a list is not a tuple
+    TErrOp = new_table({key, 10}),
+    assert_badarg(fun() -> ets:update_counter(TErrOp, key, [not_tuple]) end),
+    assert_badarg(fun() -> ets:update_counter(TErrOp, key, [{2, 10}, 10]) end),
+    assert_badarg(fun() -> ets:update_counter(TErrOp, key, [{2, 10} | not_list]) end),
+    [{key, 10}] = ets:lookup(TErrOp, key),
     assert_badarg(fun() ->
         ets:update_counter(TErr, key, [{1, 10, 20, 30}, {1, 10, not_number, 30}])
     end),
