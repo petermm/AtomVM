@@ -321,6 +321,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ones: with `spawn/1` and `spawn_opt/2` the new process now fails with `badarity`
 - Fixed a race on the write select flag between the `tcp_sent` callback and
   `socket:nif_select_write/2` on SMP builds (Raspberry Pi Pico W)
+- Fixed `receive` accepting timeouts of more than 32 bits, that waited for a wrong time instead of
+  raising `timeout_value`, and skipping messages after a `receive` with an invalid timeout
 - Fixed selecting for read or write on a socket closed by another process raising `badarg` on
   lwIP, instead of delivering the closed notification as on BSD sockets, and a write select on a
   connecting socket silently dropping the process trapped in `socket:connect/2`
