@@ -1,5 +1,6 @@
-//! Properties for the BIFs of `src/libAtomVM/bif.c`, called through the
-//! registry as bytecode does, against a model of their OTP documentation.
+//! Properties for the BIFs of `src/libAtomVM/bif.c` and some NIFs, called
+//! through the registry as bytecode does, against a model of their OTP
+//! documentation.
 //!
 //! The process that calls them has no free memory, so a BIF that needs more
 //! than it asks for writes past the end of the heap, that AddressSanitizer
@@ -12,8 +13,8 @@
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, compare_term_values, default_atom_names, encode_bif_big, encode_bif_calls,
-    encode_compare_desc, ffi, registered_bif_names, BifArg, BifCall, BifCase, CompareTerm,
-    BIF_MAX_INT_LIMBS,
+    encode_compare_desc, ffi, nif_cases, registered_bif_names, BifArg, BifCall, BifCase, CompareTerm,
+    BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -404,7 +405,7 @@ fn model(
         (Some(a), Some(b)) => bitwise_integer(a.bitwise(&b, op)),
         _ => error("badarith"),
     };
-    match name.strip_prefix("erlang:").unwrap() {
+    match name.strip_prefix("erlang:").unwrap_or(name) {
         // The only process of the node
         "self/0" => value(Pid(1)),
         "node/0" => value(atom("nonode@nohost")),
@@ -607,8 +608,119 @@ fn model(
             };
             make_atom(chars.into_iter(), name.contains("existing"), atoms)
         }
+
+        "make_tuple/2" => match small_int(&args[0]) {
+            Some(count) if (0..1 << 26).contains(&count) => {
+                let BifArg::Term(item) = &args[1] else {
+                    unreachable!("only terms are generated");
+                };
+                value(Tuple(vec![item.clone(); count as usize]))
+            }
+            _ => error("badarg"),
+        },
+        "delete_element/2" => match (small_int(&args[0]), &args[1]) {
+            (Some(index), BifArg::Term(Tuple(items)))
+                if (1..=items.len() as i64).contains(&index) =>
+            {
+                let mut items = items.clone();
+                items.remove(index as usize - 1);
+                value(Tuple(items))
+            }
+            _ => error("badarg"),
+        },
+        "binary:copy/1" | "binary:copy/2" => {
+            let count = args.get(1).map_or(Some(1), small_int);
+            match (&args[0], count) {
+                (BifArg::Term(Binary(bytes)), Some(count)) if count >= 0 => {
+                    if (bytes.len() as u64).checked_mul(count as u64).is_none() {
+                        return error("system_limit");
+                    }
+                    value(Binary(bytes.repeat(count as usize)))
+                }
+                _ => error("badarg"),
+            }
+        }
+        "atom_to_binary/1" | "atom_to_binary/2" => {
+            let utf8 = BifArg::atom(b"utf8");
+            let (BifArg::Term(Atom(name)), BifArg::Term(Atom(encoding))) =
+                (&args[0], args.get(1).unwrap_or(&utf8))
+            else {
+                return error("badarg");
+            };
+            match &encoding[..] {
+                b"utf8" | b"unicode" => value(Binary(name.clone())),
+                b"latin1" => {
+                    let text = std::str::from_utf8(name).unwrap();
+                    match text.chars().map(|c| u8::try_from(c as u32)).collect() {
+                        Ok(bytes) => value(Binary(bytes)),
+                        Err(_) => error("badarg"),
+                    }
+                }
+                _ => error("badarg"),
+            }
+        }
+        "calendar:system_time_to_universal_time/2" => {
+            let (BifArg::Term(CompareTerm::Int(time)), BifArg::Term(Atom(unit))) =
+                (&args[0], &args[1])
+            else {
+                return error("badarg");
+            };
+            let per_second = match &unit[..] {
+                b"second" => 1,
+                b"millisecond" => 1_000,
+                b"microsecond" => 1_000_000,
+                b"nanosecond" | b"native" => 1_000_000_000,
+                _ => return error("badarg"),
+            };
+            match universal_time(time.div_euclid(per_second)) {
+                Some(datetime) => value(datetime),
+                None => error("badarg"),
+            }
+        }
         _ => panic!("no model for {name}, add one"),
     }
+}
+
+/// An integer without a box. AtomVM does not accept others as a count, that
+/// would be too large anyway.
+fn small_int(arg: &BifArg) -> Option<i64> {
+    match arg {
+        BifArg::Term(CompareTerm::Int(value)) if (-(1 << 59)..1 << 59).contains(value) => {
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
+/// The date and time of a number of seconds since 1970, or `None` if the C
+/// library does not support the year.
+fn universal_time(seconds: i64) -> Option<CompareTerm> {
+    let (mut day, second) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    // The calendar repeats every 400 years
+    const DAYS: i64 = 146_097;
+    let mut year = 1970 + 400 * day.div_euclid(DAYS);
+    day = day.rem_euclid(DAYS);
+    let leap = |year: i64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    while day >= 365 + i64::from(leap(year)) {
+        day -= 365 + i64::from(leap(year));
+        year += 1;
+    }
+    // Years are an int, counted from 1900
+    i32::try_from(year - 1900).ok()?;
+    let february = 28 + i64::from(leap(year));
+    let mut month = 1;
+    for days in [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] {
+        if day < days {
+            break;
+        }
+        day -= days;
+        month += 1;
+    }
+    let tuple = |items: [i64; 3]| CompareTerm::Tuple(items.map(CompareTerm::Int).to_vec());
+    Some(CompareTerm::Tuple(vec![
+        tuple([year, month, day + 1]),
+        tuple([second / 3600, second / 60 % 60, second % 60]),
+    ]))
 }
 
 fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
@@ -652,6 +764,8 @@ fn check(case: &BifCase) {
         let args: Vec<Vec<u8>> = call.args.iter().map(encode).collect();
         let args = match actual.outcome {
             Outcome::Raise(_) => encode_compare_desc(&CompareTerm::Nil),
+            // Registers are not live after a NIF
+            _ if NIF_NAMES.contains(&call.name.as_str()) => encode_compare_desc(&CompareTerm::Nil),
             _ => encode_tuple(&args),
         };
         assert_eq!(
@@ -664,6 +778,11 @@ fn check(case: &BifCase) {
 
 #[ephyra::test(gen = bif_cases())]
 fn bifs_match_model(case: BifCase) {
+    check(&case);
+}
+
+#[ephyra::test(gen = nif_cases())]
+fn nifs_match_model(case: BifCase) {
     check(&case);
 }
 
@@ -813,5 +932,32 @@ fn existing_atoms() {
                 Box::new(CompareTerm::Nil),
             ))],
         );
+    }
+}
+
+#[test]
+fn calendar_limits() {
+    for (time, unit) in [
+        (-1, "millisecond"),
+        (-1000, "millisecond"),
+        (-1001, "millisecond"),
+        // Years of more than 16 bits
+        (971_890_963_199, "second"),
+        (971_890_963_200, "second"),
+        // The first and last years that fit in an int
+        (67_768_036_191_676_799, "second"),
+        (67_768_036_191_676_800, "second"),
+        (-67_768_040_609_740_800, "second"),
+        (-67_768_040_609_740_801, "second"),
+        (i64::MIN, "native"),
+        (i64::MIN, "second"),
+    ] {
+        check(&BifCase {
+            ref_ticks: 0,
+            calls: vec![BifCall::new(
+                "calendar:system_time_to_universal_time/2",
+                vec![int(time), BifArg::atom(unit.as_bytes())],
+            )],
+        });
     }
 }

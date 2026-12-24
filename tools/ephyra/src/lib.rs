@@ -12067,7 +12067,7 @@ pub fn encode_bif_big(value: &Big, out: &mut Vec<u8>) {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BifCall {
-    /// Name in `bifs.gperf`, such as `erlang:+/2`.
+    /// Name in `bifs.gperf` or `NIF_NAMES`, such as `erlang:+/2`.
     pub name: String,
     /// Called from a guard, where errors must not raise.
     pub fail_label: bool,
@@ -12121,7 +12121,8 @@ fn bif_list_len(term: &CompareTerm) -> usize {
 pub fn bif_case_support(case: &BifCase) -> bool {
     case.calls.len() <= 16
         && case.calls.iter().all(|call| {
-            registered_bif_names().contains(&call.name)
+            (registered_bif_names().contains(&call.name)
+                || (NIF_NAMES.contains(&call.name.as_str()) && !call.fail_label))
                 && call.args.len() == bif_arity(&call.name)
                 && call.args.iter().all(|arg| match arg {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
@@ -12493,6 +12494,119 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
         BifCase {
             // Around the largest integers without a box
             ref_ticks: *g.pick(&[0u64, (1 << 27) - 2, (1 << 59) - 2]),
+            calls,
+        }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+/// NIFs that are called like the BIFs.
+pub const NIF_NAMES: [&str; 7] = [
+    "binary:copy/1",
+    "binary:copy/2",
+    "calendar:system_time_to_universal_time/2",
+    "erlang:atom_to_binary/1",
+    "erlang:atom_to_binary/2",
+    "erlang:delete_element/2",
+    "erlang:make_tuple/2",
+];
+
+/// A number of elements or an index, also of tuples with too many elements.
+fn gen_nif_count(g: &mut Source) -> i64 {
+    match g.index(4) {
+        0 => *g.pick(&[
+            -1i64,
+            1 << 26,
+            1 << 31,
+            1 << 32,
+            (1 << 32) + 1,
+            (1 << 59) - 1,
+            1 << 59,
+            -(1 << 59),
+        ]),
+        _ => g.int(0i64..=8),
+    }
+}
+
+fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
+    let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
+    let mut args = match name {
+        "erlang:make_tuple/2" => {
+            let item = BifArg::Term(gen_compare_term(g, 0));
+            vec![int(gen_nif_count(g)), item]
+        }
+        "erlang:delete_element/2" => {
+            let arity = g.int(0usize..=8);
+            let items = (0..arity).map(|_| gen_compare_leaf(g)).collect();
+            vec![
+                int(gen_nif_count(g)),
+                BifArg::Term(CompareTerm::Tuple(items)),
+            ]
+        }
+        "binary:copy/1" | "binary:copy/2" => {
+            // Either small, or a large count of an empty binary or of one that is
+            // large enough for the size to overflow
+            let (size, count) = if g.bool_with(0.2) {
+                let size = if g.bool_with(0.5) { 0 } else { g.int(33usize..=100) };
+                (size, *g.pick(&[(1i64 << 59) - 1, 1 << 59]))
+            } else {
+                (g.int(0usize..=100), g.int(-1i64..=8))
+            };
+            vec![BifArg::Term(CompareTerm::Binary(draw_bytes(g, size))), int(count)]
+        }
+        "erlang:atom_to_binary/1" | "erlang:atom_to_binary/2" => {
+            // Around the sizes where a binary is not on the heap, as latin1
+            // and as UTF-8
+            let count = g.int(0usize..=255);
+            let mut text = g.pick(&["a", "\u{e9}", "\u{ff}"]).repeat(count);
+            if g.bool_with(0.2) {
+                text.pop();
+                text.push(*g.pick(&['b', '\u{100}', '\u{1f311}']));
+            }
+            vec![
+                BifArg::atom(text.as_bytes()),
+                BifArg::atom(g.pick(&[&b"latin1"[..], b"utf8", b"unicode", b"utf16"])),
+            ]
+        }
+        "calendar:system_time_to_universal_time/2" => {
+            let time = match g.index(4) {
+                0 => g.int(-100_000i64..=100_000),
+                1 => *g.pick(&[i64::MIN, i64::MAX, 971_890_963_200, -62_167_219_201]),
+                _ => (draw_u64(g) as i64) >> g.int(0u32..=40),
+            };
+            let units: [&[u8]; 6] = [
+                b"second",
+                b"millisecond",
+                b"microsecond",
+                b"nanosecond",
+                b"native",
+                b"minute",
+            ];
+            vec![int(time), BifArg::atom(g.pick(&units))]
+        }
+        _ => unreachable!("no arguments for {name}"),
+    };
+    args.truncate(bif_arity(name));
+    args
+}
+
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn nif_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let count = g.int(0usize..=16);
+        let calls = (0..count)
+            .map(|_| {
+                let name = *g.pick(&NIF_NAMES);
+                let mut args = gen_nif_args(g, name);
+                // The wrong type, but not another count for a large binary
+                if g.bool_with(0.1) {
+                    args[0] = BifArg::Term(CompareTerm::Float(1.5f64.to_bits()));
+                }
+                BifCall::new(name, args)
+            })
+            .collect();
+        BifCase {
+            ref_ticks: 0,
             calls,
         }
     })

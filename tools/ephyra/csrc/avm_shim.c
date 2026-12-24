@@ -7186,7 +7186,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
     return bif_registry_get_handler(buf) != NULL;
 }
 
-// Calls of BIFs, as from bytecode. The stream is a sequence of:
+// Calls of BIFs and NIFs, as from bytecode. The stream is a sequence of:
 //   name length u8, name, fail_label u8, argument count u8, arguments
 // Arguments are term descriptors or AVM_SHIM_BIF_DESC_FUN and an arity, for
 // fun erlang:self/Arity. The heap of the process has no free term when the BIF
@@ -7196,7 +7196,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 //   with a fail label, or 3 when it also raised with a fail label
 //   1 if a BIF that looks up an existing atom did not free memory, 0 otherwise
 //   a tuple with the arguments, that must be unchanged after the call, or []
-//   if it raised
+//   if it raised or is a NIF
 // where terms are the length of a descriptor as u16le and the descriptor.
 #define AVM_SHIM_BIF_DESC_FUN 13
 #define AVM_SHIM_BIF_MAX_ARGS 3
@@ -7261,7 +7261,10 @@ static bool avm_shim_bif_write_term(struct AvmShimDescWriter *writer, term t, Gl
 static term avm_shim_bif_call(Context *ctx, const struct ExportedFunction *func, uint32_t fail_label,
     uint8_t argc, int live)
 {
-    const term *x = ctx->x;
+    term *x = ctx->x;
+    if (func->type == NIFFunctionType) {
+        return EXPORTED_FUNCTION_TO_NIF(func)->nif_ptr(ctx, argc, x);
+    }
     if (func->type == GCBIFFunctionType) {
         const struct GCBif *gcbif = EXPORTED_FUNCTION_TO_GCBIF(func);
         switch (argc) {
@@ -7301,6 +7304,10 @@ static bool avm_shim_bif_step(
     name[name_len] = '\0';
     *p += name_len;
     const struct ExportedFunction *func = bif_registry_get_handler(name);
+    if (IS_NULL_PTR(func)) {
+        const struct Nif *nif = nifs_get(name);
+        func = IS_NULL_PTR(nif) ? NULL : &nif->base;
+    }
     if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &fail_label)
         || !avm_shim_take_u8(p, end, &argc) || argc > AVM_SHIM_BIF_MAX_ARGS
         || name[name_len - 1] != '0' + argc) {
@@ -7360,8 +7367,8 @@ static bool avm_shim_bif_step(
     if (kind == 1 && context_exception_class(ctx) != ERROR_ATOM) {
         return false;
     }
-    // Registers are no longer live after an error
-    ctx->x[0] = kind == 1 ? term_nil() : ctx->x[argc];
+    // Registers are no longer live after an error or a call of a NIF
+    ctx->x[0] = kind == 1 || func->type == NIFFunctionType ? term_nil() : ctx->x[argc];
     ctx->x[1] = failed ? ctx->exception_reason : result;
     // A garbage collection also checks that these terms are well formed
     if (memory_ensure_free_with_roots(ctx, 0, 2, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK) {

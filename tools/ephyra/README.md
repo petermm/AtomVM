@@ -214,6 +214,9 @@ existing C test suite.
   that arguments do not change and that looking up an existing atom frees its
   memory. Pinned cases cover shifts by the smallest integer without a box,
   `binary_part/3` with a negative length and `element/2` indexes above 32 bits.
+  Some NIFs are called in the same way: `make_tuple/2`, `delete_element/2`,
+  `binary:copy/1,2`, `atom_to_binary/1,2` and
+  `calendar:system_time_to_universal_time/2`.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.
