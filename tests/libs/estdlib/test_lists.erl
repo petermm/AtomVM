@@ -42,6 +42,7 @@ test() ->
     ok = test_any(),
     ok = test_list_match(),
     ok = test_flatten(),
+    ok = test_flatten_deep(),
     ok = test_flatmap(),
     ok = test_filter(),
     ok = test_join(),
@@ -255,9 +256,18 @@ test_flatten() ->
         lists:flatten([[a, b, c], [d, e, f], [g, h, i]]),
         [a, b, c, d, e, f, g, h, i]
     ),
-    ?ASSERT_ERROR(lists:flatten([7 | {}])),
-    ?ASSERT_ERROR(lists:flatten([[] | [5 | 5]])),
-    ?ASSERT_ERROR(lists:flatten([[7 | 4], 2])),
+    ?ASSERT_ERROR(lists:flatten([7 | {}]), function_clause),
+    ?ASSERT_ERROR(lists:flatten([[] | [5 | 5]]), function_clause),
+    ?ASSERT_ERROR(lists:flatten([[7 | 4], 2]), function_clause),
+    ?ASSERT_ERROR(lists:flatten(not_a_list), function_clause),
+    ok.
+
+test_flatten_deep() ->
+    Levels = lists:seq(1, 33),
+    Nest = fun(I, Acc) -> [Acc, {level, I}] end,
+    Expected = [{leaf, 0} | [{level, I} || I <- Levels]],
+    ?ASSERT_MATCH(lists:flatten(lists:foldl(Nest, [{leaf, 0}], Levels)), Expected),
+    ?ASSERT_ERROR(lists:flatten(lists:foldl(Nest, [a | b], Levels)), function_clause),
     ok.
 
 test_flatmap() ->

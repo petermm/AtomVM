@@ -55,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `econnrefused`, `econnreset`, `econnaborted`, `etimedout`, `ehostunreach`, `enetunreach`,
   `enetdown`, `eaddrnotavail`, `ealready` and `eisconn` as atoms instead of the errno number
 - Stopped CI testing on FreeBSD 13, which has reached end of life.
+- `lists:flatten/1` now raises `function_clause` instead of `badarg`, as in OTP, and no longer leaks
+  memory with deeply nested lists
 - `.avm` files, binaries and the pack embedded in an escript must now end exactly with the pack
   terminator: data after the end of the pack (for example a padded partition dump passed to
   `atomvm:add_avm_pack_binary/2`) is rejected when loaded
