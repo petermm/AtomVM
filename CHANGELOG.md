@@ -55,6 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Functions that report a POSIX error (such as `socket` and `atomvm:posix_*`) return
   `econnrefused`, `econnreset`, `econnaborted`, `etimedout`, `ehostunreach`, `enetunreach`,
   `enetdown`, `eaddrnotavail`, `ealready` and `eisconn` as atoms instead of the errno number
+- `erlang:is_integer/3` can now be called dynamically, such as with `apply/3`, instead of raising
+  `undef`, and from modules compiled before OTP 29, instead of aborting the VM
 - Stopped CI testing on FreeBSD 13, which has reached end of life.
 - `lists:flatten/1` now raises `function_clause` instead of `badarg`, as in OTP, and no longer leaks
   memory with deeply nested lists
