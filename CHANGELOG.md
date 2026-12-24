@@ -65,6 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - ESP32, STM32 and RP2 builds now enable `AVM_MINIMAL_OPCODES` by default: modules compiled with
   the `no_bs_create_bin`, `no_bs_match` or `no_ssa_opt_bs_ensure` compiler options can abort with
   `Undecoded opcode` unless the VM is built with `-DAVM_MINIMAL_OPCODES=OFF`
+- `binary:replace/3,4` now returns an empty binary unchanged instead of raising `badarg`, and
+  `binary:replace/4` raises `badarg` if the list of options is improper
 - OTP 27 is now the minimum supported version. OTP 26 is deprecated: BEAM files compiled by OTP 26
   with default compiler options still load and are still tested, but this will be removed in a
   future release
