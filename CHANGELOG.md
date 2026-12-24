@@ -86,6 +86,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   stored configuration (for example in a crash report of that process) no longer exposes those
   passwords. Driver messages still carry them in plaintext, and this does not redact credentials in
   pending `sta_connect/1` requests, caller error reports or other diagnostic data
+- `0.0 / 0.0` now always raises `badarith`: with compilers that support the `FENV_ACCESS` pragma the
+  result was `nan`
 - `binary_to_term/1,2` now raises `badarg` instead of accepting references with no ID words
 
 ### Removed

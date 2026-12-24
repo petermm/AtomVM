@@ -27,6 +27,8 @@ start() ->
     ok = test_div_isfloat(),
     ok = test_div_zero_bif(),
     ok = test_div_zero_isfloat(),
+    ok = test_div_zero_zero_bif(),
+    ok = test_div_zero_zero_isfloat(),
     ok = test_div_ovf_bif(),
     ok = test_div_ovf_isfloat(),
     ok = test_div_udf_bif(),
@@ -52,6 +54,22 @@ test_div_zero_bif() ->
 test_div_zero_isfloat() ->
     try
         div_isfloat(id(4.2), id(0.0)),
+        fail_no_ex
+    catch
+        error:badarith -> ok
+    end.
+
+test_div_zero_zero_bif() ->
+    try
+        div_bif(id(0.0), id(0.0)),
+        fail_no_ex
+    catch
+        error:badarith -> ok
+    end.
+
+test_div_zero_zero_isfloat() ->
+    try
+        div_isfloat(id(0.0), id(0.0)),
         fail_no_ex
     catch
         error:badarith -> ok

@@ -5409,11 +5409,11 @@ schedule_in:
                 DECODE_FP_REGISTER(freg3, pc);
                 TRACE("fdiv/3 fp%i, fp%i, fp%i\n", freg1, freg2, freg3);
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-                feclearexcept(FE_OVERFLOW | FE_DIVBYZERO);
+                feclearexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID);
 #endif
                 ctx->fr[freg3] = ctx->fr[freg1] / ctx->fr[freg2];
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-                if (fetestexcept(FE_OVERFLOW | FE_DIVBYZERO)) {
+                if (fetestexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID)) {
                     if (fail_label) {
                         // Not sure this can happen, float operations
                         // in guards are translated to gc_bif calls

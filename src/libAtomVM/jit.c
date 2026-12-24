@@ -1379,11 +1379,11 @@ static bool jit_fdiv(Context *ctx, int freg1, int freg2, int freg3)
     TRACE("jit_fdiv: freg1=%d freg2=%d freg3=%d\n", freg1, freg2, freg3);
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
 #pragma STDC FENV_ACCESS ON
-    feclearexcept(FE_OVERFLOW | FE_DIVBYZERO);
+    feclearexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID);
 #endif
     ctx->fr[freg3] = ctx->fr[freg1] / ctx->fr[freg2];
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-    if (fetestexcept(FE_OVERFLOW | FE_DIVBYZERO)) {
+    if (fetestexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID)) {
         return false;
     }
 #else
