@@ -90,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `0.0 / 0.0` now always raises `badarith`: with compilers that support the `FENV_ACCESS` pragma the
   result was `nan`
 - `binary_to_term/1,2` now raises `badarg` instead of accepting references with no ID words
+- Matching a segment whose size is not an integer now fails instead of raising `badarg`
 
 ### Removed
 - Removed support for BEAM files compiled by OTP 26 with the `no_init_yregs`, `no_make_fun3`,
