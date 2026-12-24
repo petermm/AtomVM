@@ -3625,6 +3625,31 @@ large_y_reg_write_register_exhaustion_test() ->
     >>,
     ?assertStream(arm, Dump, Stream).
 
+%% Test Y registers with offsets above 255, that do not fit in movs
+very_large_y_reg_test() ->
+    State0 = ?BACKEND:new(?JIT_VARIANT_PIC, jit_stream_binary, jit_stream_binary:new(0)),
+    WriteDump = <<
+        "   0:	262a      	movs	r6, #42	; 0x2a\n"
+        "   2:	6947      	ldr	r7, [r0, #20]\n"
+        "   4:	2549      	movs	r5, #73	; 0x49\n"
+        "   6:	00ad      	lsls	r5, r5, #2\n"
+        "   8:	443d      	add	r5, r7\n"
+        "   a:	602e      	str	r6, [r5, #0]"
+    >>,
+    State1 = ?BACKEND:move_to_vm_register(State0, 42, {y_reg, 73}),
+    ?assertStream(arm, WriteDump, ?BACKEND:stream(State1)),
+    ReadDump = <<
+        "   0:	6946      	ldr	r6, [r0, #20]\n"
+        "   2:	2701      	movs	r7, #1\n"
+        "   4:	023f      	lsls	r7, r7, #8\n"
+        "   6:	372c      	adds	r7, #44	; 0x2c\n"
+        "   8:	00bf      	lsls	r7, r7, #2\n"
+        "   a:	4437      	add	r7, r6\n"
+        "   c:	683f      	ldr	r7, [r7, #0]"
+    >>,
+    {State2, r7} = ?BACKEND:move_to_native_register(State0, {y_reg, 300}),
+    ?assertStream(arm, ReadDump, ?BACKEND:stream(State2)).
+
 %% Test boundary case: Y=31 (124 bytes, exactly at limit, should use direct addressing)
 y_reg_boundary_direct_test() ->
     State0 = ?BACKEND:new(?JIT_VARIANT_PIC, jit_stream_binary, jit_stream_binary:new(0)),
