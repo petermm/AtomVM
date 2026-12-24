@@ -2,7 +2,8 @@
 //! bytecode that run in the interpreter.
 
 use atomvm_ephyra::bytecode::{
-    encode_receive_module, receive_cases, receive_expected, Arg, Module, ReceiveCase,
+    encode_external_fun, encode_fun_call_module, encode_receive_module, fun_call_cases,
+    fun_call_expected, receive_cases, receive_expected, Arg, FunCallCase, Module, ReceiveCase,
 };
 use atomvm_ephyra::{ffi, parse_compare_desc_prefix, CompareTerm};
 use std::sync::mpsc::{channel, RecvTimeoutError};
@@ -53,6 +54,12 @@ fn receives_match_model(case: ReceiveCase) {
         other => panic!("not a list: {other:?}"),
     };
     assert_eq!(actual, expected, "case={case:?}");
+}
+
+#[ephyra::test(gen = fun_call_cases())]
+fn fun_calls_match_model(case: FunCallCase) {
+    let actual = run(&encode_fun_call_module(&case), &[], format!("{case:?}"));
+    assert_eq!(actual, fun_call_expected(&case), "case={case:?}");
 }
 
 /// `erlang` with `apply/2`, for a fun without arguments.
@@ -120,16 +127,16 @@ fn error_reason(reason: CompareTerm) -> CompareTerm {
     }
 }
 
+/// `{badarity, {Fun, []}}`
+fn badarity(fun: Vec<CompareTerm>) -> CompareTerm {
+    let call = CompareTerm::Tuple(vec![CompareTerm::Tuple(fun), CompareTerm::Nil]);
+    CompareTerm::Tuple(vec![atom("badarity"), call])
+}
+
 /// Spawns `fun Module:Function/Arity`.
 fn spawn_external(module: &str, function: &str, arity: u8) -> CompareTerm {
-    let mut encoded = vec![113];
-    for name in [module, function] {
-        encoded.extend([119, name.len() as u8]);
-        encoded.extend(name.as_bytes());
-    }
-    encoded.extend([97, arity]);
     spawn_reason(|m, _| {
-        let fun = m.literal(&encoded);
+        let fun = m.literal(&encode_external_fun(module, function, arity));
         m.op(64, &[fun, Arg::X(0)]);
     })
 }
@@ -144,7 +151,11 @@ fn spawn_external_funs() {
         let reason = error_reason(spawn_external(module, function, 0));
         assert_eq!(reason, atom("undef"), "{module}:{function}/0");
     }
-    assert_eq!(error_reason(spawn_external("m", "one", 1)), atom("badarity"));
+    for (module, function) in [("m", "one"), ("erlang", "is_tuple"), ("missing", "missing")] {
+        let fun = vec![atom("ext_fun"), atom(module), atom(function), CompareTerm::Int(1)];
+        let reason = error_reason(spawn_external(module, function, 1));
+        assert_eq!(reason, badarity(fun), "{module}:{function}/1");
+    }
 }
 
 #[test]
@@ -155,12 +166,15 @@ fn spawn_local_funs() {
             let fun = m.fun(check, 3 - free, free);
             let mut args = vec![fun, Arg::X(0), Arg::List(free)];
             args.extend((4 - free..=3).map(Arg::Int));
+            m.op(16, &[Arg::U(3 + free), Arg::U(0)]); // test_heap
             m.op(171, &args); // make_fun3
         });
         if free == 3 {
             assert_eq!(reason, atom("normal"));
         } else {
-            assert_eq!(error_reason(reason), atom("badarity"), "free={free}");
+            let mut fun = vec![atom("local_fun"), atom("m"), CompareTerm::Int(0)];
+            fun.extend((4 - free..=3).map(|value| CompareTerm::Int(value as i64)));
+            assert_eq!(error_reason(reason), badarity(fun), "free={free}");
         }
     }
 }
