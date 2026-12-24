@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `CONFIG_AVM_ENABLE_ETHERNET=y`): `{eth, [...]}` in `network:start/1` brings up the EMAC
   with an RMII PHY, alone or next to STA/AP, plus `network:wait_for_eth/0,1,2` and
   `network:eth_status/0`
+- Added aarch64 JIT support for returns more than 1 MiB after the start of the native code
 - Added `{ipv4, {Address, Netmask, Gateway}}` to the Ethernet configuration on ESP32: a fixed
   address instead of DHCP, for a cable to a field network while STA or PPP carry the default route
 - Added PPP over a UART to the `network` module on ESP32 (opt-in with `CONFIG_AVM_ENABLE_PPP=y`,
