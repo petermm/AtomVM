@@ -326,6 +326,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed selecting for read or write on a socket closed by another process raising `badarg` on
   lwIP, instead of delivering the closed notification as on BSD sockets, and a write select on a
   connecting socket silently dropping the process trapped in `socket:connect/2`
+- Fixed `binary:copy/2` blocking the scheduler when copying an empty binary with a large count
 - Fixed selecting on a socket that is already closed leaving the caller as the select owner with
   a monitor that no event would ever release
 - Fixed a use-after-free of the platform data at VM shutdown, when a process owning a

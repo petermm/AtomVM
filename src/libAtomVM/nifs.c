@@ -3871,7 +3871,8 @@ static term nif_binary_copy(Context *ctx, int argc, term argv[])
     }
     uint8_t *dest = (uint8_t *) term_binary_data(result);
     const void *src = (const void *) term_binary_data(bin_term);
-    for (size_t i = 0; i < count; i++) {
+    // The count has no limit if the binary is empty, so do not loop in this case
+    for (size_t i = 0; size > 0 && i < count; i++) {
         memcpy((void *) dest, src, size);
         dest += size;
     }

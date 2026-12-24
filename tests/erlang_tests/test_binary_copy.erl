@@ -38,6 +38,8 @@ test_copy2() ->
     <<"foo">> = binary:copy(<<"foo">>, 1),
     <<>> = binary:copy(<<"foo">>, 0),
     <<"foofoo">> = binary:copy(<<"foo">>, 2),
+    % Does not take longer with a large count: 1 bsl 58, or 1 bsl 26 on 32-bit builds
+    <<>> = ?MODULE:copy(<<>>, 1 bsl (erlang:system_info(wordsize) * 8 - 6)),
     ok.
 
 test_copy_bad_count() ->
