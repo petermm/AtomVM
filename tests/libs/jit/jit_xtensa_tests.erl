@@ -21,6 +21,8 @@
 -module(jit_xtensa_tests).
 
 -ifdef(TEST).
+-export([offset/1, append/2, replace/3]).
+
 -include_lib("eunit/include/eunit.hrl").
 -endif.
 
@@ -195,6 +197,55 @@ move_to_vm_register_test() ->
         "   3:	0662f2        	s32i	a15, a2, 24"
     >>,
     ?assertStream(xtensa, Dump, Stream).
+
+%% A stream that starts at an offset, without the code before it
+offset({Start, Code}) ->
+    Start + byte_size(Code).
+
+append({Start, Code}, Bin) ->
+    {Start, <<Code/binary, Bin/binary>>}.
+
+replace({Start, Code}, Offset, Bin) ->
+    {Start, jit_stream_binary:replace(Code, Offset - Start, Bin)}.
+
+%% The code that sets cp has the same size for any offset
+call_primitive_with_cp_offset_test_() ->
+    [
+        ?_test(begin
+            State0 = ?BACKEND:new(?JIT_VARIANT_PIC, ?MODULE, {0, <<>>}),
+            {0, <<>>} = ?BACKEND:stream(State0),
+            State1 = setelement(3, State0, {Start, <<>>}),
+            State2 = ?BACKEND:call_primitive_with_cp(State1, 0, [ctx, jit_state]),
+            {Start, Code} = ?BACKEND:stream(State2),
+            % The continuation is before the entry instruction
+            Continuation = Start + byte_size(Code) - 3,
+            ?assertEqual(Continuation bsl 2, loaded_cp(Code))
+        end)
+     || Start <- [0, 16#1000, 16#1FBFC0, 16#1FC000, 16#200000, 16#27F7F0, 16#3FFF00]
+    ].
+
+%% Run the instructions between slli reg, reg, 24 and or
+loaded_cp(Code) ->
+    <<_:9/binary, Load:15/binary, _/binary>> = Code,
+    loaded_cp(Load, 0).
+
+loaded_cp(<<>>, Value) ->
+    Value;
+loaded_cp(<<_:4, 2:4, 16#A:4, High:4/signed, Low, Rest/binary>>, _Value) ->
+    % movi
+    loaded_cp(Rest, (High bsl 8) bor Low);
+loaded_cp(<<_:4, 2:4, 16#C:4, _:4, Low/signed, Rest/binary>>, Value) ->
+    % addi
+    loaded_cp(Rest, Value + Low);
+loaded_cp(<<_:4, 2:4, 16#D:4, _:4, High/signed, Rest/binary>>, Value) ->
+    % addmi
+    loaded_cp(Rest, Value + (High bsl 8));
+loaded_cp(<<Low:4, 0:4, _:4, _:4, 0:3, High:1, 1:4, Rest/binary>>, Value) ->
+    % slli
+    loaded_cp(Rest, Value bsl (32 - ((High bsl 4) bor Low)));
+loaded_cp(<<16#F0, 16#20, 0, Rest/binary>>, Value) ->
+    % nop
+    loaded_cp(Rest, Value).
 
 move_to_vm_register_yreg_test() ->
     State0 = ?BACKEND:new(?JIT_VARIANT_PIC, jit_stream_binary, jit_stream_binary:new(0)),
