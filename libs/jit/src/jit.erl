@@ -2460,7 +2460,7 @@ first_pass(
             AtomType = AtomResolver(AtomTypeIndex),
             {_Seg, AccRest2} = decode_literal(AccRest1),
             {SegmentUnit, AccRest3} = decode_literal(AccRest2),
-            {AccMSt1, Flags, AccRest4} = decode_compact_term(AccRest3, MMod, AccMSt0, State1),
+            {AccMSt1, Flags, AccRest4} = decode_flags_term(AccRest3, MMod, AccMSt0, State1),
             {AccMSt2, Src, AccRest5} = decode_compact_term(AccRest4, MMod, AccMSt1, State1),
             {AccMSt3, Size, AccRest6} = decode_compact_term(AccRest5, MMod, AccMSt2, State1),
             ?TRACE("{~p,~p,~p,~p,~p,~p},", [AtomType, _Seg, SegmentUnit, Flags, Src, Size]),
@@ -4781,6 +4781,26 @@ decode_compile_time_literal(<<?COMPACT_EXTENDED_LITERAL, Rest0/binary>>, #state{
     {LiteralIndex, Rest1} = decode_literal(Rest0),
     LiteralTerm = Resolver(LiteralIndex),
     {LiteralTerm, Rest1}.
+
+%% Flags known at compile time do not need a register: backends with few registers
+%% do not have one left for them.
+decode_flags_term(<<0:4, ?COMPACT_ATOM:4, Rest/binary>>, _MMod, MSt, _State) ->
+    {MSt, [], Rest};
+decode_flags_term(<<?COMPACT_EXTENDED_LITERAL, _/binary>> = Bin, MMod, MSt, State) ->
+    {Literal, Rest} = decode_compile_time_literal(Bin, State),
+    case is_flags_list(Literal) of
+        true -> {MSt, Literal, Rest};
+        false -> decode_compact_term(Bin, MMod, MSt, State)
+    end;
+decode_flags_term(Bin, MMod, MSt, State) ->
+    decode_compact_term(Bin, MMod, MSt, State).
+
+is_flags_list([]) ->
+    true;
+is_flags_list([Flag | T]) when Flag =:= little; Flag =:= signed; Flag =:= native ->
+    is_flags_list(T);
+is_flags_list(_) ->
+    false.
 
 decode_flags_list(L, _MMod, MSt) when is_list(L) ->
     % compile time decoding

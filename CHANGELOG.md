@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implemented), and reworked `enif_select`/`enif_select_read`/`enif_select_write` so a resource
   can hold independent pending read and write selects (each with its own ref/message/pid) on the
   same event at the same time
+- Added JIT support on x86_64 and armv6m for `utf16` and `utf32` segments with `little` or `native`
+  that follow a segment of variable size: modules with them failed to load, or to be precompiled
 - Added `socket:nif_select_write/2`; sockets now keep one selecting process per direction, so a
   process blocked in `socket:send/2` no longer disturbs another process blocked in `socket:recv/2,3`
 - Added JIT support for guards such as `is_function(F, A)` where `A` is a variable known to be between

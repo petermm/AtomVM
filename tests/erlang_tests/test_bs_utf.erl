@@ -32,6 +32,7 @@ start() ->
     ok = test_put_utf32(),
     ok = test_get_utf32(),
     ok = test_skip_utf32(),
+    ok = test_put_utf_after_variable_size(),
     0.
 
 test_put_utf8() ->
@@ -348,6 +349,21 @@ test_skip_utf32() ->
     ok.
 
 id(I) -> I.
+
+test_put_utf_after_variable_size() ->
+    Size = ?MODULE:id(5),
+    Char = ?MODULE:id(16#10437),
+    <<0:5, 240, 144, 144, 183>> = <<0:Size, Char/utf8>>,
+    <<0:5, 216, 1, 220, 55>> = <<0:Size, Char/utf16>>,
+    <<0:5, 1, 216, 55, 220>> = <<0:Size, Char/utf16-little>>,
+    <<0:5, 0, 1, 4, 55>> = <<0:Size, Char/utf32>>,
+    <<0:5, 55, 4, 1, 0>> = <<0:Size, Char/utf32-little>>,
+    <<0:5, 1, 216, 55, 220, 55, 4, 1, 0, 1:5>> =
+        <<0:Size, Char/utf16-little, Char/utf32-little, 1:Size>>,
+    Invalid = ?MODULE:id(16#D800),
+    ok = assert_badarg(fun() -> <<0:Size, Invalid/utf16-little>> end),
+    ok = assert_badarg(fun() -> <<0:Size, Invalid/utf32-little>> end),
+    ok.
 
 assert_badarg(F) ->
     try
