@@ -224,7 +224,10 @@ existing C test suite.
   order of the messages left are compared with a model. Another model covers
   calls to local and external funs with a right or wrong number of arguments,
   also when there are more than registers. Other tests spawn external and local
-  funs, with and without arguments. The native code of the JIT is not covered.
+  funs, with and without arguments. Another model covers sequences of
+  instructions: `src/bytecode/data.rs` moves, tests, compares and selects
+  terms, and works with maps, records, floats and exceptions in more registers
+  than a process has. The native code of the JIT is not covered.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.
