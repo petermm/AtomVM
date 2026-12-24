@@ -354,6 +354,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `atom_to_binary/2` with latin1 encoding writing past the heap when the atom
   holds non-ASCII characters
 - Fixed building with Elixir 1.21 and later, where `elixirc` crashed while compiling exavmlib
+- Fixed the reason of the error when a fun is called with a wrong number of arguments: it is now
+  `{badarity, {Fun, Args}}`, as in Erlang/OTP, instead of `badarity`, also if the function does not
+  exist, and BIFs and NIFs are no longer called
 - Fixed emscripten builds failing with emsdk 7.0.1 or later on a new compiler warning in the
   MbedTLS test programs, which are no longer built
 - Fixed `erlang:binary_to_integer/1,2` and `erlang:list_to_integer/1,2` accepting a lone

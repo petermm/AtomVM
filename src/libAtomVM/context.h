@@ -314,6 +314,18 @@ static inline void context_ensure_fpregs(Context *c)
 int context_execute_loop(Context *ctx, Module *mod, const char *function_name, int arity);
 
 /**
+ * @brief Makes the reason of a call to a fun with a wrong number of arguments
+ *
+ * @details The arguments are in the x registers. This function may perform a garbage collection, and
+ * does not preserve the registers.
+ * @param ctx the context that called the fun.
+ * @param fun the fun that was called.
+ * @param args_count the number of arguments of the call.
+ * @returns \c {badarity, {Fun, Args}}, or \c out_of_memory if there is not enough memory.
+ */
+term context_make_badarity(Context *ctx, term fun, unsigned int args_count);
+
+/**
  * @brief Returns 1 if the context is a port driver
  *
  * @details Checks if the given context has a native_handler or not.
