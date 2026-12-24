@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added JIT support for map updates with more than 16 live variables: modules with them failed to
   load, or to be precompiled
 - Added `AVM_STATIC_LIBSODIUM` CMake option to statically link libsodium
+- Added JIT support for integer segments with a literal size and a unit, such as
+  `<<X:2/integer-unit:8>>`, and with a size of 0, which raised `badarg`
 - Added `ATOMVM_VERSION_SUFFIX` CMake option, appended to the version, to tell apart builds of the
   same commit with a different configuration
 - Added support for units in float segments when binaries are constructed

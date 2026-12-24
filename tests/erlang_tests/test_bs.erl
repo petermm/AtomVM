@@ -37,6 +37,7 @@ start() ->
     ok = test_create_with_invalid_int_value(),
     ok = test_create_with_invalid_int_size(),
     ok = test_create_with_int_unit(),
+    ok = test_create_with_literal_int_size(),
     ok = test_create_with_unaligned_int_size(),
     ok = test_bitstring_compare(),
     ok = test_bitstring_bif_guards(),
@@ -162,6 +163,22 @@ test_create_with_int_unit() ->
         16#1234567890ABCDEF, id(32)
     ),
     ok.
+
+test_create_with_literal_int_size() ->
+    <<0:3, 16#1234:16, 16#234:10>> = create_int_literal_sizes(16#1234, id(3), id(b)),
+    <<16#FFFF:16, 16#3FF:10>> = create_int_literal_sizes(-1, id(0), id(1)),
+    ok =
+        try
+            create_int_literal_sizes(id(a), id(3), id(1)),
+            fail
+        catch
+            error:badarg -> ok
+        end,
+    <<1, 2>> = <<1, (id(5)):0/integer, (id(2))>>,
+    ok.
+
+create_int_literal_sizes(X, Size, _) ->
+    <<0:Size, X:2/integer-unit:8, X:0/integer, X:2/integer-unit:5>>.
 
 test_create_with_unaligned_int_size() ->
     B = create_int_binary(16#FFFF, id(28)),
