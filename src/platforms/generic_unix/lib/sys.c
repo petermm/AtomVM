@@ -727,11 +727,14 @@ void sys_register_select_event(GlobalContext *global, ErlNifEvent event, bool is
     struct timespec ts = { 0, 0 };
     struct kevent kev;
     EV_SET(&kev, event, is_write ? EVFILT_WRITE : EVFILT_READ, EV_ADD, 0, 0, NULL);
-    if (UNLIKELY(kevent(platform->kqueue_fd, &kev, 1, NULL, 0, &ts))) {
-        AVM_ABORT();
-    }
     // We need this count to be the number of select events either read or write, so force a count
     platform->select_events_poll_count = -1;
+    if (UNLIKELY(kevent(platform->kqueue_fd, &kev, 1, NULL, 0, &ts))) {
+        // kqueue doesn't support every file: macOS rejects directories and
+        // devices such as /dev/null. They never block, and poll(2) reports them
+        // as ready. For any other error, the next read or write will return it.
+        select_event_notify(event, !is_write, is_write, global);
+    }
 #else
     UNUSED(event);
     UNUSED(is_write);

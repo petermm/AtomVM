@@ -34,6 +34,7 @@ test() ->
     ok = test_gc(HasSelect),
     ok = test_crash_no_leak(HasSelect),
     ok = test_select_with_gone_process(HasSelect),
+    ok = test_select_always_ready(HasSelect),
     ok = test_select_with_listeners(HasSelect),
     ok = test_seek(),
     ok = test_pread_pwrite(),
@@ -310,6 +311,26 @@ test_select_with_gone_process0(Path) ->
         end,
     ok = atomvm:posix_close(Fd),
     ok.
+
+% kqueue doesn't support these files on macOS
+test_select_always_ready(false) ->
+    ok;
+test_select_always_ready(true) ->
+    lists:foreach(
+        fun(Path) ->
+            {ok, Fd} = atomvm:posix_open(Path, [o_rdonly]),
+            Ref = make_ref(),
+            ok = atomvm:posix_select_read(Fd, self(), Ref),
+            ok =
+                receive
+                    {select, Fd, Ref, ready_input} -> ok
+                after 5000 -> timeout
+                end,
+            ok = atomvm:posix_select_stop(Fd),
+            ok = atomvm:posix_close(Fd)
+        end,
+        ["/dev/null", "/tmp"]
+    ).
 
 test_select_with_listeners(false) ->
     ok;

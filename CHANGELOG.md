@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{error, {timeout, RestData}}`) or made asynchronous (`{select, SelectInfo}` or
   `{select, {SelectInfo, RestData}}`, followed by a `{'$socket', Socket, select, SelectHandle}`
   message when the socket is writable again)
+- Added support for directories and devices such as `/dev/null` to `atomvm:posix_select_read/3` and
+  `atomvm:posix_select_write/3` on macOS: they aborted the VM
 - Added the `espnow` module on ESP32 (opt-in with `CONFIG_AVM_ENABLE_ESPNOW=y`): ESP-NOW frames to
   a peer or broadcast, on the WiFi radio owned by the `network` driver, so ESP-NOW keeps working
   across `network:start/1` and `network:stop/0`
