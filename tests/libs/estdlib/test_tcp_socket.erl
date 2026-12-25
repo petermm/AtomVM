@@ -31,6 +31,7 @@ test() ->
     ok = test_recv_nowait(),
     ok = test_accept_nowait(),
     ok = test_setopt_getopt(),
+    ok = test_invalid_options(),
     ok = test_close_accepted_socket_while_selecting(),
     ok = test_send_empty(),
     ok = test_connect_refused(),
@@ -541,6 +542,83 @@ test_setopt_getopt() ->
     {error, closed} = socket:getopt(Socket, {socket, type}),
     {error, closed} = socket:setopt(Socket, {socket, reuseaddr}, true),
     ok.
+
+test_invalid_options() ->
+    {ok, Socket} = socket:open(inet, stream, tcp),
+    % Not an option at all: thrown, also if the socket is closed
+    NotOptions = [foo, 12, {socket}, {socket, type, 1}, {1, 2}, {socket, "type"}],
+    ok = test_not_options(Socket, NotOptions),
+    % Unknown options
+    lists:foreach(
+        fun(Option) ->
+            Error = {error, {invalid, {socket_option, Option}}},
+            {Option, Error} = {Option, socket:getopt(Socket, Option)},
+            {Option, Error} = {Option, socket:setopt(Socket, Option, 1)}
+        end,
+        [{socket, foo}, {foo, type}, {otp, foo}, {ip, foo}]
+    ),
+    BadValues = [
+        {{socket, reuseaddr}, foo},
+        {{socket, reuseaddr}, 1},
+        {{socket, linger}, foo},
+        {{socket, linger}, #{}},
+        {{socket, linger}, #{onoff => true}},
+        {{socket, linger}, #{linger => 1}},
+        {{socket, linger}, #{onoff => foo, linger => 1}},
+        {{socket, linger}, #{onoff => true, linger => foo}},
+        {{socket, linger}, #{onoff => true, linger => -1}},
+        {{socket, linger}, #{onoff => true, linger => 16#80000000}},
+        {{socket, linger}, [{onoff, true}, {linger, 1}]},
+        {{otp, rcvbuf}, 0},
+        {{otp, rcvbuf}, -1},
+        {{otp, rcvbuf}, foo},
+        {{otp, rcvbuf}, 1 bsl 70},
+        {{ip, add_membership}, foo},
+        {{ip, add_membership}, #{}},
+        {{ip, add_membership}, #{multiaddr => {224, 0, 0, 1}}},
+        {{ip, add_membership}, #{multiaddr => {224, 0, 0, foo}, interface => {0, 0, 0, 0}}},
+        {{ip, add_membership}, #{multiaddr => {224, 0, 0, 1}, interface => {0, 0, 0, 256}}}
+    ],
+    lists:foreach(
+        fun({Option, Value}) ->
+            Error = {error, {invalid, {socket_option, Option, Value}}},
+            {Option, Value, Error} = {Option, Value, socket:setopt(Socket, Option, Value)}
+        end,
+        BadValues
+    ),
+    ok = socket:setopt(Socket, {socket, linger}, #{onoff => true, linger => 1}),
+    ok = socket:setopt(Socket, {socket, linger}, #{onoff => false, linger => 0}),
+    ok = socket:setopt(Socket, {otp, rcvbuf}, 100),
+    ok = socket:setopt(Socket, {otp, rcvbuf}, default),
+    % None of the errors left the socket locked
+    ok = socket:close(Socket),
+    ok = test_not_options(Socket, NotOptions),
+    lists:foreach(
+        fun({Option, Value}) -> {error, closed} = socket:setopt(Socket, Option, Value) end,
+        BadValues
+    ),
+    {error, {invalid, {socket_option, {foo, bar}}}} = socket:getopt(Socket, {foo, bar}),
+    ok.
+
+test_not_options(Socket, NotOptions) ->
+    lists:foreach(
+        fun(Option) ->
+            Error = {thrown, {invalid, {socket_option, Option}}},
+            Error =
+                try
+                    socket:getopt(Socket, id(Option))
+                catch
+                    throw:Thrown1 -> {thrown, Thrown1}
+                end,
+            Error =
+                try
+                    socket:setopt(Socket, id(Option), 1)
+                catch
+                    throw:Thrown2 -> {thrown, Thrown2}
+                end
+        end,
+        NotOptions
+    ).
 
 %%
 %% connect tests

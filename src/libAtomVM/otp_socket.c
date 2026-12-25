@@ -256,16 +256,14 @@ static void socket_lwip_release(GlobalContext *global, struct SocketResource *rs
 
 static const char *const addr_atom = ATOM_STR("\x4", "addr");
 static const char *const any_atom = ATOM_STR("\x3", "any");
-static const char *const invalid_option_atom = ATOM_STR("\xE", "invalid_option");
-static const char *const invalid_value_atom = ATOM_STR("\xD", "invalid_value");
+static const char *const broadcast_atom = ATOM_STR("\x9", "broadcast");
+static const char *const default_atom = ATOM_STR("\x7", "default");
+static const char *const invalid_atom = ATOM_STR("\x7", "invalid");
 static const char *const linger_atom = ATOM_STR("\x6", "linger");
 static const char *const loopback_atom = ATOM_STR("\x8", "loopback");
 static const char *const onoff_atom = ATOM_STR("\x5", "onoff");
 static const char *const port_atom = ATOM_STR("\x4", "port");
-static const char *const rcvbuf_atom = ATOM_STR("\x6", "rcvbuf");
-static const char *const reuseaddr_atom = ATOM_STR("\x9", "reuseaddr");
-static const char *const type_atom = ATOM_STR("\x4", "type");
-static const char *const add_membership_atom = ATOM_STR("\xE", "add_membership");
+static const char *const socket_option_atom = ATOM_STR("\xD", "socket_option");
 
 #define CLOSED_FD 0
 
@@ -302,6 +300,33 @@ static const AtomStringIntPair otp_socket_setopt_level_table[] = {
     { ATOM_STR("\x3", "otp"), OtpSocketSetoptLevelOTP },
     { ATOM_STR("\x2", "ip"), OtpSocketSetoptLevelIP },
     SELECT_INT_DEFAULT(OtpSocketInvalidSetoptLevel)
+};
+
+enum otp_socket_option
+{
+    OtpSocketInvalidOption = 0,
+    OtpSocketOptionReuseaddr,
+    OtpSocketOptionLinger,
+    OtpSocketOptionType,
+    OtpSocketOptionRcvbuf,
+    OtpSocketOptionAddMembership
+};
+
+static const AtomStringIntPair otp_socket_socket_option_table[] = {
+    { ATOM_STR("\x9", "reuseaddr"), OtpSocketOptionReuseaddr },
+    { ATOM_STR("\x6", "linger"), OtpSocketOptionLinger },
+    { ATOM_STR("\x4", "type"), OtpSocketOptionType },
+    SELECT_INT_DEFAULT(OtpSocketInvalidOption)
+};
+
+static const AtomStringIntPair otp_socket_otp_option_table[] = {
+    { ATOM_STR("\x6", "rcvbuf"), OtpSocketOptionRcvbuf },
+    SELECT_INT_DEFAULT(OtpSocketInvalidOption)
+};
+
+static const AtomStringIntPair otp_socket_ip_option_table[] = {
+    { ATOM_STR("\xE", "add_membership"), OtpSocketOptionAddMembership },
+    SELECT_INT_DEFAULT(OtpSocketInvalidOption)
 };
 
 #define DEFAULT_BUFFER_SIZE 512
@@ -1647,6 +1672,98 @@ static term nif_socket_select_write_stop(Context *ctx, int argc, term argv[])
 }
 
 //
+// invalid arguments, reported as in OTP
+//
+
+// Make {invalid, {What, Arg1, ...}}, leaving room for an error tuple. This may
+// garbage collect, and args are updated: the socket must not be locked, as its
+// resource may be freed.
+static term make_invalid_tuple(Context *ctx, AtomString what, size_t argc, term args[])
+{
+    if (UNLIKELY(memory_ensure_free_with_roots(ctx, 2 * TUPLE_SIZE(2) + TUPLE_SIZE(1 + argc), argc, args, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    term reason = term_alloc_tuple(1 + argc, &ctx->heap);
+    term_put_tuple_element(reason, 0, globalcontext_make_atom(ctx->global, what));
+    for (size_t i = 0; i < argc; i++) {
+        term_put_tuple_element(reason, 1 + i, args[i]);
+    }
+    return port_heap_create_tuple2(&ctx->heap, globalcontext_make_atom(ctx->global, invalid_atom), reason);
+}
+
+static term make_invalid_error(Context *ctx, AtomString what, size_t argc, term args[])
+{
+    term invalid = make_invalid_tuple(ctx, what, argc, args);
+    if (UNLIKELY(term_is_invalid_term(invalid))) {
+        return invalid;
+    }
+    return port_heap_create_tuple2(&ctx->heap, ERROR_ATOM, invalid);
+}
+
+static term raise_invalid(Context *ctx, term exception_class, AtomString what, size_t argc, term args[])
+{
+    term invalid = make_invalid_tuple(ctx, what, argc, args);
+    if (LIKELY(!term_is_invalid_term(invalid))) {
+        context_set_exception_class(ctx, exception_class);
+        ctx->exception_reason = invalid;
+    }
+    return term_invalid_term();
+}
+
+// Convert an IPv4 address, or an atom that stands for one, to host order.
+static bool term_to_in_addr(term t, uint32_t *addr, GlobalContext *global)
+{
+    if (globalcontext_is_term_equal_to_atom_string(global, t, any_atom)) {
+        *addr = 0;
+        return true;
+    }
+    if (globalcontext_is_term_equal_to_atom_string(global, t, loopback_atom)) {
+        *addr = 0x7F000001;
+        return true;
+    }
+    if (globalcontext_is_term_equal_to_atom_string(global, t, broadcast_atom)) {
+        *addr = 0xFFFFFFFF;
+        return true;
+    }
+    if (!term_is_tuple(t) || term_get_tuple_arity(t) != 4) {
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (!term_is_uint8(term_get_tuple_element(t, i))) {
+            return false;
+        }
+    }
+    *addr = inet_addr4_to_uint32(t);
+    return true;
+}
+
+static bool term_is_socket_option(term t)
+{
+    return term_is_tuple(t) && term_get_tuple_arity(t) == 2
+        && term_is_atom(term_get_tuple_element(t, 0)) && term_is_atom(term_get_tuple_element(t, 1));
+}
+
+static enum otp_socket_option term_to_socket_option(term t, GlobalContext *global)
+{
+    const AtomStringIntPair *table;
+    switch (interop_atom_term_select_int(otp_socket_setopt_level_table, term_get_tuple_element(t, 0), global)) {
+        case OtpSocketSetoptLevelSocket:
+            table = otp_socket_socket_option_table;
+            break;
+        case OtpSocketSetoptLevelOTP:
+            table = otp_socket_otp_option_table;
+            break;
+        case OtpSocketSetoptLevelIP:
+            table = otp_socket_ip_option_table;
+            break;
+        default:
+            return OtpSocketInvalidOption;
+    }
+    return interop_atom_term_select_int(table, term_get_tuple_element(t, 1), global);
+}
+
+//
 // getopt
 //
 
@@ -1664,6 +1781,13 @@ static term nif_socket_getopt(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
+    if (UNLIKELY(!term_is_socket_option(argv[1]))) {
+        return raise_invalid(ctx, THROW_ATOM, socket_option_atom, 1, argv + 1);
+    }
+    if (term_to_socket_option(argv[1], global) != OtpSocketOptionType) {
+        return make_invalid_error(ctx, socket_option_atom, 1, argv + 1);
+    }
+
     SMP_RWLOCK_RDLOCK(rsrc_obj->socket_lock);
 
 #if OTP_SOCKET_BSD
@@ -1674,65 +1798,42 @@ static term nif_socket_getopt(Context *ctx, int argc, term argv[])
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_error_tuple(CLOSED_ATOM, ctx);
     }
-    term level_tuple = argv[1];
 
-    term level = term_get_tuple_element(level_tuple, 0);
-    int level_val = interop_atom_term_select_int(otp_socket_setopt_level_table, level, global);
-    switch (level_val) {
-        case OtpSocketSetoptLevelSocket: {
-            term opt = term_get_tuple_element(level_tuple, 1);
-            if (globalcontext_is_term_equal_to_atom_string(global, opt, type_atom)) {
-                enum inet_type type;
+    enum inet_type type;
 #if OTP_SOCKET_BSD
-                int option_value;
-                socklen_t option_len = sizeof(option_value);
-                int res = getsockopt(rsrc_obj->fd, SOL_SOCKET, SO_TYPE, &option_value, &option_len);
-                if (UNLIKELY(res != 0)) {
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    return make_errno_tuple(ctx);
-                } else {
-                    switch (option_value) {
-                        case SOCK_STREAM:
-                            type = InetStreamType;
-                            break;
-                        case SOCK_DGRAM:
-                            type = InetDgramType;
-                            break;
-                        default:
-                            SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                            RAISE_ERROR(BADARG_ATOM);
-                    }
-                }
-#elif OTP_SOCKET_LWIP
-                LWIP_BEGIN();
-                if (rsrc_obj->socket_state & SocketStateTCP) {
-                    type = InetStreamType;
-                } else {
-                    type = InetDgramType;
-                }
-                LWIP_END();
-#endif
-                if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2), 1, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-                    AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-                }
-                term result = term_alloc_tuple(2, &ctx->heap);
-                term_put_tuple_element(result, 0, OK_ATOM);
-                term_put_tuple_element(result, 1, inet_type_to_atom(type, global));
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                return result;
-            } else {
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                RAISE_ERROR(BADARG_ATOM);
-            }
-        }
-        default: {
-            AVM_LOGE(TAG, "socket:getopt: Unsupported level");
-            SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-            RAISE_ERROR(BADARG_ATOM);
-        }
+    int option_value;
+    socklen_t option_len = sizeof(option_value);
+    int res = getsockopt(rsrc_obj->fd, SOL_SOCKET, SO_TYPE, &option_value, &option_len);
+    int getsockopt_errno = errno;
+    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+    if (UNLIKELY(res != 0)) {
+        return make_error_tuple(posix_errno_to_term(getsockopt_errno, global), ctx);
     }
+    switch (option_value) {
+        case SOCK_STREAM:
+            type = InetStreamType;
+            break;
+        case SOCK_DGRAM:
+            type = InetDgramType;
+            break;
+        default:
+            RAISE_ERROR(BADARG_ATOM);
+    }
+#elif OTP_SOCKET_LWIP
+    LWIP_BEGIN();
+    if (rsrc_obj->socket_state & SocketStateTCP) {
+        type = InetStreamType;
+    } else {
+        type = InetDgramType;
+    }
+    LWIP_END();
+    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+#endif
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
+        AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    return port_heap_create_ok_tuple(&ctx->heap, inet_type_to_atom(type, global));
 }
 
 //
@@ -1753,6 +1854,59 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
+    if (UNLIKELY(!term_is_socket_option(argv[1]))) {
+        return raise_invalid(ctx, THROW_ATOM, socket_option_atom, 1, argv + 1);
+    }
+
+    enum otp_socket_option option = term_to_socket_option(argv[1], global);
+    term value = argv[2];
+    bool is_valid = false;
+    bool on = false;
+    int32_t linger_sec = 0;
+    size_t buf_size = 0;
+    uint32_t multiaddr = 0;
+    uint32_t interface = 0;
+
+    switch (option) {
+        case OtpSocketOptionReuseaddr:
+            on = value == TRUE_ATOM;
+            is_valid = on || value == FALSE_ATOM;
+            break;
+
+        case OtpSocketOptionLinger:
+            if (term_is_map(value)) {
+                term onoff = interop_kv_get_value(value, onoff_atom, global);
+                term linger = interop_kv_get_value(value, linger_atom, global);
+                on = onoff == TRUE_ATOM;
+                if ((on || onoff == FALSE_ATOM) && term_is_int32(linger)) {
+                    linger_sec = term_to_int32(linger);
+                    is_valid = linger_sec >= 0;
+                }
+            }
+            break;
+
+        case OtpSocketOptionRcvbuf:
+            if (globalcontext_is_term_equal_to_atom_string(global, value, default_atom)) {
+                buf_size = DEFAULT_BUFFER_SIZE;
+                is_valid = true;
+            } else if (term_is_int(value) && term_to_int(value) > 0) {
+                buf_size = (size_t) term_to_int(value);
+                is_valid = true;
+            }
+            break;
+
+#if OTP_SOCKET_BSD || LWIP_IGMP
+        case OtpSocketOptionAddMembership:
+            is_valid = term_is_map(value)
+                && term_to_in_addr(interop_kv_get_value(value, ATOM_STR("\x9", "multiaddr"), global), &multiaddr, global)
+                && term_to_in_addr(interop_kv_get_value(value, ATOM_STR("\x9", "interface"), global), &interface, global);
+            break;
+#endif
+
+        default:
+            return make_invalid_error(ctx, socket_option_atom, 1, argv + 1);
+    }
+
     SMP_RWLOCK_RDLOCK(rsrc_obj->socket_lock);
 
 #if OTP_SOCKET_BSD
@@ -1763,188 +1917,95 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_error_tuple(CLOSED_ATOM, ctx);
     }
-    term level_tuple = argv[1];
-    term value = argv[2];
 
-    term level = term_get_tuple_element(level_tuple, 0);
-    int level_val = interop_atom_term_select_int(otp_socket_setopt_level_table, level, global);
-    switch (level_val) {
-
-        case OtpSocketSetoptLevelSocket: {
-
-            term opt = term_get_tuple_element(level_tuple, 1);
-            if (globalcontext_is_term_equal_to_atom_string(global, opt, reuseaddr_atom)) {
-                int option_value = (value == TRUE_ATOM);
-#if OTP_SOCKET_BSD
-                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_REUSEADDR, &option_value, sizeof(int));
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                if (UNLIKELY(res != 0)) {
-                    return make_errno_tuple(ctx);
-                } else {
-                    return OK_ATOM;
-                }
-#elif OTP_SOCKET_LWIP
-                LWIP_BEGIN();
-                if (rsrc_obj->socket_state & SocketStateTCP) {
-                    // The pcb can be gone since the check above (tcp_err_cb).
-                    if (rsrc_obj->tcp_pcb != NULL) {
-                        if (option_value) {
-                            ip_set_option(rsrc_obj->tcp_pcb, SOF_REUSEADDR);
-                        } else {
-                            ip_reset_option(rsrc_obj->tcp_pcb, SOF_REUSEADDR);
-                        }
-                    }
-                } else {
-                    if (option_value) {
-                        ip_set_option(rsrc_obj->udp_pcb, SOF_REUSEADDR);
-                    } else {
-                        ip_reset_option(rsrc_obj->udp_pcb, SOF_REUSEADDR);
-                    }
-                }
-                LWIP_END();
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                return OK_ATOM;
-#endif
-            } else if (globalcontext_is_term_equal_to_atom_string(global, opt, linger_atom)) {
-                term onoff = interop_kv_get_value(value, onoff_atom, global);
-                term linger = interop_kv_get_value(value, linger_atom, global);
-                VALIDATE_VALUE(linger, term_is_integer);
-
-#if OTP_SOCKET_BSD
-                struct linger sl;
-                sl.l_onoff = (onoff == TRUE_ATOM);
-                sl.l_linger = term_to_int(linger);
-                int res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_LINGER, &sl, sizeof(sl));
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                if (UNLIKELY(res != 0)) {
-                    return make_errno_tuple(ctx);
-                } else {
-                    return OK_ATOM;
-                }
-#elif OTP_SOCKET_LWIP
-                rsrc_obj->linger_on = (onoff == TRUE_ATOM);
-                rsrc_obj->linger_sec = term_to_int(linger);
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                return OK_ATOM;
-#endif
-                // TODO add more as needed
-                // int flag = 1;
-                // int res = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (char *) &flag, sizeof(int));
-                // if (UNLIKELY(res != 0)) {
-                //     AVM_LOGW(TAG, "Failed to set TCP_NODELAY.");
-                // }
-            } else {
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                RAISE_ERROR(BADARG_ATOM);
-            }
-
-            case OtpSocketSetoptLevelOTP: {
-                term opt = term_get_tuple_element(level_tuple, 1);
-                if (globalcontext_is_term_equal_to_atom_string(global, opt, rcvbuf_atom)) {
-                    // socket:setopt(Socket, {otp, rcvbuf}, BufSize :: non_neg_integer())
-
-                    // TODO support the atom `default` as a value to roll back to the default buffer size
-                    if (UNLIKELY(!term_is_integer(value))) {
-                        TRACE("socket:setopt: otp rcvbuf value must be an integer\n");
-                        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                        return make_error_tuple(globalcontext_make_atom(global, invalid_value_atom), ctx);
-                    }
-
-                    avm_int_t buf_size = term_to_int(value);
-                    if (UNLIKELY(buf_size < 0)) {
-                        TRACE("socket:setopt: otp rcvbuf value may not be negative\n");
-                        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                        return make_error_tuple(globalcontext_make_atom(global, invalid_value_atom), ctx);
-                    }
-
-                    rsrc_obj->buf_size = (size_t) buf_size;
-
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    return OK_ATOM;
-                } else {
-                    TRACE("socket:setopt: Unsupported otp option");
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    return make_error_tuple(globalcontext_make_atom(global, invalid_option_atom), ctx);
-                }
-            }
-
-            case OtpSocketSetoptLevelIP: {
-                term opt = term_get_tuple_element(level_tuple, 1);
-                if (globalcontext_is_term_equal_to_atom_string(global, opt, add_membership_atom)) {
-                    // socket:setopt(Socket, {ip, add_membership_atom}, Req :: ip_mreq())
-
-                    if (UNLIKELY(!term_is_map(value))) {
-                        TRACE("socket:setopt: ip add_membership_atom value must be a map\n");
-                        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                        return make_error_tuple(globalcontext_make_atom(global, invalid_value_atom), ctx);
-                    }
-
-                    term multiaddr = interop_kv_get_value(value, ATOM_STR("\x9", "multiaddr"), global);
-                    if (UNLIKELY(!term_is_tuple(multiaddr) || term_get_tuple_arity(multiaddr) != 4)) {
-                        TRACE("socket:setopt: ip add_membership_atom multiaddr value must be an IP addr\n");
-                        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                        return make_error_tuple(globalcontext_make_atom(global, invalid_value_atom), ctx);
-                    }
-
-                    term interface = interop_kv_get_value(value, ATOM_STR("\x9", "interface"), global);
-                    if (UNLIKELY(!term_is_tuple(interface) || term_get_tuple_arity(interface) != 4)) {
-                        TRACE("socket:setopt: ip add_membership_atom interface value must be an IP addr\n");
-                        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                        return make_error_tuple(globalcontext_make_atom(global, invalid_value_atom), ctx);
-                    }
-
-#if OTP_SOCKET_BSD
-                    struct ip_mreq option_value;
-                    option_value.imr_multiaddr.s_addr = htonl(inet_addr4_to_uint32(multiaddr));
-                    option_value.imr_interface.s_addr = htonl(inet_addr4_to_uint32(interface));
-
-                    int res = setsockopt(rsrc_obj->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &option_value, sizeof(option_value));
-
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    if (UNLIKELY(res != 0)) {
-                        return make_errno_tuple(ctx);
-                    } else {
-                        return OK_ATOM;
-                    }
-#elif OTP_SOCKET_LWIP
-#if LWIP_IGMP
-                    ip_addr_t interface_addr;
-                    ip_addr_set_ip4_u32(&interface_addr, htonl(inet_addr4_to_uint32(interface)));
-                    ip_addr_t multicast_addr;
-                    ip_addr_set_ip4_u32(&multicast_addr, htonl(inet_addr4_to_uint32(multiaddr)));
-                    int res = igmp_joingroup(&interface_addr, &multicast_addr);
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    if (UNLIKELY(res != 0)) {
-                        return make_lwip_err_tuple(res, ctx);
-                    } else {
-                        return OK_ATOM;
-                    }
-#else
-                    TRACE("socket:setopt: Unsupported ip option (LWIP_IGMP is not enabled)\n");
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    RAISE_ERROR(BADARG_ATOM);
-                    make_lwip_err_tuple
-#endif
-#else
-                TRACE("socket:setopt: Unsupported ip option");
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                RAISE_ERROR(BADARG_ATOM);
-#endif
-
-                } else {
-                    TRACE("socket:setopt: Unsupported ip option");
-                    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                    return make_error_tuple(globalcontext_make_atom(global, invalid_option_atom), ctx);
-                }
-            }
-
-            default: {
-                TRACE("socket:setopt: Unsupported level\n");
-                SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-                RAISE_ERROR(BADARG_ATOM);
-            }
-        }
+    if (UNLIKELY(!is_valid)) {
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+        return make_invalid_error(ctx, socket_option_atom, 2, argv + 1);
     }
+
+#if OTP_SOCKET_BSD
+    int res = 0;
+#elif OTP_SOCKET_LWIP
+    err_t res = ERR_OK;
+#endif
+    switch (option) {
+        case OtpSocketOptionReuseaddr: {
+#if OTP_SOCKET_BSD
+            int option_value = on;
+            res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_REUSEADDR, &option_value, sizeof(int));
+#elif OTP_SOCKET_LWIP
+            LWIP_BEGIN();
+            if (rsrc_obj->socket_state & SocketStateTCP) {
+                // The pcb can be gone since the check above (tcp_err_cb).
+                if (rsrc_obj->tcp_pcb != NULL) {
+                    if (on) {
+                        ip_set_option(rsrc_obj->tcp_pcb, SOF_REUSEADDR);
+                    } else {
+                        ip_reset_option(rsrc_obj->tcp_pcb, SOF_REUSEADDR);
+                    }
+                }
+            } else {
+                if (on) {
+                    ip_set_option(rsrc_obj->udp_pcb, SOF_REUSEADDR);
+                } else {
+                    ip_reset_option(rsrc_obj->udp_pcb, SOF_REUSEADDR);
+                }
+            }
+            LWIP_END();
+#endif
+            break;
+        }
+
+        case OtpSocketOptionLinger: {
+#if OTP_SOCKET_BSD
+            struct linger sl;
+            sl.l_onoff = on;
+            sl.l_linger = linger_sec;
+            res = setsockopt(rsrc_obj->fd, SOL_SOCKET, SO_LINGER, &sl, sizeof(sl));
+#elif OTP_SOCKET_LWIP
+            rsrc_obj->linger_on = on;
+            rsrc_obj->linger_sec = linger_sec;
+#endif
+            break;
+        }
+
+        case OtpSocketOptionRcvbuf:
+            rsrc_obj->buf_size = buf_size;
+            break;
+
+        case OtpSocketOptionAddMembership: {
+#if OTP_SOCKET_BSD
+            struct ip_mreq option_value;
+            option_value.imr_multiaddr.s_addr = htonl(multiaddr);
+            option_value.imr_interface.s_addr = htonl(interface);
+            res = setsockopt(rsrc_obj->fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &option_value, sizeof(option_value));
+#elif LWIP_IGMP
+            ip_addr_t interface_addr;
+            ip_addr_set_ip4_u32(&interface_addr, htonl(interface));
+            ip_addr_t multicast_addr;
+            ip_addr_set_ip4_u32(&multicast_addr, htonl(multiaddr));
+            res = igmp_joingroup(&interface_addr, &multicast_addr);
+#endif
+            break;
+        }
+
+        default:
+            break;
+    }
+
+#if OTP_SOCKET_BSD
+    int setsockopt_errno = errno;
+    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+    if (UNLIKELY(res != 0)) {
+        return make_error_tuple(posix_errno_to_term(setsockopt_errno, global), ctx);
+    }
+#elif OTP_SOCKET_LWIP
+    SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+    if (UNLIKELY(res != ERR_OK)) {
+        return make_lwip_err_tuple(res, ctx);
+    }
+#endif
+    return OK_ATOM;
 }
 
 //
