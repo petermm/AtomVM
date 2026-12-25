@@ -25,6 +25,7 @@
 test() ->
     ok = test_echo_server(),
     ok = test_shutdown(),
+    ok = test_addresses(),
     ok = test_close_by_another_process(),
     ok = test_buf_size(),
     ok = test_timeout(),
@@ -127,6 +128,20 @@ test_shutdown_of_side(Port, Side, Packet) ->
     ok = close_client_socket(Socket),
 
     id(ok).
+
+%% The addresses that are returned can be used as they are
+test_addresses() ->
+    {ok, ListenSocket} = socket:open(inet, stream, tcp),
+    ok = socket:bind(ListenSocket, #{family => inet, addr => loopback, port => 0}),
+    ok = socket:listen(ListenSocket),
+    {ok, #{port := Port} = Address} = socket:sockname(ListenSocket),
+    Address = #{family => inet, addr => {127, 0, 0, 1}, port => Port},
+    {ok, Socket} = socket:open(inet, stream, tcp),
+    ok = socket:connect(Socket, Address),
+    {ok, Address} = socket:peername(Socket),
+    ok = socket:close(Socket),
+    ok = socket:close(ListenSocket),
+    ok.
 
 test_close_by_another_process() ->
     % socket:recv is blocking and the only way to interrupt it is to close
