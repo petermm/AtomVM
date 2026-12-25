@@ -335,11 +335,14 @@ static inline void sys_poll_events_with_poll(GlobalContext *glb, int timeout_ms)
     }
 
     for (int i = 0; i < select_events_poll_count && nb_descriptors > 0; i++, fd_index++) {
-        if (!(fds[fd_index].revents & fds[fd_index].events)) {
+        if (!fds[fd_index].revents) {
             continue;
         }
-        bool is_read = fds[fd_index].revents & POLLIN;
-        bool is_write = fds[fd_index].revents & POLLOUT;
+        // These are reported even if they are not requested, and alone at the
+        // end of file of a pipe: the next read or write will not block.
+        bool is_error = fds[fd_index].revents & (POLLERR | POLLHUP | POLLNVAL);
+        bool is_read = is_error || (fds[fd_index].revents & POLLIN);
+        bool is_write = is_error || (fds[fd_index].revents & POLLOUT);
         fds[fd_index].revents = 0;
         nb_descriptors--;
 
