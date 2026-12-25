@@ -7517,16 +7517,16 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     return ok;
 }
 
-// Calls of the NIFs of posix_nifs.c and otp_socket.c, as from bytecode. The
+// Calls of the POSIX, socket, net and SSL NIFs, as from bytecode. The
 // stream is a sequence of:
 //   name length u8, name, flags u8, slot u8, argument count u8, arguments
 // With AVM_SHIM_POSIX_LIMIT, the heap of the process cannot grow during the
 // call. With AVM_SHIM_POSIX_REPEAT, the call is repeated until its result is
 // not {ok, _}, with the slot as its only argument. With AVM_SHIM_POSIX_WAIT,
-// the call is repeated until its result is not {error, timeout} or
-// {error, eagain}. With AVM_SHIM_POSIX_DRAIN, an u32le follows the arguments,
+// retry timeouts, eagain, enotconn, TLS want_read/want_write and handshake
+// steps that return ok rather than done. With AVM_SHIM_POSIX_DRAIN, a u32le follows the arguments,
 // and the call is repeated, waiting each time, until it has returned that many
-// bytes. A file, directory or socket that is returned as {ok, _} is kept in the
+// bytes. A resource returned directly or as {ok, _} is kept in the
 // slot. Arguments are term descriptors, AVM_SHIM_POSIX_DESC_SLOT and a slot, or
 // AVM_SHIM_POSIX_DESC_SELF. Each call appends, for each time:
 //   0 and the result, where the atom resource replaces a resource, 1 and the
@@ -7593,13 +7593,17 @@ static bool avm_shim_posix_receive(Context *ctx)
     return ok;
 }
 
-// Whether the result is {error, timeout} or {error, eagain}.
 static bool avm_shim_posix_would_block(term result, GlobalContext *glb)
 {
+    if (term_is_atom(result)) {
+        return globalcontext_is_term_equal_to_atom_string(glb, result, ATOM_STR("\x9", "want_read"))
+            || globalcontext_is_term_equal_to_atom_string(glb, result, ATOM_STR("\xA", "want_write"));
+    }
     return term_is_tuple(result) && term_get_tuple_arity(result) == 2
         && term_get_tuple_element(result, 0) == ERROR_ATOM
         && (term_get_tuple_element(result, 1) == TIMEOUT_ATOM
-            || globalcontext_is_term_equal_to_atom_string(glb, term_get_tuple_element(result, 1), ATOM_STR("\x6", "eagain")));
+            || globalcontext_is_term_equal_to_atom_string(glb, term_get_tuple_element(result, 1), ATOM_STR("\x6", "eagain"))
+            || globalcontext_is_term_equal_to_atom_string(glb, term_get_tuple_element(result, 1), ATOM_STR("\x8", "enotconn")));
 }
 
 static bool avm_shim_posix_step(
@@ -7691,9 +7695,13 @@ static bool avm_shim_posix_step(
         term result = nif->nif_ptr(ctx, argc, args);
         ctx->has_max_heap_size = 0;
         for (int waits = 0; (flags & (AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN))
-             && avm_shim_posix_would_block(result, glb) && waits < AVM_SHIM_POSIX_MAX_WAITS;
-             waits++) {
-            poll(NULL, 0, 1);
+            && (avm_shim_posix_would_block(result, glb)
+                || (result == OK_ATOM && strcmp(name, "ssl:nif_handshake_step/1") == 0))
+            && waits < AVM_SHIM_POSIX_MAX_WAITS;
+            waits++) {
+            if (result != OK_ATOM) {
+                poll(NULL, 0, 1);
+            }
             if (dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, first_slot), &args[0], glb)
                 != DictionaryOk) {
                 return false;
@@ -7708,11 +7716,11 @@ static bool avm_shim_posix_step(
         }
         bool ok = !failed && term_is_tuple(result) && term_get_tuple_arity(result) == 2
             && term_get_tuple_element(result, 0) == OK_ATOM;
-        term returned = ok ? term_get_tuple_element(result, 1) : term_nil();
+        term returned = ok ? term_get_tuple_element(result, 1) : result;
         if (term_is_resource_reference(returned) || term_is_otp_socket(returned)) {
             term old;
             term key = avm_shim_posix_slot_key(glb, slot);
-            if (dictionary_put(&ctx->dictionary, key, term_get_tuple_element(result, 1), &old, glb)
+            if (dictionary_put(&ctx->dictionary, key, returned, &old, glb)
                 != DictionaryOk) {
                 return false;
             }

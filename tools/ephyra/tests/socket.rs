@@ -13,6 +13,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "socket/net.rs"]
+mod net;
+#[cfg(has_mbedtls)]
+#[path = "socket/ssl.rs"]
+mod ssl;
+
 /// The file descriptors of the process are counted
 fn lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());

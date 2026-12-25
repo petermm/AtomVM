@@ -179,6 +179,13 @@ existing C test suite.
   closed, and calls can run out of memory. No socket may be left open. Steps
   whose result depends on the operating system are left out. lwIP, multicast,
   broadcast, the messages of select events and `socket.erl` are not covered.
+- `tests/socket/net.rs` checks the IPv4 address, port and protocol in each
+  resolver result against numeric inputs, without relying on DNS. It also
+  checks invalid arguments, an IPv6 literal and the host name.
+- `tests/socket/ssl.rs` connects an AtomVM TLS client to a loopback echo peer
+  with a temporary self-signed certificate. It checks configuration errors,
+  the handshake, writes, reads with varying buffer sizes, close notification
+  and resource cleanup. The client disables certificate verification.
 - `tests/scheduler_timeout.rs` drives `scheduler_set_timeout`,
   `scheduler_cancel_timeout`, and the real timeout callback through
   `TimerList` over fresh contexts. Widely separated timeout values make
@@ -360,7 +367,8 @@ existing C test suite.
   used automatically when available).
 - `build.rs` tries `/opt/homebrew/opt/mbedtls@3` and
   `/usr/local/opt/mbedtls@3` when `CMAKE_PREFIX_PATH` is unset; MbedTLS is
-  optional for AtomVM, as in its normal build.
+  optional for AtomVM, as in its normal build. With MbedTLS, the TLS echo
+  test needs Python 3.8+ with `ssl` and the `openssl` command in `PATH`.
 
 ## Running
 

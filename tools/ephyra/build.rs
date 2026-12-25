@@ -368,6 +368,10 @@ fn main() {
         );
     }
 
+    println!("cargo:rustc-check-cfg=cfg(has_mbedtls)");
+    if defines.iter().any(|d| d == "-DATOMVM_HAS_MBEDTLS") {
+        println!("cargo:rustc-cfg=has_mbedtls");
+    }
     let mut shim = cc::Build::new();
     shim.file(manifest_dir.join("csrc/avm_shim.c"))
         .include(atomvm_root.join("src/platforms/generic_unix/lib"))

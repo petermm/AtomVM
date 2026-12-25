@@ -11,7 +11,7 @@ pub const PORTS: u8 = 3;
 const LIMIT: u8 = 1;
 const WAIT: u8 = 4;
 const DRAIN: u8 = 8;
-const DESC_SLOT: u8 = 0xFE;
+pub const DESC_SLOT: u8 = 0xFE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Port {
@@ -126,6 +126,22 @@ fn encode_call(
     out: &mut Vec<u8>,
 ) {
     let name = format!("socket:{name}/{}", args.len());
+    let args = args.iter().map(|arg| match arg {
+        None => vec![DESC_SLOT, from],
+        Some(term) => encode_compare_desc(term),
+    });
+    encode_nif(&name, step.slot, step.limit, wait, args, out);
+}
+
+/// Calls with encoded arguments, including references to different resource slots.
+pub fn encode_nif(
+    name: &str,
+    slot: u8,
+    limit: bool,
+    wait: Wait,
+    args: impl ExactSizeIterator<Item = Vec<u8>>,
+    out: &mut Vec<u8>,
+) {
     out.push(name.len() as u8);
     out.extend_from_slice(name.as_bytes());
     let flags = match wait {
@@ -133,16 +149,9 @@ fn encode_call(
         Wait::Yes => WAIT,
         Wait::Drain(_) => DRAIN,
     };
-    out.extend_from_slice(&[
-        flags | if step.limit { LIMIT } else { 0 },
-        step.slot,
-        args.len() as u8,
-    ]);
+    out.extend_from_slice(&[flags | if limit { LIMIT } else { 0 }, slot, args.len() as u8]);
     for arg in args {
-        match arg {
-            None => out.extend_from_slice(&[DESC_SLOT, from]),
-            Some(term) => out.extend(encode_compare_desc(term)),
-        }
+        out.extend(arg);
     }
     if let Wait::Drain(count) = wait {
         out.extend_from_slice(&count.to_le_bytes());
