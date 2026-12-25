@@ -68,6 +68,8 @@ pub struct Build {
     pub start: Start,
     pub segments: Vec<Segment>,
     pub fail: bool,
+    /// Live registers before the operands: the registers from x16 are not in an array
+    pub base: u8,
     /// Dead registers before the destination
     pub gap: u8,
 }
@@ -109,6 +111,8 @@ pub struct BinaryCase {
     pub initial: CompareTerm,
     pub builds: Vec<Build>,
     pub matches: Vec<Match>,
+    /// Register of the sizes of the matches, from 1
+    pub size_register: u8,
 }
 
 type Bits = Vec<bool>;
@@ -544,10 +548,18 @@ fn is_literal_size(size: &BifArg) -> bool {
     matches!(size, BifArg::Term(CompareTerm::Int(0..=0xff_ffff)))
 }
 
+/// All the registers below the number of live ones must hold terms
+fn fill_registers(m: &mut Module, from: u32, to: u32) {
+    for i in from..to {
+        m.op(64, &[Arg::Int(i as i64), Arg::X(i)]); // move
+    }
+}
+
 fn emit_build(m: &mut Module, i: usize, build: &Build, end: Arg) {
     use Arg::{Atom, Int, List, Nil, U, X, Y};
     let result = Y(i as u32);
-    let mut live = 0;
+    let mut live = build.base as u32;
+    fill_registers(m, 0, live);
     let mut segments = Vec::new();
     if build.start != Start::Empty {
         let previous = Y(i as u32 - 1);
@@ -621,30 +633,32 @@ fn emit_build(m: &mut Module, i: usize, build: &Build, end: Arg) {
     m.label(done);
 }
 
-fn emit_match(m: &mut Module, op: &Match, binary: Arg, result: Arg) {
+fn emit_match(m: &mut Module, op: &Match, binary: Arg, result: Arg, size_register: u32) {
     use Arg::{Atom, List, Nil, U, X};
     let (fail, done) = (m.new_label(), m.new_label());
     m.op(167, &[CONTEXT, X(0), U(0)]); // bs_get_position
     m.op(64, &[X(0), POSITION]);
     m.op(64, &[Atom("ok"), X(0)]);
-    // The result is in x0, a size may be in x1
+    let live = U(size_register + 1);
+    // The result is in x0
     let sized = |m: &mut Module, size: &BifArg| {
         let size = literal(m, size);
-        m.op(64, &[size, X(1)]);
-        X(1)
+        fill_registers(m, 1, size_register);
+        m.op(64, &[size, X(size_register)]);
+        X(size_register)
     };
     match op {
         Match::Integer { size, unit, flags } => {
             let size = sized(m, size);
-            m.op(117, &[fail, CONTEXT, U(2), size, U(*unit), U(*flags), X(0)]);
+            m.op(117, &[fail, CONTEXT, live, size, U(*unit), U(*flags), X(0)]);
         }
         Match::Float { size, unit, flags } => {
             let size = sized(m, size);
-            m.op(118, &[fail, CONTEXT, U(2), size, U(*unit), U(*flags), X(0)]);
+            m.op(118, &[fail, CONTEXT, live, size, U(*unit), U(*flags), X(0)]);
         }
         Match::Binary { size, unit } => {
             let size = sized(m, size);
-            m.op(119, &[fail, CONTEXT, U(2), size, U(*unit), U(0), X(0)]);
+            m.op(119, &[fail, CONTEXT, live, size, U(*unit), U(0), X(0)]);
         }
         Match::Skip { size, unit } => {
             let size = sized(m, size);
@@ -734,7 +748,8 @@ pub fn encode_binary_module(case: &BinaryCase) -> Vec<u8> {
         m.op(61, &[start]);
         m.label(start);
         for (i, op) in case.matches.iter().enumerate() {
-            emit_match(&mut m, op, binary, Y(MATCHES + i as u32));
+            let result = Y(MATCHES + i as u32);
+            emit_match(&mut m, op, binary, result, case.size_register as u32);
         }
     }
     m.label(end);
@@ -785,6 +800,7 @@ pub fn binary_case_support(case: &BinaryCase) -> bool {
     });
     term_bits(&BifArg::Term(case.initial.clone())).is_some()
         && case.builds.len() <= MAX_BUILDS
+        && (1..=32).contains(&case.size_register)
         && case.matches.len() <= MAX_MATCHES
         && builds
         && matches
@@ -827,11 +843,19 @@ fn smaller_binary_cases(case: &BinaryCase) -> Vec<BinaryCase> {
         let mut smaller = case.clone();
         smaller.builds.remove(i);
         candidates.push(smaller);
+        if case.builds[i].base > 0 {
+            let mut smaller = case.clone();
+            smaller.builds[i].base = 0;
+            candidates.push(smaller);
+        }
         for j in 0..case.builds[i].segments.len() {
             let mut smaller = case.clone();
             smaller.builds[i].segments.remove(j);
             candidates.push(smaller);
         }
+    }
+    if case.size_register > 1 {
+        candidates.push(BinaryCase { size_register: 1, ..case.clone() });
     }
     let mut shorter = case.clone();
     shorter.initial = CompareTerm::Binary(Vec::new());
@@ -1098,7 +1122,12 @@ fn gen_match(g: &mut Source, bits: &[bool], position: usize) -> Match {
 #[ephyra::generator(binary_case_support, metrics = binary_case_metrics)]
 pub fn binary_cases() -> impl Gen<Value = BinaryCase> {
     (|g: &mut Source| {
-        let mut case = BinaryCase { initial: gen_bits(g), builds: Vec::new(), matches: Vec::new() };
+        let mut case = BinaryCase {
+            initial: gen_bits(g),
+            builds: Vec::new(),
+            matches: Vec::new(),
+            size_register: *g.pick(&[1u8, 1, 15, 16, 17]),
+        };
         for i in 0..g.int(0usize..=MAX_BUILDS) {
             let mut start = *g.pick(&[Start::Empty, Start::Append, Start::PrivateAppend]);
             if i == 0 {
@@ -1111,6 +1140,7 @@ pub fn binary_cases() -> impl Gen<Value = BinaryCase> {
                 start,
                 segments: (0..count).map(|_| gen_segment(g)).collect(),
                 fail: g.bool_with(0.3),
+                base: *g.pick(&[0u8, 0, 0, 14, 15, 16]),
                 gap: *g.pick(&[0u8, 0, 1, 16]),
             });
         }
