@@ -494,6 +494,9 @@ static term nif_atomvm_posix_read(Context *ctx, int argc, term argv[])
     }
     struct PosixFd *fd_obj = (struct PosixFd *) fd_obj_ptr;
     term bin_term = term_create_uninitialized_binary(count, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(bin_term))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     ssize_t res = read(fd_obj->fd, (void *) term_binary_data(bin_term), count);
     if (UNLIKELY(res < 0)) {
         // Return an error.
@@ -654,6 +657,9 @@ static term nif_atomvm_posix_pread(Context *ctx, int argc, term argv[])
     }
     struct PosixFd *fd_obj = (struct PosixFd *) fd_obj_ptr;
     term bin_term = term_create_uninitialized_binary(count, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(bin_term))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     ssize_t res = pread(fd_obj->fd, (void *) term_binary_data(bin_term), count, offset);
     if (UNLIKELY(res < 0)) {
         return errno_to_error_tuple_maybe_gc(ctx);

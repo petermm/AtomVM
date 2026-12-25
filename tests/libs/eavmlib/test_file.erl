@@ -38,6 +38,7 @@ test() ->
     ok = test_select_with_listeners(HasSelect),
     ok = test_seek(),
     ok = test_pread_pwrite(),
+    ok = test_read_too_large(erlang:system_info(wordsize)),
     ok = test_fsync(),
     ok = test_ftruncate(),
     ok = test_rename(),
@@ -407,6 +408,23 @@ test_pread_pwrite() ->
     {ok, 5} = atomvm:posix_seek(Fd, 0, seek_cur),
     ok = atomvm:posix_close(Fd),
     ok = atomvm:posix_unlink(Path).
+
+test_read_too_large(8) ->
+    {ok, Fd} = atomvm:posix_open("/dev/null", [o_rdonly]),
+    Size = 1 bsl 58,
+    ok = expect_out_of_memory(fun() -> atomvm:posix_read(Fd, Size) end),
+    ok = expect_out_of_memory(fun() -> atomvm:posix_pread(Fd, Size, 0) end),
+    ok = atomvm:posix_close(Fd);
+test_read_too_large(_) ->
+    ok.
+
+expect_out_of_memory(Fun) ->
+    try
+        Fun(),
+        {error, no_exception}
+    catch
+        error:out_of_memory -> ok
+    end.
 
 test_fsync() ->
     Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
