@@ -1413,7 +1413,8 @@ fn validate_external_desc_at(bytes: &[u8], pos: usize, depth: usize) -> Option<u
         EXT_DESC_ATOM => {
             let len = read_desc_u16(bytes, p)? as usize;
             p += 2;
-            if len > 4095 || bytes.len().saturating_sub(p) < len {
+            let name = std::str::from_utf8(bytes.get(p..p + len)?).ok()?;
+            if name.chars().count() > 255 {
                 return None;
             }
             Some(p + len)
@@ -1578,14 +1579,19 @@ fn gen_external_leaf(g: &mut Source, out: &mut Vec<u8>) {
                 0 => 0,
                 1 => g.int(0usize..=8),
                 2 => g.int(0usize..=32),
-                3 => *g.pick(&[0usize, 1, 2, 15, 16, 254, 255, 256, 300, 4095]),
-                _ => g.int(0usize..=4095),
+                3 => *g.pick(&[0usize, 1, 2, 15, 16, 127, 128, 254, 255]),
+                _ => g.int(0usize..=255),
             };
-            out.extend_from_slice(&(len as u16).to_le_bytes());
-            for _ in 0..len {
-                // ASCII keeps UTF-8 atom encoding canonical across round trips.
-                out.push(g.int(b'a'..=b'z'));
-            }
+            // Atoms have up to 255 characters, but can have more bytes
+            let characters = match g.index(3) {
+                0 => 'a' as u32..='z' as u32,
+                1 => 0xE0..=0xF6,
+                _ => 0x4E00..=0x4E20,
+            };
+            let name: String =
+                (0..len).map(|_| char::from_u32(g.int(characters.clone())).unwrap()).collect();
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
         }
         7 => {
             out.push(EXT_DESC_REF);
@@ -6975,8 +6981,8 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
                         match g.index(5) {
                             0 => CompareTerm::Int(*g.pick(&[1i64, -1, 2, -3])),
                             1 => CompareTerm::Int(g.int(-10i64..=10)),
-                            2 => CompareTerm::Int(i64::MAX),
-                            3 => CompareTerm::Int(i64::MIN),
+                            2 => CompareTerm::Int(*g.pick(&[i64::MAX, (1 << 59) - 1])),
+                            3 => CompareTerm::Int(*g.pick(&[i64::MIN, -(1 << 59)])),
                             _ => gen_compare_leaf(g),
                         }
                     };
