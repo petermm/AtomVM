@@ -14,6 +14,7 @@ pub mod big;
 pub mod bytecode;
 pub mod jit;
 pub mod posix;
+pub mod socket;
 
 pub mod ffi {
     unsafe extern "C" {
