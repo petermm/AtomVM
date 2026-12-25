@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 47] = [
+pub const NIF_NAMES: [&str; 64] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12581,16 +12581,33 @@ pub const NIF_NAMES: [&str; 47] = [
     "erlang:--/2",
     "erlang:atom_to_binary/1",
     "erlang:atom_to_binary/2",
+    "erlang:atom_to_list/1",
+    "erlang:binary_to_atom/1",
+    "erlang:binary_to_existing_atom/1",
+    "erlang:binary_to_float/1",
+    "erlang:binary_to_integer/1",
+    "erlang:binary_to_integer/2",
     "erlang:binary_to_list/1",
     "erlang:bitstring_to_list/1",
     "erlang:crc32/1",
     "erlang:crc32/2",
     "erlang:crc32_combine/3",
     "erlang:delete_element/2",
+    "erlang:float_to_binary/1",
+    "erlang:float_to_binary/2",
+    "erlang:float_to_list/1",
+    "erlang:float_to_list/2",
     "erlang:insert_element/3",
+    "erlang:integer_to_binary/1",
+    "erlang:integer_to_binary/2",
+    "erlang:integer_to_list/1",
+    "erlang:integer_to_list/2",
     "erlang:iolist_size/1",
     "erlang:iolist_to_binary/1",
     "erlang:list_to_binary/1",
+    "erlang:list_to_float/1",
+    "erlang:list_to_integer/1",
+    "erlang:list_to_integer/2",
     "erlang:list_to_tuple/1",
     "erlang:make_tuple/2",
     "erlang:setelement/3",
@@ -12817,9 +12834,90 @@ fn gen_nif_count(g: &mut Source) -> i64 {
     }
 }
 
+fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
+    if name.starts_with("erlang:binary_") {
+        return BifArg::Term(CompareTerm::Binary(bytes));
+    }
+    bytes.truncate(256);
+    let mut items: Vec<_> = bytes
+        .into_iter()
+        .map(|b| CompareTerm::Int(b.into()))
+        .collect();
+    if !items.is_empty() && g.bool_with(0.1) {
+        items[0] = CompareTerm::Int(256);
+    }
+    BifArg::Term(nif_list(items, gen_nif_tail(g)))
+}
+
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "erlang:binary_to_atom/1" | "erlang:binary_to_existing_atom/1" => gen_bif_args(g, name),
+        "erlang:integer_to_binary/1"
+        | "erlang:integer_to_binary/2"
+        | "erlang:integer_to_list/1"
+        | "erlang:integer_to_list/2"
+        | "erlang:binary_to_integer/1"
+        | "erlang:binary_to_integer/2"
+        | "erlang:list_to_integer/1"
+        | "erlang:list_to_integer/2" => {
+            let base = if bif_arity(name) == 1 {
+                10
+            } else if g.bool_with(0.5) {
+                *g.pick(&[-1, 1, 2, 10, 16, 36, 37, 258, 1 << 32])
+            } else {
+                g.int(2i64..=36)
+            };
+            let number = gen_bif_big(g);
+            let arg = if name.starts_with("erlang:integer_") {
+                BifArg::int(number)
+            } else {
+                let mut bytes = number
+                    .to_string_in_base(base.clamp(2, 36) as u32)
+                    .into_bytes();
+                match g.index(9) {
+                    0 => bytes.clear(),
+                    1 => bytes.push(0),
+                    2 => bytes.insert(0, b'+'),
+                    3 => bytes.make_ascii_lowercase(),
+                    4 => bytes.insert(usize::from(number.neg), b'0'),
+                    5 => bytes.push(b'!'),
+                    _ => {}
+                }
+                gen_number_text(g, name, bytes)
+            };
+            vec![arg, int(base)]
+        }
+        "erlang:binary_to_float/1" | "erlang:list_to_float/1" => {
+            let bytes = draw_bare_float_bytes(g);
+            vec![gen_number_text(g, name, bytes)]
+        }
+        "erlang:float_to_binary/1"
+        | "erlang:float_to_binary/2"
+        | "erlang:float_to_list/1"
+        | "erlang:float_to_list/2" => {
+            let mut opts = Vec::new();
+            for _ in 0..g.int(0usize..=3) {
+                let option = match g.index(5) {
+                    0 => type_atom(b"compact"),
+                    1..=3 => {
+                        let mode = if g.bool_with(0.5) {
+                            type_atom(b"scientific")
+                        } else {
+                            type_atom(b"decimals")
+                        };
+                        let precision = *g.pick(&[-1, 0, 1, 3, 20, 249, 250, 253, 254]);
+                        CompareTerm::Tuple(vec![mode, CompareTerm::Int(precision)])
+                    }
+                    _ => type_atom(b"invalid"),
+                };
+                opts.push(option);
+            }
+            vec![
+                BifArg::Term(gen_bif_float(g)),
+                BifArg::Term(nif_list(opts, gen_nif_tail(g))),
+            ]
+        }
         "erlang:make_tuple/2" => {
             let item = BifArg::Term(gen_compare_term(g, 0));
             vec![int(gen_nif_count(g)), item]
@@ -12982,7 +13080,7 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             };
             vec![BifArg::Term(CompareTerm::Binary(draw_bytes(g, size))), int(count)]
         }
-        "erlang:atom_to_binary/1" | "erlang:atom_to_binary/2" => {
+        "erlang:atom_to_list/1" | "erlang:atom_to_binary/1" | "erlang:atom_to_binary/2" => {
             // Around the sizes where a binary is not on the heap, as latin1
             // and as UTF-8
             let count = g.int(0usize..=255);

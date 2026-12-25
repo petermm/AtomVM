@@ -386,6 +386,70 @@ fn binary_part(binary: &BifArg, pos: &BifArg, len: &BifArg) -> Modeled {
     ))
 }
 
+fn number_text(arg: &BifArg) -> Option<String> {
+    let bytes = match arg {
+        BifArg::Term(CompareTerm::Binary(bytes)) => bytes.clone(),
+        _ => {
+            let (items, CompareTerm::Nil) = as_list(arg)? else {
+                return None;
+            };
+            items
+                .iter()
+                .map(|item| match item {
+                    CompareTerm::Int(n) => u8::try_from(*n).ok(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?
+        }
+    };
+    String::from_utf8(bytes).ok()
+}
+
+fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
+    let mut scientific = true;
+    let mut precision = 20;
+    let mut compact = false;
+    if let Some(options) = options {
+        let (items, CompareTerm::Nil) = as_list(options)? else {
+            return None;
+        };
+        for option in items {
+            if option == atom("compact") {
+                compact = true;
+                continue;
+            }
+            let CompareTerm::Tuple(pair) = option else {
+                return None;
+            };
+            let [mode, CompareTerm::Int(n)] = &pair[..] else {
+                return None;
+            };
+            scientific = match mode {
+                m if *m == atom("scientific") && (0..=249).contains(n) => true,
+                m if *m == atom("decimals") && (0..=253).contains(n) => false,
+                _ => return None,
+            };
+            precision = *n as usize;
+        }
+    }
+    let mut buf = [0; 256];
+    let len = unsafe {
+        ffi::avm_shim_reference_format_double(
+            f64::from_bits(bits),
+            scientific.into(),
+            precision as i32,
+            buf.as_mut_ptr(),
+            buf.len(),
+        )
+    };
+    let mut text = String::from_utf8(buf[..usize::try_from(len).ok()?].to_vec()).unwrap();
+    if compact && !scientific && precision > 0 {
+        let end = text.trim_end_matches('0').len();
+        text.truncate(end.max(text.len() - precision + 1));
+    }
+    Some(text)
+}
+
 fn model(
     name: &str,
     args: &[BifArg],
@@ -601,8 +665,23 @@ fn model(
             }
             make_atom(chars, name.contains("existing"), atoms)
         }
-        "binary_to_atom/2" | "binary_to_existing_atom/2" => {
-            let (BifArg::Term(Binary(bytes)), BifArg::Term(Atom(encoding))) = (&args[0], &args[1])
+        "atom_to_list/1" => {
+            let BifArg::Term(Atom(bytes)) = &args[0] else {
+                return error("badarg");
+            };
+            let chars = std::str::from_utf8(bytes)
+                .unwrap()
+                .chars()
+                .map(|c| CompareTerm::Int(c as i64));
+            value(list(chars.collect(), Nil))
+        }
+        "binary_to_atom/1"
+        | "binary_to_existing_atom/1"
+        | "binary_to_atom/2"
+        | "binary_to_existing_atom/2" => {
+            let utf8 = BifArg::atom(b"utf8");
+            let (BifArg::Term(Binary(bytes)), BifArg::Term(Atom(encoding))) =
+                (&args[0], args.get(1).unwrap_or(&utf8))
             else {
                 return error("badarg");
             };
@@ -612,6 +691,82 @@ fn model(
                 _ => return error("badarg"),
             };
             make_atom(chars.into_iter(), name.contains("existing"), atoms)
+        }
+
+        "integer_to_binary/1"
+        | "integer_to_binary/2"
+        | "integer_to_list/1"
+        | "integer_to_list/2"
+        | "binary_to_integer/1"
+        | "binary_to_integer/2"
+        | "list_to_integer/1"
+        | "list_to_integer/2" => {
+            let Some(base @ 2..=36) = args.get(1).map_or(Some(10), small_int) else {
+                return error("badarg");
+            };
+            if name.starts_with("erlang:integer_") {
+                let Some(n) = args[0].as_int() else {
+                    return error("badarg");
+                };
+                let text = n.to_string_in_base(base as u32);
+                return value(if name.contains("_list") {
+                    byte_list(text.as_bytes())
+                } else {
+                    Binary(text.into_bytes())
+                });
+            }
+            let Some(text) = number_text(&args[0]) else {
+                return error("badarg");
+            };
+            let digits = text.strip_prefix(['+', '-']).unwrap_or(&text);
+            if digits.is_empty() {
+                return error("badarg");
+            }
+            // Accumulate one digit at a time, independent of intn_parse's chunk boundaries.
+            let mut n = Big::zero();
+            let radix = Big::from_i128(base.into());
+            for c in digits.chars() {
+                let Some(d) = c.to_digit(base as u32) else {
+                    return error("badarg");
+                };
+                n = n.mul(&radix).add(&Big::from_i128(d.into()));
+                if n.mag.len() > BIF_MAX_INT_LIMBS {
+                    return error("badarg");
+                }
+            }
+            integer(if text.starts_with('-') { n.negate() } else { n })
+        }
+        "list_to_float/1" | "binary_to_float/1" => {
+            let Some(text) = number_text(&args[0]) else {
+                return error("badarg");
+            };
+            // Rust also accepts integers, .5 and 5., which Erlang rejects.
+            if text.len() < 256
+                && text
+                    .as_bytes()
+                    .windows(3)
+                    .any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit())
+            {
+                if let Ok(n) = text.parse::<f64>() {
+                    if n.is_finite() {
+                        return float(n);
+                    }
+                }
+            }
+            error("badarg")
+        }
+        "float_to_binary/1" | "float_to_binary/2" | "float_to_list/1" | "float_to_list/2" => {
+            let BifArg::Term(Float(bits)) = args[0] else {
+                return error("badarg");
+            };
+            let Some(text) = formatted_float(bits, args.get(1)) else {
+                return error("badarg");
+            };
+            value(if name.contains("_list") {
+                byte_list(text.as_bytes())
+            } else {
+                Binary(text.into_bytes())
+            })
         }
 
         "make_tuple/2" => match small_int(&args[0]) {
@@ -1214,7 +1369,10 @@ fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
 fn check(case: &BifCase) {
     let mut atoms: HashSet<Vec<u8>> = default_atom_names().iter().cloned().collect();
     let mut ref_ticks = case.ref_ticks;
-    for (call, actual) in case.calls.iter().zip(run(case)) {
+    // Run the reference formatter first. Darwin's printf caches allocations
+    // depending on both value and precision, even when the output is too long.
+    let mut outcomes = Vec::with_capacity(case.calls.len());
+    for call in &case.calls {
         for arg in &call.args {
             match arg {
                 BifArg::Term(term) => insert_atoms(term, &mut atoms),
@@ -1224,11 +1382,13 @@ fn check(case: &BifCase) {
                 BifArg::Big(_) => {}
             }
         }
-        let expected = match model(&call.name, &call.args, &mut atoms, &mut ref_ticks) {
+        outcomes.push(match model(&call.name, &call.args, &mut atoms, &mut ref_ticks) {
             Ok(value) => Outcome::Value(encode(&value)),
             Err(_) if call.fail_label => Outcome::Fail,
             Err(reason) => Outcome::Raise(reason),
-        };
+        });
+    }
+    for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(run(case)) {
         assert_eq!(actual.outcome, expected, "call={call:?}");
         assert!(!actual.leaked, "memory not freed, call={call:?}");
         let args: Vec<Vec<u8>> = call.args.iter().map(encode).collect();
