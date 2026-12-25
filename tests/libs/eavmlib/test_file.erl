@@ -591,6 +591,10 @@ test_validation() ->
     ok = expect_badarg(fun() -> atomvm:posix_pread(Fd, 5, -1) end),
     ok = expect_badarg(fun() -> atomvm:posix_pwrite(Fd, <<"x">>, -1) end),
     ok = expect_badarg(fun() -> atomvm:posix_ftruncate(Fd, -1) end),
+    %% The low 64 bits are not valid nanoseconds, so this can't set the clock
+    ok = expect_badarg(fun() ->
+        atomvm:posix_clock_settime(realtime, {0, (1 bsl 64) + 2000000000})
+    end),
     {ok, 0} = atomvm:posix_seek(Fd, 0, seek_set),
     eof = atomvm:posix_pread(Fd, 0, 0),
     ok = atomvm:posix_close(Fd),
