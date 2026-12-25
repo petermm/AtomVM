@@ -478,6 +478,25 @@ fn model(
         // The only process of the node
         "self/0" | "group_leader/0" => value(Pid(1)),
         "processes/0" => value(list(vec![Pid(1)], Nil)),
+        // The test VM has no BEAM modules, AVM packs or registered names.
+        "loaded/0" | "code:all_loaded/0" | "code:all_available/0" => value(Nil),
+        "whereis/1" => match args[0] {
+            BifArg::Term(Atom(_)) => value(atom("undefined")),
+            _ => error("badarg"),
+        },
+        "function_exported/3" | "is_builtin/3" => {
+            let (BifArg::Term(Atom(m)), BifArg::Term(Atom(f)), Some(arity)) =
+                (&args[0], &args[1], small_int(&args[2]))
+            else {
+                return error("badarg");
+            };
+            let mfa = format!(
+                "{}:{}/{arity}",
+                String::from_utf8_lossy(m),
+                String::from_utf8_lossy(f)
+            );
+            boolean(registered_bif_names().contains(&mfa) || NIF_NAMES.contains(&mfa.as_str()))
+        }
         "garbage_collect/0" => boolean(true),
         "garbage_collect/1" | "is_process_alive/1" => match args[0] {
             BifArg::Term(Pid(id)) => boolean(id == 1),

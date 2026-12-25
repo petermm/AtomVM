@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 102] = [
+pub const NIF_NAMES: [&str; 108] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12577,6 +12577,8 @@ pub const NIF_NAMES: [&str; 102] = [
     "binary:split/2",
     "binary:split/3",
     "calendar:system_time_to_universal_time/2",
+    "code:all_available/0",
+    "code:all_loaded/0",
     "erlang:++/2",
     "erlang:--/2",
     "erlang:atom_to_binary/1",
@@ -12599,6 +12601,7 @@ pub const NIF_NAMES: [&str; 102] = [
     "erlang:float_to_list/2",
     "erlang:fun_info/2",
     "erlang:fun_to_list/1",
+    "erlang:function_exported/3",
     "erlang:garbage_collect/0",
     "erlang:garbage_collect/1",
     "erlang:group_leader/0",
@@ -12609,12 +12612,14 @@ pub const NIF_NAMES: [&str; 102] = [
     "erlang:integer_to_list/2",
     "erlang:iolist_size/1",
     "erlang:iolist_to_binary/1",
+    "erlang:is_builtin/3",
     "erlang:is_process_alive/1",
     "erlang:list_to_binary/1",
     "erlang:list_to_float/1",
     "erlang:list_to_integer/1",
     "erlang:list_to_integer/2",
     "erlang:list_to_tuple/1",
+    "erlang:loaded/0",
     "erlang:make_fun/3",
     "erlang:make_tuple/2",
     "erlang:nif_error/1",
@@ -12627,6 +12632,7 @@ pub const NIF_NAMES: [&str; 102] = [
     "erlang:split_binary/2",
     "erlang:system_info/1",
     "erlang:tuple_to_list/1",
+    "erlang:whereis/1",
     "lists:flatten/1",
     "lists:keyfind/3",
     "lists:keymember/3",
@@ -12942,7 +12948,35 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             };
             vec![BifArg::Term(iterator)]
         }
-        "erlang:garbage_collect/0" | "erlang:group_leader/0" | "erlang:processes/0" => vec![],
+        "code:all_available/0"
+        | "code:all_loaded/0"
+        | "erlang:loaded/0"
+        | "erlang:garbage_collect/0"
+        | "erlang:group_leader/0"
+        | "erlang:processes/0" => vec![],
+        "erlang:whereis/1" => vec![BifArg::Term(gen_compare_atom(g))],
+        "erlang:function_exported/3" | "erlang:is_builtin/3" => {
+            let mfa = if g.bool_with(0.5) {
+                g.pick(registered_bif_names()).as_str()
+            } else {
+                *g.pick(&NIF_NAMES)
+            };
+            let (module, rest) = mfa.split_once(':').unwrap();
+            let (function, _) = rest.rsplit_once('/').unwrap();
+            let mut args = vec![
+                BifArg::atom(module.as_bytes()),
+                BifArg::atom(function.as_bytes()),
+                int(bif_arity(mfa) as i64),
+            ];
+            match g.index(8) {
+                0 => args[1] = BifArg::atom(format!("{rest}\0suffix").as_bytes()),
+                1 => args[2] = int(*g.pick(&[-1, 255, 256, i64::MAX])),
+                2 => args[1] = int(1),
+                3 => args[2] = BifArg::atom(b"invalid"),
+                _ => (),
+            }
+            args
+        }
         "erlang:garbage_collect/1" | "erlang:is_process_alive/1" | "erlang:process_info/2" => {
             let target = match g.index(6) {
                 0 => gen_bif_any(g),
