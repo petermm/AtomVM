@@ -1291,12 +1291,12 @@ static term nif_atomvm_posix_clock_settime(Context *ctx, int argc, term argv[])
     }
 
     term secs = term_get_tuple_element(argv[1], 0);
-    VALIDATE_VALUE(secs, term_is_any_integer);
-    avm_int64_t s = term_maybe_unbox_int64(secs);
+    VALIDATE_VALUE(secs, term_is_int64);
+    avm_int64_t s = term_to_int64(secs);
 
     term nsecs = term_get_tuple_element(argv[1], 1);
-    VALIDATE_VALUE(nsecs, term_is_any_integer);
-    avm_int64_t ns = term_maybe_unbox_int64(nsecs);
+    VALIDATE_VALUE(nsecs, term_is_int64);
+    avm_int64_t ns = term_to_int64(nsecs);
 
 #ifdef HAVE_CLOCK_SETTIME
     struct timespec tp = {
