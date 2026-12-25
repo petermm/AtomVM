@@ -207,6 +207,21 @@ term posix_errno_to_term(int err, GlobalContext *glb)
         case EISCONN:
             result = globalcontext_make_atom(glb, ATOM_STR("\x7", "eisconn"));
             break;
+        case EADDRINUSE:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xA", "eaddrinuse"));
+            break;
+        case EDESTADDRREQ:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xC", "edestaddrreq"));
+            break;
+        case EMSGSIZE:
+            result = globalcontext_make_atom(glb, ATOM_STR("\x8", "emsgsize"));
+            break;
+        case EAFNOSUPPORT:
+            result = globalcontext_make_atom(glb, ATOM_STR("\xC", "eafnosupport"));
+            break;
+        case ENOBUFS:
+            result = globalcontext_make_atom(glb, ATOM_STR("\x7", "enobufs"));
+            break;
         default:
             return term_from_int(err);
     }
