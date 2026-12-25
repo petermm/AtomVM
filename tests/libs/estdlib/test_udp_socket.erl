@@ -25,6 +25,7 @@
 test() ->
     ok = test_echo(),
     ok = test_send_empty(),
+    ok = test_recv_empty(),
     ok = test_sendto_nowait_and_timeout(),
     ok = test_buf_size(),
     ok = test_timeout(),
@@ -61,6 +62,29 @@ test_send_empty() ->
     ok = socket:sendto(Sender, <<>>, #{family => inet, addr => loopback, port => Port}),
     ok = socket:close(Sender),
     {error, _} = socket:sendto(Sender, <<>>, #{family => inet, addr => loopback, port => Port}),
+    ok = socket:close(Receiver),
+    ok.
+
+%% Receiving an empty datagram is not the end of the socket: it is returned and
+%% removed, and the next datagram can be received.
+test_recv_empty() ->
+    {ok, Receiver} = socket:open(inet, dgram, udp),
+    ok = socket:bind(Receiver, #{family => inet, addr => loopback, port => 0}),
+    {ok, #{port := Port}} = socket:sockname(Receiver),
+    Dest = #{family => inet, addr => loopback, port => Port},
+    {ok, Sender} = socket:open(inet, dgram, udp),
+    ok = socket:sendto(Sender, <<>>, Dest),
+    {ok, <<>>} = socket:recv(Receiver, 0, 5000),
+    ok = socket:sendto(Sender, <<>>, Dest),
+    % not with recv/3, that OTP 26 lets time out if a length is given
+    {ok, {_, <<>>}} = socket:recvfrom(Receiver, 5, 5000),
+    ok = socket:sendto(Sender, <<>>, Dest),
+    ok = socket:sendto(Sender, <<"next">>, Dest),
+    {ok, #{port := SenderPort}} = socket:sockname(Sender),
+    {ok, {#{addr := {127, 0, 0, 1}, port := SenderPort}, <<>>}} =
+        socket:recvfrom(Receiver, 0, 5000),
+    {ok, {#{port := SenderPort}, <<"next">>}} = socket:recvfrom(Receiver, 0, 5000),
+    ok = socket:close(Sender),
     ok = socket:close(Receiver),
     ok.
 

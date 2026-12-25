@@ -2522,6 +2522,7 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
 
     size_t remaining = len;
     uint8_t *ptr = buf;
+    bool has_datagram = false;
     bool closed = false;
     err_t err = ERR_OK;
     // Use lwIP lock
@@ -2576,6 +2577,7 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
         struct UDPReceivedItem *first_item = CONTAINER_OF(list_first(&rsrc_obj->received_list), struct UDPReceivedItem, list_head);
         size_t copied = copy_pbuf_data(first_item->buf, 0, remaining, ptr);
         remaining -= copied;
+        has_datagram = true;
         if (from) {
             ip4_u32 = first_item->addr;
             port_u16 = first_item->port;
@@ -2585,7 +2587,7 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
         free(first_item);
     }
     LWIP_END();
-    if (remaining < len) {
+    if (remaining < len || has_datagram) {
         if (from) {
             struct RefcBinary *rsrc_refc = refc_binary_from_data(rsrc_obj);
             GlobalContext *global = rsrc_refc->resource_type->global;
@@ -2616,6 +2618,15 @@ ssize_t socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, size_t len, i
 }
 
 #if OTP_SOCKET_BSD
+// Reading 0 bytes means that the peer closed the connection, except on a
+// datagram socket, where it is an empty datagram.
+static bool socket_is_dgram(const struct SocketResource *rsrc_obj)
+{
+    int type;
+    socklen_t len = sizeof(type);
+    return getsockopt(rsrc_obj->fd, SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_DGRAM;
+}
+
 static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct SocketResource *rsrc_obj, size_t len, bool is_recvfrom)
 {
     TRACE("nif_socket_recv_with_peek\n");
@@ -2634,7 +2645,7 @@ static term nif_socket_recv_with_peek(Context *ctx, term resource_term, struct S
         }
         AVM_LOGI(TAG, "Unable to receive data on fd %i.  errno=%i", rsrc_obj->fd, errno);
         return make_errno_tuple(ctx);
-    } else if (res == 0) {
+    } else if (res == 0 && !socket_is_dgram(rsrc_obj)) {
         TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
         return make_error_tuple(CLOSED_ATOM, ctx);
     } else {
@@ -2724,7 +2735,7 @@ static term nif_socket_recv_without_peek(Context *ctx, term resource_term, struc
             return make_errno_tuple(ctx);
         }
 
-        if (res == 0) {
+        if (res == 0 && !socket_is_dgram(rsrc_obj)) {
             TRACE("Peer closed socket %i.\n", rsrc_obj->fd);
             free(buffer);
             return make_error_tuple(CLOSED_ATOM, ctx);
@@ -2769,6 +2780,7 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
     GlobalContext *global = ctx->global;
 
     size_t buffer_size = 0;
+    bool has_datagram = false;
     bool closed = false;
     err_t err = ERR_OK;
     // Use lwIP lock
@@ -2795,6 +2807,7 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
         if (!list_is_empty(&rsrc_obj->received_list)) {
             struct UDPReceivedItem *first_item = CONTAINER_OF(list_first(&rsrc_obj->received_list), struct UDPReceivedItem, list_head);
             buffer_size = first_item->buf->tot_len;
+            has_datagram = true;
             if (len > 0 && buffer_size > len) {
                 buffer_size = len;
             }
@@ -2803,7 +2816,8 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
     LWIP_END();
 
     // If we have no data, return EAGAIN or closed or the error.
-    if (buffer_size == 0) {
+    // An empty datagram is data: it must be returned and removed.
+    if (buffer_size == 0 && !has_datagram) {
         if (closed) {
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
