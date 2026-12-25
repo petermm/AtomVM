@@ -63,9 +63,9 @@ enum inet_protocol inet_atom_to_protocol(term protocol, GlobalContext *global)
 
 uint32_t inet_addr4_to_uint32(term addr_tuple)
 {
-    return ((term_to_int32(term_get_tuple_element(addr_tuple, 0)) & 0xFF) << 24)
-        | ((term_to_int32(term_get_tuple_element(addr_tuple, 1)) & 0xFF) << 16)
-        | ((term_to_int32(term_get_tuple_element(addr_tuple, 2)) & 0xFF) << 8)
+    return ((term_to_int32(term_get_tuple_element(addr_tuple, 0)) & UINT32_C(0xFF)) << 24)
+        | ((term_to_int32(term_get_tuple_element(addr_tuple, 1)) & UINT32_C(0xFF)) << 16)
+        | ((term_to_int32(term_get_tuple_element(addr_tuple, 2)) & UINT32_C(0xFF)) << 8)
         | (term_to_int32(term_get_tuple_element(addr_tuple, 3)) & 0xFF);
 }
 
