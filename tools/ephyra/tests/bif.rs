@@ -961,6 +961,50 @@ fn model(
             }
             _ => error("badarg"),
         },
+        name if name.starts_with("math:") => {
+            let Some(x) = as_float(&args[0]) else {
+                return error("badarg");
+            };
+            if let Some(arg) = args.get(1) {
+                let Some(y) = as_float(arg) else {
+                    return error("badarg");
+                };
+                return float(match name {
+                    "math:atan2/2" => x.atan2(y),
+                    "math:fmod/2" => x % y,
+                    "math:pow/2" => x.powf(y),
+                    _ => unreachable!(),
+                });
+            }
+            float(match name {
+                "math:acos/1" => x.acos(),
+                "math:acosh/1" => x.acosh(),
+                "math:asin/1" => x.asin(),
+                "math:asinh/1" => x.asinh(),
+                "math:atan/1" => x.atan(),
+                "math:atanh/1" => {
+                    // Rust's log1p formula rounds differently from libm.
+                    unsafe extern "C" {
+                        fn atanh(x: f64) -> f64;
+                    }
+                    unsafe { atanh(x) }
+                }
+                "math:ceil/1" => x.ceil(),
+                "math:cos/1" => x.cos(),
+                "math:cosh/1" => x.cosh(),
+                "math:exp/1" => x.exp(),
+                "math:floor/1" => x.floor(),
+                "math:log/1" => x.ln(),
+                "math:log10/1" => x.log10(),
+                "math:log2/1" => x.log2(),
+                "math:sin/1" => x.sin(),
+                "math:sinh/1" => x.sinh(),
+                "math:sqrt/1" => x.sqrt(),
+                "math:tan/1" => x.tan(),
+                "math:tanh/1" => x.tanh(),
+                _ => unreachable!(),
+            })
+        }
         "maps:from_keys/2" => {
             let (Some((mut keys, Nil)), BifArg::Term(item)) = (as_list(&args[0]), &args[1]) else {
                 return error("badarg");

@@ -237,7 +237,9 @@ existing C test suite.
   `binary_part/3` with a negative length and `element/2` indexes above 32 bits.
   The NIFs of `NIF_NAMES` are called in the same way: functions on tuples,
   lists, binaries and iolists of the `erlang`, `lists` and `binary` modules,
-  CRC, `base64` and `calendar:system_time_to_universal_time/2`. Functions of
+  CRC, `base64`, `maps`, `math` and `calendar:system_time_to_universal_time/2`.
+  Math calls check float results and distinguish overflow and domain errors
+  (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The
   differences with OTP that the model accepts are listed in the test.
 - `tests/bytecode.rs` runs generated modules in the interpreter, and then as

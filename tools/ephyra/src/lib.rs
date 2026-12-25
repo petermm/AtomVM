@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 80] = [
+pub const NIF_NAMES: [&str; 102] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12635,6 +12635,28 @@ pub const NIF_NAMES: [&str; 80] = [
     "lists:reverse/2",
     "maps:from_keys/2",
     "maps:next/1",
+    "math:acos/1",
+    "math:acosh/1",
+    "math:asin/1",
+    "math:asinh/1",
+    "math:atan/1",
+    "math:atan2/2",
+    "math:atanh/1",
+    "math:ceil/1",
+    "math:cos/1",
+    "math:cosh/1",
+    "math:exp/1",
+    "math:floor/1",
+    "math:fmod/2",
+    "math:log/1",
+    "math:log10/1",
+    "math:log2/1",
+    "math:pow/2",
+    "math:sin/1",
+    "math:sinh/1",
+    "math:sqrt/1",
+    "math:tan/1",
+    "math:tanh/1",
 ];
 
 fn nif_list(items: Vec<CompareTerm>, tail: CompareTerm) -> CompareTerm {
@@ -12868,6 +12890,17 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        name if name.starts_with("math:") => (0..bif_arity(name))
+            .map(|_| match g.index(5) {
+                0 => gen_bif_any(g),
+                1 => int(*g.pick(&[-1000, -2, -1, 0, 1, 2, 1000, 1024])),
+                2 => {
+                    let x = *g.pick(&[-1.5_f64, -0.5, -0.0, 0.0, 0.5, 1.5]);
+                    BifArg::Term(CompareTerm::Float(x.to_bits()))
+                }
+                _ => gen_bif_number(g),
+            })
+            .collect(),
         "maps:from_keys/2" => {
             let count = g.int(0usize..=6);
             let mut keys: Vec<_> = (0..count).map(|_| gen_compare_term(g, 1)).collect();
