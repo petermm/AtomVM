@@ -2592,7 +2592,7 @@ static size_t copy_pbuf_data(struct pbuf *src, size_t offset, size_t count, uint
 {
     size_t copied = 0;
     while (count > 0 && src != NULL) {
-        if (offset > src->len) {
+        if (offset >= src->len) {
             offset -= src->len;
             src = src->next;
             continue;
@@ -2602,6 +2602,7 @@ static size_t copy_pbuf_data(struct pbuf *src, size_t offset, size_t count, uint
         count -= chunk_count;
         copied += chunk_count;
         dst += chunk_count;
+        offset = 0;
         src = src->next;
     }
     return copied;
@@ -2681,6 +2682,7 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
                     // all data was copied.
                     list_remove(item);
                     pbuf_free(received_item->buf);
+                    free(received_item);
                     pos = 0;
                 } else {
                     pos = pos + copied;
@@ -2918,6 +2920,8 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
     LWIP_BEGIN();
     if (rsrc_obj->socket_state & SocketStateTCP) {
         // TCP: we return up to len bytes or all available (if len == 0)
+        // The first pos bytes of the first item were already returned.
+        size_t pos = rsrc_obj->pos;
         struct ListHead *item;
         LIST_FOR_EACH (item, &rsrc_obj->received_list) {
             struct TCPReceivedItem *received_item = GET_LIST_ENTRY(item, struct TCPReceivedItem, list_head);
@@ -2926,7 +2930,8 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
                 err = received_item->err;
                 break;
             } else {
-                buffer_size += received_item->buf->tot_len;
+                buffer_size += received_item->buf->tot_len - pos;
+                pos = 0;
                 if (len > 0 && buffer_size >= len) {
                     buffer_size = len;
                     break;
