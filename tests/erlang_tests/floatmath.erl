@@ -44,6 +44,7 @@ start() ->
 
     ok = test_floor(),
     ok = test_ceil(),
+    ok = test_fmod(),
     ok = test_pow(),
     ok = test_exp(),
     ok = test_sqrt(),
@@ -154,18 +155,26 @@ test_ceil() ->
     -1 = to_int(math:ceil(id(-1.1))),
     ok.
 
+test_fmod() ->
+    badarith = catch_error(fun() -> math:fmod(id(2.0), id(+0.0)) end),
+    1.5 = math:fmod(id(5.5), id(2)),
+    ok.
+
 test_pow() ->
     0 = to_int(math:pow(id(0), id(4))),
     16 = to_int(math:pow(id(2), id(4))),
     16 = to_int(math:pow(id(2.0), id(4.0))),
     1 = to_int(math:pow(id(2.0), id(-1.0))),
     2 = to_int(math:pow(id(4.0), id(0.5))),
+    badarith = catch_error(fun() -> math:pow(id(2), id(1024)) end),
     ok.
 
 test_exp() ->
     1 = to_int(math:exp(id(0))),
     1 = to_int(math:exp(id(0.0))),
     7 = to_int(math:exp(id(2.0))),
+    badarith = catch_error(fun() -> math:exp(id(1000)) end),
+    +0.0 = math:exp(id(-1000)),
     ok.
 
 test_sqrt() ->

@@ -8292,7 +8292,7 @@ typedef avm_float_t (*binary_math_f)(avm_float_t x, avm_float_t y);
 static void maybe_clear_exceptions(void)
 {
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-    feclearexcept(FE_DIVBYZERO | FE_INVALID);
+    feclearexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID);
 #endif
 }
 
@@ -8300,15 +8300,12 @@ static term get_exception(avm_float_t f)
 {
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
 #pragma STDC FENV_ACCESS ON
-    UNUSED(f)
-    if (fetestexcept(FE_DIVBYZERO | FE_INVALID)) {
+    if (fetestexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID)) {
         return BADARITH_ATOM;
-    } else {
-        return OK_ATOM;
     }
-#else
-    return !isfinite(f) ? BADARITH_ATOM : OK_ATOM;
 #endif
+    // Some libm functions return NaN without setting FE_INVALID (Darwin fmod).
+    return !isfinite(f) ? BADARITH_ATOM : OK_ATOM;
 }
 
 static term math_unary_op(Context *ctx, term x_term, unary_math_f f)
