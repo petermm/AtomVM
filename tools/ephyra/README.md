@@ -172,6 +172,13 @@ existing C test suite.
   directories can be selected, and calls can run out of memory. No file may be
   left open. Subprocesses, signals, terminals, `atomvm:posix_clock_settime/2`,
   reads too large to allocate and the messages of select events are not covered.
+- `tests/socket.rs` calls the NIFs of `otp_socket.c` with BSD sockets, in
+  generated sequences that exchange TCP and UDP data on the loopback interface
+  between up to four sockets, and compares each result with a model that has the
+  errors of OTP. Arguments can be wrong, sockets can be used after they are
+  closed, and calls can run out of memory. No socket may be left open. Steps
+  whose result depends on the operating system are left out. lwIP, multicast,
+  broadcast, the messages of select events and `socket.erl` are not covered.
 - `tests/scheduler_timeout.rs` drives `scheduler_set_timeout`,
   `scheduler_cancel_timeout`, and the real timeout callback through
   `TimerList` over fresh contexts. Widely separated timeout values make

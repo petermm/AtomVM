@@ -26,6 +26,7 @@
  */
 
 #include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -7481,26 +7482,38 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     return ok;
 }
 
-// Calls of the NIFs of posix_nifs.c, as from bytecode. The stream is a sequence
-// of:
+// Calls of the NIFs of posix_nifs.c and otp_socket.c, as from bytecode. The
+// stream is a sequence of:
 //   name length u8, name, flags u8, slot u8, argument count u8, arguments
 // With AVM_SHIM_POSIX_LIMIT, the heap of the process cannot grow during the
 // call. With AVM_SHIM_POSIX_REPEAT, the call is repeated until its result is
-// not {ok, _}, with the slot as its only argument. A file or directory that is returned as {ok, Resource} is kept
-// in the slot. Arguments are term descriptors, AVM_SHIM_POSIX_DESC_SLOT and a
-// slot, or AVM_SHIM_POSIX_DESC_SELF. Each call appends, for each time:
+// not {ok, _}, with the slot as its only argument. With AVM_SHIM_POSIX_WAIT,
+// the call is repeated until its result is not {error, timeout} or
+// {error, eagain}. With AVM_SHIM_POSIX_DRAIN, an u32le follows the arguments,
+// and the call is repeated, waiting each time, until it has returned that many
+// bytes. A file, directory or socket that is returned as {ok, _} is kept in the
+// slot. Arguments are term descriptors, AVM_SHIM_POSIX_DESC_SLOT and a slot, or
+// AVM_SHIM_POSIX_DESC_SELF. Each call appends, for each time:
 //   0 and the result, where the atom resource replaces a resource, 1 and the
-//   reason of the error, or 2 and a result that is followed by another one
+//   reason of the error, 2 and a result that is followed by another one, or 3
+//   and what was thrown
 // and the stream ends with 1 if a resource or binary was left after the exit of
 // the process, 0 otherwise, and the number of file descriptors that were not
 // closed as i64le.
 #define AVM_SHIM_POSIX_LIMIT 1
 #define AVM_SHIM_POSIX_REPEAT 2
+#define AVM_SHIM_POSIX_WAIT 4
+#define AVM_SHIM_POSIX_DRAIN 8
+// Of 1 ms each
+#define AVM_SHIM_POSIX_MAX_WAITS 5000
 #define AVM_SHIM_POSIX_DESC_SLOT 0xFE
 #define AVM_SHIM_POSIX_DESC_SELF 0xFD
 #define AVM_SHIM_POSIX_MAX_ARGS 3
 #define AVM_SHIM_POSIX_SLOTS 4
 #define AVM_SHIM_POSIX_MAX_FDS 1024
+
+// From otp_socket.h, that needs the definitions of the platform
+bool term_is_otp_socket(term socket_term);
 
 static int64_t avm_shim_count_fds(void)
 {
@@ -7545,6 +7558,15 @@ static bool avm_shim_posix_receive(Context *ctx)
     return ok;
 }
 
+// Whether the result is {error, timeout} or {error, eagain}.
+static bool avm_shim_posix_would_block(term result, GlobalContext *glb)
+{
+    return term_is_tuple(result) && term_get_tuple_arity(result) == 2
+        && term_get_tuple_element(result, 0) == ERROR_ATOM
+        && (term_get_tuple_element(result, 1) == TIMEOUT_ATOM
+            || globalcontext_is_term_equal_to_atom_string(glb, term_get_tuple_element(result, 1), ATOM_STR("\x6", "eagain")));
+}
+
 static bool avm_shim_posix_step(
     Context *ctx, const uint8_t **p, const uint8_t *end, struct AvmShimDescWriter *writer)
 {
@@ -7581,6 +7603,13 @@ static bool avm_shim_posix_step(
     if (scan > end || memory_ensure_free(ctx, heap_words) != MEMORY_GC_OK) {
         return false;
     }
+    // Repeated calls get their first argument from its slot again, as a garbage
+    // collection can move it
+    uint8_t first_slot = flags & AVM_SHIM_POSIX_REPEAT ? slot : 0;
+    if ((flags & (AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN)) && argc > 0
+        && **p == AVM_SHIM_POSIX_DESC_SLOT) {
+        first_slot = (*p)[1];
+    }
     for (uint8_t i = 0; i < argc; i++) {
         if (**p == AVM_SHIM_POSIX_DESC_SLOT) {
             term key = avm_shim_posix_slot_key(glb, (*p)[1]);
@@ -7599,11 +7628,15 @@ static bool avm_shim_posix_step(
         }
     }
 
+    uint32_t drain = 0;
+    if ((flags & AVM_SHIM_POSIX_DRAIN) && !avm_shim_take_u32le(p, end, &drain)) {
+        return false;
+    }
     bool more;
     do {
         // The previous call did not keep its argument
-        if ((flags & AVM_SHIM_POSIX_REPEAT)
-            && dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, slot), &ctx->x[0], glb)
+        if ((flags & (AVM_SHIM_POSIX_REPEAT | AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN))
+            && dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, first_slot), &ctx->x[0], glb)
                 != DictionaryOk) {
             return false;
         }
@@ -7622,14 +7655,26 @@ static bool avm_shim_posix_step(
         }
         term result = nif->nif_ptr(ctx, argc, args);
         ctx->has_max_heap_size = 0;
+        for (int waits = 0; (flags & (AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN))
+             && avm_shim_posix_would_block(result, glb) && waits < AVM_SHIM_POSIX_MAX_WAITS;
+             waits++) {
+            poll(NULL, 0, 1);
+            if (dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, first_slot), &args[0], glb)
+                != DictionaryOk) {
+                return false;
+            }
+            result = nif->nif_ptr(ctx, argc, args);
+        }
         bool failed = term_is_invalid_term(result);
+        bool thrown = failed && context_exception_class(ctx) == THROW_ATOM;
         if (failed != (ctx->exception_class != 0)
-            || (failed && context_exception_class(ctx) != ERROR_ATOM)) {
+            || (failed && !thrown && context_exception_class(ctx) != ERROR_ATOM)) {
             return false;
         }
         bool ok = !failed && term_is_tuple(result) && term_get_tuple_arity(result) == 2
             && term_get_tuple_element(result, 0) == OK_ATOM;
-        if (ok && term_is_resource_reference(term_get_tuple_element(result, 1))) {
+        term returned = ok ? term_get_tuple_element(result, 1) : term_nil();
+        if (term_is_resource_reference(returned) || term_is_otp_socket(returned)) {
             term old;
             term key = avm_shim_posix_slot_key(glb, slot);
             if (dictionary_put(&ctx->dictionary, key, term_get_tuple_element(result, 1), &old, glb)
@@ -7639,7 +7684,13 @@ static bool avm_shim_posix_step(
             result = globalcontext_make_atom(glb, ATOM_STR("\x8", "resource"));
         }
         more = ok && flags & AVM_SHIM_POSIX_REPEAT;
-        uint8_t kind = failed ? 1 : 0;
+        if (ok && drain > 0 && term_is_binary(returned)) {
+            size_t size = term_binary_size(returned);
+            drain -= size < drain ? size : drain;
+            more = drain > 0;
+        }
+        uint8_t kind = thrown ? 3 : failed ? 1
+                                           : 0;
         if (!avm_shim_desc_write_u8(writer, more ? 2 : kind)
             || !avm_shim_bif_write_term(writer, failed ? ctx->exception_reason : result, glb)) {
             return false;
