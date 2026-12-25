@@ -13,6 +13,7 @@ use ephyra::{Gen, GenExt, Source};
 pub mod big;
 pub mod bytecode;
 pub mod jit;
+pub mod posix;
 
 pub mod ffi {
     unsafe extern "C" {
@@ -778,6 +779,13 @@ pub mod ffi {
             ops: *const u8,
             ops_len: usize,
             ref_ticks: u64,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_posix_run(
+            ops: *const u8,
+            ops_len: usize,
             out: *mut u8,
             out_cap: usize,
             out_len: *mut usize,
