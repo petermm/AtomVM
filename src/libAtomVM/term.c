@@ -107,7 +107,7 @@ struct FprintfFun
 struct SnprintfFun
 {
     PrinterFun base;
-    int size;
+    size_t size;
     char *buf;
 };
 
@@ -137,8 +137,14 @@ int snprintf_printer(PrinterFun *fun, const char *fmt, ...)
 
     struct SnprintfFun *snpf = CONTAINER_OF(fun, struct SnprintfFun, base);
     ret = vsnprintf(snpf->buf, snpf->size, fmt, args);
-    snpf->buf += ret;
-    snpf->size -= ret;
+    // Once truncated, only count the remaining characters. The caller may
+    // also pass NULL with size zero to measure the entire term.
+    if (ret >= 0 && (size_t) ret < snpf->size) {
+        snpf->buf += ret;
+        snpf->size -= ret;
+    } else {
+        snpf->size = 0;
+    }
 
     va_end(args);
 

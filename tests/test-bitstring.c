@@ -220,8 +220,15 @@ void test_print_bitstring(void)
     ((uint8_t *) term_binary_data(bin2))[1] = (uint8_t) (5 << 1);
     term bits2 = term_alloc_sub_binary_bits(bin2, 0, 1, 7, &ctx->heap);
     len = term_snprint(buf, sizeof(buf), bits2, glb);
-    assert(len > 0);
+    assert(len == 11);
     assert(strcmp(buf, "<<255,5:7>>") == 0);
+    assert(term_snprint(NULL, 0, bits2, glb) == len);
+    memset(buf, 'x', sizeof(buf));
+    assert(term_snprint(buf, 4, bits2, glb) == len);
+    assert(strcmp(buf, "<<2") == 0);
+    for (size_t i = 4; i < sizeof(buf); i++) {
+        assert(buf[i] == 'x');
+    }
 
     // a printable byte followed by trailing bits: OTP prints <<97,1:3>>, not
     // <<"a",1:3>>, so trailing bits defeat the printable-string form entirely
