@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 78] = [
+pub const NIF_NAMES: [&str; 80] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12633,6 +12633,8 @@ pub const NIF_NAMES: [&str; 78] = [
     "lists:member/2",
     "lists:reverse/1",
     "lists:reverse/2",
+    "maps:from_keys/2",
+    "maps:next/1",
 ];
 
 fn nif_list(items: Vec<CompareTerm>, tail: CompareTerm) -> CompareTerm {
@@ -12866,6 +12868,47 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "maps:from_keys/2" => {
+            let count = g.int(0usize..=6);
+            let mut keys: Vec<_> = (0..count).map(|_| gen_compare_term(g, 1)).collect();
+            if !keys.is_empty() && g.bool_with(0.5) {
+                keys.push(keys[0].clone());
+            }
+            vec![
+                BifArg::Term(nif_list(keys, gen_nif_tail(g))),
+                BifArg::Term(gen_compare_term(g, 1)),
+            ]
+        }
+        "maps:next/1" => {
+            let CompareTerm::Map(entries) = gen_compare_map(g, 0) else {
+                unreachable!()
+            };
+            let size = entries.len() as i64;
+            let iterator = match g.index(8) {
+                0 => type_atom(b"none"),
+                1 => CompareTerm::Tuple(vec![
+                    gen_compare_leaf(g),
+                    gen_compare_term(g, 1),
+                    type_atom(b"none"),
+                ]),
+                mode => {
+                    let pos = match mode {
+                        2 => CompareTerm::Int(*g.pick(&[-1, size + 1, 1 << 32])),
+                        3 => nif_list(
+                            entries.iter().rev().map(|(k, _)| k.clone()).collect(),
+                            CompareTerm::Nil,
+                        ),
+                        4 => nif_list(vec![type_atom(b"missing")], CompareTerm::Nil),
+                        5 if !entries.is_empty() => {
+                            nif_list(vec![entries[0].0.clone()], type_atom(b"bad"))
+                        }
+                        _ => CompareTerm::Int(g.int(0i64..=size)),
+                    };
+                    nif_list(vec![pos], CompareTerm::Map(entries))
+                }
+            };
+            vec![BifArg::Term(iterator)]
+        }
         "erlang:garbage_collect/0" | "erlang:group_leader/0" | "erlang:processes/0" => vec![],
         "erlang:garbage_collect/1" | "erlang:is_process_alive/1" | "erlang:process_info/2" => {
             let target = match g.index(6) {

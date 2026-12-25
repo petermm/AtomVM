@@ -961,6 +961,42 @@ fn model(
             }
             _ => error("badarg"),
         },
+        "maps:from_keys/2" => {
+            let (Some((mut keys, Nil)), BifArg::Term(item)) = (as_list(&args[0]), &args[1]) else {
+                return error("badarg");
+            };
+            keys.sort_by(|a, b| compare_term_values(a, b, true));
+            keys.dedup_by(|a, b| compare_term_values(a, b, true).is_eq());
+            value(Map(keys.into_iter().map(|k| (k, item.clone())).collect()))
+        }
+        "maps:next/1" => {
+            let BifArg::Term(iterator) = &args[0] else {
+                return error("badarg");
+            };
+            if *iterator == atom("none") || matches!(iterator, Tuple(items) if items.len() == 3) {
+                return value(iterator.clone());
+            }
+            let Some((positions, Map(entries))) = as_list(&args[0]) else {
+                return error("badarg");
+            };
+            let (key, item, next) = match positions.as_slice() {
+                [CompareTerm::Int(i)] if *i == entries.len() as i64 => return value(atom("none")),
+                [CompareTerm::Int(i)] if (0..entries.len() as i64).contains(i) => {
+                    let (k, v) = &entries[*i as usize];
+                    (k.clone(), v.clone(), CompareTerm::Int(i + 1))
+                }
+                [Nil] => return value(atom("none")),
+                [List(keys, tail)] if **tail == Nil => {
+                    let key = &keys[0];
+                    let Some(v) = map_lookup(&BifArg::Term(key.clone()), &entries) else {
+                        return error("badarg");
+                    };
+                    (key.clone(), v.clone(), list(keys[1..].to_vec(), Nil))
+                }
+                _ => return error("badarg"),
+            };
+            value(Tuple(vec![key, item, list(vec![next], Map(entries))]))
+        }
         "lists:member/2" => match as_list(&args[1]) {
             Some((heads, tail)) => {
                 let found = heads
@@ -1484,7 +1520,18 @@ fn check(case: &BifCase) {
         });
     }
     for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(run(case)) {
-        assert_eq!(actual.outcome, expected, "call={call:?}");
+        match (&actual.outcome, &expected) {
+            // Equal bitstring keys can differ in unused padding. The map may retain either.
+            (Outcome::Value(a), Outcome::Value(b)) if call.name == "maps:from_keys/2" && a != b => {
+                let a = atomvm_ephyra::parse_compare_desc(a).expect("invalid result descriptor");
+                let b = atomvm_ephyra::parse_compare_desc(b).expect("invalid model descriptor");
+                assert!(
+                    compare_term_values(&a, &b, true).is_eq(),
+                    "call={call:?}, got {a:?}, expected {b:?}"
+                );
+            }
+            _ => assert_eq!(actual.outcome, expected, "call={call:?}"),
+        }
         assert!(!actual.leaked, "memory not freed, call={call:?}");
         let args: Vec<Vec<u8>> = call.args.iter().map(encode).collect();
         let args = match actual.outcome {
