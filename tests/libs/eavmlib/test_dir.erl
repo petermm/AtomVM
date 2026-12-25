@@ -27,6 +27,8 @@
 test() ->
     {ok, Dir} = atomvm:posix_opendir("."),
     [eof | _Entries] = all_dir_entries(Dir, []),
+    ok = atomvm:posix_closedir(Dir),
+    {error, ebadf} = atomvm:posix_readdir(Dir),
     ok = atomvm:posix_closedir(Dir).
 
 all_dir_entries(Dir, Acc) ->

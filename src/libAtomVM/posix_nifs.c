@@ -769,6 +769,9 @@ static term nif_atomvm_posix_select(Context *ctx, term argv[], enum ErlNifSelect
         RAISE_ERROR(BADARG_ATOM);
     }
     struct PosixFd *fd_obj = (struct PosixFd *) fd_obj_ptr;
+    if (UNLIKELY(fd_obj->fd == CLOSED_FD)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
     ErlNifEnv *env = erl_nif_env_from_context(ctx);
     if (fd_obj->selecting_process_id != process_pid && fd_obj->selecting_process_id != INVALID_PROCESS_ID) {
         if (UNLIKELY(enif_demonitor_process(env, fd_obj, &fd_obj->selecting_process_monitor) != 0)) {
@@ -1427,6 +1430,9 @@ static term nif_atomvm_posix_readdir(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     struct PosixDir *dir_obj = (struct PosixDir *) dir_obj_ptr;
+    if (UNLIKELY(IS_NULL_PTR(dir_obj->dir))) {
+        return error_tuple_maybe_gc(EBADF, ctx);
+    }
 
     errno = 0;
     struct dirent *dir_result = readdir(dir_obj->dir);

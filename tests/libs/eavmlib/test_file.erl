@@ -30,6 +30,7 @@ test() ->
     ok = test_basic_file(),
     ok = test_fifo_select(HasSelect),
     ok = test_alias_select_handle_rejected(HasSelect),
+    ok = test_select_closed(HasSelect),
     ok = test_gc(HasSelect),
     ok = test_crash_no_leak(HasSelect),
     ok = test_select_with_gone_process(HasSelect),
@@ -144,6 +145,16 @@ test_alias_select_handle_rejected(_HasSelect) ->
     true = unalias(Alias),
     ok = atomvm:posix_close(RdFd),
     ok = atomvm:posix_close(WrFd),
+    ok = atomvm:posix_unlink(Path).
+
+test_select_closed(false) ->
+    ok;
+test_select_closed(true) ->
+    Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
+    {ok, Fd} = atomvm:posix_open(Path, [o_rdwr, o_creat], 8#644),
+    ok = atomvm:posix_close(Fd),
+    ok = expect_badarg(fun() -> atomvm:posix_select_read(Fd, self(), undefined) end),
+    ok = expect_badarg(fun() -> atomvm:posix_select_write(Fd, self(), undefined) end),
     ok = atomvm:posix_unlink(Path).
 
 % Test is based on the fact that `erlang:memory(binary)` count resources.
