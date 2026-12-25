@@ -482,6 +482,51 @@ fn model(
             BifArg::Term(Pid(_) | Port(_) | Ref(_)) => value(atom("nonode@nohost")),
             _ => error("badarg"),
         },
+        "make_fun/3" => {
+            let (
+                BifArg::Term(module @ Atom(_)),
+                BifArg::Term(function @ Atom(_)),
+                Some(arity @ 0..=255),
+            ) = (&args[0], &args[1], small_int(&args[2]))
+            else {
+                return error("badarg");
+            };
+            value(Tuple(vec![
+                atom("ext_fun"),
+                module.clone(),
+                function.clone(),
+                CompareTerm::Int(arity),
+            ]))
+        }
+        "fun_info/2" => {
+            let (BifArg::Fun(arity), BifArg::Term(Atom(key))) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let info = match key.as_slice() {
+                b"module" => atom("erlang"),
+                b"name" => atom("self"),
+                b"arity" => CompareTerm::Int((*arity).into()),
+                b"type" => atom("external"),
+                b"env" => Nil,
+                _ => return error("badarg"),
+            };
+            value(Tuple(vec![Atom(key.clone()), info]))
+        }
+        "fun_to_list/1" | "pid_to_list/1" | "port_to_list/1" | "ref_to_list/1" => {
+            let text = match (name, &args[0]) {
+                ("erlang:fun_to_list/1", BifArg::Fun(arity)) => format!("fun erlang:self/{arity}"),
+                ("erlang:pid_to_list/1", BifArg::Term(Pid(id))) => format!("<0.{id}.0>"),
+                ("erlang:port_to_list/1", BifArg::Term(Port(id))) => format!("#Port<0.{id}>"),
+                ("erlang:ref_to_list/1", BifArg::Term(Ref(id))) => {
+                    format!("#Ref<0.{}.{}>", id >> 32, *id as u32)
+                }
+                _ => return error("badarg"),
+            };
+            value(byte_list(text.as_bytes()))
+        }
+        // The estdlib stubs use undefined for an unimplemented function.
+        "nif_error/1" if args[0] == BifArg::atom(b"undefined") => error("undef"),
+        "nif_error/1" => Err(encode(&args[0])),
         "get/1" => value(atom("undefined")),
         "unique_integer/0" => {
             *ref_ticks += 1;

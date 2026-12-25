@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 64] = [
+pub const NIF_NAMES: [&str; 71] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12597,6 +12597,8 @@ pub const NIF_NAMES: [&str; 64] = [
     "erlang:float_to_binary/2",
     "erlang:float_to_list/1",
     "erlang:float_to_list/2",
+    "erlang:fun_info/2",
+    "erlang:fun_to_list/1",
     "erlang:insert_element/3",
     "erlang:integer_to_binary/1",
     "erlang:integer_to_binary/2",
@@ -12609,7 +12611,12 @@ pub const NIF_NAMES: [&str; 64] = [
     "erlang:list_to_integer/1",
     "erlang:list_to_integer/2",
     "erlang:list_to_tuple/1",
+    "erlang:make_fun/3",
     "erlang:make_tuple/2",
+    "erlang:nif_error/1",
+    "erlang:pid_to_list/1",
+    "erlang:port_to_list/1",
+    "erlang:ref_to_list/1",
     "erlang:setelement/3",
     "erlang:split_binary/2",
     "erlang:tuple_to_list/1",
@@ -12852,6 +12859,37 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "erlang:make_fun/3" => {
+            let arity = if g.bool_with(0.8) {
+                int(*g.pick(&[-1, 0, 1, 254, 255, 256, 1 << 32]))
+            } else {
+                gen_bif_any(g)
+            };
+            vec![
+                BifArg::Term(gen_compare_atom(g)),
+                BifArg::Term(gen_compare_atom(g)),
+                arity,
+            ]
+        }
+        "erlang:fun_info/2" | "erlang:fun_to_list/1" => {
+            let key = *g.pick(&[
+                &b"module"[..],
+                b"name",
+                b"arity",
+                b"type",
+                b"env",
+                b"invalid",
+            ]);
+            vec![BifArg::Fun(g.int(0u8..=255)), BifArg::atom(key)]
+        }
+        "erlang:nif_error/1" => vec![if g.bool_with(0.2) {
+            BifArg::atom(b"undefined")
+        } else {
+            gen_bif_any(g)
+        }],
+        "erlang:pid_to_list/1" => vec![BifArg::Term(CompareTerm::Pid(g.int(0u32..=0x0FFF_FFFF)))],
+        "erlang:port_to_list/1" => vec![BifArg::Term(CompareTerm::Port(g.int(0u32..=0x0FFF_FFFF)))],
+        "erlang:ref_to_list/1" => vec![BifArg::Term(CompareTerm::Ref(draw_u64(g)))],
         "erlang:binary_to_atom/1" | "erlang:binary_to_existing_atom/1" => gen_bif_args(g, name),
         "erlang:integer_to_binary/1"
         | "erlang:integer_to_binary/2"
