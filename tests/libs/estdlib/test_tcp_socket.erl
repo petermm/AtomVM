@@ -27,6 +27,7 @@ test() ->
     ok = test_shutdown(),
     ok = test_addresses(),
     ok = test_close_by_another_process(),
+    ok = test_closed_socket(),
     ok = test_buf_size(),
     ok = test_timeout(),
     ok = test_recv_nowait(),
@@ -163,6 +164,37 @@ test_close_by_another_process() ->
     timer:sleep(10),
 
     ok = close_listen_socket(ListenSocket).
+
+test_closed_socket() ->
+    Address = #{family => inet, addr => loopback, port => 1},
+    Calls = [
+        {close, fun socket:close/1},
+        {sockname, fun socket:sockname/1},
+        {peername, fun socket:peername/1},
+        {bind, fun(S) -> socket:bind(S, Address) end},
+        {listen, fun(S) -> socket:listen(S, 1) end},
+        {accept, fun(S) -> socket:accept(S, 1000) end},
+        {accept_0, fun(S) -> socket:accept(S, 0) end},
+        {accept_nowait, fun(S) -> socket:accept(S, nowait) end},
+        {connect, fun(S) -> socket:connect(S, Address) end},
+        {recv, fun(S) -> socket:recv(S, 0, 1000) end},
+        {recv_0, fun(S) -> socket:recv(S, 0, 0) end},
+        {recvfrom, fun(S) -> socket:recvfrom(S, 0, 1000) end},
+        {recvfrom_0, fun(S) -> socket:recvfrom(S, 0, 0) end},
+        {send, fun(S) -> socket:send(S, <<"a">>) end},
+        {sendto, fun(S) -> socket:sendto(S, <<"a">>, Address) end},
+        {shutdown, fun(S) -> socket:shutdown(S, read) end}
+    ],
+    lists:foreach(
+        fun({Type, Protocol}) ->
+            {ok, Socket} = socket:open(inet, Type, Protocol),
+            ok = socket:close(Socket),
+            lists:foreach(
+                fun({Name, Call}) -> {Name, {error, closed}} = {Name, Call(Socket)} end, Calls
+            )
+        end,
+        [{stream, tcp}, {dgram, udp}]
+    ).
 
 test_buf_size() ->
     etest:flush_msg_queue(),
