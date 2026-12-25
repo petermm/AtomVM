@@ -485,7 +485,8 @@ fn external_term_special_values_roundtrip() {
     short_atom.extend_from_slice(b"hi");
     assert_eq!(roundtrip_desc(&short_atom), vec![119, 2, b'h', b'i']);
 
-    let long_atom_bytes = vec![b'a'; 300];
+    // Atoms have up to 255 characters, but can have more bytes
+    let long_atom_bytes = "é".repeat(150).into_bytes();
     let mut long_atom = vec![9];
     long_atom.extend_from_slice(&(long_atom_bytes.len() as u16).to_le_bytes());
     long_atom.extend_from_slice(&long_atom_bytes);
@@ -493,6 +494,20 @@ fn external_term_special_values_roundtrip() {
     assert_eq!(serialized[0], 118);
     assert_eq!(&serialized[1..3], &[0x01, 0x2C]);
     assert_eq!(&serialized[3..], long_atom_bytes.as_slice());
+
+    let too_long = [&[9, 0, 1][..], &[b'a'; 256]].concat();
+    let mut out = [0u8; 512];
+    let mut len = 0;
+    let decoded = unsafe {
+        ffi::avm_shim_external_roundtrip(
+            too_long.as_ptr(),
+            too_long.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut len,
+        )
+    };
+    assert!(!decoded);
 
     let mut ref_desc = vec![10];
     ref_desc.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());

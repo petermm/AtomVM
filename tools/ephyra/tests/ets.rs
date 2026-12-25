@@ -393,10 +393,7 @@ fn apply_op(items: &mut Vec<CompareTerm>, op: &CompareTerm, key_index: u32) -> R
     let Some(current) = immediate_int(&items[index as usize]) else {
         return Err(4);
     };
-    let mut new_value = match current.checked_add(delta) {
-        Some(v) => v,
-        None => return Err(8), // EtsOverflow
-    };
+    let mut new_value = current + delta;
     if op_items.len() == 4 {
         let (Some(threshold), Some(setvalue)) =
             (immediate_int(&op_items[2]), immediate_int(&op_items[3]))
@@ -406,6 +403,10 @@ fn apply_op(items: &mut Vec<CompareTerm>, op: &CompareTerm, key_index: u32) -> R
         if (delta >= 0 && new_value > threshold) || (delta < 0 && new_value < threshold) {
             new_value = setvalue;
         }
+    }
+    // Counters are unboxed integers
+    if immediate_int(&CompareTerm::Int(new_value)).is_none() {
+        return Err(8);
     }
     items[index as usize] = CompareTerm::Int(new_value);
     Ok(new_value)
@@ -472,9 +473,11 @@ fn update_counter_expected(
             let Some(current) = immediate_int(&items[index]) else {
                 return EtsResult::WithRet(4, CompareTerm::Nil);
             };
-            let Some(new_value) = current.checked_add(delta) else {
+            let new_value = current + delta;
+            // Counters are unboxed integers
+            if immediate_int(&CompareTerm::Int(new_value)).is_none() {
                 return EtsResult::WithRet(8, CompareTerm::Nil);
-            };
+            }
             items[index] = CompareTerm::Int(new_value);
             CompareTerm::Int(new_value)
         }
