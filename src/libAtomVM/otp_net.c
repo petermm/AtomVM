@@ -191,17 +191,6 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
         TRACE("Service: %s\n", service_str);
     }
 
-    avm_uint_t port = 0;
-#ifdef HAVE_SERVBYNAME
-    if (!IS_NULL_PTR(service_str)) {
-        struct servent *svt = getservbyname(service_str, NULL);
-        if (!IS_NULL_PTR(svt)) {
-            port = ntohs(svt->s_port);
-        }
-    }
-#endif
-    TRACE("port: %zu\n", port);
-
     // for now, we are only supporting IPv4 addresses
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
@@ -293,10 +282,11 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
             addrinfo_map = term_alloc_map_maybe_shared(3, addrinfo_keys, &ctx->heap);
         }
         // The inner addr contains a family, port, and addr
+        const struct sockaddr_in *addr = (const struct sockaddr_in *) p->ai_addr;
         term addr_atom = globalcontext_make_atom(global, ATOM_STR("\x4", "addr"));
         term_set_map_assoc(addrinfo_map, 0, family_atom, inet_atom);
-        term_set_map_assoc(addrinfo_map, 1, PORT_ATOM, term_from_int(port));
-        term address = inet_make_addr4(ntohl(((struct sockaddr_in *) p->ai_addr)->sin_addr.s_addr), &ctx->heap);
+        term_set_map_assoc(addrinfo_map, 1, PORT_ATOM, term_from_int(ntohs(addr->sin_port)));
+        term address = inet_make_addr4(ntohl(addr->sin_addr.s_addr), &ctx->heap);
         term_set_map_assoc(addrinfo_map, 2, addr_atom, address);
 
         if (term_is_invalid_term(addrinfo_keys)) {

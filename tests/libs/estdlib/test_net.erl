@@ -70,6 +70,8 @@ test_getaddrinfo(Host) ->
     ok.
 
 test_getaddrinfo2() ->
+    {ok, [_ | _] = Infos} = net:getaddrinfo("127.0.0.1", "12345"),
+    lists:foreach(fun(#{addr := #{port := 12345}}) -> ok end, Infos),
     ok = test_getaddrinfo2("test.atomvm.org", "https"),
     ok = test_getaddrinfo2("test.atomvm.org", "443"),
     ok = test_getaddrinfo2(undefined, "443"),
