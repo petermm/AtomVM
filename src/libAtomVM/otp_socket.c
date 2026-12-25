@@ -2069,17 +2069,18 @@ static term nif_socket_sockname(Context *ctx, int argc, term argv[])
 #endif
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
 
-    // {ok, #{addr => {a,b,c,d}, port => integer()}}
-    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(2) + TUPLE_SIZE(4)) != MEMORY_GC_OK)) {
+    // {ok, #{addr => {a,b,c,d}, family => inet, port => integer()}}
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(3) + TUPLE_SIZE(4)) != MEMORY_GC_OK)) {
         AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     } else {
         term address = inet_make_addr4(ip4_u32, &ctx->heap);
         term port_number = term_from_int(port_u16);
 
-        term map = term_alloc_map(2, &ctx->heap);
+        term map = term_alloc_map(3, &ctx->heap);
         term_set_map_assoc(map, 0, ADDR_ATOM, address);
-        term_set_map_assoc(map, 1, PORT_ATOM, port_number);
+        term_set_map_assoc(map, 1, FAMILY_ATOM, INET_ATOM);
+        term_set_map_assoc(map, 2, PORT_ATOM, port_number);
         term return_value = port_create_tuple2(ctx, OK_ATOM, map);
 
         return return_value;
@@ -2154,17 +2155,18 @@ static term nif_socket_peername(Context *ctx, int argc, term argv[])
     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
 #endif
 
-    // {ok, #{addr => {a,b,c,d}, port => integer()}}
-    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(2) + TUPLE_SIZE(4)) != MEMORY_GC_OK)) {
+    // {ok, #{addr => {a,b,c,d}, family => inet, port => integer()}}
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_map_size_in_terms(3) + TUPLE_SIZE(4)) != MEMORY_GC_OK)) {
         AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     } else {
         term address = inet_make_addr4(ip4_u32, &ctx->heap);
         term port_number = term_from_int(port_u16);
 
-        term map = term_alloc_map(2, &ctx->heap);
+        term map = term_alloc_map(3, &ctx->heap);
         term_set_map_assoc(map, 0, ADDR_ATOM, address);
-        term_set_map_assoc(map, 1, PORT_ATOM, port_number);
+        term_set_map_assoc(map, 1, FAMILY_ATOM, INET_ATOM);
+        term_set_map_assoc(map, 2, PORT_ATOM, port_number);
         term return_value = port_create_tuple2(ctx, OK_ATOM, map);
 
         return return_value;
@@ -2656,9 +2658,10 @@ static ssize_t do_socket_recv(struct SocketResource *rsrc_obj, uint8_t *buf, siz
             term address = inet_make_addr4(ip4_u32, heap);
             term port_number = term_from_int(port_u16);
 
-            term map = term_alloc_map(2, heap);
+            term map = term_alloc_map(3, heap);
             term_set_map_assoc(map, 0, ADDR_ATOM, address);
-            term_set_map_assoc(map, 1, PORT_ATOM, port_number);
+            term_set_map_assoc(map, 1, FAMILY_ATOM, INET_ATOM);
+            term_set_map_assoc(map, 2, PORT_ATOM, port_number);
 
             *from = map;
         }
@@ -2889,7 +2892,7 @@ static term nif_socket_recv_lwip(Context *ctx, term resource_term, struct Socket
     }
 
     size_t ensure_packet_avail = term_binary_heap_size(buffer_size);
-    size_t requested_size = TERM_BOXED_REFERENCE_SHORT_SIZE + 2 * TUPLE_SIZE(2) + ensure_packet_avail + (is_recvfrom ? (TUPLE_SIZE(2) + INET_ADDR4_TUPLE_SIZE + TERM_MAP_SIZE(2)) : 0);
+    size_t requested_size = TERM_BOXED_REFERENCE_SHORT_SIZE + 2 * TUPLE_SIZE(2) + ensure_packet_avail + (is_recvfrom ? (TUPLE_SIZE(2) + INET_ADDR4_TUPLE_SIZE + TERM_MAP_SIZE(3)) : 0);
     // Because resource is locked, we must ensure it's not garbage collected
     if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, 1, &resource_term, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
         AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
