@@ -21,11 +21,12 @@
 #ifndef _MAPPED_FILE_H_
 #define _MAPPED_FILE_H_
 
-typedef struct
+typedef struct MappedFile
 {
     int fd;
     void *mapped;
     unsigned long size;
+    struct MappedFile *next;
 } MappedFile;
 
 extern MappedFile *mapped_file_open_beam(const char *file_name);

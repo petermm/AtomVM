@@ -96,6 +96,7 @@ typedef Context *(*create_port_t)(GlobalContext *global, term opts);
 
 struct GenericUnixPlatformData
 {
+    MappedFile *beam_files;
     struct ListHead listeners;
 #ifndef AVM_NO_SMP
     Mutex *listeners_mutex;
@@ -443,6 +444,7 @@ enum OpenAVMResult sys_open_avm_from_file(
         return AVM_OPEN_CANNOT_OPEN;
     }
     if (UNLIKELY(!avmpack_is_complete(mapped->mapped, mapped->size))) {
+        mapped_file_close(mapped);
         return AVM_OPEN_INVALID;
     }
 
@@ -476,20 +478,20 @@ Module *sys_load_module_from_file(GlobalContext *global, const char *path)
     if (IS_NULL_PTR(beam_file)) {
         return NULL;
     }
-    if (UNLIKELY(!iff_is_valid_beam(beam_file->mapped))) {
+    if (UNLIKELY(beam_file->size < 4 || !iff_is_valid_beam(beam_file->mapped))) {
         fprintf(stderr, "%s is not a valid BEAM file.\n", path);
+        mapped_file_close(beam_file);
         return NULL;
     }
-    const void *beam_module = beam_file->mapped;
-    uint32_t beam_module_size = beam_file->size;
 
-    Module *new_module = module_new_from_iff_binary(global, beam_module, beam_module_size);
-    if (IS_NULL_PTR(new_module)) {
-        return NULL;
-    }
-    new_module->module_platform_data = beam_file;
-
-    return new_module;
+    // The atom table can borrow strings from the mapping even if loading
+    // fails after the atoms were inserted. Keep it until platform teardown.
+    struct GenericUnixPlatformData *platform = global->platform_data;
+    SMP_RWLOCK_WRLOCK(global->modules_lock);
+    beam_file->next = platform->beam_files;
+    platform->beam_files = beam_file;
+    SMP_RWLOCK_UNLOCK(global->modules_lock);
+    return module_new_from_iff_binary(global, beam_file->mapped, beam_file->size);
 }
 
 Context *sys_create_port(GlobalContext *glb, const char *driver_name, term opts)
@@ -534,6 +536,7 @@ void sys_init_platform(GlobalContext *global)
     if (UNLIKELY(!platform)) {
         AVM_ABORT();
     }
+    platform->beam_files = NULL;
     list_init(&platform->listeners);
 #ifndef AVM_NO_SMP
     platform->listeners_mutex = smp_mutex_create();
@@ -616,6 +619,11 @@ void sys_stop_select_thread(GlobalContext *global)
 void sys_free_platform(GlobalContext *global)
 {
     struct GenericUnixPlatformData *platform = global->platform_data;
+    while (platform->beam_files) {
+        MappedFile *file = platform->beam_files;
+        platform->beam_files = file->next;
+        mapped_file_close(file);
+    }
 #ifndef AVM_NO_SMP
     smp_mutex_destroy(platform->listeners_mutex);
 #endif

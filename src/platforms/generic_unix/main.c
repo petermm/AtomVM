@@ -50,8 +50,6 @@
 #include "context.h"
 #include "defaultatoms.h"
 #include "globalcontext.h"
-#include "iff.h"
-#include "mapped_file.h"
 #include "module.h"
 #include "sys.h"
 #include "term.h"
@@ -190,21 +188,19 @@ int main(int argc, char **argv)
     }
 
     GlobalContext *glb = globalcontext_new();
-
+    int status = EXIT_FAILURE;
     Module *startup_module = NULL;
 
     if (has_embedded_avm) {
         if (UNLIKELY(!avmpack_is_complete(embedded_data, embedded_size))) {
             fprintf(stderr, "Embedded AVM pack is invalid or truncated.\n");
-            globalcontext_destroy(glb);
-            return EXIT_FAILURE;
+            goto cleanup;
         }
 
         struct AVMPackData *avmpack_data = malloc(sizeof(struct AVMPackData));
         if (!avmpack_data) {
             fprintf(stderr, "Failed to allocate memory for embedded AVM pack.\n");
-            globalcontext_destroy(glb);
-            return EXIT_FAILURE;
+            goto cleanup;
         }
 
         avmpack_data_init(avmpack_data, &embedded_avm_pack_info, embedded_size);
@@ -225,7 +221,7 @@ int main(int argc, char **argv)
                 struct AVMPackData *avmpack_data;
                 if (UNLIKELY(sys_open_avm_from_file(glb, argv[i], &avmpack_data) != AVM_OPEN_OK)) {
                     fprintf(stderr, "Failed opening %s.\n", argv[i]);
-                    return EXIT_FAILURE;
+                    goto cleanup;
                 }
                 synclist_append(&glb->avmpack_data, &avmpack_data->avmpack_head);
 
@@ -242,37 +238,32 @@ int main(int argc, char **argv)
                         startup_module = module_new_from_iff_binary(glb, startup_beam, startup_beam_size);
                         if (IS_NULL_PTR(startup_module)) {
                             fprintf(stderr, "Cannot load startup module: %s\n", startup_module_name);
-                            return EXIT_FAILURE;
+                            goto cleanup;
                         }
-                        globalcontext_insert_module(glb, startup_module);
-                        startup_module->module_platform_data = NULL;
+                        if (globalcontext_insert_module(glb, startup_module) < 0) {
+                            module_destroy(startup_module);
+                            goto cleanup;
+                        }
                     }
                 }
 
             } else if (ext && (strcmp(ext, ".beam") == 0)) {
-                MappedFile *mapped_file = mapped_file_open_beam(argv[i]);
-                if (IS_NULL_PTR(mapped_file)) {
-                    fprintf(stderr, "Cannot load module: %s\n", argv[i]);
-                    return EXIT_FAILURE;
-                }
-                if (!iff_is_valid_beam(mapped_file->mapped)) {
-                    fprintf(stderr, "%s has invalid beam format.\n", argv[i]);
-                    return EXIT_FAILURE;
-                }
-                Module *mod = module_new_from_iff_binary(glb, mapped_file->mapped, mapped_file->size);
+                Module *mod = sys_load_module_from_file(glb, argv[i]);
                 if (IS_NULL_PTR(mod)) {
                     fprintf(stderr, "Cannot load module: %s\n", argv[i]);
-                    return EXIT_FAILURE;
+                    goto cleanup;
                 }
-                globalcontext_insert_module(glb, mod);
-                mod->module_platform_data = NULL;
+                if (globalcontext_insert_module(glb, mod) < 0) {
+                    module_destroy(mod);
+                    goto cleanup;
+                }
                 if (IS_NULL_PTR(startup_module) && module_search_exported_function(mod, START_ATOM_INDEX, 0) != 0) {
                     startup_module = mod;
                 }
 
             } else {
                 fprintf(stderr, "%s is not an AVM or a BEAM file.\n", argv[i]);
-                return EXIT_FAILURE;
+                goto cleanup;
             }
         }
     }
@@ -286,13 +277,11 @@ int main(int argc, char **argv)
         result = globalcontext_run(glb, startup_module, stderr, 0, NULL);
     }
 
-    int status;
     if (result == RUN_SUCCESS) {
         status = EXIT_SUCCESS;
-    } else {
-        status = EXIT_FAILURE;
     }
 
+cleanup:
     globalcontext_destroy(glb);
 
     return status;

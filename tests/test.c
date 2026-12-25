@@ -18,7 +18,6 @@
  * SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
  */
 
-#include <assert.h>
 #include <libgen.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,10 +30,9 @@
 #include "atom.h"
 #include "bif.h"
 #include "context.h"
-#include "iff.h"
 #include "jit.h"
-#include "mapped_file.h"
 #include "module.h"
+#include "sys.h"
 #include "term.h"
 #include "utils.h"
 
@@ -701,13 +699,12 @@ static int test_atom(struct Test *test)
     int result = 0;
     char module_file[128];
     snprintf(module_file, sizeof(module_file), "%s.beam", test->test_module);
-    MappedFile *beam_file = mapped_file_open_beam(module_file);
-    assert(beam_file != NULL);
 
     GlobalContext *glb = globalcontext_new();
-    Module *mod = module_new_from_iff_binary(glb, beam_file->mapped, beam_file->size);
+    Module *mod = sys_load_module_from_file(glb, module_file);
     if (IS_NULL_PTR(mod)) {
         fprintf(stderr, "Cannot load startup module: %s\n", test->test_module);
+        globalcontext_destroy(glb);
         return -1;
     }
     globalcontext_insert_module(glb, mod);
@@ -729,7 +726,6 @@ static int test_atom(struct Test *test)
 
     context_destroy(ctx);
     globalcontext_destroy(glb);
-    mapped_file_close(beam_file);
     return result;
 }
 
