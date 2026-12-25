@@ -374,6 +374,31 @@ static void socket_tcp_detach_callbacks(struct tcp_pcb *pcb, enum SocketState so
 }
 #endif
 
+#if OTP_SOCKET_LWIP
+// Free the data that was received but not read. The list of a listening socket
+// holds connections instead. Must be called with the lwIP lock held.
+static void socket_lwip_free_received(struct SocketResource *rsrc_obj)
+{
+    struct ListHead *item;
+    struct ListHead *tmp;
+    MUTABLE_LIST_FOR_EACH (item, tmp, &rsrc_obj->received_list) {
+        list_remove(item);
+        if (rsrc_obj->socket_state & SocketStateUDP) {
+            struct UDPReceivedItem *received_item = GET_LIST_ENTRY(item, struct UDPReceivedItem, list_head);
+            pbuf_free(received_item->buf);
+            free(received_item);
+        } else {
+            struct TCPReceivedItem *received_item = GET_LIST_ENTRY(item, struct TCPReceivedItem, list_head);
+            // NULL if the connection was closed
+            if (received_item->buf != NULL) {
+                pbuf_free(received_item->buf);
+            }
+            free(received_item);
+        }
+    }
+}
+#endif
+
 static void socket_dtor(ErlNifEnv *caller_env, void *obj)
 {
     UNUSED(caller_env);
@@ -389,6 +414,9 @@ static void socket_dtor(ErlNifEnv *caller_env, void *obj)
 #elif OTP_SOCKET_LWIP
     LWIP_BEGIN();
     list_remove(&rsrc_obj->lwip_sockets_head);
+    if (rsrc_obj->socket_state != SocketStateClosed && !(rsrc_obj->socket_state & SocketStateListening)) {
+        socket_lwip_free_received(rsrc_obj);
+    }
     if (rsrc_obj->socket_state & SocketStateUDP) {
         udp_remove(rsrc_obj->udp_pcb);
         rsrc_obj->udp_pcb = NULL;
@@ -1061,6 +1089,9 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
                 err = tcp_close(rsrc_obj->tcp_pcb);
             }
             if (LIKELY(err == ERR_OK)) {
+                if (!(rsrc_obj->socket_state & SocketStateListening)) {
+                    socket_lwip_free_received(rsrc_obj);
+                }
                 // Under the lwIP lock: tcp_sent_handler reads the selecting
                 // flag and the pcb under it, and tcp_close may have freed the
                 // pcb already.
@@ -1078,6 +1109,7 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
             udp_recv(rsrc_obj->udp_pcb, udp_recv_cb, NULL);
             udp_remove(rsrc_obj->udp_pcb);
             rsrc_obj->udp_pcb = NULL;
+            socket_lwip_free_received(rsrc_obj);
             rsrc_obj->socket_state = SocketStateClosed;
             LWIP_END();
         }
@@ -1107,6 +1139,7 @@ static struct SocketResource *make_accepted_socket_resource(struct tcp_pcb *newp
     if (IS_NULL_PTR(conn_rsrc_obj)) {
         return NULL;
     }
+    list_init(&conn_rsrc_obj->received_list);
     // Called with the lwIP lock held.
     list_append(&lwip_sockets, &conn_rsrc_obj->lwip_sockets_head);
     conn_rsrc_obj->socket_state = SocketStateTCPConnected;
@@ -1124,8 +1157,6 @@ static struct SocketResource *make_accepted_socket_resource(struct tcp_pcb *newp
         return NULL;
     }
 #endif
-    list_init(&conn_rsrc_obj->received_list);
-
     tcp_arg(newpcb, conn_rsrc_obj);
     tcp_err(newpcb, tcp_err_cb);
     tcp_recv(newpcb, tcp_recv_cb);
@@ -1197,7 +1228,10 @@ static void tcp_recv_handler(struct LWIPEvent *event)
     // The resource should have been set by now as make_resource was queued first
     struct SocketResource *rsrc_obj = tpcb->callback_arg;
     if (IS_NULL_PTR(rsrc_obj)) {
-        TRACE("Unexpected null resource in tcp_recv_handler -- buf = %p\n", (void *) event->tcp_recv.buf);
+        // The socket was closed since the event was queued.
+        if (event->tcp_recv.buf != NULL) {
+            pbuf_free(event->tcp_recv.buf);
+        }
     } else {
         struct TCPReceivedItem *new_item = malloc(sizeof(struct TCPReceivedItem));
         list_append(&rsrc_obj->received_list, &new_item->list_head);
@@ -1339,6 +1373,10 @@ static err_t tcp_poll_cb(void *arg, struct tcp_pcb *tpcb)
 static void udp_recv_handler(struct LWIPEvent *event)
 {
     struct SocketResource *rsrc_obj = event->udp_recv.rsrc_obj;
+    if (rsrc_obj->socket_state == SocketStateClosed) {
+        pbuf_free(event->udp_recv.buf);
+        return;
+    }
     struct UDPReceivedItem *new_item = malloc(sizeof(struct UDPReceivedItem));
     list_append(&rsrc_obj->received_list, &new_item->list_head);
     new_item->buf = event->udp_recv.buf;
