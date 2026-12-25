@@ -7143,9 +7143,14 @@ static term nif_erlang_module_loaded(Context *ctx, int argc, term argv[])
 static term nif_erlang_nif_error(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
-    UNUSED(argv);
 
-    RAISE_ERROR(UNDEF_ATOM);
+    // The estdlib stubs raise nif_error(undefined) to signal an
+    // unimplemented function; keep mapping that sentinel to undef.
+    // Any other reason is raised as-is, as OTP does.
+    if (argv[0] == UNDEFINED_ATOM) {
+        RAISE_ERROR(UNDEF_ATOM);
+    }
+    RAISE_ERROR(argv[0]);
 }
 
 #ifndef AVM_NO_JIT

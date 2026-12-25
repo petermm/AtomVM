@@ -33,6 +33,7 @@ start() ->
     ok = test_raise_exit(),
     ok = test_raise_badarg(),
     ok = test_double_reraise(),
+    ok = test_nif_error(),
     0.
 
 test_exit() ->
@@ -120,6 +121,22 @@ test_raise_badarg() ->
         badarg = erlang:raise(bar, foo, []),
         ok
     catch
+        C:V -> {unexpected, ?LINE, C, V}
+    end.
+
+test_nif_error() ->
+    ok = expect_nif_error(badness),
+    ok = expect_nif_error({badness, arg}),
+    ok = expect_nif_error(42),
+    ok = expect_nif_error([a]),
+    ok.
+
+expect_nif_error(Reason) ->
+    try
+        erlang:nif_error(Reason),
+        {unexpected, ?LINE}
+    catch
+        error:Reason -> ok;
         C:V -> {unexpected, ?LINE, C, V}
     end.
 
