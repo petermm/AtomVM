@@ -4976,6 +4976,22 @@ static term nif_erlang_fun_to_list(Context *ctx, int argc, term argv[])
     return list;
 }
 
+static bool is_builtin(GlobalContext *global, atom_index_t module, atom_index_t function, unsigned int arity)
+{
+    size_t module_len;
+    const uint8_t *module_name = atom_table_get_atom_string(global->atom_table, module, &module_len);
+    size_t function_len;
+    const uint8_t *function_name = atom_table_get_atom_string(global->atom_table, function, &function_len);
+
+    // Native registry names are C strings, but Erlang atoms can contain NUL.
+    if (memchr(module_name, 0, module_len) || memchr(function_name, 0, function_len)) {
+        return false;
+    }
+    char mfa[MAX_MFA_NAME_LEN];
+    int len = snprintf(mfa, sizeof(mfa), "%.*s:%.*s/%u", (int) module_len, module_name, (int) function_len, function_name, arity);
+    return len > 0 && (size_t) len < sizeof(mfa) && (bif_registry_get_handler(mfa) || nifs_get(mfa));
+}
+
 static term nif_erlang_function_exported(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -4993,16 +5009,7 @@ static term nif_erlang_function_exported(Context *ctx, int argc, term argv[])
 
     avm_int_t arity = term_to_int(arity_term);
 
-    char mfa[MAX_MFA_NAME_LEN];
-    atom_table_write_mfa(ctx->global->atom_table, mfa, sizeof(mfa), module_name_ix, function_name_ix, arity);
-
-    const struct ExportedFunction *bif = bif_registry_get_handler(mfa);
-    if (bif) {
-        return TRUE_ATOM;
-    }
-
-    struct Nif *nif = (struct Nif *) nifs_get(mfa);
-    if (nif) {
+    if (is_builtin(ctx->global, module_name_ix, function_name_ix, arity)) {
         return TRUE_ATOM;
     }
 
@@ -5036,17 +5043,7 @@ static term nif_erlang_is_builtin(Context *ctx, int argc, term argv[])
 
     avm_int_t arity = term_to_int(arity_term);
 
-    char mfa[MAX_MFA_NAME_LEN];
-    atom_table_write_mfa(ctx->global->atom_table, mfa, sizeof(mfa), module_name_ix, function_name_ix, arity);
-
-    // A function is a builtin iff it is implemented natively in AtomVM, i.e.
-    // registered as a BIF or a NIF. Unlike function_exported/3, a function
-    // exported by a loaded (Erlang) module is not a builtin.
-    if (bif_registry_get_handler(mfa) != NULL || nifs_get(mfa) != NULL) {
-        return TRUE_ATOM;
-    }
-
-    return FALSE_ATOM;
+    return is_builtin(ctx->global, module_name_ix, function_name_ix, arity) ? TRUE_ATOM : FALSE_ATOM;
 }
 
 static term nif_erlang_garbage_collect(Context *ctx, int argc, term argv[])

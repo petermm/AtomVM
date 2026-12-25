@@ -23,6 +23,8 @@
 -export([start/0, c/2, fail/3]).
 
 start() ->
+    false = erlang:function_exported(id(erlang), id('display/1\000suffix'), 1),
+    false = erlang:function_exported(id(erlang), id('abs/1\000suffix'), 1),
     fail(id(erlang), id(5), 1) +
         fail(id(5), id(display), 1) +
         fail(id(erlang), id(display), foo) +

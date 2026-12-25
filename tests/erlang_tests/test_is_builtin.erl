@@ -101,6 +101,9 @@ not_builtin() ->
     false = ib(erlang, bitsize, 1),
     %% wrong arity for an existing BIF
     false = ib(erlang, abs, 2),
+    %% A zero byte in an atom is part of its name, not a string terminator.
+    false = ib(erlang, 'abs/1\000suffix', 1),
+    false = ib('erlang:display/1\000suffix', display, 1),
     %% negative arity never matches
     false = ib(erlang, abs, -1),
     %% unknown module and unknown function
