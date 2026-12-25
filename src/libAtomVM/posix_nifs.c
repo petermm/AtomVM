@@ -314,6 +314,7 @@ static term make_posix_fd_resource(Context *ctx, int fd)
     // Return a resource object
     struct PosixFd *fd_obj = enif_alloc_resource(ctx->global->posix_fd_resource_type, sizeof(struct PosixFd));
     if (IS_NULL_PTR(fd_obj)) {
+        close(fd);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     fd_obj->fd = fd;
@@ -433,6 +434,7 @@ static term nif_atomvm_posix_open(Context *ctx, int argc, term argv[])
         term_put_tuple_element(result, 1, posix_errno_to_term(errno, glb));
     } else {
         if (UNLIKELY(memory_ensure_free_opt(ctx, TUPLE_SIZE(2) + TERM_BOXED_REFERENCE_RESOURCE_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+            close(fd);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         term obj = make_posix_fd_resource(ctx, fd);
@@ -975,6 +977,7 @@ static term nif_atomvm_subprocess(Context *ctx, int argc, term argv[])
     free_string_list(envp_array);
 
     if (UNLIKELY(memory_ensure_free_opt(ctx, TUPLE_SIZE(3) + TERM_BOXED_REFERENCE_RESOURCE_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        close(pstdout[0]);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
@@ -1366,12 +1369,14 @@ static term nif_atomvm_posix_opendir(Context *ctx, int argc, term argv[])
         struct PosixDir *dir_obj
             = enif_alloc_resource(glb->posix_dir_resource_type, sizeof(struct PosixDir));
         if (IS_NULL_PTR(dir_obj)) {
+            closedir(dir);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         dir_obj->dir = dir;
         if (UNLIKELY(memory_ensure_free_opt(
                          ctx, TUPLE_SIZE(2) + TERM_BOXED_REFERENCE_RESOURCE_SIZE, MEMORY_CAN_SHRINK)
                 != MEMORY_GC_OK)) {
+            enif_release_resource(dir_obj);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         term obj = term_from_resource(dir_obj, &ctx->heap);

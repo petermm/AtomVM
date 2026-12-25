@@ -43,6 +43,7 @@ test() ->
     ok = test_rename(),
     ok = test_stat(),
     ok = test_fstat(),
+    ok = test_out_of_memory_no_leak(HasExecve),
     ok = test_mkdir_rmdir(),
     ok = test_validation(),
     ok = test_subprocess(HasExecve),
@@ -502,6 +503,48 @@ test_fstat() ->
     {ok, #{st_ino := Ino, st_dev := Dev}} = atomvm:posix_stat(Path),
     ok = atomvm:posix_close(Fd),
     ok = atomvm:posix_unlink(Path).
+
+% Open files in processes that reach their maximum heap size
+test_out_of_memory_no_leak(false) ->
+    ok;
+test_out_of_memory_no_leak(true) ->
+    Before = count_open_files(),
+    Open = [
+        fun() -> atomvm:posix_open("/tmp", [o_rdonly]) end,
+        fun() -> atomvm:posix_opendir("/tmp") end
+    ],
+    [open_with_max_heap_size(F, Size) || F <- Open, Size <- lists:seq(8, 48)],
+    receive
+    after 100 -> ok
+    end,
+    ?ASSERT_EQUALS(count_open_files(), Before),
+    ok.
+
+open_with_max_heap_size(Fun, Size) ->
+    wait_for_exit(spawn_opt(Fun, [{max_heap_size, Size}])).
+
+wait_for_exit(Pid) ->
+    case is_process_alive(Pid) of
+        true ->
+            receive
+            after 1 -> ok
+            end,
+            wait_for_exit(Pid);
+        false ->
+            ok
+    end.
+
+count_open_files() ->
+    {ok, Dir} = atomvm:posix_opendir("/dev/fd"),
+    Count = count_dir_entries(Dir, 0),
+    ok = atomvm:posix_closedir(Dir),
+    Count.
+
+count_dir_entries(Dir, Count) ->
+    case atomvm:posix_readdir(Dir) of
+        eof -> Count;
+        {ok, _} -> count_dir_entries(Dir, Count + 1)
+    end.
 
 test_mkdir_rmdir() ->
     Base = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),
