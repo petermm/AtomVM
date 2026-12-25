@@ -36,6 +36,9 @@
 #include "term.h"
 #include "utils.h"
 
+#ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
+#include <fenv.h>
+#endif
 #include <math.h>
 #include <stddef.h>
 #ifndef AVM_NO_JIT_DWARF
@@ -1562,11 +1565,14 @@ static void jit_term_conv_to_float(Context *ctx, term t, int freg)
     ctx->fr[freg] = term_conv_to_float(t);
 }
 
+#ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
+#pragma STDC FENV_ACCESS ON
+#endif
+
 static bool jit_fadd(Context *ctx, int freg1, int freg2, int freg3)
 {
     TRACE("jit_fadd: freg1=%d [%f] freg2=%d [%f] freg3=%d\n", freg1, ctx->fr[freg1], freg2, ctx->fr[freg2], freg3);
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-#pragma STDC FENV_ACCESS ON
     feclearexcept(FE_OVERFLOW);
 #endif
     ctx->fr[freg3] = ctx->fr[freg1] + ctx->fr[freg2];
@@ -1586,7 +1592,6 @@ static bool jit_fsub(Context *ctx, int freg1, int freg2, int freg3)
 {
     TRACE("jit_fsub: freg1=%d freg2=%d freg3=%d\n", freg1, freg2, freg3);
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-#pragma STDC FENV_ACCESS ON
     feclearexcept(FE_OVERFLOW);
 #endif
     ctx->fr[freg3] = ctx->fr[freg1] - ctx->fr[freg2];
@@ -1606,7 +1611,6 @@ static bool jit_fmul(Context *ctx, int freg1, int freg2, int freg3)
 {
     TRACE("jit_fmul: freg1=%d freg2=%d freg3=%d\n", freg1, freg2, freg3);
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-#pragma STDC FENV_ACCESS ON
     feclearexcept(FE_OVERFLOW);
 #endif
     ctx->fr[freg3] = ctx->fr[freg1] * ctx->fr[freg2];
@@ -1626,7 +1630,6 @@ static bool jit_fdiv(Context *ctx, int freg1, int freg2, int freg3)
 {
     TRACE("jit_fdiv: freg1=%d freg2=%d freg3=%d\n", freg1, freg2, freg3);
 #ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
-#pragma STDC FENV_ACCESS ON
     feclearexcept(FE_OVERFLOW | FE_DIVBYZERO | FE_INVALID);
 #endif
     ctx->fr[freg3] = ctx->fr[freg1] / ctx->fr[freg2];
@@ -1641,6 +1644,10 @@ static bool jit_fdiv(Context *ctx, int freg1, int freg2, int freg3)
 #endif
     return true;
 }
+
+#ifdef HAVE_PRAGMA_STDC_FENV_ACCESS
+#pragma STDC FENV_ACCESS DEFAULT
+#endif
 
 static void jit_fnegate(Context *ctx, int freg1, int freg2)
 {
