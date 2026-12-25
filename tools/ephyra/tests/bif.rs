@@ -476,7 +476,57 @@ fn model(
     };
     match name.strip_prefix("erlang:").unwrap_or(name) {
         // The only process of the node
-        "self/0" => value(Pid(1)),
+        "self/0" | "group_leader/0" => value(Pid(1)),
+        "processes/0" => value(list(vec![Pid(1)], Nil)),
+        "garbage_collect/0" => boolean(true),
+        "garbage_collect/1" | "is_process_alive/1" => match args[0] {
+            BifArg::Term(Pid(id)) => boolean(id == 1),
+            _ => error("badarg"),
+        },
+        "process_info/2" => {
+            let BifArg::Term(Pid(id)) = args[0] else {
+                return error("badarg");
+            };
+            let (keys, single) = match &args[1] {
+                BifArg::Term(key @ Atom(_)) => (vec![key.clone()], true),
+                arg => match as_list(arg) {
+                    Some((keys, Nil)) => (keys, false),
+                    _ => return error("badarg"),
+                },
+            };
+            let mut items = Vec::new();
+            for key in keys {
+                let info = match &key {
+                    Atom(k) => match k.as_slice() {
+                        b"links" | b"monitored_by" | b"registered_name" => Nil,
+                        b"trap_exit" => atom("false"),
+                        _ => return error("badarg"),
+                    },
+                    _ => return error("badarg"),
+                };
+                items.push(Tuple(vec![key, info]));
+            }
+            // Validate the entire request even when the pid is dead.
+            if id != 1 {
+                value(atom("undefined"))
+            } else if args[1] == BifArg::atom(b"registered_name") {
+                value(Nil)
+            } else if single {
+                value(items.pop().unwrap())
+            } else {
+                value(list(items, Nil))
+            }
+        }
+        "system_info/1" => match &args[0] {
+            BifArg::Term(Atom(key)) => match key.as_slice() {
+                b"process_count" => small(1),
+                b"port_count" => small(0),
+                b"wordsize" => small(std::mem::size_of::<usize>()),
+                b"machine" => value(byte_list(b"ATOM")),
+                _ => error("badarg"),
+            },
+            _ => error("badarg"),
+        },
         "node/0" => value(atom("nonode@nohost")),
         "node/1" => match &args[0] {
             BifArg::Term(Pid(_) | Port(_) | Ref(_)) => value(atom("nonode@nohost")),

@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 71] = [
+pub const NIF_NAMES: [&str; 78] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12599,6 +12599,9 @@ pub const NIF_NAMES: [&str; 71] = [
     "erlang:float_to_list/2",
     "erlang:fun_info/2",
     "erlang:fun_to_list/1",
+    "erlang:garbage_collect/0",
+    "erlang:garbage_collect/1",
+    "erlang:group_leader/0",
     "erlang:insert_element/3",
     "erlang:integer_to_binary/1",
     "erlang:integer_to_binary/2",
@@ -12606,6 +12609,7 @@ pub const NIF_NAMES: [&str; 71] = [
     "erlang:integer_to_list/2",
     "erlang:iolist_size/1",
     "erlang:iolist_to_binary/1",
+    "erlang:is_process_alive/1",
     "erlang:list_to_binary/1",
     "erlang:list_to_float/1",
     "erlang:list_to_integer/1",
@@ -12616,9 +12620,12 @@ pub const NIF_NAMES: [&str; 71] = [
     "erlang:nif_error/1",
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
+    "erlang:process_info/2",
+    "erlang:processes/0",
     "erlang:ref_to_list/1",
     "erlang:setelement/3",
     "erlang:split_binary/2",
+    "erlang:system_info/1",
     "erlang:tuple_to_list/1",
     "lists:flatten/1",
     "lists:keyfind/3",
@@ -12859,6 +12866,30 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "erlang:garbage_collect/0" | "erlang:group_leader/0" | "erlang:processes/0" => vec![],
+        "erlang:garbage_collect/1" | "erlang:is_process_alive/1" | "erlang:process_info/2" => {
+            let target = match g.index(6) {
+                0 => gen_bif_any(g),
+                1 => BifArg::Term(CompareTerm::Port(1)),
+                2 => BifArg::Term(CompareTerm::Pid(2)),
+                _ => BifArg::Term(CompareTerm::Pid(1)),
+            };
+            let mut args = vec![target];
+            if name == "erlang:process_info/2" {
+                // message_queue_len needs a running scheduler to reply.
+                let keys = ["links", "monitored_by", "registered_name", "trap_exit", "invalid"];
+                args.push(BifArg::Term(if g.bool_with(0.5) {
+                    type_atom(g.pick(&keys).as_bytes())
+                } else {
+                    gen_nif_options(g, &keys)
+                }));
+            }
+            args
+        }
+        "erlang:system_info/1" => {
+            let keys = ["process_count", "port_count", "wordsize", "machine"];
+            vec![BifArg::atom(g.pick(&keys).as_bytes())]
+        }
         "erlang:make_fun/3" => {
             let arity = if g.bool_with(0.8) {
                 int(*g.pick(&[-1, 0, 1, 254, 255, 256, 1 << 32]))
@@ -13163,7 +13194,7 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
                 let name = *g.pick(&NIF_NAMES);
                 let mut args = gen_nif_args(g, name);
                 // The wrong type, but not another count for a large binary
-                if g.bool_with(0.1) {
+                if !args.is_empty() && g.bool_with(0.1) {
                     args[0] = BifArg::Term(CompareTerm::Float(1.5f64.to_bits()));
                 }
                 BifCall::new(name, args)

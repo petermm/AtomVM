@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #ifndef AVM_SHIM_NO_ZLIB
 #include <zlib.h>
 #endif
@@ -7336,6 +7337,11 @@ static void avm_shim_free_hook(const volatile void *ptr)
 
 __attribute__((constructor)) static void avm_shim_install_malloc_hooks(void)
 {
+    // Initialize libc's timezone data before counting allocations in calendar NIFs.
+    time_t epoch = 0;
+    struct tm utc;
+    gmtime_r(&epoch, &utc);
+
     if (pthread_key_create(&avm_shim_block_count_key, NULL) != 0
         || __sanitizer_install_malloc_and_free_hooks(avm_shim_malloc_hook, avm_shim_free_hook) == 0) {
         abort();
