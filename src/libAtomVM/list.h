@@ -22,6 +22,7 @@
 #define _LIST_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,7 +34,7 @@ extern "C" {
  * @details This macro should be used to retrieve a pointer to the struct that is containing the given ListHead.
  */
 #define GET_LIST_ENTRY(list_item, type, list_head_member) \
-    ((type *) (((char *) (list_item)) - ((unsigned long) &((type *) 0)->list_head_member)))
+    ((type *) (((char *) (list_item)) - offsetof(type, list_head_member)))
 
 #define LIST_FOR_EACH(item, head) \
     for (item = (head)->next; item != (head); item = item->next)

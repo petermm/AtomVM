@@ -124,19 +124,11 @@ struct ModuleFunction
     };
 };
 
-#define EXPORTED_FUNCTION_TO_BIF(func) \
-    ((const struct Bif *) (((char *) (func)) - ((unsigned long) &((const struct Bif *) 0)->base)))
-
-#define EXPORTED_FUNCTION_TO_GCBIF(func) \
-    ((const struct GCBif *) (((char *) (func)) - ((unsigned long) &((const struct GCBif *) 0)->base)))
-
-#define EXPORTED_FUNCTION_TO_NIF(func) \
-    ((const struct Nif *) (((char *) (func)) - ((unsigned long) &((const struct Nif *) 0)->base)))
-
-#define EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(func) \
-    ((struct UnresolvedFunctionCall *) (((char *) (func)) - ((unsigned long) &((struct UnresolvedFunctionCall *) 0)->base)))
-
-#define EXPORTED_FUNCTION_TO_MODULE_FUNCTION(func) \
-    ((const struct ModuleFunction *) (((char *) (func)) - ((unsigned long) &((const struct ModuleFunction *) 0)->base)))
+// Each exported function has base as its first member.
+#define EXPORTED_FUNCTION_TO_BIF(func) ((const struct Bif *) (func))
+#define EXPORTED_FUNCTION_TO_GCBIF(func) ((const struct GCBif *) (func))
+#define EXPORTED_FUNCTION_TO_NIF(func) ((const struct Nif *) (func))
+#define EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(func) ((struct UnresolvedFunctionCall *) (func))
+#define EXPORTED_FUNCTION_TO_MODULE_FUNCTION(func) ((const struct ModuleFunction *) (func))
 
 #endif

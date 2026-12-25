@@ -23,6 +23,8 @@
 #include <string.h>
 
 #include "atom_table.h"
+#include "exportedfunction.h"
+#include "list.h"
 #include "unicode.h"
 #include "utils.h"
 #include "valueshashtable.h"
@@ -539,6 +541,34 @@ static void test_atom_table_bulk_grow(void)
 #undef PER_BATCH
 }
 
+static void test_list_entry(void)
+{
+    struct Item
+    {
+        int value;
+        struct ListHead link;
+    } item;
+    struct ListHead list;
+    list_init(&list);
+    list_append(&list, &item.link);
+    assert(GET_LIST_ENTRY(list_first(&list), struct Item, link) == &item);
+}
+
+static void test_exported_function(void)
+{
+    struct Bif bif;
+    struct GCBif gcbif;
+    struct Nif nif;
+    struct UnresolvedFunctionCall unresolved;
+    struct ModuleFunction module;
+    struct ExportedFunction *functions[] = { &bif.base, &gcbif.base, &nif.base, &unresolved.base, &module.base };
+    assert(EXPORTED_FUNCTION_TO_BIF(functions[0]) == &bif);
+    assert(EXPORTED_FUNCTION_TO_GCBIF(functions[1]) == &gcbif);
+    assert(EXPORTED_FUNCTION_TO_NIF(functions[2]) == &nif);
+    assert(EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(functions[3]) == &unresolved);
+    assert(EXPORTED_FUNCTION_TO_MODULE_FUNCTION(functions[4]) == &module);
+}
+
 static void test_unicode_is_valid_codepoint(void)
 {
     assert(unicode_is_valid_codepoint(0x0000));
@@ -557,6 +587,8 @@ int main(int argc, char **argv)
     UNUSED(argc);
     UNUSED(argv);
 
+    test_list_entry();
+    test_exported_function();
     test_valueshashtable();
     test_atom_table();
     test_atom_table_bulk_grow();
