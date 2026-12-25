@@ -25,6 +25,7 @@
  * pointers and scalar values.
  */
 
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -68,6 +69,7 @@
 #include "refc_binary.h"
 #include "scheduler.h"
 #include "smp.h"
+#include "sys.h"
 #include "tempstack.h"
 #include "term.h"
 #include "timer_list.h"
@@ -7475,6 +7477,211 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     }
     context_destroy(ctx);
     globalcontext_destroy(glb);
+    *out_len = writer.pos;
+    return ok;
+}
+
+// Calls of the NIFs of posix_nifs.c, as from bytecode. The stream is a sequence
+// of:
+//   name length u8, name, flags u8, slot u8, argument count u8, arguments
+// With AVM_SHIM_POSIX_LIMIT, the heap of the process cannot grow during the
+// call. With AVM_SHIM_POSIX_REPEAT, the call is repeated until its result is
+// not {ok, _}, with the slot as its only argument. A file or directory that is returned as {ok, Resource} is kept
+// in the slot. Arguments are term descriptors, AVM_SHIM_POSIX_DESC_SLOT and a
+// slot, or AVM_SHIM_POSIX_DESC_SELF. Each call appends, for each time:
+//   0 and the result, where the atom resource replaces a resource, 1 and the
+//   reason of the error, or 2 and a result that is followed by another one
+// and the stream ends with 1 if a resource or binary was left after the exit of
+// the process, 0 otherwise, and the number of file descriptors that were not
+// closed as i64le.
+#define AVM_SHIM_POSIX_LIMIT 1
+#define AVM_SHIM_POSIX_REPEAT 2
+#define AVM_SHIM_POSIX_DESC_SLOT 0xFE
+#define AVM_SHIM_POSIX_DESC_SELF 0xFD
+#define AVM_SHIM_POSIX_MAX_ARGS 3
+#define AVM_SHIM_POSIX_SLOTS 4
+#define AVM_SHIM_POSIX_MAX_FDS 1024
+
+static int64_t avm_shim_count_fds(void)
+{
+    int64_t count = 0;
+    for (int fd = 0; fd < AVM_SHIM_POSIX_MAX_FDS; fd++) {
+        if (fcntl(fd, F_GETFD) != -1) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static term avm_shim_posix_slot_key(GlobalContext *glb, uint8_t slot)
+{
+    char name[16];
+    int len = snprintf(name, sizeof(name), "$slot_%u", slot);
+    return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
+}
+
+// Handles the signals and removes the notifications, that keep the file open.
+static bool avm_shim_posix_receive(Context *ctx)
+{
+    bool ok = true;
+    // Notifications queue their reference for the scheduler to release
+    globalcontext_process_task_driver_queues(ctx->global);
+    MailboxMessage *signal = mailbox_process_outer_list_native(&ctx->mailbox);
+    while (signal) {
+        if (signal->type == MonitorSignal) {
+            context_add_monitor(ctx, CONTAINER_OF(signal, struct MonitorPointerSignal, base)->monitor);
+        } else if (signal->type == DemonitorSignal) {
+            context_demonitor(ctx, CONTAINER_OF(signal, struct RefSignal, base)->ref_ticks);
+        } else {
+            ok = false;
+        }
+        MailboxMessage *next = signal->next;
+        mailbox_message_dispose(signal, &ctx->heap);
+        signal = next;
+    }
+    while (mailbox_has_next(&ctx->mailbox)) {
+        mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+    }
+    return ok;
+}
+
+static bool avm_shim_posix_step(
+    Context *ctx, const uint8_t **p, const uint8_t *end, struct AvmShimDescWriter *writer)
+{
+    GlobalContext *glb = ctx->global;
+    uint8_t name_len;
+    uint8_t flags;
+    uint8_t slot;
+    uint8_t argc;
+    char name[UINT8_MAX + 1];
+    if (!avm_shim_take_u8(p, end, &name_len) || (size_t) (end - *p) < name_len) {
+        return false;
+    }
+    memcpy(name, *p, name_len);
+    name[name_len] = '\0';
+    *p += name_len;
+    const struct Nif *nif = nifs_get(name);
+    if (IS_NULL_PTR(nif) || !avm_shim_take_u8(p, end, &flags) || !avm_shim_take_u8(p, end, &slot)
+        || !avm_shim_take_u8(p, end, &argc) || argc > AVM_SHIM_POSIX_MAX_ARGS
+        || name[name_len - 1] != '0' + argc) {
+        return false;
+    }
+
+    const uint8_t *scan = *p;
+    size_t heap_words = 0;
+    for (uint8_t i = 0; i < argc; i++) {
+        if (scan < end && *scan == AVM_SHIM_POSIX_DESC_SLOT) {
+            scan += 2;
+        } else if (scan < end && *scan == AVM_SHIM_POSIX_DESC_SELF) {
+            scan++;
+        } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
+            return false;
+        }
+    }
+    if (scan > end || memory_ensure_free(ctx, heap_words) != MEMORY_GC_OK) {
+        return false;
+    }
+    for (uint8_t i = 0; i < argc; i++) {
+        if (**p == AVM_SHIM_POSIX_DESC_SLOT) {
+            term key = avm_shim_posix_slot_key(glb, (*p)[1]);
+            if (dictionary_get(&ctx->dictionary, key, &ctx->x[i], glb) != DictionaryOk) {
+                return false;
+            }
+            *p += 2;
+        } else if (**p == AVM_SHIM_POSIX_DESC_SELF) {
+            ctx->x[i] = term_from_local_process_id(ctx->process_id);
+            *p += 1;
+        } else {
+            ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
+            if (term_is_invalid_term(ctx->x[i])) {
+                return false;
+            }
+        }
+    }
+
+    bool more;
+    do {
+        // The previous call did not keep its argument
+        if ((flags & AVM_SHIM_POSIX_REPEAT)
+            && dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, slot), &ctx->x[0], glb)
+                != DictionaryOk) {
+            return false;
+        }
+        // Also closes the files that are not used any more
+        if (memory_ensure_free_with_roots(ctx, 0, argc, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK
+            || context_avail_free_memory(ctx) != 0) {
+            return false;
+        }
+        term args[AVM_SHIM_POSIX_MAX_ARGS];
+        memcpy(args, ctx->x, sizeof(args));
+        ctx->exception_class = 0;
+        ctx->exception_reason = term_nil();
+        if (flags & AVM_SHIM_POSIX_LIMIT) {
+            ctx->has_max_heap_size = 1;
+            ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
+        }
+        term result = nif->nif_ptr(ctx, argc, args);
+        ctx->has_max_heap_size = 0;
+        bool failed = term_is_invalid_term(result);
+        if (failed != (ctx->exception_class != 0)
+            || (failed && context_exception_class(ctx) != ERROR_ATOM)) {
+            return false;
+        }
+        bool ok = !failed && term_is_tuple(result) && term_get_tuple_arity(result) == 2
+            && term_get_tuple_element(result, 0) == OK_ATOM;
+        if (ok && term_is_resource_reference(term_get_tuple_element(result, 1))) {
+            term old;
+            term key = avm_shim_posix_slot_key(glb, slot);
+            if (dictionary_put(&ctx->dictionary, key, term_get_tuple_element(result, 1), &old, glb)
+                != DictionaryOk) {
+                return false;
+            }
+            result = globalcontext_make_atom(glb, ATOM_STR("\x8", "resource"));
+        }
+        more = ok && flags & AVM_SHIM_POSIX_REPEAT;
+        uint8_t kind = failed ? 1 : 0;
+        if (!avm_shim_desc_write_u8(writer, more ? 2 : kind)
+            || !avm_shim_bif_write_term(writer, failed ? ctx->exception_reason : result, glb)) {
+            return false;
+        }
+    } while (more);
+    // Sends the notifications, and destroys the events that were stopped
+    sys_poll_events(glb, 0);
+    return true;
+}
+
+bool avm_shim_posix_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    int64_t fds_before = avm_shim_count_fds();
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    for (uint8_t slot = 0; ok && slot < AVM_SHIM_POSIX_SLOTS; slot++) {
+        term old;
+        ok = dictionary_put(&ctx->dictionary, avm_shim_posix_slot_key(glb, slot), UNDEFINED_ATOM, &old, glb)
+            == DictionaryOk;
+    }
+    while (ok && p < end) {
+        // The last ones are left when the process exits
+        ok = avm_shim_posix_receive(ctx) && avm_shim_posix_step(ctx, &p, end, &writer);
+    }
+    context_destroy(ctx);
+    globalcontext_process_task_driver_queues(glb);
+    // Everything belonged to the process
+    ok = ok && avm_shim_desc_write_u8(&writer, synclist_is_empty(&glb->refc_binaries) ? 0 : 1);
+    globalcontext_destroy(glb);
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) (avm_shim_count_fds() - fds_before));
     *out_len = writer.pos;
     return ok;
 }

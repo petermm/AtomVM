@@ -165,6 +165,13 @@ existing C test suite.
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
   firing callback.
+- `tests/posix.rs` calls the NIFs of `posix_nifs.c` that work on files and
+  directories, in generated sequences and in a directory of their own, and
+  compares each result with the one of the system call, made in another
+  directory. Files can be used after they are closed, `/dev/null` and
+  directories can be selected, and calls can run out of memory. No file may be
+  left open. Subprocesses, signals, terminals, `atomvm:posix_clock_settime/2`,
+  reads too large to allocate and the messages of select events are not covered.
 - `tests/scheduler_timeout.rs` drives `scheduler_set_timeout`,
   `scheduler_cancel_timeout`, and the real timeout callback through
   `TimerList` over fresh contexts. Widely separated timeout values make
