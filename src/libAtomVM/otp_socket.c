@@ -1022,6 +1022,8 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
         rsrc_obj->fd = CLOSED_FD;
     } else {
         TRACE("Double close on socket fd %i\n", rsrc_obj->fd);
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     // If the socket is being selected by other processes, send a closed
@@ -1045,6 +1047,8 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
     }
     if (rsrc_obj->socket_state == SocketStateClosed) {
         TRACE("Double close on pcb\n");
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     } else {
         if (rsrc_obj->socket_state & SocketStateTCP) {
             err_t err = ERR_OK;
@@ -2033,7 +2037,7 @@ static term nif_socket_sockname(Context *ctx, int argc, term argv[])
     if (socket_lwip_is_closed(rsrc_obj)) {
 #endif
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 
 #if OTP_SOCKET_BSD
@@ -2109,12 +2113,12 @@ static term nif_socket_peername(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd == 0) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     if (socket_lwip_is_closed(rsrc_obj)) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
     if (rsrc_obj->socket_state & SocketStateUDP) {
         // TODO: handle "connected" UDP sockets
@@ -2196,12 +2200,12 @@ static term nif_socket_bind(Context *ctx, int argc, term argv[])
     TRACE("rsrc_obj->fd=%i\n", (int) rsrc_obj->fd);
     if (rsrc_obj->fd == 0) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     if (socket_lwip_is_closed(rsrc_obj)) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #endif
 
@@ -2291,8 +2295,6 @@ static term nif_socket_listen(Context *ctx, int argc, term argv[])
     TRACE("nif_socket_listen\n");
     UNUSED(argc);
 
-    GlobalContext *global = ctx->global;
-
     VALIDATE_VALUE(argv[0], term_is_otp_socket);
     VALIDATE_VALUE(argv[1], term_is_integer);
 
@@ -2305,16 +2307,16 @@ static term nif_socket_listen(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd == 0) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     if (socket_lwip_is_closed(rsrc_obj)) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
     if (rsrc_obj->socket_state & SocketStateUDP) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EPROTOTYPE, global), ctx);
+        return make_error_tuple(posix_errno_to_term(EPROTOTYPE, ctx->global), ctx);
     }
 #endif
 
@@ -2396,12 +2398,12 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd == 0) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     if (rsrc_obj->socket_state == SocketStateClosed) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
     if (rsrc_obj->socket_state & SocketStateUDP) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
@@ -2940,12 +2942,12 @@ static term nif_socket_recv_internal(Context *ctx, term argv[], bool is_recvfrom
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd == 0) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, ctx->global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     if (rsrc_obj->socket_state == SocketStateClosed) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, ctx->global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
     if (rsrc_obj->socket_state & SocketStateListening) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
@@ -3357,12 +3359,12 @@ static term nif_socket_connect(Context *ctx, int argc, term argv[])
 #if OTP_SOCKET_BSD
     if (rsrc_obj->fd == 0) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 #elif OTP_SOCKET_LWIP
     if (socket_lwip_is_closed(rsrc_obj)) {
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
     if (((rsrc_obj->socket_state & SocketStateTCPListening) == SocketStateTCPListening)
         || ((rsrc_obj->socket_state & SocketStateTCPConnected) == SocketStateTCPConnected)) {
@@ -3518,7 +3520,7 @@ static term nif_socket_shutdown(Context *ctx, int argc, term argv[])
     if (socket_lwip_is_closed(rsrc_obj)) {
 #endif
         SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-        return make_error_tuple(posix_errno_to_term(EBADF, global), ctx);
+        return make_error_tuple(CLOSED_ATOM, ctx);
     }
 
     term result = OK_ATOM;
