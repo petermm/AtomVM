@@ -39,6 +39,7 @@ test() ->
     ok = test_invalid_arguments(),
     ok = test_close_accepted_socket_while_selecting(),
     ok = test_send_empty(),
+    ok = test_address_in_use(),
     ok = test_connect_refused(),
     ok = test_connect_in_progress(),
     case erlang:system_info(machine) of
@@ -423,6 +424,16 @@ receive_loop_nowait_ref(Socket, Packet) when byte_size(Packet) > 0 ->
             io:format("Error on recv: ~p~n", [Error]),
             Error
     end.
+
+test_address_in_use() ->
+    {ok, Socket1} = socket:open(inet, stream, tcp),
+    ok = socket:bind(Socket1, loopback),
+    {ok, Address} = socket:sockname(Socket1),
+    {ok, Socket2} = socket:open(inet, stream, tcp),
+    {error, eaddrinuse} = socket:bind(Socket2, Address),
+    ok = socket:close(Socket2),
+    ok = socket:close(Socket1),
+    ok.
 
 test_timeout() ->
     etest:flush_msg_queue(),
