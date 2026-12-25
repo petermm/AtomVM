@@ -25,7 +25,24 @@
 start() ->
     ok = test_maps_from_keys(),
     ok = test_maps_from_keys_dedup_boxed_terms(),
+    ok = test_maps_next(),
     0.
+
+test_maps_next() ->
+    Iterator = {key, ?MODULE:fact(3), none},
+    Iterator = maps:next(Iterator),
+    none = maps:next(none),
+    Map = #{a => 1},
+    [
+        badarg =
+            try maps:next([Pos | Map]) of
+                _ -> unexpected
+            catch
+                error:Reason -> Reason
+            end
+     || Pos <- [2, -1, 1 bsl 32, [missing], [a | bad]]
+    ],
+    ok.
 
 test_maps_from_keys() ->
     M1 = #{1 => [], 5 => [], 6 => [], 8 => [], 9 => [], 24 => [], 43 => [], 100 => []},

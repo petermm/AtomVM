@@ -7326,11 +7326,10 @@ static term nif_maps_next(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
 
-    if (argv[0] == NONE_ATOM) {
-        return NONE_ATOM;
-    }
-
     term iterator = argv[0];
+    if (iterator == NONE_ATOM || (term_is_tuple(iterator) && term_get_tuple_arity(iterator) == 3)) {
+        return iterator;
+    }
     VALIDATE_VALUE(iterator, term_is_nonempty_list);
 
     term post = term_get_list_head(iterator);
@@ -7344,16 +7343,24 @@ static term nif_maps_next(Context *ctx, int argc, term argv[])
     int pos;
     if (term_is_integer(post)) {
         int size = term_get_map_size(map);
-        pos = term_to_int(post);
-        if (pos >= size) {
+        avm_int_t index = term_to_int(post);
+        if (UNLIKELY(index < 0 || index > size)) {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        if (index == size) {
             return NONE_ATOM;
         }
+        pos = (int) index;
     } else if (term_is_nil(post)) {
         return NONE_ATOM;
     } else {
+        VALIDATE_VALUE(term_get_list_tail(post), term_is_list);
         pos = term_find_map_pos(map, term_get_list_head(post), ctx->global);
-        if (pos == TERM_MAP_NOT_FOUND) {
-            return NONE_ATOM;
+        if (UNLIKELY(pos == TERM_MAP_MEMORY_ALLOC_FAIL)) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        if (UNLIKELY(pos == TERM_MAP_NOT_FOUND)) {
+            RAISE_ERROR(BADARG_ATOM);
         }
     }
 
