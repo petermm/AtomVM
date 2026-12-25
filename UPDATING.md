@@ -59,6 +59,10 @@ were using the `0x210000` offset.
   received during the handshake as a reset). Code matching `{error, closed}` after a connect must
   be updated. `{error, closed}` is still returned when the socket is closed by another process
   while the connect is in progress.
+- Addresses given to `socket:bind/2`, `socket:connect/2` and `socket:sendto/3,4` must now have
+`family => inet`, as in OTP. Without it, these return `{error, {invalid, {sockaddr, family, _}}}`.
+- Calls on a closed socket now return `{error, closed}` instead of `{error, ebadf}`, and closing it
+again returns `{error, closed}` instead of `ok`.
 
 ## v0.6.4 -> v0.6.5
 

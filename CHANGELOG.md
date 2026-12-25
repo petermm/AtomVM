@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   across `network:start/1` and `network:stop/0`
 - Added notifications of the end of file of pipes, such as the output of `atomvm:subprocess/4`, on
   Linux: a process waiting with `atomvm:posix_select_read/3` got none, and the VM used all of a CPU
+- Added `family` to the addresses that `socket:sockname/1`, `socket:peername/1` and, with lwIP,
+  `socket:recvfrom/1,2,3` return, so that they can be used in other calls
 
 ### Changed
 - `Map#{Key := Value}` now raises `{badkey, Key}` instead of `badarg` when the key is missing
@@ -79,7 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{1.0}`
 - Functions that report a POSIX error (such as `socket` and `atomvm:posix_*`) return
   `econnrefused`, `econnreset`, `econnaborted`, `etimedout`, `ehostunreach`, `enetunreach`,
-  `enetdown`, `eaddrnotavail`, `ealready` and `eisconn` as atoms instead of the errno number
+  `enetdown`, `eaddrnotavail`, `ealready`, `eisconn`, `eaddrinuse`, `edestaddrreq`, `emsgsize`,
+  `eafnosupport` and `enobufs` as atoms instead of the errno number
 - `erlang:is_integer/3` can now be called dynamically, such as with `apply/3`, instead of raising
   `undef`, and from modules compiled before OTP 29, instead of aborting the VM
 - Stopped CI testing on FreeBSD 13, which has reached end of life.
@@ -115,6 +118,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   result was `nan`
 - `binary_to_term/1,2` now raises `badarg` instead of accepting references with no ID words
 - Matching a segment whose size is not an integer now fails instead of raising `badarg`
+- The functions of `socket` now check addresses as in OTP: wrong ones return
+  `{error, {invalid, {sockaddr, Address}}}` instead of crashing the VM or using another address, and
+  `family` is required. `addr` defaults to `any` and `port` to 0
+- `socket:setopt/3` and `socket:getopt/2` now have the errors of OTP: wrong options and values return
+  `{error, {invalid, {socket_option, _}}}` or `{error, {invalid, {socket_option, _, _}}}`, and options
+  that are not a tuple of two atoms are thrown instead of crashing the VM
+- `socket:shutdown/2` now raises `{invalid, {how, How}}` instead of `badarg` for a wrong direction
+- All functions of `socket` now return `{error, closed}` for a closed socket, as in OTP, instead of
+  `{error, ebadf}`, or `ok` for a second `socket:close/1`
 
 ### Removed
 - Removed support for BEAM files compiled by OTP 26 with the `no_init_yregs`, `no_make_fun3`,
@@ -438,6 +450,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a use-after-free of the exception reason when the heap shrink fails while building a raw
   stacktrace
 - Fixed a memory leak when a driver task sends a message to a process that has died
+- Fixed `socket:recv/1,2,3` and `socket:recvfrom/1,2,3` returning `{error, closed}` for empty UDP
+  datagrams, or never receiving another one with lwIP
+- Fixed sockets staying locked, so that `socket:close/1` never returned, after a wrong `linger` option
+  and, with lwIP, after `socket:listen/2` or `socket:connect/2` failed
+- Fixed `socket:recv/2,3` returning wrong data with lwIP when it took only a part of the received data
+- Fixed a leak of received data that was not read when sockets are closed with lwIP: the Raspberry Pi
+  Pico W could stop receiving packets
+- Fixed new sockets never being closed when `socket:open/3` or `socket:accept/1,2` ran out of memory
 
 ## [0.7.0-beta.0] - 2026-09-28
 
