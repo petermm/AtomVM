@@ -548,6 +548,7 @@ test_subprocess(false) ->
 test_subprocess(true) ->
     ok = test_subprocess_echo(),
     ok = test_subprocess_env(),
+    ok = test_subprocess_exit(),
     ok.
 
 test_subprocess_echo() ->
@@ -563,5 +564,20 @@ test_subprocess_env() ->
     ]),
     {ok, <<"bar\n">>} = atomvm:posix_read(StdoutFd, 10),
     eof = atomvm:posix_read(StdoutFd, 10),
+    ok = atomvm:posix_close(StdoutFd),
+    ok.
+
+% The subprocess exits without writing: on Linux, poll only reports POLLHUP
+test_subprocess_exit() ->
+    {ok, _Pid, StdoutFd} = atomvm:subprocess("/bin/sleep", ["sleep", "1"], undefined, [stdout]),
+    Ref = make_ref(),
+    ok = atomvm:posix_select_read(StdoutFd, self(), Ref),
+    ok =
+        receive
+            {select, StdoutFd, Ref, ready_input} -> ok
+        after 5000 -> timeout
+        end,
+    eof = atomvm:posix_read(StdoutFd, 1),
+    ok = atomvm:posix_select_stop(StdoutFd),
     ok = atomvm:posix_close(StdoutFd),
     ok.

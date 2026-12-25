@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added the `espnow` module on ESP32 (opt-in with `CONFIG_AVM_ENABLE_ESPNOW=y`): ESP-NOW frames to
   a peer or broadcast, on the WiFi radio owned by the `network` driver, so ESP-NOW keeps working
   across `network:start/1` and `network:stop/0`
+- Added notifications of the end of file of pipes, such as the output of `atomvm:subprocess/4`, on
+  Linux: a process waiting with `atomvm:posix_select_read/3` got none, and the VM used all of a CPU
 
 ### Changed
 - `Map#{Key := Value}` now raises `{badkey, Key}` instead of `badarg` when the key is missing
