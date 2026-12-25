@@ -880,6 +880,7 @@ static term nif_socket_open(Context *ctx, int argc, term argv[])
 
         if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE) != MEMORY_GC_OK)) {
             AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+            enif_release_resource(rsrc_obj);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         term obj = term_from_resource(rsrc_obj, &ctx->heap);
@@ -2543,6 +2544,11 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
             return make_errno_tuple(ctx);
         }
         struct SocketResource *conn_rsrc_obj = enif_alloc_resource(socket_resource_type, sizeof(struct SocketResource));
+        if (IS_NULL_PTR(conn_rsrc_obj)) {
+            AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+            close(fd);
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         conn_rsrc_obj->fd = fd;
         socket_init_select_state(conn_rsrc_obj);
         conn_rsrc_obj->buf_size = DEFAULT_BUFFER_SIZE;
@@ -2557,6 +2563,7 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
 
         if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE) != MEMORY_GC_OK)) {
             AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+            enif_release_resource(conn_rsrc_obj);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         term new_resource = term_from_resource(conn_rsrc_obj, &ctx->heap);
