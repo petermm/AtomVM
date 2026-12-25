@@ -1365,10 +1365,8 @@ static enum ModuleLoadResult module_build_imported_functions_table(Module *this_
 {
     int functions_count = READ_32_UNALIGNED(table_data + 8);
 
-    // Some embedded C libraries (such as newlib on ESP32) return NULL for a
-    // zero-sized calloc, while a module with no imports is valid.
-    size_t imports_alloc_count = functions_count == 0 ? 1 : (size_t) functions_count;
-    this_module->imported_funcs = calloc(imports_alloc_count, sizeof(struct ExportedFunction *));
+    // NULL-terminate the table so module_destroy can also walk a partial load.
+    this_module->imported_funcs = calloc((size_t) functions_count + 1, sizeof(struct ExportedFunction *));
     if (IS_NULL_PTR(this_module->imported_funcs)) {
         fprintf(stderr, "Cannot allocate memory while loading module (line: %i).\n", __LINE__);
         return MODULE_ERROR_FAILED_ALLOCATION;
@@ -1851,7 +1849,21 @@ COLD_FUNC void module_destroy(Module *module)
 #endif
 
     free(module->labels);
-    free(module->imported_funcs);
+    if (module->imported_funcs) {
+        for (size_t i = 0; module->imported_funcs[i]; i++) {
+            const struct ExportedFunction *func = module->imported_funcs[i];
+            // BIFs and NIFs belong to their registries. The module owns
+            // unresolved calls and the module functions that replace them.
+            if (func->type == UnresolvedFunctionCall || func->type == ModuleFunction
+#ifndef AVM_NO_JIT
+                || func->type == ModuleNativeFunction
+#endif
+            ) {
+                free((void *) func);
+            }
+        }
+        free(module->imported_funcs);
+    }
     free(module->literals_table);
     free(module->local_atoms_to_global_table);
     free(module->line_refs_offsets);

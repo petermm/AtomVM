@@ -30,7 +30,14 @@ start() ->
     ok = test_undef_apply_last(test_undef_module),
     ok = test_undef_apply_last(?MODULE),
     ok = test_undef_call(test_undef_module),
-    ok = test_undef_call(?MODULE),
+    % Leave both a resolved and an unresolved import for module teardown.
+    ok = ?MODULE:test_undef_call(?MODULE),
+    ok =
+        try test_undef_module:undef_function() of
+            Result -> {unexpected, Result}
+        catch
+            error:undef -> ok
+        end,
     0.
 
 test_undef_apply(Module) ->
