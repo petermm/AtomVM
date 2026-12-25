@@ -34,6 +34,9 @@ test() ->
     ok = test_accept_nowait(),
     ok = test_setopt_getopt(),
     ok = test_invalid_options(),
+    ok = test_invalid_addresses(),
+    ok = test_default_address(),
+    ok = test_invalid_arguments(),
     ok = test_close_accepted_socket_while_selecting(),
     ok = test_send_empty(),
     ok = test_connect_refused(),
@@ -666,6 +669,113 @@ test_not_options(Socket, NotOptions) ->
         end,
         NotOptions
     ).
+
+test_invalid_addresses() ->
+    Address = #{family => inet, addr => loopback, port => 0},
+    Calls = [
+        {bind, tcp, fun(S, A) -> socket:bind(S, A) end},
+        {connect, tcp, fun(S, A) -> socket:connect(S, A) end},
+        {sendto, udp, fun(S, A) -> socket:sendto(S, <<"a">>, A) end}
+    ],
+    % These are maps with the right keys: OTP 29 returns einval from connect/2
+    Invalid = [
+        Address#{family => foo},
+        Address#{addr => foo},
+        Address#{addr => {127, 0, 1}},
+        Address#{addr => {300, 0, 0, 1}},
+        Address#{addr => {-1, 0, 0, 1}},
+        Address#{addr => {a, 0, 0, 1}},
+        Address#{port => foo},
+        Address#{port => 1 bsl 70}
+    ],
+    NoFamily = maps:remove(family, Address),
+    UnknownKey = Address#{extra => 1},
+    lists:foreach(
+        fun({Name, Protocol, Call}) ->
+            Type =
+                case Protocol of
+                    tcp -> stream;
+                    udp -> dgram
+                end,
+            {ok, Socket} = socket:open(inet, Type, Protocol),
+            CheckAll = fun() ->
+                lists:foreach(
+                    fun(A) ->
+                        case Call(Socket, A) of
+                            {error, {invalid, {sockaddr, A}}} -> ok;
+                            {error, einval} when Name =:= connect -> "BEAM" = machine()
+                        end
+                    end,
+                    Invalid
+                ),
+                {error, {invalid, {sockaddr, family, NoFamily}}} = Call(Socket, NoFamily),
+                {error, {invalid, {sockaddr, {keys, [extra]}, UnknownKey}}} =
+                    Call(Socket, UnknownKey),
+                {raised, {invalid, {sockaddr, 12}}} = catch_error(fun() -> Call(Socket, 12) end),
+                case Name of
+                    bind ->
+                        {error, {invalid, {sockaddr, foo}}} = Call(Socket, foo);
+                    _ ->
+                        {raised, {invalid, {sockaddr, loopback}}} =
+                            catch_error(fun() -> Call(Socket, loopback) end)
+                end
+            end,
+            CheckAll(),
+            % None of the errors left the socket locked
+            ok = socket:close(Socket),
+            % The address is checked first
+            case Name =:= connect andalso machine() =:= "BEAM" of
+                true -> ok;
+                false -> CheckAll()
+            end
+        end,
+        Calls
+    ),
+    ok.
+
+%% The address defaults to any and the port to 0
+test_default_address() ->
+    lists:foreach(
+        fun({Address, Expected}) ->
+            {ok, Socket} = socket:open(inet, stream, tcp),
+            ok = socket:bind(Socket, Address),
+            {ok, #{addr := Expected, port := Port}} = socket:sockname(Socket),
+            true = Port > 0,
+            ok = socket:close(Socket)
+        end,
+        [
+            {any, {0, 0, 0, 0}},
+            {loopback, {127, 0, 0, 1}},
+            {#{family => inet}, {0, 0, 0, 0}},
+            {#{family => inet, addr => loopback}, {127, 0, 0, 1}},
+            {#{family => inet, port => 0}, {0, 0, 0, 0}},
+            {#{family => inet, addr => {127, 0, 0, 1}, port => 65536}, {127, 0, 0, 1}}
+        ]
+    ).
+
+test_invalid_arguments() ->
+    {ok, Socket} = socket:open(inet, stream, tcp),
+    {raised, {invalid, {how, foo}}} = catch_error(fun() -> socket:shutdown(Socket, foo) end),
+    {raised, {invalid, {how, 1}}} = catch_error(fun() -> socket:shutdown(Socket, id(1)) end),
+    {raised, badarg} = catch_error(fun() -> socket:listen(Socket, foo) end),
+    TooLarge = 1 bsl 31,
+    % Some OTP versions return it without the error tuple
+    case socket:listen(Socket, TooLarge) of
+        {error, {invalid, {integer_range, TooLarge}}} -> ok;
+        {invalid, {integer_range, TooLarge}} -> "BEAM" = machine()
+    end,
+    ok = socket:close(Socket),
+    ok.
+
+machine() ->
+    erlang:system_info(machine).
+
+catch_error(Fun) ->
+    try
+        Fun()
+    catch
+        error:Reason -> {raised, Reason}
+    end.
 
 %%
 %% connect tests
