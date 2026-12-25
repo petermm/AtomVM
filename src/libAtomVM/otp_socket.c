@@ -2401,8 +2401,7 @@ static term nif_socket_listen(Context *ctx, int argc, term argv[])
     if (backlog > 255) {
         // POSIX says: "Implementations may impose a limit on backlog and silently reduce the specified value"
         backlog_u8 = 255;
-    }
-    if (backlog < 0) {
+    } else if (backlog < 0) {
         // POSIX says: "If listen() is called with a backlog argument value that is less than 0, the function behaves as if it had been called with a backlog argument value of 0."
         backlog_u8 = 0;
     } else {
@@ -2411,6 +2410,7 @@ static term nif_socket_listen(Context *ctx, int argc, term argv[])
     err_t err;
     struct tcp_pcb *new_pcb = tcp_listen_with_backlog_and_err(rsrc_obj->tcp_pcb, backlog_u8, &err);
     if (new_pcb == NULL) {
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         return make_lwip_err_tuple(err, ctx);
     }
     // Define accept callback
@@ -3463,6 +3463,7 @@ static term nif_socket_connect(Context *ctx, int argc, term argv[])
     LWIP_END();
 
     if (UNLIKELY(err != ERR_OK)) {
+        SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
         if (err == ERR_USE || err == ERR_RTE) {
             return make_error_tuple(CLOSED_ATOM, ctx);
         }
