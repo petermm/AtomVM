@@ -466,11 +466,18 @@ fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
     Some(text)
 }
 
+struct Process {
+    registered_name: Option<CompareTerm>,
+    trap_exit: bool,
+    group_leader: u32,
+}
+
 fn model(
     name: &str,
     args: &[BifArg],
     atoms: &mut HashSet<Vec<u8>>,
     ref_ticks: &mut u64,
+    process: &mut Process,
 ) -> Modeled {
     use CompareTerm::{Atom, Binary, Float, List, Map, Nil, Pid, Port, Ref, Tuple};
     let is = |matches: fn(&CompareTerm) -> bool| {
@@ -624,14 +631,46 @@ fn model(
             }))
         }
         // The only process of the node
-        "self/0" | "group_leader/0" => value(Pid(1)),
-        "processes/0" => value(list(vec![Pid(1)], Nil)),
-        // The test VM has no BEAM modules, AVM packs or registered names.
-        "loaded/0" | "code:all_loaded/0" | "code:all_available/0" => value(Nil),
-        "whereis/1" => match args[0] {
-            BifArg::Term(Atom(_)) => value(atom("undefined")),
+        "self/0" => value(Pid(1)),
+        "group_leader/0" => value(Pid(process.group_leader)),
+        "group_leader/2" => match args {
+            [BifArg::Term(Pid(leader)), BifArg::Term(Pid(1))] => {
+                process.group_leader = *leader;
+                boolean(true)
+            }
             _ => error("badarg"),
         },
+        "process_flag/2" => match bool_of(&args[1]) {
+            Some(flag) if args[0] == BifArg::atom(b"trap_exit") => {
+                boolean(std::mem::replace(&mut process.trap_exit, flag))
+            }
+            _ => error("badarg"),
+        },
+        "processes/0" => value(list(vec![Pid(1)], Nil)),
+        // The test VM has no BEAM modules or AVM packs.
+        "loaded/0" | "code:all_loaded/0" | "code:all_available/0" => value(Nil),
+        "register/2" | "unregister/1" | "whereis/1" => {
+            let BifArg::Term(key @ Atom(_)) = &args[0] else {
+                return error("badarg");
+            };
+            let found = process.registered_name.as_ref() == Some(key);
+            match name {
+                "erlang:whereis/1" => value(if found { Pid(1) } else { atom("undefined") }),
+                "erlang:unregister/1" if found => {
+                    process.registered_name = None;
+                    boolean(true)
+                }
+                "erlang:register/2"
+                    if process.registered_name.is_none()
+                        && *key != atom("undefined")
+                        && args[1] == BifArg::Term(Pid(1)) =>
+                {
+                    process.registered_name = Some(key.clone());
+                    boolean(true)
+                }
+                _ => error("badarg"),
+            }
+        }
         "function_exported/3" | "is_builtin/3" => {
             let (BifArg::Term(Atom(m)), BifArg::Term(Atom(f)), Some(arity)) =
                 (&args[0], &args[1], small_int(&args[2]))
@@ -665,8 +704,9 @@ fn model(
             for key in keys {
                 let info = match &key {
                     Atom(k) => match k.as_slice() {
-                        b"links" | b"monitored_by" | b"registered_name" => Nil,
-                        b"trap_exit" => atom("false"),
+                        b"links" | b"monitored_by" => Nil,
+                        b"registered_name" => process.registered_name.clone().unwrap_or(Nil),
+                        b"trap_exit" => atom(if process.trap_exit { "true" } else { "false" }),
                         _ => return error("badarg"),
                     },
                     _ => return error("badarg"),
@@ -676,7 +716,9 @@ fn model(
             // Validate the entire request even when the pid is dead.
             if id != 1 {
                 value(atom("undefined"))
-            } else if args[1] == BifArg::atom(b"registered_name") {
+            } else if args[1] == BifArg::atom(b"registered_name")
+                && process.registered_name.is_none()
+            {
                 value(Nil)
             } else if single {
                 value(items.pop().unwrap())
@@ -1738,6 +1780,11 @@ fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
 fn check(case: &BifCase) {
     let mut atoms: HashSet<Vec<u8>> = default_atom_names().iter().cloned().collect();
     let mut ref_ticks = case.ref_ticks;
+    let mut process = Process {
+        registered_name: None,
+        trap_exit: false,
+        group_leader: 1,
+    };
     // Run the reference formatter first. Darwin's printf caches allocations
     // depending on both value and precision, even when the output is too long.
     let mut outcomes = Vec::with_capacity(case.calls.len());
@@ -1751,11 +1798,19 @@ fn check(case: &BifCase) {
                 BifArg::Big(_) => {}
             }
         }
-        outcomes.push(match model(&call.name, &call.args, &mut atoms, &mut ref_ticks) {
-            Ok(value) => Outcome::Value(encode(&value)),
-            Err(_) if call.fail_label => Outcome::Fail,
-            Err(exception) => exception,
-        });
+        outcomes.push(
+            match model(
+                &call.name,
+                &call.args,
+                &mut atoms,
+                &mut ref_ticks,
+                &mut process,
+            ) {
+                Ok(value) => Outcome::Value(encode(&value)),
+                Err(_) if call.fail_label => Outcome::Fail,
+                Err(exception) => exception,
+            },
+        );
     }
     for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(run(case)) {
         match (&actual.outcome, &expected) {

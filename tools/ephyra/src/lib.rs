@@ -12195,7 +12195,7 @@ pub fn bif_case_metrics(case: &BifCase, _size: usize) -> Vec<(&'static str, f64)
 
 #[ephyra::shrinker]
 fn shrink_bif_case(case: &BifCase) -> Vec<BifCase> {
-    // Calls are independent, apart from the atoms they create
+    // Keep the relative order of calls that share process state.
     let with_calls = |calls: Vec<BifCall>| BifCase {
         ref_ticks: case.ref_ticks,
         calls,
@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 123] = [
+pub const NIF_NAMES: [&str; 127] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12611,6 +12611,7 @@ pub const NIF_NAMES: [&str; 123] = [
     "erlang:garbage_collect/0",
     "erlang:garbage_collect/1",
     "erlang:group_leader/0",
+    "erlang:group_leader/2",
     "erlang:insert_element/3",
     "erlang:integer_to_binary/1",
     "erlang:integer_to_binary/2",
@@ -12631,10 +12632,12 @@ pub const NIF_NAMES: [&str; 123] = [
     "erlang:nif_error/1",
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
+    "erlang:process_flag/2",
     "erlang:process_info/2",
     "erlang:processes/0",
     "erlang:raise/3",
     "erlang:ref_to_list/1",
+    "erlang:register/2",
     "erlang:setelement/3",
     "erlang:split_binary/2",
     "erlang:system_info/1",
@@ -12642,6 +12645,7 @@ pub const NIF_NAMES: [&str; 123] = [
     "erlang:term_to_binary/2",
     "erlang:throw/1",
     "erlang:tuple_to_list/1",
+    "erlang:unregister/1",
     "erlang:whereis/1",
     "lists:flatten/1",
     "lists:keyfind/3",
@@ -13065,7 +13069,35 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         | "erlang:garbage_collect/0"
         | "erlang:group_leader/0"
         | "erlang:processes/0" => vec![],
-        "erlang:whereis/1" => vec![BifArg::Term(gen_compare_atom(g))],
+        "erlang:register/2" | "erlang:unregister/1" | "erlang:whereis/1" => {
+            let key = match g.index(8) {
+                0 => gen_compare_atom(g),
+                1 => type_atom(b"undefined"),
+                2..=4 => type_atom(b"first"),
+                _ => type_atom(b"second"),
+            };
+            let mut args = vec![BifArg::Term(key)];
+            if name == "erlang:register/2" {
+                args.push(BifArg::Term(match g.index(8) {
+                    0 => CompareTerm::Pid(2),
+                    1 => CompareTerm::Port(2),
+                    2 => CompareTerm::Nil,
+                    _ => CompareTerm::Pid(1),
+                }));
+            }
+            args
+        }
+        "erlang:process_flag/2" => vec![
+            BifArg::atom(if g.bool_with(0.8) {
+                b"trap_exit"
+            } else {
+                b"bad"
+            }),
+            BifArg::atom(g.pick(&[&b"true"[..], b"false", b"invalid"])),
+        ],
+        "erlang:group_leader/2" => (0..2)
+            .map(|_| BifArg::Term(CompareTerm::Pid(g.int(1u32..=2))))
+            .collect(),
         "erlang:function_exported/3" | "erlang:is_builtin/3" => {
             let mfa = if g.bool_with(0.5) {
                 g.pick(registered_bif_names()).as_str()
@@ -13432,9 +13464,24 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
 pub fn nif_cases() -> impl Gen<Value = BifCase> {
     (|g: &mut Source| {
         let count = g.int(0usize..=16);
+        // Draw related calls together so later queries observe earlier changes.
+        let process_calls = [
+            "erlang:register/2",
+            "erlang:unregister/1",
+            "erlang:whereis/1",
+            "erlang:process_info/2",
+            "erlang:process_flag/2",
+            "erlang:group_leader/2",
+            "erlang:group_leader/0",
+        ];
+        let names = if g.bool_with(0.2) {
+            &process_calls[..]
+        } else {
+            &NIF_NAMES[..]
+        };
         let calls = (0..count)
             .map(|_| {
-                let name = *g.pick(&NIF_NAMES);
+                let name = *g.pick(names);
                 let mut args = gen_nif_args(g, name);
                 // The wrong type, but not another count for a large binary
                 if !args.is_empty() && g.bool_with(0.1) {
