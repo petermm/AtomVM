@@ -1872,6 +1872,7 @@ fn model(
             }
             _ => error("badarg"),
         },
+        "process_flag/3" => error("badarg"),
         "processes/0" => value(list(vec![Pid(1)], Nil)),
         "link/1" | "unlink/1" => match args[0] {
             BifArg::Term(Pid(1)) => boolean(true),
@@ -5722,6 +5723,38 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
     assert!(matches!(results[2].outcome, Outcome::Value(_)));
     error(&results[3]);
     assert!(!results[3].leaked);
+}
+
+#[test]
+fn process_flag_3_validates_pid_and_raises_badarg() {
+    let call = |pid: CompareTerm, flag: CompareTerm, value: CompareTerm| {
+        BifCall::new(
+            "erlang:process_flag/3",
+            vec![
+                BifArg::Term(pid),
+                BifArg::Term(flag),
+                BifArg::Term(value),
+            ],
+        )
+    };
+    let trap_exit = || CompareTerm::Atom(b"trap_exit".to_vec());
+    let true_atom = || CompareTerm::Atom(b"true".to_vec());
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(CompareTerm::Pid(1), trap_exit(), true_atom()),
+            call(CompareTerm::Pid(1), trap_exit(), CompareTerm::Atom(b"false".to_vec())),
+            call(CompareTerm::Pid(1), trap_exit(), CompareTerm::Atom(b"invalid".to_vec())),
+            call(CompareTerm::Pid(1), CompareTerm::Atom(b"trace_calls".to_vec()), true_atom()),
+            call(CompareTerm::Pid(1), CompareTerm::Atom(b"bad".to_vec()), true_atom()),
+            call(CompareTerm::Pid(1), CompareTerm::Int(1), CompareTerm::Nil),
+            call(CompareTerm::Pid(2), trap_exit(), true_atom()),
+            call(CompareTerm::Pid(0), trap_exit(), true_atom()),
+            call(CompareTerm::Port(1), trap_exit(), true_atom()),
+            call(CompareTerm::Int(1), trap_exit(), true_atom()),
+            call(CompareTerm::ExternalPid, trap_exit(), true_atom()),
+        ],
+    });
 }
 
 #[test]

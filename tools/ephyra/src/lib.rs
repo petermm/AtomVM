@@ -12720,7 +12720,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 202] = [
+pub const NIF_NAMES: [&str; 203] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12843,6 +12843,7 @@ pub const NIF_NAMES: [&str; 202] = [
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
     "erlang:process_flag/2",
+    "erlang:process_flag/3",
     "erlang:process_info/2",
     "erlang:processes/0",
     "erlang:put/2",
@@ -14331,6 +14332,28 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             }),
             BifArg::atom(g.pick(&[&b"true"[..], b"false", b"invalid"])),
         ],
+        "erlang:process_flag/3" => {
+            let pid = match g.index(8) {
+                0..=3 => CompareTerm::Pid(1),
+                4..=5 => CompareTerm::Pid(2),
+                6 => CompareTerm::Pid(0),
+                7 => CompareTerm::Port(1),
+                _ => CompareTerm::Int(g.int(-1i64..=2)),
+            };
+            let flag = match g.index(8) {
+                0..=3 => BifArg::atom(b"trap_exit"),
+                4..=5 => BifArg::atom(b"trace_calls"),
+                6 => BifArg::atom(b"bad"),
+                _ => BifArg::Term(CompareTerm::Int(1)),
+            };
+            let value = match g.index(6) {
+                0..=2 => BifArg::atom(b"true"),
+                3 => BifArg::atom(b"false"),
+                4 => BifArg::atom(b"invalid"),
+                _ => BifArg::Term(CompareTerm::Nil),
+            };
+            vec![BifArg::Term(pid), flag, value]
+        }
         "erlang:group_leader/2" => (0..2)
             .map(|_| BifArg::Term(CompareTerm::Pid(g.int(1u32..=2))))
             .collect(),
@@ -14873,6 +14896,7 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "atomvm:get_creation/0",
             "erlang:process_info/2",
             "erlang:process_flag/2",
+            "erlang:process_flag/3",
             "erlang:group_leader/2",
             "erlang:group_leader/0",
         ];
