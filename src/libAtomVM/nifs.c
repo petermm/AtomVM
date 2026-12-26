@@ -1596,7 +1596,8 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
 
     if (LIKELY(request_term == UNDEFINED_ATOM)) {
         group_leader = ctx->group_leader;
-    } else if (term_is_tuple(request_term) && (term_get_tuple_arity(request_term) >= 5)) {
+    } else {
+        // validate_spawn_options ensures a request is a tuple of at least 5 elements.
         term dhandle = term_get_tuple_element(request_term, 0);
         void *rsrc_obj_ptr;
         if (UNLIKELY(!enif_get_resource(erl_nif_env_from_context(ctx), dhandle, ctx->global->dist_connection_resource_type, &rsrc_obj_ptr))) {
@@ -1609,34 +1610,16 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         request_opts = term_get_tuple_element(request_term, 4);
         valid_request = true;
         group_leader = term_get_tuple_element(request_term, 3);
-    } else {
-        context_destroy(new_ctx);
-        RAISE_ERROR(BADARG_ATOM);
     }
 
+    // validate_spawn_options checked the heap size types and range.
     if (min_heap_size_term != term_nil()) {
-        if (UNLIKELY(!term_is_integer(min_heap_size_term))) {
-            // Context was not scheduled yet, we can destroy it.
-            context_destroy(new_ctx);
-            RAISE_ERROR(BADARG_ATOM);
-        }
         new_ctx->has_min_heap_size = 1;
         new_ctx->min_heap_size = term_to_int(min_heap_size_term);
     }
     if (max_heap_size_term != term_nil()) {
-        if (UNLIKELY(!term_is_integer(max_heap_size_term))) {
-            context_destroy(new_ctx);
-            RAISE_ERROR(BADARG_ATOM);
-        }
         new_ctx->has_max_heap_size = 1;
         new_ctx->max_heap_size = term_to_int(max_heap_size_term);
-    }
-
-    if (new_ctx->has_min_heap_size && new_ctx->has_max_heap_size) {
-        if (new_ctx->min_heap_size > new_ctx->max_heap_size) {
-            context_destroy(new_ctx);
-            RAISE_ERROR(BADARG_ATOM);
-        }
     }
 
     int size = 0;
@@ -1654,19 +1637,13 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         new_ctx->x[i] = memory_copy_term_tree(&new_ctx->heap, new_ctx->x[i]);
     }
 
-    switch (heap_growth_strategy) {
-        case BOUNDED_FREE_ATOM:
-            new_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
-            break;
-        case MINIMUM_ATOM:
-            new_ctx->heap_growth_strategy = MinimumHeapGrowth;
-            break;
-        case FIBONACCI_ATOM:
-            new_ctx->heap_growth_strategy = FibonacciHeapGrowth;
-            break;
-        default:
-            context_destroy(new_ctx);
-            RAISE_ERROR(BADARG_ATOM);
+    if (heap_growth_strategy == MINIMUM_ATOM) {
+        new_ctx->heap_growth_strategy = MinimumHeapGrowth;
+    } else if (heap_growth_strategy == FIBONACCI_ATOM) {
+        new_ctx->heap_growth_strategy = FibonacciHeapGrowth;
+    } else {
+        // validate_spawn_options accepts only bounded_free, minimum and fibonacci.
+        new_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
     }
     RefData ref_data;
     bool is_spawn_monitor = false;
@@ -1685,36 +1662,28 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
     if (link_term == TRUE_ATOM) {
         new_link = monitor_link_new(term_from_local_process_id(ctx->process_id));
         if (IS_NULL_PTR(new_link)) {
-            context_destroy(new_ctx);
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            goto spawn_oom;
         }
         self_link = monitor_link_new(new_pid);
         if (IS_NULL_PTR(self_link)) {
-            monitor_destroy(new_link);
-            context_destroy(new_ctx);
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            goto spawn_oom;
         }
     }
     if (monitor_term == TRUE_ATOM) {
         monitor_term = term_nil();
     }
+    // validate_spawn_options rejected any monitor option that is neither 'monitor' nor a list.
     if (term_is_list(monitor_term)) {
         is_spawn_monitor = true;
 
         if (UNLIKELY(term_is_invalid_term(parse_monitor_opts(ctx, monitor_term, &is_alias, &alias_type)))) {
-            monitor_destroy(new_link);
-            monitor_destroy(self_link);
-            context_destroy(new_ctx);
-            return term_invalid_term();
+            goto spawn_invalid;
         }
         if (is_alias) {
             ref_data = (RefData){ .ref_ticks = globalcontext_get_ref_ticks(ctx->global), .process_id = ctx->process_id };
             alias_monitor = monitor_alias_new(ref_data.ref_ticks, alias_type);
             if (IS_NULL_PTR(alias_monitor)) {
-                monitor_destroy(new_link);
-                monitor_destroy(self_link);
-                context_destroy(new_ctx);
-                RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                goto spawn_oom;
             }
         } else {
             ref_data = (RefData){ .ref_ticks = globalcontext_get_ref_ticks(ctx->global), .process_id = INVALID_PROCESS_ID };
@@ -1723,41 +1692,19 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         new_monitor = monitor_new(term_from_local_process_id(ctx->process_id), ref_data.ref_ticks,
             is_alias ? CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS : CONTEXT_MONITOR_MONITORED_LOCAL);
         if (IS_NULL_PTR(new_monitor)) {
-            monitor_destroy(new_link);
-            monitor_destroy(self_link);
-            monitor_destroy(alias_monitor);
-            context_destroy(new_ctx);
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            goto spawn_oom;
         }
         self_monitor = monitor_new(new_pid, ref_data.ref_ticks, CONTEXT_MONITOR_MONITORING_LOCAL);
         if (IS_NULL_PTR(self_monitor)) {
-            monitor_destroy(new_link);
-            monitor_destroy(self_link);
-            monitor_destroy(alias_monitor);
-            monitor_destroy(new_monitor);
-            context_destroy(new_ctx);
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            goto spawn_oom;
         }
 
         // Reserve before publishing (see above). GC here is safe: new_pid and ref_data are immediates.
         int ref_size = is_alias ? TERM_BOXED_REFERENCE_PROCESS_SIZE : TERM_BOXED_REFERENCE_SHORT_SIZE;
         int res_size = ref_size + TUPLE_SIZE(2);
         if (UNLIKELY(memory_ensure_free_opt(ctx, res_size, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-            monitor_destroy(new_link);
-            monitor_destroy(self_link);
-            monitor_destroy(alias_monitor);
-            monitor_destroy(self_monitor);
-            monitor_destroy(new_monitor);
-            context_destroy(new_ctx);
-            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+            goto spawn_oom;
         }
-    } else if (UNLIKELY(!term_is_invalid_term(monitor_term))) {
-        // {monitor, BadTerm} where BadTerm is neither a list nor 'true': raise badarg like OTP
-        // instead of spawning an unmonitored process.
-        monitor_destroy(new_link);
-        monitor_destroy(self_link);
-        context_destroy(new_ctx);
-        RAISE_ERROR(BADARG_ATOM);
     }
 
     // Nothing can fail from here on. Publish in order so the entries keep their relative position
@@ -1806,6 +1753,21 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         scheduler_init_ready(new_ctx);
         return new_pid;
     }
+
+spawn_oom:
+    monitor_destroy(new_link);
+    monitor_destroy(self_link);
+    monitor_destroy(alias_monitor);
+    monitor_destroy(self_monitor);
+    monitor_destroy(new_monitor);
+    context_destroy(new_ctx);
+    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+
+spawn_invalid:
+    monitor_destroy(new_link);
+    monitor_destroy(self_link);
+    context_destroy(new_ctx);
+    return term_invalid_term();
 }
 
 static term nif_erlang_spawn_fun_opt(Context *ctx, int argc, term argv[])
@@ -1951,28 +1913,11 @@ term nif_erlang_spawn_opt(Context *ctx, int argc, term argv[])
     // TODO: check available registers count
     int reg_index = 0;
 
-    size_t min_heap_size = 0;
-    term min_heap_size_term = interop_proplist_get_value(opts_term, MIN_HEAP_SIZE_ATOM);
-    if (min_heap_size_term != term_nil()) {
-        if (UNLIKELY(!term_is_integer(min_heap_size_term))) {
-            // Context was not scheduled yet, we can destroy it.
-            context_destroy(new_ctx);
-            RAISE_ERROR(BADARG_ATOM);
-        }
-        min_heap_size = term_to_int(min_heap_size_term);
-        new_ctx->has_min_heap_size = true;
-        new_ctx->min_heap_size = min_heap_size;
-    }
-
     while (term_is_nonempty_list(args_term)) {
         new_ctx->x[reg_index] = term_get_list_head(args_term);
         reg_index++;
 
         args_term = term_get_list_tail(args_term);
-        if (!term_is_list(args_term)) {
-            context_destroy(new_ctx);
-            RAISE_ERROR(BADARG_ATOM);
-        }
     }
 
     return do_spawn(ctx, new_ctx, reg_index, reg_index, opts_term);
