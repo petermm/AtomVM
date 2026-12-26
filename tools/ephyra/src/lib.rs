@@ -13269,6 +13269,60 @@ pub fn parse_load_abs_fixture_path(path: &[u8]) -> Option<(LoadAbsFixtureKind, V
     Some((kind, module.to_vec()))
 }
 
+/// Kinds of files used by the `atomvm:add_avm_pack_file/2` properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AvmPackFixtureKind {
+    Valid,
+    Invalid,
+    Missing,
+}
+
+/// A path whose basename records how the test fixtures prepare it.
+pub fn avm_pack_fixture_path(kind: AvmPackFixtureKind, tag: &[u8]) -> Vec<u8> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let kind = match kind {
+        AvmPackFixtureKind::Valid => b"valid".as_slice(),
+        AvmPackFixtureKind::Invalid => b"invalid".as_slice(),
+        AvmPackFixtureKind::Missing => b"missing".as_slice(),
+    };
+    let mut path = std::env::temp_dir().to_string_lossy().into_owned().into_bytes();
+    path.extend_from_slice(b"/ephyra-avm-pack-");
+    path.extend_from_slice(kind);
+    path.push(b'-');
+    path.extend_from_slice(tag);
+    path.push(b'-');
+    path.extend_from_slice(std::process::id().to_string().as_bytes());
+    path.push(b'-');
+    path.extend_from_slice(
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string()
+            .as_bytes(),
+    );
+    path
+}
+
+/// Reads the fixture kind and tag from a path made by `avm_pack_fixture_path`.
+pub fn parse_avm_pack_fixture_path(path: &[u8]) -> Option<(AvmPackFixtureKind, Vec<u8>)> {
+    let name = path.rsplit(|&b| b == b'/').next()?;
+    let rest = name.strip_prefix(b"ephyra-avm-pack-")?;
+    let mut parts = rest.split(|&b| b == b'-');
+    let kind = match parts.next()? {
+        b"valid" => AvmPackFixtureKind::Valid,
+        b"invalid" => AvmPackFixtureKind::Invalid,
+        b"missing" => AvmPackFixtureKind::Missing,
+        _ => return None,
+    };
+    let tag = parts.next()?;
+    if tag.is_empty()
+        || parts.next().is_none_or(<[u8]>::is_empty)
+        || parts.next().is_none_or(<[u8]>::is_empty)
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some((kind, tag.to_vec()))
+}
+
 pub fn nif_probe_pack(start: bool) -> Vec<u8> {
     encode_avmpack(&AvmPackCase {
         sections: vec![
@@ -14891,6 +14945,67 @@ pub fn code_load_abs_cases() -> impl Gen<Value = BifCase> {
                 calls.push(BifCall::new(
                     "erlang:module_loaded/1",
                     vec![BifArg::atom(module)],
+                ));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+/// Paths passed to `atomvm:add_avm_pack_file/2` with the fixtures prepared by
+/// the test harness, covering valid, invalid and missing pack files and
+/// invalid path arguments.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn avm_pack_file_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let opts = nif_list(
+            vec![CompareTerm::Tuple(vec![
+                type_atom(b"name"),
+                type_atom(b"pack"),
+            ])],
+            CompareTerm::Nil,
+        );
+        let mut calls = Vec::new();
+        for _ in 0..g.int(1usize..=4) {
+            let path_arg = match g.index(16) {
+                0..=9 => {
+                    let kind = match g.index(8) {
+                        0..=3 => AvmPackFixtureKind::Valid,
+                        4..=6 => AvmPackFixtureKind::Invalid,
+                        _ => AvmPackFixtureKind::Missing,
+                    };
+                    let tag = *g.pick(&[&b"probe"[..], b"other", b"third"]);
+                    let path = avm_pack_fixture_path(kind, tag)
+                        .into_iter()
+                        .map(|byte| CompareTerm::Int(byte as i64))
+                        .collect();
+                    BifArg::Term(nif_list(path, CompareTerm::Nil))
+                }
+                10 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=42))),
+                11 => BifArg::Term(CompareTerm::Binary(b"avm".to_vec())),
+                12 => BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Atom(b"a".to_vec())],
+                    Box::new(CompareTerm::Nil),
+                )),
+                13 => BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Int(300)],
+                    Box::new(CompareTerm::Nil),
+                )),
+                14 => BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Int(108)],
+                    Box::new(CompareTerm::Int(1)),
+                )),
+                _ => BifArg::Term(CompareTerm::Tuple(vec![])),
+            };
+            calls.push(BifCall::new(
+                "atomvm:add_avm_pack_file/2",
+                vec![path_arg, BifArg::Term(opts.clone())],
+            ));
+            if g.bool_with(0.3) {
+                calls.push(BifCall::new(
+                    "atomvm:close_avm_pack/2",
+                    vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)],
                 ));
             }
         }

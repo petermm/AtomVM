@@ -19,18 +19,18 @@
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
-    bif_cases, code_load_abs_cases, code_load_binary_cases, code_server_atom_resolver_cases,
-    code_server_code_chunk_cases, code_server_import_resolver_cases,
-    code_server_is_loaded_cases, code_server_literal_resolver_cases,
-    code_server_set_native_code_cases, code_server_type_resolver_cases, compare_term_values,
-    default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc,
-    encode_literal_chunk_payload, encode_literal_table, encode_module_beam,
-    encode_module_beam_with_chunks, encode_module_beam_with_type, encode_module_table_case,
-    encode_native_only_module_beam, ffi, flatten_iolist_bytes, load_abs_fixture_path,
-    module_type_expected, nif_cases, open_port_cases, parse_compare_desc,
-    parse_load_abs_fixture_path, registered_bif_names, BeamCase, BifArg, BifCall, BifCase,
-    CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec, LoadAbsFixtureKind, ModuleCorruption,
-    ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
+    avm_pack_fixture_path, avm_pack_file_cases, bif_cases, code_load_abs_cases,
+    code_load_binary_cases, code_server_atom_resolver_cases, code_server_code_chunk_cases,
+    code_server_import_resolver_cases, code_server_is_loaded_cases,
+    code_server_literal_resolver_cases, code_server_set_native_code_cases,
+    code_server_type_resolver_cases, compare_term_values, default_atom_names, encode_bif_big,
+    encode_bif_calls, encode_compare_desc, encode_literal_chunk_payload, encode_literal_table,
+    encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_type,
+    encode_module_table_case, encode_native_only_module_beam, ffi, flatten_iolist_bytes,
+    load_abs_fixture_path, module_type_expected, nif_cases, open_port_cases, parse_avm_pack_fixture_path,
+    parse_compare_desc, parse_load_abs_fixture_path, registered_bif_names, AvmPackFixtureKind,
+    BeamCase, BifArg, BifCall, BifCase, CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec,
+    LoadAbsFixtureKind, ModuleCorruption, ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -1941,13 +1941,38 @@ fn model(
         // Each generated pack makes the same module available without loading it.
         "atomvm:add_avm_pack_binary/2" | "atomvm:add_avm_pack_file/2" => {
             let file = name == "atomvm:add_avm_pack_file/2";
+            if !matches!(
+                &args[1],
+                BifArg::Term(CompareTerm::List(..) | CompareTerm::Nil)
+            ) {
+                return error("badarg");
+            }
+            if file {
+                let BifArg::Term(term) = &args[0] else {
+                    return error("badarg");
+                };
+                let Some(path) = charlist_bytes(term) else {
+                    return error("badarg");
+                };
+                if path.is_empty() {
+                    return value(Tuple(vec![atom("error"), atom("cannot_open")]));
+                }
+                if let Some((kind, _)) = parse_avm_pack_fixture_path(&path) {
+                    match kind {
+                        AvmPackFixtureKind::Invalid => {
+                            return value(Tuple(vec![atom("error"), atom("invalid_avm")]));
+                        }
+                        AvmPackFixtureKind::Missing => {
+                            return value(Tuple(vec![atom("error"), atom("cannot_open")]));
+                        }
+                        AvmPackFixtureKind::Valid => {}
+                    }
+                }
+            } else if !matches!(&args[0], BifArg::Term(Binary(_))) {
+                return error("badarg");
+            }
             let opts = list(vec![Tuple(vec![atom("name"), atom("pack")])], Nil);
-            if args[1] != BifArg::Term(opts)
-                || !matches!(
-                    (&args[0], file),
-                    (BifArg::Term(Binary(_)), false) | (BifArg::Term(List(..)), true)
-                )
-            {
+            if args[1] != BifArg::Term(opts) {
                 return error("badarg");
             }
             let pack = ProbePack {
@@ -3669,6 +3694,56 @@ impl Drop for PackFile {
     }
 }
 
+struct AvmPackFixtures {
+    files: Vec<std::path::PathBuf>,
+}
+
+impl AvmPackFixtures {
+    fn prepare(case: &BifCase) -> Self {
+        let mut files = Vec::new();
+        for call in &case.calls {
+            if call.name != "atomvm:add_avm_pack_file/2" {
+                continue;
+            }
+            let Some(BifArg::Term(term)) = call.args.first() else {
+                continue;
+            };
+            let Some(path) = charlist_bytes(term) else {
+                continue;
+            };
+            let Some((kind, _)) = parse_avm_pack_fixture_path(&path) else {
+                continue;
+            };
+            if kind == AvmPackFixtureKind::Missing {
+                continue;
+            }
+            let Ok(path) = std::str::from_utf8(&path) else {
+                continue;
+            };
+            let file_path = std::path::PathBuf::from(path);
+            if files.contains(&file_path) {
+                continue;
+            }
+            let data = match kind {
+                AvmPackFixtureKind::Valid => atomvm_ephyra::nif_probe_pack(true),
+                AvmPackFixtureKind::Invalid => b"not an avm pack".to_vec(),
+                AvmPackFixtureKind::Missing => unreachable!(),
+            };
+            std::fs::write(&file_path, data).unwrap();
+            files.push(file_path);
+        }
+        Self { files }
+    }
+}
+
+impl Drop for AvmPackFixtures {
+    fn drop(&mut self) {
+        for path in &self.files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct LoadAbsFixtures {
     files: Vec<std::path::PathBuf>,
 }
@@ -3789,6 +3864,12 @@ fn code_load_binary_cases_match_model(case: BifCase) {
 #[ephyra::test(gen = code_load_abs_cases())]
 fn code_load_abs_cases_match_model(case: BifCase) {
     let _fixtures = LoadAbsFixtures::prepare(&case);
+    check(&case);
+}
+
+#[ephyra::test(gen = avm_pack_file_cases())]
+fn avm_pack_file_cases_match_model(case: BifCase) {
+    let _fixtures = AvmPackFixtures::prepare(&case);
     check(&case);
 }
 
@@ -4883,6 +4964,94 @@ fn code_load_abs_out_of_memory_when_heap_cannot_grow() {
             assert_eq!(parse_compare_desc(value), Some(atom("false")));
         }
         other => panic!("expected false, got {other:?}"),
+    }
+}
+
+#[test]
+fn avm_pack_file_reports_open_errors() {
+    let missing = avm_pack_fixture_path(AvmPackFixtureKind::Missing, b"probe");
+    let invalid = avm_pack_fixture_path(AvmPackFixtureKind::Invalid, b"probe");
+    let valid = avm_pack_fixture_path(AvmPackFixtureKind::Valid, b"probe");
+    let path_arg = |path: &[u8]| BifArg::Term(byte_list(path));
+    let add = |path: BifArg, opts: BifArg| {
+        BifCall::new("atomvm:add_avm_pack_file/2", vec![path, opts])
+    };
+    let opts = BifArg::Term(list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    ));
+    let bad_name = BifArg::Term(list(
+        vec![CompareTerm::Tuple(vec![
+            atom("name"),
+            CompareTerm::Int(42),
+        ])],
+        CompareTerm::Nil,
+    ));
+    let close = || {
+        BifCall::new(
+            "atomvm:close_avm_pack/2",
+            vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)],
+        )
+    };
+    let case = BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            add(path_arg(&missing), opts.clone()),
+            add(path_arg(&invalid), opts.clone()),
+            close(),
+            add(path_arg(&invalid), bad_name.clone()),
+            add(path_arg(&valid), opts.clone()),
+            close(),
+            close(),
+            add(path_arg(&valid), bad_name),
+            close(),
+            add(BifArg::Term(CompareTerm::Nil), opts.clone()),
+            add(path_arg(&missing), BifArg::Term(CompareTerm::Int(1))),
+            add(BifArg::Term(CompareTerm::Int(1)), opts.clone()),
+            add(BifArg::Term(CompareTerm::Binary(b"avm".to_vec())), opts),
+        ],
+    };
+    let _fixtures = AvmPackFixtures::prepare(&case);
+    check(&case);
+}
+
+#[test]
+fn avm_pack_file_error_out_of_memory_when_heap_cannot_grow() {
+    let invalid = avm_pack_fixture_path(AvmPackFixtureKind::Invalid, b"probe");
+    let opts = BifArg::Term(list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    ));
+    let mut call = BifCall::new(
+        "atomvm:add_avm_pack_file/2",
+        vec![BifArg::Term(byte_list(&invalid)), opts],
+    );
+    call.deny_growth = true;
+    let case = BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call,
+            BifCall::new(
+                "atomvm:close_avm_pack/2",
+                vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)],
+            ),
+        ],
+    };
+    let _fixtures = AvmPackFixtures::prepare(&case);
+    let results = run(&case);
+    assert!(!results[0].leaked);
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    match &results[1].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("error")));
+        }
+        other => panic!("expected error, got {other:?}"),
     }
 }
 
