@@ -14157,6 +14157,218 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
 }
 
 // ---------------------------------------------------------------------------
+// spawn_opt
+// ---------------------------------------------------------------------------
+
+pub fn spawn_case_support(case: &BifCase) -> bool {
+    case.calls.len() <= 10
+        && case.calls.iter().all(|call| {
+            matches!(
+                call.name.as_str(),
+                "atomvm:add_avm_pack_binary/2"
+                    | "code:ensure_loaded/1"
+                    | "erlang:spawn_opt/4"
+            ) && call.args.len() == bif_arity(&call.name)
+                && call.args.iter().all(|arg| match arg {
+                    BifArg::Term(term) => bif_list_len(term) <= 256,
+                    _ => false,
+                })
+        })
+}
+
+fn gen_spawn_heap_size(g: &mut Source) -> CompareTerm {
+    match g.index(6) {
+        0 => CompareTerm::Int(0),
+        1 => CompareTerm::Int(1),
+        2 => CompareTerm::Int(100),
+        3 => CompareTerm::Int(-1),
+        4 => type_atom(b"bad"),
+        _ => CompareTerm::Int(1000),
+    }
+}
+
+fn gen_spawn_bif_options(g: &mut Source) -> CompareTerm {
+    let pair = |key: &[u8], value: CompareTerm| {
+        CompareTerm::Tuple(vec![type_atom(key), value])
+    };
+    let list = |items: Vec<CompareTerm>| nif_list(items, CompareTerm::Nil);
+    match g.index(28) {
+        0 => list(vec![]),
+        1 => list(vec![type_atom(b"link")]),
+        2 => list(vec![type_atom(b"monitor")]),
+        3 => list(vec![type_atom(b"link"), type_atom(b"monitor")]),
+        4 => list(vec![pair(b"min_heap_size", gen_spawn_heap_size(g))]),
+        5 => list(vec![pair(b"max_heap_size", gen_spawn_heap_size(g))]),
+        6 => list(vec![
+            pair(b"min_heap_size", CompareTerm::Int(200)),
+            pair(b"max_heap_size", CompareTerm::Int(100)),
+        ]),
+        7 => list(vec![
+            pair(b"min_heap_size", CompareTerm::Int(0)),
+            pair(b"max_heap_size", CompareTerm::Int(1000)),
+        ]),
+        8 => list(vec![pair(b"monitor", CompareTerm::Nil)]),
+        9 => {
+            let modes = [
+                b"explicit_unalias".as_slice(),
+                b"demonitor",
+                b"reply_demonitor",
+            ];
+            let mode = type_atom(g.pick(&modes));
+            list(vec![pair(
+                b"monitor",
+                list(vec![pair(b"alias", mode)]),
+            )])
+        }
+        10 => list(vec![pair(b"monitor", list(vec![type_atom(b"bad")]))]),
+        11 => list(vec![type_atom(b"bad_option")]),
+        12 => list(vec![pair(b"bad_option", type_atom(b"true"))]),
+        13 => list(vec![pair(b"link", type_atom(b"true"))]),
+        14 => list(vec![pair(b"monitor", type_atom(b"true"))]),
+        15 => list(vec![pair(b"min_heap_size", type_atom(b"bad"))]),
+        16 => {
+            let values = [
+                b"bounded_free".as_slice(),
+                b"minimum",
+                b"fibonacci",
+                b"bad",
+            ];
+            list(vec![pair(
+                b"atomvm_heap_growth",
+                type_atom(g.pick(&values)),
+            )])
+        }
+        17 => {
+            let values = [b"low".as_slice(), b"normal", b"high", b"max", b"bad"];
+            list(vec![pair(b"priority", type_atom(g.pick(&values)))])
+        }
+        18 => list(vec![pair(b"fullsweep_after", gen_spawn_heap_size(g))]),
+        19 => {
+            let values = [b"off_heap".as_slice(), b"on_heap", b"bad"];
+            list(vec![pair(
+                b"message_queue_data",
+                type_atom(g.pick(&values)),
+            )])
+        }
+        20 => {
+            let values = [b"true".as_slice(), b"false", b"bad"];
+            list(vec![pair(b"async_dist", type_atom(g.pick(&values)))])
+        }
+        21 => list(vec![pair(
+            b"min_bin_vheap_size",
+            gen_spawn_heap_size(g),
+        )]),
+        22 => CompareTerm::List(
+            vec![type_atom(b"monitor")],
+            Box::new(type_atom(b"bad")),
+        ),
+        23 => CompareTerm::Int(1),
+        24 => list(vec![CompareTerm::Int(1)]),
+        25 => list(vec![pair(
+            b"monitor",
+            list(vec![pair(b"alias", type_atom(b"bad"))]),
+        )]),
+        26 => list(vec![
+            pair(
+                b"monitor",
+                list(vec![pair(b"alias", type_atom(b"demonitor"))]),
+            ),
+            pair(b"atomvm_heap_growth", type_atom(b"fibonacci")),
+        ]),
+        _ => list(vec![
+            pair(b"min_heap_size", CompareTerm::Int(0)),
+            pair(b"max_heap_size", CompareTerm::Int(1000)),
+            pair(b"priority", type_atom(b"normal")),
+            pair(b"fullsweep_after", CompareTerm::Int(0)),
+            pair(b"message_queue_data", type_atom(b"off_heap")),
+            pair(b"async_dist", type_atom(b"true")),
+            pair(b"min_bin_vheap_size", CompareTerm::Int(0)),
+        ]),
+    }
+}
+
+fn spawn_pack_call() -> BifCall {
+    let options = nif_list(
+        vec![CompareTerm::Tuple(vec![
+            type_atom(b"name"),
+            type_atom(b"pack"),
+        ])],
+        CompareTerm::Nil,
+    );
+    BifCall::new(
+        "atomvm:add_avm_pack_binary/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(nif_probe_pack(false))),
+            BifArg::Term(options),
+        ],
+    )
+}
+
+fn spawn_ensure_loaded_call() -> BifCall {
+    BifCall::new(
+        "code:ensure_loaded/1",
+        vec![BifArg::atom(b"ephyra_probe")],
+    )
+}
+
+#[ephyra::generator(spawn_case_support)]
+pub fn spawn_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let mut calls = Vec::new();
+        match g.index(5) {
+            0 => {}
+            1 => calls.push(spawn_pack_call()),
+            2 | 3 => {
+                calls.push(spawn_pack_call());
+                calls.push(spawn_ensure_loaded_call());
+            }
+            _ => calls.push(spawn_ensure_loaded_call()),
+        }
+        let count = g.int(1usize..=4);
+        for _ in 0..count {
+            let module = match g.index(8) {
+                0..=4 => BifArg::atom(b"ephyra_probe"),
+                5..=6 => BifArg::atom(b"ephyra_missing"),
+                _ => BifArg::Term(CompareTerm::Int(1)),
+            };
+            let function = match g.index(8) {
+                0..=4 => BifArg::atom(b"probe"),
+                5..=6 => BifArg::atom(b"missing"),
+                _ => BifArg::Term(CompareTerm::Int(1)),
+            };
+            let args = match g.index(10) {
+                0..=4 => nif_list(
+                    vec![CompareTerm::Int(g.int(-2i64..=2))],
+                    CompareTerm::Nil,
+                ),
+                5 => CompareTerm::Nil,
+                6..=7 => nif_list(
+                    vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+                    CompareTerm::Nil,
+                ),
+                8 => CompareTerm::List(
+                    vec![CompareTerm::Int(1)],
+                    Box::new(type_atom(b"bad")),
+                ),
+                _ => CompareTerm::Int(1),
+            };
+            let opts = gen_spawn_bif_options(g);
+            calls.push(BifCall::new(
+                "erlang:spawn_opt/4",
+                vec![
+                    module,
+                    function,
+                    BifArg::Term(args),
+                    BifArg::Term(opts),
+                ],
+            ));
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+// ---------------------------------------------------------------------------
 // scheduler lifecycle
 // ---------------------------------------------------------------------------
 
