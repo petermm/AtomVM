@@ -5842,6 +5842,70 @@ fn base64_padding() {
 }
 
 #[test]
+fn base64_decode_empty_lists_and_out_of_memory() {
+    let decode = |name: &str, input: CompareTerm| BifCall::new(name, vec![BifArg::Term(input)]);
+    let empty_binary_list = || {
+        CompareTerm::List(
+            vec![CompareTerm::Binary(vec![])],
+            Box::new(CompareTerm::Nil),
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            decode("base64:decode/1", CompareTerm::Nil),
+            decode("base64:decode_to_string/1", CompareTerm::Nil),
+            decode("base64:decode/1", empty_binary_list()),
+            decode("base64:decode_to_string/1", empty_binary_list()),
+            decode("base64:decode/1", CompareTerm::Binary(vec![])),
+            decode("base64:decode_to_string/1", CompareTerm::Binary(vec![])),
+        ],
+    });
+    let limited = |name: &str, input: CompareTerm| {
+        let mut call = decode(name, input);
+        call.deny_growth = true;
+        call
+    };
+    let non_empty_list = || {
+        CompareTerm::List(
+            vec![
+                CompareTerm::Int(65),
+                CompareTerm::Int(65),
+                CompareTerm::Int(73),
+                CompareTerm::Int(68),
+            ],
+            Box::new(CompareTerm::Nil),
+        )
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            limited("base64:decode/1", CompareTerm::Nil),
+            limited(
+                "base64:decode/1",
+                CompareTerm::Binary(b"AQID".to_vec()),
+            ),
+            limited(
+                "base64:decode_to_string/1",
+                CompareTerm::Binary(b"AQID".to_vec()),
+            ),
+            limited("base64:decode/1", non_empty_list()),
+            limited("base64:decode_to_string/1", non_empty_list()),
+        ],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
 fn flatten_deep_lists() {
     for levels in 0..=20 {
         for innermost in [CompareTerm::Nil, atom("improper")] {
