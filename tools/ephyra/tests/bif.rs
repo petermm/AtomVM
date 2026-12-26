@@ -20,10 +20,12 @@
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, code_load_binary_cases, code_server_atom_resolver_cases,
-    code_server_import_resolver_cases, compare_term_values, default_atom_names, encode_bif_big,
-    encode_bif_calls, encode_compare_desc, encode_module_beam, encode_module_table_case, ffi,
-    flatten_iolist_bytes, nif_cases, open_port_cases, parse_compare_desc, registered_bif_names,
-    BeamCase, BifArg, BifCall, BifCase, CompareTerm, LiteralSpec, ModuleCorruption,
+    code_server_import_resolver_cases, code_server_literal_resolver_cases, compare_term_values,
+    default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc,
+    encode_literal_chunk_payload, encode_literal_table, encode_module_beam,
+    encode_module_beam_with_chunks, encode_module_table_case, ffi, flatten_iolist_bytes,
+    nif_cases, open_port_cases, parse_compare_desc, registered_bif_names, BeamCase, BifArg,
+    BifCall, BifCase, CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec, ModuleCorruption,
     ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
@@ -947,6 +949,92 @@ struct LoadedModule {
     atoms: Vec<Vec<u8>>,
     /// Imported module atom, function atom and arity, in table order.
     imports: Vec<(Vec<u8>, Vec<u8>, u32)>,
+    /// Literal entries in table order, or `None` when an entry is not a valid term.
+    literals: Vec<Option<LiteralSpec>>,
+}
+
+/// Decodes the external term format subset that `LiteralSpec::encode_etf`
+/// produces.
+fn decode_literal_spec(bytes: &[u8]) -> Option<LiteralSpec> {
+    fn parse(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<LiteralSpec> {
+        if depth > 4 {
+            return None;
+        }
+        let tag = *bytes.get(*pos)?;
+        *pos += 1;
+        match tag {
+            106 => Some(LiteralSpec::Nil),
+            97 => {
+                let value = *bytes.get(*pos)? as i32;
+                *pos += 1;
+                Some(LiteralSpec::Int(value))
+            }
+            98 => {
+                let value = read_be_u32(bytes, *pos)? as i32;
+                *pos += 4;
+                Some(LiteralSpec::Int(value))
+            }
+            119 => {
+                let len = *bytes.get(*pos)? as usize;
+                *pos += 1;
+                let atom = bytes.get(*pos..pos.checked_add(len)?)?.to_vec();
+                *pos += len;
+                Some(LiteralSpec::Atom(atom))
+            }
+            109 => {
+                let len = read_be_u32(bytes, *pos)? as usize;
+                *pos += 4;
+                let data = bytes.get(*pos..pos.checked_add(len)?)?.to_vec();
+                *pos += len;
+                Some(LiteralSpec::Binary(data))
+            }
+            77 => {
+                let len = read_be_u32(bytes, *pos)? as usize;
+                *pos += 4;
+                let trailing_bits = *bytes.get(*pos)?;
+                *pos += 1;
+                let data = bytes.get(*pos..pos.checked_add(len)?)?.to_vec();
+                *pos += len;
+                Some(LiteralSpec::Bitstring {
+                    bytes: data,
+                    trailing_bits,
+                })
+            }
+            104 => {
+                let arity = *bytes.get(*pos)? as usize;
+                *pos += 1;
+                let mut items = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    items.push(parse(bytes, pos, depth + 1)?);
+                }
+                Some(LiteralSpec::Tuple(items))
+            }
+            _ => None,
+        }
+    }
+    if bytes.first() != Some(&131) {
+        return None;
+    }
+    let mut pos = 1usize;
+    let spec = parse(bytes, &mut pos, 0)?;
+    (pos == bytes.len()).then_some(spec)
+}
+
+fn decode_literal_table(table: &[u8]) -> Option<Vec<Option<LiteralSpec>>> {
+    let count = read_be_u32(table, 0)? as usize;
+    if count > (table.len() - 4) / 4 {
+        return None;
+    }
+    let mut pos = 4usize;
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let size = read_be_u32(table, pos)? as usize;
+        pos += 4;
+        let data = table.get(pos..pos.checked_add(size)?)?;
+        pos += size;
+        entries.push(decode_literal_spec(data));
+    }
+    (pos == table.len()).then_some(entries)
 }
 
 fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
@@ -969,6 +1057,8 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     let mut imports_chunk = None;
     let mut funs_chunk = None;
     let mut native_chunk = None;
+    let mut litt_chunk = None;
+    let mut litu_chunk = None;
     let mut pos = 12usize;
     while pos + 8 <= scan_limit {
         let name = beam.get(pos..pos + 4)?;
@@ -982,6 +1072,8 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
             b"ImpT" => imports_chunk = Some(chunk),
             b"FunT" => funs_chunk = Some(chunk),
             b"avmN" => native_chunk = Some(chunk),
+            b"LitT" => litt_chunk = Some(chunk),
+            b"LitU" => litu_chunk = Some(chunk),
             _ => {}
         }
         if size > scan_limit - pos - 8 {
@@ -1119,10 +1211,24 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
             }
         }
     }
+    let literals = if let Some(chunk) = litt_chunk {
+        let payload = chunk_data(chunk)?;
+        let uncompressed_size = read_be_u32(payload, 0)?;
+        if uncompressed_size != 0 {
+            // Compressed literal tables are not generated by the tests that use this parser.
+            return None;
+        }
+        decode_literal_table(payload.get(4..)?)?
+    } else if let Some(chunk) = litu_chunk {
+        decode_literal_table(chunk_data(chunk)?)?
+    } else {
+        Vec::new()
+    };
     Some(LoadedModule {
         name: module_name,
         atoms,
         imports: import_entries,
+        literals,
     })
 }
 
@@ -1927,6 +2033,28 @@ fn model(
                 return error("badarg");
             }
             value(Atom(module.atoms[index as usize - 1].clone()))
+        }
+        "code_server:literal_resolver/2" => {
+            let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = small_int(index) else {
+                return error("badarg");
+            };
+            let Some(module) = process
+                .loaded_modules
+                .iter()
+                .find(|loaded| loaded.name == *module_name)
+            else {
+                return error("badarg");
+            };
+            if index < 0 || index as usize >= module.literals.len() {
+                return error("badarg");
+            }
+            match &module.literals[index as usize] {
+                Some(spec) => value(spec.to_compare_term()),
+                None => error("out_of_memory"),
+            }
         }
         "code_server:import_resolver/2" => {
             let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
@@ -3452,6 +3580,11 @@ fn code_server_atom_resolver_cases_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = code_server_literal_resolver_cases())]
+fn code_server_literal_resolver_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
 #[test]
 fn code_load_binary_validates_generated_module_tables() {
     let module = ModuleTableCase {
@@ -3828,6 +3961,151 @@ fn code_server_atom_resolver_reloads_module_atoms() {
             query(2),
             query(3),
             query(4),
+        ],
+    });
+}
+
+#[test]
+fn code_server_literal_resolver_matches_literal_table() {
+    let terms = vec![
+        LiteralSpec::Nil,
+        LiteralSpec::Int(-5),
+        LiteralSpec::Int(1000),
+        LiteralSpec::Atom(b"ok".to_vec()),
+        LiteralSpec::Binary(b"data".to_vec()),
+        LiteralSpec::Bitstring {
+            bytes: vec![0xAA, 0x03],
+            trailing_bits: 2,
+        },
+        LiteralSpec::Tuple(vec![
+            LiteralSpec::Atom(b"a".to_vec()),
+            LiteralSpec::Int(256),
+        ]),
+    ];
+    let entries: Vec<Vec<u8>> = terms.iter().map(LiteralSpec::encode_etf).collect();
+    let table = encode_literal_table(&entries);
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitU",
+        data: encode_literal_chunk_payload(LiteralChunkKind::LitU, &table),
+    }]);
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"m"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(beam)),
+        ],
+    );
+    let query = |module: BifArg, index: BifArg| {
+        BifCall::new("code_server:literal_resolver/2", vec![module, index])
+    };
+    let index = |value: i64| BifArg::Term(CompareTerm::Int(value));
+    let mut calls = vec![load];
+    for i in 0..terms.len() as i64 {
+        calls.push(query(BifArg::atom(b"m"), index(i)));
+    }
+    calls.extend([
+        query(BifArg::atom(b"m"), index(7)),
+        query(BifArg::atom(b"m"), index(-1)),
+        query(BifArg::atom(b"m"), index(1 << 32)),
+        query(BifArg::atom(b"m"), index((1 << 32) + 5)),
+        query(BifArg::atom(b"m"), index(1 << 59)),
+        query(
+            BifArg::atom(b"m"),
+            BifArg::Big(Big::power_of_two(64, 0)),
+        ),
+        query(
+            BifArg::atom(b"m"),
+            BifArg::Term(CompareTerm::Float(1.0f64.to_bits())),
+        ),
+        query(BifArg::atom(b"m"), BifArg::atom(b"zero")),
+        query(BifArg::atom(b"missing_module"), index(0)),
+        query(BifArg::Term(CompareTerm::Int(1)), index(0)),
+    ]);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+}
+
+#[test]
+fn code_server_literal_resolver_handles_missing_and_uncompressed_tables() {
+    let load = |beam: Vec<u8>| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam)),
+            ],
+        )
+    };
+    let query = |module: &[u8], index: i64| {
+        BifCall::new(
+            "code_server:literal_resolver/2",
+            vec![
+                BifArg::atom(module),
+                BifArg::Term(CompareTerm::Int(index)),
+            ],
+        )
+    };
+    let table = encode_literal_table(&[LiteralSpec::Atom(b"ok".to_vec()).encode_etf()]);
+    let lit_t = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitT",
+        data: encode_literal_chunk_payload(LiteralChunkKind::LitTUncompressed, &table),
+    }]);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(encode_module_beam_with_chunks(Vec::new())),
+            query(b"m", 0),
+            query(b"m", -1),
+            query(b"m", 1 << 32),
+            load(lit_t),
+            query(b"m", 0),
+            query(b"m", 1),
+            query(b"missing_module", 0),
+            query(b"m", 1 << 32),
+        ],
+    });
+}
+
+#[test]
+fn code_server_literal_resolver_reports_invalid_literals() {
+    let entries = vec![
+        Vec::new(),
+        LiteralSpec::Atom(b"ok".to_vec()).encode_etf(),
+        vec![131, 97],
+    ];
+    let table = encode_literal_table(&entries);
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitU",
+        data: encode_literal_chunk_payload(LiteralChunkKind::LitU, &table),
+    }]);
+    let query = |index: i64| {
+        BifCall::new(
+            "code_server:literal_resolver/2",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Int(index)),
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"m"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            query(0),
+            query(1),
+            query(2),
+            query(3),
         ],
     });
 }
