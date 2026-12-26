@@ -32,5 +32,12 @@ path() ->
 
 start() ->
     AVM = path(),
-    erlang:display(atomvm:add_avm_pack_file(AVM, [])),
+    ok =
+        try atomvm:add_avm_pack_file(AVM, [{name, 42}]) of
+            _ -> unexpected_success
+        catch
+            error:badarg -> ok
+        end,
+    false = lists:member({<<"export_test_module">>, undefined, false}, code:all_available()),
+    ok = atomvm:add_avm_pack_file(AVM, []),
     export_test_module:exported_func(4).

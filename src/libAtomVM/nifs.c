@@ -5979,13 +5979,14 @@ static term nif_atomvm_add_avm_pack_file(Context *ctx, int argc, term argv[])
 
     struct AVMPackData *avmpack_data;
     enum OpenAVMResult result = sys_open_avm_from_file(ctx->global, abs, &avmpack_data);
+    free(abs);
     if (UNLIKELY(result != AVM_OPEN_OK)) {
-        free(abs);
         return open_avm_error_tuple(ctx, result);
     }
 
     term name = interop_kv_get_value_default(opts, ATOM_STR("\x4", "name"), UNDEFINED_ATOM, ctx->global);
     if (!term_is_atom(name)) {
+        avmpack_data_destroy(avmpack_data, ctx->global);
         RAISE_ERROR(BADARG_ATOM);
     }
 
