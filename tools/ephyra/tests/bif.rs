@@ -2160,6 +2160,12 @@ fn model(
             module.native_code = true;
             value(atom("ok"))
         }
+        "code_server:resume/2" => match &args[0] {
+            BifArg::Term(Pid(id)) if *id >= 1 && *id <= process.last_process_id => {
+                boolean(true)
+            }
+            _ => error("badarg"),
+        },
         "code_server:is_loaded/1" => {
             let BifArg::Term(Atom(module_name)) = &args[0] else {
                 return error("badarg");
@@ -4913,6 +4919,31 @@ fn code_server_is_loaded_does_not_load_from_avm_pack() {
     check(&BifCase {
         ref_ticks: 0,
         calls: vec![add, query(), module_loaded, query()],
+    });
+}
+
+#[test]
+fn code_server_resume_validates_pid_and_accepts_results() {
+    let resume = |pid: CompareTerm, result: CompareTerm| {
+        BifCall::new(
+            "code_server:resume/2",
+            vec![BifArg::Term(pid), BifArg::Term(result)],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            resume(CompareTerm::Pid(1), atom("ok")),
+            resume(CompareTerm::Pid(1), atom("undef")),
+            resume(CompareTerm::Pid(1), atom("resume_error")),
+            resume(CompareTerm::Pid(1), CompareTerm::Nil),
+            resume(CompareTerm::Pid(2), atom("ok")),
+            resume(CompareTerm::Pid(0), atom("ok")),
+            resume(CompareTerm::Port(1), atom("ok")),
+            resume(CompareTerm::Ref(100), atom("ok")),
+            resume(CompareTerm::Int(1), atom("ok")),
+            resume(CompareTerm::ExternalPid, atom("ok")),
+        ],
     });
 }
 

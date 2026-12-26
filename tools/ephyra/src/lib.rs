@@ -12720,7 +12720,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 201] = [
+pub const NIF_NAMES: [&str; 202] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12761,6 +12761,7 @@ pub const NIF_NAMES: [&str; 201] = [
     "code_server:import_resolver/2",
     "code_server:is_loaded/1",
     "code_server:literal_resolver/2",
+    "code_server:resume/2",
     "code_server:set_native_code/3",
     "code_server:type_resolver/2",
     "console:print/1",
@@ -14025,6 +14026,22 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             };
             vec![module, index]
         }
+        "code_server:resume/2" => {
+            let pid = match g.index(8) {
+                0..=4 => CompareTerm::Pid(1),
+                5 => CompareTerm::Pid(2),
+                6 => CompareTerm::Pid(0),
+                7 => CompareTerm::Port(1),
+                _ => CompareTerm::Int(g.int(-1i64..=2)),
+            };
+            let result = match g.index(6) {
+                0..=3 => type_atom(b"ok"),
+                4 => type_atom(b"undef"),
+                5 => type_atom(b"resume_error"),
+                _ => CompareTerm::Nil,
+            };
+            vec![BifArg::Term(pid), BifArg::Term(result)]
+        }
         "code_server:set_native_code/3" => {
             let module = match g.index(8) {
                 0..=4 => BifArg::atom(*g.pick(&[&b"loaded"[..], b"ephyra_loaded", b"missing"])),
@@ -14842,6 +14859,7 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "code:all_available/0",
             "code:all_loaded/0",
             "code_server:is_loaded/1",
+            "code_server:resume/2",
             "erlang:loaded/0",
         ];
         // open_port creates a live process id, which the stateful calls do not
