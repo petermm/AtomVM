@@ -369,7 +369,7 @@ void globalcontext_init_process(GlobalContext *glb, Context *ctx);
  * @param glb the global context, each registered process will be globally available for that context.
  * @param atom_index the atom table index.
  * @param local_pid_or_port the local pid or port
- * @returns \c true if the process was registered, \c false if another process with the same name already existed
+ * @returns \c true on success, \c false if the name, pid or port was already registered
  */
 bool globalcontext_register_process(GlobalContext *glb, int atom_index, term local_pid_or_port);
 

@@ -1285,14 +1285,18 @@ static term nif_erlang_register_2(Context *ctx, int argc, term argv[])
     int atom_index = term_to_atom_index(reg_name_term);
     int32_t pid = term_to_local_process_id(pid_or_port_term);
 
-    // pid must be existing, not already registered, and not the atom undefined.
-    if (UNLIKELY(!globalcontext_process_exists(ctx->global, pid))
-        || globalcontext_get_registered_process(ctx->global, atom_index) != UNDEFINED_ATOM
-        || reg_name_term == UNDEFINED_ATOM) {
+    if (UNLIKELY(reg_name_term == UNDEFINED_ATOM)) {
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    globalcontext_register_process(ctx->global, atom_index, pid_or_port_term);
+    // Keep the target alive until registration, taking locks in the same
+    // order as context_destroy when it removes the process and its name.
+    Context *target = globalcontext_get_process_lock(ctx->global, pid);
+    bool registered = target && globalcontext_register_process(ctx->global, atom_index, pid_or_port_term);
+    globalcontext_get_process_unlock(ctx->global, target);
+    if (UNLIKELY(!registered)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
 
     return TRUE_ATOM;
 }
