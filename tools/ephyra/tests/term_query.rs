@@ -5,8 +5,8 @@
 //! The subtle cases are the integer predicates: immediates are the i64
 //! range shifted right by 4, so sign/uint8 predicates only see immediate
 //! integers, boxed integers are the complement, and int32/int64 range
-//! predicates span both representations. Descriptors cannot build external
-//! terms, functions or refc binaries, so those predicates are constant.
+//! predicates span both representations. Descriptors cannot build functions
+//! or refc binaries, so those predicates are constant.
 
 use atomvm_ephyra::{
     encode_term_query_ops, ffi, term_query_cases, CompareTerm, TermQueryCase, TermQueryOp,
@@ -129,6 +129,9 @@ fn predicate(kind: u8, term: &CompareTerm) -> bool {
         CompareTerm::Tuple(_) => matches!(kind, TQ_IS_TUPLE | TQ_IS_BOXED),
         CompareTerm::List(_, _) => matches!(kind, TQ_IS_NONEMPTY_LIST | TQ_IS_LIST),
         CompareTerm::Map(_) => matches!(kind, TQ_IS_MAP | TQ_IS_BOXED),
+        CompareTerm::DistHandle => matches!(kind, TQ_IS_BOXED),
+        CompareTerm::ExternalPid => matches!(kind, TQ_IS_PID | TQ_IS_BOXED),
+        CompareTerm::ExternalRef => matches!(kind, TQ_IS_REFERENCE | TQ_IS_BOXED),
     }
 }
 

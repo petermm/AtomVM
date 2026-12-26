@@ -2724,6 +2724,8 @@ const COMPARE_DESC_REF: u8 = 10;
 const COMPARE_DESC_PID: u8 = 11;
 const COMPARE_DESC_PORT: u8 = 12;
 const COMPARE_DESC_DIST_HANDLE: u8 = 13;
+const COMPARE_DESC_EXTERNAL_PID: u8 = 14;
+const COMPARE_DESC_EXTERNAL_REF: u8 = 15;
 
 /// A term model that mirrors the ordering implemented by `term_compare`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2737,6 +2739,10 @@ pub enum CompareTerm {
     Port(u32),
     /// A resource handle of the shim's generated dist connection.
     DistHandle,
+    /// A fixed external pid on the shim's generated dist node.
+    ExternalPid,
+    /// A fixed external reference on the shim's generated dist node.
+    ExternalRef,
     Binary(Vec<u8>),
     Bitstring { bytes: Vec<u8>, bits: usize },
     Tuple(Vec<CompareTerm>),
@@ -2750,9 +2756,9 @@ impl CompareTerm {
             CompareTerm::Int(_) => 1,
             CompareTerm::Float(_) => 2,
             CompareTerm::Atom(_) => 3,
-            CompareTerm::Ref(_) => 4,
+            CompareTerm::Ref(_) | CompareTerm::ExternalRef => 4,
             CompareTerm::Port(_) => 6,
-            CompareTerm::Pid(_) => 7,
+            CompareTerm::Pid(_) | CompareTerm::ExternalPid => 7,
             CompareTerm::Tuple(_) => 8,
             CompareTerm::Map(_) => 9,
             CompareTerm::Nil => 10,
@@ -2895,6 +2901,12 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
             a_low.cmp(&b_low).then_with(|| (*a >> 32).cmp(&(*b >> 32)))
         }
         (CompareTerm::Pid(a), CompareTerm::Pid(b)) => a.cmp(b),
+        (CompareTerm::Pid(_), CompareTerm::ExternalPid)
+        | (CompareTerm::Ref(_), CompareTerm::ExternalRef) => Ordering::Less,
+        (CompareTerm::ExternalPid, CompareTerm::Pid(_))
+        | (CompareTerm::ExternalRef, CompareTerm::Ref(_)) => Ordering::Greater,
+        (CompareTerm::ExternalPid, CompareTerm::ExternalPid)
+        | (CompareTerm::ExternalRef, CompareTerm::ExternalRef) => Ordering::Equal,
         (CompareTerm::Port(a), CompareTerm::Port(b)) => a.cmp(b),
         (CompareTerm::DistHandle, CompareTerm::DistHandle) => Ordering::Equal,
         (CompareTerm::Binary(a), CompareTerm::Binary(b)) => {
@@ -3058,6 +3070,8 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
             Some(CompareTerm::Port(id as u32))
         }
         COMPARE_DESC_DIST_HANDLE => Some(CompareTerm::DistHandle),
+        COMPARE_DESC_EXTERNAL_PID => Some(CompareTerm::ExternalPid),
+        COMPARE_DESC_EXTERNAL_REF => Some(CompareTerm::ExternalRef),
         _ => None,
     }
 }
@@ -3160,6 +3174,8 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
             out.extend_from_slice(&(*id as u64).to_le_bytes());
         }
         CompareTerm::DistHandle => out.push(COMPARE_DESC_DIST_HANDLE),
+        CompareTerm::ExternalPid => out.push(COMPARE_DESC_EXTERNAL_PID),
+        CompareTerm::ExternalRef => out.push(COMPARE_DESC_EXTERNAL_REF),
     }
 }
 
@@ -3664,6 +3680,20 @@ pub fn compare_term_heap_words(term: &CompareTerm, term_bytes: usize) -> u64 {
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_) => 0,
         CompareTerm::DistHandle => 2,
+        CompareTerm::ExternalPid => {
+            if term_bytes == 8 {
+                3
+            } else {
+                5
+            }
+        }
+        CompareTerm::ExternalRef => {
+            if term_bytes == 8 {
+                4
+            } else {
+                6
+            }
+        }
         CompareTerm::Int(value) => {
             if term_bytes == 8 {
                 if (-(1i64 << 59)..(1i64 << 59)).contains(value) {
@@ -3849,7 +3879,10 @@ fn compare_term_platform_independent(term: &CompareTerm) -> bool {
         CompareTerm::Int(_) => {
             compare_term_heap_words(term, 4) == compare_term_heap_words(term, 8)
         }
-        CompareTerm::Float(_) | CompareTerm::Ref(_) => false,
+        CompareTerm::Float(_)
+        | CompareTerm::Ref(_)
+        | CompareTerm::ExternalPid
+        | CompareTerm::ExternalRef => false,
         CompareTerm::Binary(_) | CompareTerm::Bitstring { .. } => {
             compare_term_heap_words(term, 4) == compare_term_heap_words(term, 8)
                 && compare_term_refc_count(term, 4) == compare_term_refc_count(term, 8)
@@ -14849,8 +14882,28 @@ fn gen_spawn_request_tuple(g: &mut Source, arity: usize) -> CompareTerm {
         3 => CompareTerm::Ref(g.int(0u64..=2)),
         _ => CompareTerm::DistHandle,
     };
-    let request_opts = if matches!(dhandle, CompareTerm::DistHandle) {
-        CompareTerm::Nil
+    let valid_handle = matches!(dhandle, CompareTerm::DistHandle);
+    let request_monitor = valid_handle && g.bool_with(0.4);
+    let request_opts = if valid_handle {
+        if request_monitor {
+            if g.bool_with(0.5) {
+                nif_list(vec![type_atom(b"monitor")], CompareTerm::Nil)
+            } else {
+                nif_list(
+                    vec![CompareTerm::Tuple(vec![
+                        type_atom(b"monitor"),
+                        type_atom(b"true"),
+                    ])],
+                    CompareTerm::Nil,
+                )
+            }
+        } else {
+            match g.index(3) {
+                0 | 1 => CompareTerm::Nil,
+                2 => nif_list(vec![type_atom(b"link")], CompareTerm::Nil),
+                _ => type_atom(b"bad"),
+            }
+        }
     } else {
         match g.index(4) {
             0 => CompareTerm::Nil,
@@ -14859,14 +14912,24 @@ fn gen_spawn_request_tuple(g: &mut Source, arity: usize) -> CompareTerm {
             _ => type_atom(b"bad"),
         }
     };
-    let mut parts = vec![
-        dhandle,
+    let request_ref = if request_monitor {
+        CompareTerm::ExternalRef
+    } else {
         match g.index(3) {
             0 => CompareTerm::Ref(g.int(0u64..=2)),
             1 => type_atom(b"ref"),
             _ => CompareTerm::Int(g.int(-1i64..=2)),
-        },
-        CompareTerm::Pid(g.int(1u32..=3)),
+        }
+    };
+    let request_from = if request_monitor {
+        CompareTerm::ExternalPid
+    } else {
+        CompareTerm::Pid(g.int(1u32..=3))
+    };
+    let mut parts = vec![
+        dhandle,
+        request_ref,
+        request_from,
         match g.index(4) {
             0..=1 => CompareTerm::Pid(g.int(1u32..=3)),
             2 => type_atom(b"leader"),

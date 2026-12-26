@@ -182,7 +182,9 @@ pub fn encode_etf(term: &CompareTerm, out: &mut Vec<u8>) {
         CompareTerm::Ref(_)
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_)
-        | CompareTerm::DistHandle => {
+        | CompareTerm::DistHandle
+        | CompareTerm::ExternalPid
+        | CompareTerm::ExternalRef => {
             unreachable!("not a literal: {term:?}")
         }
     }

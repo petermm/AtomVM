@@ -63,6 +63,21 @@ fn estimate_model(term: &CompareTerm) -> u64 {
         }
         CompareTerm::Float(_) => 2,
         CompareTerm::Ref(_) => 2,
+        CompareTerm::DistHandle => 4,
+        CompareTerm::ExternalPid => {
+            if std::mem::size_of::<usize>() == 8 {
+                3
+            } else {
+                5
+            }
+        }
+        CompareTerm::ExternalRef => {
+            if std::mem::size_of::<usize>() == 8 {
+                4
+            } else {
+                6
+            }
+        }
         CompareTerm::Binary(bytes) => binary_estimate(bytes.len()),
         CompareTerm::Bitstring { bytes, .. } => {
             // Sub-binary (header, length, packed offset, ref: 4 words) plus

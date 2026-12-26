@@ -1441,6 +1441,8 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_PID 11
 #define AVM_SHIM_DESC_PORT 12
 #define AVM_SHIM_DESC_DIST_HANDLE 13
+#define AVM_SHIM_DESC_EXTERNAL_PID 14
+#define AVM_SHIM_DESC_EXTERNAL_REF 15
 #define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
 
 // A connection resource for the BIF shim, created on demand by a descriptor
@@ -1636,6 +1638,16 @@ static bool avm_shim_external_desc_heap_bound(
             }
             avm_shim_dist_handle_seen = true;
             return avm_shim_add_heap_bound(bound, TERM_BOXED_REFERENCE_RESOURCE_SIZE);
+        case AVM_SHIM_DESC_EXTERNAL_PID:
+            if (!allow_special) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, EXTERNAL_PID_SIZE);
+        case AVM_SHIM_DESC_EXTERNAL_REF:
+            if (!allow_special) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, EXTERNAL_REF_SIZE(3));
         default:
             return false;
     }
@@ -1826,6 +1838,21 @@ static term avm_shim_build_external_desc(
                 return term_invalid_term();
             }
             return term_from_resource(avm_shim_bif_dist_connection, heap);
+        case AVM_SHIM_DESC_EXTERNAL_PID: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            term node = globalcontext_make_atom(glb, ATOM_STR("\xD", "ephyra@nohost"));
+            return term_make_external_process_id(node, 77, 1, 7, heap);
+        }
+        case AVM_SHIM_DESC_EXTERNAL_REF: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            term node = globalcontext_make_atom(glb, ATOM_STR("\xD", "ephyra@nohost"));
+            const uint32_t words[3] = { 1, 2, 3 };
+            return term_make_external_reference(node, 3, words, 7, heap);
+        }
         default:
             return term_invalid_term();
     }

@@ -113,7 +113,45 @@ fn non_negative(term: &CompareTerm) -> Option<i64> {
 enum Request {
     None,
     Invalid,
-    Valid,
+    Valid { remote_monitor: bool },
+}
+
+/// The value `interop_proplist_get_value` returns for `monitor`, with
+/// `None` standing for the `[]` default.
+fn proplist_monitor(term: &CompareTerm) -> Option<CompareTerm> {
+    let mut t = term;
+    loop {
+        let CompareTerm::List(heads, tail) = t else {
+            return None;
+        };
+        for head in heads {
+            match head {
+                CompareTerm::Atom(name) if name.as_slice() == b"monitor" => {
+                    return Some(CompareTerm::Atom(b"true".to_vec()));
+                }
+                CompareTerm::Tuple(parts)
+                    if matches!(
+                        parts.as_slice(),
+                        [CompareTerm::Atom(key), _] if key.as_slice() == b"monitor"
+                    ) =>
+                {
+                    let [_, value] = parts.as_slice() else {
+                        unreachable!()
+                    };
+                    return Some(value.clone());
+                }
+                _ => {}
+            }
+        }
+        t = tail;
+    }
+}
+
+fn request_has_monitor(request_opts: &CompareTerm) -> bool {
+    match proplist_monitor(request_opts) {
+        None | Some(CompareTerm::Nil) => false,
+        Some(_) => true,
+    }
 }
 
 struct SpawnOptions {
@@ -221,7 +259,10 @@ fn spawn_options(term: &CompareTerm) -> Result<SpawnOptions, &'static str> {
                         }
                         if request == Request::None {
                             request = if matches!(parts.first(), Some(CompareTerm::DistHandle)) {
-                                Request::Valid
+                                let remote_monitor = parts
+                                    .get(4)
+                                    .is_some_and(request_has_monitor);
+                                Request::Valid { remote_monitor }
                             } else {
                                 Request::Invalid
                             };
@@ -375,8 +416,13 @@ impl State {
                 if options.request == Request::Invalid {
                     return Err("badarg");
                 }
-                if options.request == Request::Valid && !options.monitor {
-                    return Ok(CompareTerm::Pid(id));
+                if let Request::Valid { remote_monitor } = options.request {
+                    if !options.monitor {
+                        if remote_monitor {
+                            self.ref_ticks += 1;
+                        }
+                        return Ok(CompareTerm::Pid(id));
+                    }
                 }
                 Ok(self.spawn_result(id, options.monitor))
             }
@@ -399,8 +445,13 @@ impl State {
                 if options.request == Request::Invalid {
                     return Err("badarg");
                 }
-                if options.request == Request::Valid && !options.monitor {
-                    return Ok(CompareTerm::Pid(id));
+                if let Request::Valid { remote_monitor } = options.request {
+                    if !options.monitor {
+                        if remote_monitor {
+                            self.ref_ticks += 1;
+                        }
+                        return Ok(CompareTerm::Pid(id));
+                    }
                 }
                 Ok(self.spawn_result(id, options.monitor))
             }
@@ -409,9 +460,8 @@ impl State {
     }
 }
 
-#[ephyra::test(gen = spawn_cases())]
-fn spawn_opt_matches_model(case: BifCase) {
-    let results = run(&case);
+fn check(case: &BifCase) {
+    let results = run(case);
     let mut state = State::new(case.ref_ticks);
     let mut expected = Vec::new();
     for call in &case.calls {
@@ -444,4 +494,81 @@ fn spawn_opt_matches_model(case: BifCase) {
             ),
         }
     }
+}
+
+#[ephyra::test(gen = spawn_cases())]
+fn spawn_opt_matches_model(case: BifCase) {
+    check(&case);
+}
+
+fn list(items: Vec<CompareTerm>) -> CompareTerm {
+    CompareTerm::List(items, Box::new(CompareTerm::Nil))
+}
+
+fn probe_pack_calls() -> Vec<BifCall> {
+    let options = list(vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])]);
+    vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(nif_probe_pack(false))),
+                BifArg::Term(options),
+            ],
+        ),
+        BifCall::new(
+            "code:ensure_loaded/1",
+            vec![BifArg::atom(b"ephyra_probe")],
+        ),
+    ]
+}
+
+fn spawn_request_call(request_opts: CompareTerm, mut outer_options: Vec<CompareTerm>) -> BifCall {
+    let request = CompareTerm::Tuple(vec![
+        atom("request"),
+        CompareTerm::Tuple(vec![
+            CompareTerm::DistHandle,
+            CompareTerm::ExternalRef,
+            CompareTerm::ExternalPid,
+            CompareTerm::Pid(1),
+            request_opts,
+        ]),
+    ]);
+    let mut options = vec![request];
+    options.append(&mut outer_options);
+    BifCall::new(
+        "erlang:spawn_opt/4",
+        vec![
+            BifArg::atom(b"ephyra_probe"),
+            BifArg::atom(b"probe"),
+            BifArg::Term(list(vec![CompareTerm::Int(1)])),
+            BifArg::Term(list(options)),
+        ],
+    )
+}
+
+#[test]
+fn spawn_request_monitor_uses_dist_monitor() {
+    for request_opts in [
+        list(vec![atom("monitor")]),
+        list(vec![CompareTerm::Tuple(vec![atom("monitor"), atom("true")])]),
+    ] {
+        let mut calls = probe_pack_calls();
+        calls.push(spawn_request_call(request_opts, Vec::new()));
+        // The remote monitor takes a reference tick before a local spawn monitor.
+        calls.push(spawn_request_call(CompareTerm::Nil, vec![atom("monitor")]));
+        check(&BifCase { ref_ticks: 0, calls });
+    }
+    // A nil monitor value in the request options does not create a monitor.
+    let mut calls = probe_pack_calls();
+    let nil_monitor = list(vec![CompareTerm::Tuple(vec![
+        atom("monitor"),
+        CompareTerm::Nil,
+    ])]);
+    calls.push(spawn_request_call(nil_monitor, Vec::new()));
+    calls.push(spawn_request_call(CompareTerm::Nil, vec![atom("monitor")]));
+    check(&BifCase { ref_ticks: 0, calls });
+    // An outer monitor returns the local spawn monitor tuple and skips dist_monitor.
+    let mut calls = probe_pack_calls();
+    calls.push(spawn_request_call(list(vec![atom("monitor")]), vec![atom("monitor")]));
+    check(&BifCase { ref_ticks: 0, calls });
 }
