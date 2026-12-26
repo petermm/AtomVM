@@ -6866,23 +6866,26 @@ static term nif_code_load_abs(Context *ctx, int argc, term argv[])
     }
     strcpy(path, abs);
     strcat(path, ".beam");
-
-    Module *new_module = sys_load_module_from_file(ctx->global, path);
     free(abs);
-    free(path);
-    if (IS_NULL_PTR(new_module)) {
+
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
+        free(path);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
+    Module *new_module = sys_load_module_from_file(ctx->global, path);
+    free(path);
+    if (IS_NULL_PTR(new_module)) {
+        return ERROR_ATOM;
+    }
+
     if (UNLIKELY(globalcontext_insert_module(ctx->global, new_module) < 0)) {
+        module_destroy(new_module);
         return ERROR_ATOM;
     }
 
     term module_name = module_get_atom_term_by_id(new_module, 1);
 
-    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
     term result = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(result, 0, MODULE_ATOM);
     term_put_tuple_element(result, 1, module_name);

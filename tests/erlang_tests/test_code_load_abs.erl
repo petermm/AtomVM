@@ -38,5 +38,30 @@ start() ->
             "BEAM" ->
                 "code_load/export_test_module"
         end,
+    ok = test_load_abs_errors(),
     {module, export_test_module} = code:load_abs(Path),
     export_test_module:exported_func(4).
+
+test_load_abs_errors() ->
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            % Loading a missing or invalid beam returns error.
+            error = code:load_abs("code_load/non_existent_module"),
+            error = code:load_abs(""),
+            ok = expect_badarg(fun() -> code:load_abs(123) end),
+            ok = expect_badarg(fun() -> code:load_abs(<<"/tmp/module">>) end),
+            ok = expect_badarg(fun() -> code:load_abs([a]) end),
+            ok = expect_badarg(fun() -> code:load_abs([256]) end),
+            ok = expect_badarg(fun() -> code:load_abs([1 | 2]) end),
+            ok;
+        _ ->
+            ok
+    end.
+
+expect_badarg(Fun) ->
+    try
+        Fun(),
+        error(should_have_failed)
+    catch
+        error:badarg -> ok
+    end.
