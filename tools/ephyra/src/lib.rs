@@ -12554,10 +12554,11 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 169] = [
+pub const NIF_NAMES: [&str; 186] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
+    "atomvm:get_creation/0",
     "atomvm:get_start_beam/1",
     "atomvm:read_priv/2",
     "base64:decode/1",
@@ -12587,6 +12588,8 @@ pub const NIF_NAMES: [&str; 169] = [
     "code:all_loaded/0",
     "code:ensure_loaded/1",
     "code:get_object_code/1",
+    "erlang:display_string/1",
+    "erlang:display_string/2",
     "erlang:!/2",
     "erlang:++/2",
     "erlang:--/2",
@@ -12610,6 +12613,8 @@ pub const NIF_NAMES: [&str; 169] = [
     "erlang:delete_element/2",
     "erlang:demonitor/1",
     "erlang:demonitor/2",
+    "erlang:erase/0",
+    "erlang:erase/1",
     "erlang:error/1",
     "erlang:error/2",
     "erlang:error/3",
@@ -12623,6 +12628,7 @@ pub const NIF_NAMES: [&str; 169] = [
     "erlang:function_exported/3",
     "erlang:garbage_collect/0",
     "erlang:garbage_collect/1",
+    "erlang:get/0",
     "erlang:get_module_info/1",
     "erlang:get_module_info/2",
     "erlang:group_leader/0",
@@ -12644,18 +12650,23 @@ pub const NIF_NAMES: [&str; 169] = [
     "erlang:list_to_integer/2",
     "erlang:list_to_tuple/1",
     "erlang:loaded/0",
+    "erlang:localtime/0",
+    "erlang:localtime/1",
     "erlang:make_fun/3",
     "erlang:make_ref/0",
     "erlang:make_tuple/2",
     "erlang:module_loaded/1",
     "erlang:monitor/2",
     "erlang:monitor/3",
+    "erlang:monotonic_time/0",
+    "erlang:monotonic_time/1",
     "erlang:nif_error/1",
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
     "erlang:process_flag/2",
     "erlang:process_info/2",
     "erlang:processes/0",
+    "erlang:put/2",
     "erlang:raise/3",
     "erlang:ref_to_list/1",
     "erlang:register/2",
@@ -12663,11 +12674,15 @@ pub const NIF_NAMES: [&str; 169] = [
     "erlang:setelement/3",
     "erlang:split_binary/2",
     "erlang:system_info/1",
+    "erlang:system_time/0",
+    "erlang:system_time/1",
     "erlang:term_to_binary/1",
     "erlang:term_to_binary/2",
     "erlang:throw/1",
+    "erlang:timestamp/0",
     "erlang:tuple_to_list/1",
     "erlang:unalias/1",
+    "erlang:universaltime/0",
     "erlang:unlink/1",
     "erlang:unregister/1",
     "erlang:whereis/1",
@@ -12719,6 +12734,8 @@ pub const NIF_NAMES: [&str; 169] = [
     "math:tan/1",
     "math:tanh/1",
     "os:getenv/1",
+    "os:system_time/0",
+    "os:system_time/1",
     "unicode:characters_to_binary/1",
     "unicode:characters_to_binary/2",
     "unicode:characters_to_binary/3",
@@ -12991,6 +13008,20 @@ pub fn nif_probe_pack(start: bool) -> Vec<u8> {
         flag_value: 0,
         name_query: vec![],
     })
+}
+
+fn gen_dict_bif_key(g: &mut Source) -> CompareTerm {
+    match g.index(12) {
+        0..=3 => type_atom(b"a"),
+        4..=5 => type_atom(b"b"),
+        6 => CompareTerm::Int(0),
+        7 => CompareTerm::Int(1),
+        8 => CompareTerm::Float(1.0f64.to_bits()),
+        9 => CompareTerm::Float(0.0f64.to_bits()),
+        10 => type_atom(b"undefined"),
+        11 => CompareTerm::Binary(vec![0]),
+        _ => CompareTerm::Tuple(vec![type_atom(b"k")]),
+    }
 }
 
 fn gen_ets_bif_key(g: &mut Source) -> CompareTerm {
@@ -13510,12 +13541,83 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         }
         "code:all_available/0"
         | "code:all_loaded/0"
+        | "atomvm:get_creation/0"
         | "erlang:alias/0"
+        | "erlang:erase/0"
+        | "erlang:get/0"
+        | "erlang:localtime/0"
         | "erlang:make_ref/0"
+        | "erlang:monotonic_time/0"
+        | "erlang:system_time/0"
+        | "os:system_time/0"
         | "erlang:loaded/0"
         | "erlang:garbage_collect/0"
         | "erlang:group_leader/0"
-        | "erlang:processes/0" => vec![],
+        | "erlang:processes/0"
+        | "erlang:timestamp/0"
+        | "erlang:universaltime/0" => vec![],
+        "erlang:put/2" => vec![
+            BifArg::Term(gen_dict_bif_key(g)),
+            BifArg::Term(gen_compare_term(g, 1)),
+        ],
+        "erlang:erase/1" => vec![BifArg::Term(gen_dict_bif_key(g))],
+        "erlang:monotonic_time/1" | "erlang:system_time/1" | "os:system_time/1" => {
+            let units = [
+                b"second".as_slice(),
+                b"millisecond",
+                b"microsecond",
+                b"nanosecond",
+                b"native",
+            ];
+            let unit = match g.index(10) {
+                0..=7 => type_atom(g.pick(&units)),
+                8 => type_atom(b"minute"),
+                9 => type_atom(b"bad"),
+                _ => CompareTerm::Int(g.int(0i64..=2)),
+            };
+            vec![BifArg::Term(unit)]
+        }
+        "erlang:localtime/1" => {
+            let text = b"UTC"
+                .iter()
+                .map(|byte| CompareTerm::Int((*byte).into()))
+                .collect();
+            let arg = match g.index(10) {
+                0..=2 => nif_list(text, CompareTerm::Nil),
+                3..=4 => CompareTerm::Binary(b"UTC".to_vec()),
+                5 => CompareTerm::Nil,
+                6 => CompareTerm::Binary(vec![]),
+                7 => nif_list(vec![CompareTerm::Int(256)], CompareTerm::Nil),
+                8 => nif_list(vec![CompareTerm::Int(-1)], CompareTerm::Nil),
+                9 => type_atom(b"utc"),
+                _ => CompareTerm::Int(1),
+            };
+            vec![BifArg::Term(arg)]
+        }
+        "erlang:display_string/1" | "erlang:display_string/2" => {
+            let device = if g.bool_with(0.1) {
+                type_atom(b"bad")
+            } else if g.bool_with(0.5) {
+                type_atom(b"stdout")
+            } else {
+                type_atom(b"stderr")
+            };
+            let string = match g.index(10) {
+                0..=3 => CompareTerm::Binary(vec![]),
+                4 => CompareTerm::Binary(vec![b'a']),
+                5..=6 => CompareTerm::Nil,
+                7 => nif_list(vec![CompareTerm::Int(65)], CompareTerm::Nil),
+                8 => nif_list(vec![CompareTerm::Int(256)], CompareTerm::Nil),
+                9 => nif_list(vec![CompareTerm::Int(-1)], CompareTerm::Nil),
+                _ if g.bool_with(0.5) => type_atom(b"bad"),
+                _ => CompareTerm::Int(g.int(0i64..=2)),
+            };
+            if bif_arity(name) == 1 {
+                vec![BifArg::Term(string)]
+            } else {
+                vec![BifArg::Term(device), BifArg::Term(string)]
+            }
+        }
         "erlang:monitor/2" | "erlang:monitor/3" => {
             let kind = if g.bool_with(0.5) {
                 BifArg::atom(b"process")
@@ -13972,6 +14074,10 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "erlang:unlink/1",
             "erlang:send/2",
             "erlang:!/2",
+            "erlang:get/0",
+            "erlang:put/2",
+            "erlang:erase/0",
+            "erlang:erase/1",
             "erlang:alias/0",
             "erlang:alias/1",
             "erlang:unalias/1",

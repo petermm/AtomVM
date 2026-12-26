@@ -23,6 +23,7 @@ use atomvm_ephyra::{
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
@@ -713,6 +714,166 @@ fn ets_counter_op(
     }
 }
 
+fn is_time_nif(name: &str) -> bool {
+    matches!(
+        name,
+        "erlang:monotonic_time/0"
+            | "erlang:monotonic_time/1"
+            | "erlang:system_time/0"
+            | "erlang:system_time/1"
+            | "os:system_time/0"
+            | "os:system_time/1"
+            | "erlang:timestamp/0"
+            | "erlang:universaltime/0"
+            | "erlang:localtime/0"
+            | "erlang:localtime/1"
+    )
+}
+
+fn time_ns(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn date_time_seconds(term: &CompareTerm) -> Option<i64> {
+    use CompareTerm::{Int, Tuple};
+    let Tuple(pair) = term else {
+        return None;
+    };
+    let [Tuple(date), Tuple(time)] = pair.as_slice() else {
+        return None;
+    };
+    let [Int(year), Int(month), Int(day)] = date.as_slice() else {
+        return None;
+    };
+    let [Int(hour), Int(minute), Int(second)] = time.as_slice() else {
+        return None;
+    };
+    if !(1..=12).contains(month)
+        || !(1..=31).contains(day)
+        || !(0..=23).contains(hour)
+        || !(0..=59).contains(minute)
+        || !(0..=60).contains(second)
+    {
+        return None;
+    }
+    Some(days_from_civil(*year, *month, *day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+fn time_value_valid(
+    name: &str,
+    args: &[BifArg],
+    actual: &CompareTerm,
+    before: i128,
+    after: i128,
+) -> bool {
+    let in_window = |ns: i128, slack: i128| ns >= before - slack && ns <= after + slack;
+    match name {
+        "erlang:monotonic_time/0" | "erlang:monotonic_time/1" => {
+            matches!(actual, CompareTerm::Int(_))
+        }
+        "erlang:system_time/0"
+        | "erlang:system_time/1"
+        | "os:system_time/0"
+        | "os:system_time/1" => {
+            let CompareTerm::Int(value) = actual else {
+                return false;
+            };
+            let factor: i128 = match args.first() {
+                None => 1,
+                Some(BifArg::Term(CompareTerm::Atom(unit))) => match unit.as_slice() {
+                    b"second" => 1_000_000_000,
+                    b"millisecond" => 1_000_000,
+                    b"microsecond" => 1_000,
+                    _ => 1,
+                },
+                _ => return false,
+            };
+            in_window(*value as i128 * factor, 60_000_000_000)
+        }
+        "erlang:timestamp/0" => {
+            let CompareTerm::Tuple(parts) = actual else {
+                return false;
+            };
+            let [CompareTerm::Int(mega), CompareTerm::Int(sec), CompareTerm::Int(micro)] =
+                parts.as_slice()
+            else {
+                return false;
+            };
+            if *mega < 0 || !(0..1_000_000).contains(sec) || !(0..1_000_000).contains(micro) {
+                return false;
+            }
+            let ns = ((*mega as i128) * 1_000_000 + *sec as i128) * 1_000_000_000
+                + (*micro as i128) * 1000;
+            in_window(ns, 60_000_000_000)
+        }
+        "erlang:universaltime/0" | "erlang:localtime/0" | "erlang:localtime/1" => {
+            let Some(seconds) = date_time_seconds(actual) else {
+                return false;
+            };
+            in_window(seconds as i128 * 1_000_000_000, 2 * 86400 * 1_000_000_000)
+        }
+        _ => false,
+    }
+}
+
+fn dict_find(dictionary: &[(CompareTerm, CompareTerm)], key: &CompareTerm) -> Option<usize> {
+    dictionary
+        .iter()
+        .position(|(entry_key, _)| compare_term_values(entry_key, key, true) == Ordering::Equal)
+}
+
+fn dict_pairs(entries: &[(CompareTerm, CompareTerm)]) -> CompareTerm {
+    list(
+        entries
+            .iter()
+            .map(|(key, value)| CompareTerm::Tuple(vec![key.clone(), value.clone()]))
+            .collect(),
+        CompareTerm::Nil,
+    )
+}
+
+fn dict_pairs_equal(a: &CompareTerm, b: &CompareTerm) -> bool {
+    let entries = |term: &CompareTerm| match canonical(term) {
+        CompareTerm::Nil => Some(Vec::new()),
+        CompareTerm::List(heads, tail) => match *tail {
+            CompareTerm::Nil => Some(heads),
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(mut a) = entries(a) else {
+        return false;
+    };
+    let Some(b) = entries(b) else {
+        return false;
+    };
+    if a.len() != b.len() {
+        return false;
+    }
+    for item in b {
+        let Some(index) = a
+            .iter()
+            .position(|other| compare_term_values(other, &item, true) == Ordering::Equal)
+        else {
+            return false;
+        };
+        a.remove(index);
+    }
+    true
+}
+
 struct Process {
     registered_name: Option<CompareTerm>,
     trap_exit: bool,
@@ -720,6 +881,7 @@ struct Process {
     probe_packs: Vec<ProbePack>,
     probe_loaded: bool,
     tables: Vec<EtsTable>,
+    dictionary: Vec<(CompareTerm, CompareTerm)>,
 }
 
 fn model(
@@ -1009,6 +1171,97 @@ fn model(
             ets_replace_entry(&mut process.tables[index], key, items);
             value(result)
         }
+        "atomvm:get_creation/0" => value(CompareTerm::Int(0)),
+        "get/0" | "erase/0" => {
+            let result = dict_pairs(&process.dictionary);
+            if name == "erlang:erase/0" {
+                process.dictionary.clear();
+            }
+            value(result)
+        }
+        "put/2" => {
+            let (BifArg::Term(key), BifArg::Term(val)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let old = if let Some(index) = dict_find(&process.dictionary, key) {
+                std::mem::replace(&mut process.dictionary[index].1, val.clone())
+            } else {
+                process.dictionary.push((key.clone(), val.clone()));
+                Atom(b"undefined".to_vec())
+            };
+            value(old)
+        }
+        "erase/1" => {
+            let BifArg::Term(key) = &args[0] else {
+                return error("badarg");
+            };
+            let old = match dict_find(&process.dictionary, key) {
+                Some(index) => process.dictionary.remove(index).1,
+                None => Atom(b"undefined".to_vec()),
+            };
+            value(old)
+        }
+        "display_string/1" | "display_string/2" => {
+            if args.len() == 2
+                && !matches!(&args[0], BifArg::Term(Atom(device)) if matches!(device.as_slice(), b"stdout" | b"stderr"))
+            {
+                return error("badarg");
+            }
+            let valid = match &args[args.len() - 1] {
+                BifArg::Term(Binary(_)) => true,
+                BifArg::Term(Nil) => true,
+                BifArg::Term(List(heads, tail)) => {
+                    matches!(**tail, Nil)
+                        && heads.iter().all(|item| match item {
+                            CompareTerm::Int(codepoint) => {
+                                (0..=0x10FFFF).contains(codepoint)
+                                    && !(0xD800..=0xDFFF).contains(codepoint)
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+            if valid {
+                boolean(true)
+            } else {
+                error("badarg")
+            }
+        }
+        "localtime/0" | "localtime/1" => {
+            if args.len() == 1 {
+                let valid = match &args[0] {
+                    BifArg::Term(Binary(_)) => true,
+                    BifArg::Term(Nil) => true,
+                    BifArg::Term(List(heads, tail)) => {
+                        matches!(**tail, Nil)
+                            && heads.iter().all(
+                                |item| matches!(item, CompareTerm::Int(byte) if (0..=255).contains(byte)),
+                            )
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return error("badarg");
+                }
+            }
+            value(atom("$time"))
+        }
+        "monotonic_time/0"
+        | "monotonic_time/1"
+        | "system_time/0"
+        | "system_time/1"
+        | "os:system_time/0"
+        | "os:system_time/1" => {
+            if args.len() == 1 {
+                let valid = matches!(&args[0], BifArg::Term(Atom(unit)) if matches!(unit.as_slice(), b"second" | b"millisecond" | b"microsecond" | b"nanosecond" | b"native"));
+                if !valid {
+                    return error("badarg");
+                }
+            }
+            value(atom("$time"))
+        }
+        "timestamp/0" | "universaltime/0" => value(atom("$time")),
         "os:getenv/1" => {
             let Some((items, Nil)) = as_list(&args[0]) else {
                 return error("badarg");
@@ -2586,6 +2839,7 @@ fn check(case: &BifCase) {
         probe_packs: Vec::new(),
         probe_loaded: false,
         tables: Vec::new(),
+        dictionary: Vec::new(),
     };
     // Run the reference formatter first. Darwin's printf caches allocations
     // depending on both value and precision, even when the output is too long.
@@ -2614,14 +2868,34 @@ fn check(case: &BifCase) {
             },
         );
     }
-    for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(run(case)) {
+    let before = time_ns(SystemTime::now());
+    let actual_results = run(case);
+    let after = time_ns(SystemTime::now());
+    for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(actual_results) {
         match (&actual.outcome, &expected) {
+            (Outcome::Value(a), Outcome::Value(_)) if is_time_nif(&call.name) => {
+                let a = atomvm_ephyra::parse_compare_desc(a).expect("invalid result descriptor");
+                assert!(
+                    time_value_valid(&call.name, &call.args, &a, before, after),
+                    "call={call:?}, got {a:?}"
+                );
+            }
             // Equal bitstring keys can differ in unused padding. The map may retain either.
             (Outcome::Value(a), Outcome::Value(b)) if call.name == "maps:from_keys/2" && a != b => {
                 let a = atomvm_ephyra::parse_compare_desc(a).expect("invalid result descriptor");
                 let b = atomvm_ephyra::parse_compare_desc(b).expect("invalid model descriptor");
                 assert!(
                     compare_term_values(&a, &b, true).is_eq(),
+                    "call={call:?}, got {a:?}, expected {b:?}"
+                );
+            }
+            (Outcome::Value(a), Outcome::Value(b))
+                if matches!(call.name.as_str(), "erlang:get/0" | "erlang:erase/0") && a != b =>
+            {
+                let a = atomvm_ephyra::parse_compare_desc(a).expect("invalid result descriptor");
+                let b = atomvm_ephyra::parse_compare_desc(b).expect("invalid model descriptor");
+                assert!(
+                    dict_pairs_equal(&a, &b),
                     "call={call:?}, got {a:?}, expected {b:?}"
                 );
             }

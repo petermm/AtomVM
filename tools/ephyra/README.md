@@ -252,6 +252,10 @@ existing C test suite.
   ETS calls create named tables and exercise table options, option
   precedence, key positions, inserts, lookups, takes, updates, deletes
   and default tuples.
+  Dictionary calls check stored pairs and creation, ignoring the order of
+  `get/0` and `erase/0`. Time calls check units, date and time shapes, and
+  values against the wall clock. Display strings check devices and
+  character data.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The
