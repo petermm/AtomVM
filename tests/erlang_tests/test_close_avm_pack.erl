@@ -27,12 +27,17 @@
 load_pack_data() ->
     ?CODE_LOAD_PACK_DATA.
 
+open_pack() ->
+    Bin = list_to_binary(binary_to_list(load_pack_data())),
+    ok = atomvm:add_avm_pack_binary(Bin, [{name, mypack}]).
+
 start() ->
-    Bin = load_pack_data(),
-    _ = atomvm:add_avm_pack_binary(Bin, [{name, mypack}]),
+    ok = open_pack(),
+    {error, _} = code:ensure_loaded(missing_pack_module),
     ok = atomvm:close_avm_pack(mypack, []),
-    try export_test_module:exported_func(4) of
-        _Any -> -1
-    catch
-        error:undef -> 0
-    end.
+    0 =
+        try export_test_module:exported_func(4) of
+            _Any -> -1
+        catch
+            error:undef -> 0
+        end.
