@@ -470,6 +470,8 @@ struct Process {
     registered_name: Option<CompareTerm>,
     trap_exit: bool,
     group_leader: u32,
+    probe_packs: usize,
+    probe_loaded: bool,
 }
 
 fn model(
@@ -675,8 +677,98 @@ fn model(
             _ => error("badarg"),
         },
         "processes/0" => value(list(vec![Pid(1)], Nil)),
-        // The test VM has no BEAM modules or AVM packs.
-        "loaded/0" | "code:all_loaded/0" | "code:all_available/0" => value(Nil),
+        // Each generated pack makes the same module available without loading it.
+        "atomvm:add_avm_pack_binary/2" => {
+            if !matches!(args[0], BifArg::Term(Binary(_))) {
+                return error("badarg");
+            }
+            process.probe_packs += 1;
+            value(atom("ok"))
+        }
+        "code:all_available/0" => {
+            let entry = Tuple(vec![
+                Binary(b"ephyra_probe".to_vec()),
+                atom("undefined"),
+                atom(if process.probe_loaded {
+                    "true"
+                } else {
+                    "false"
+                }),
+            ]);
+            let count = if process.probe_loaded {
+                1
+            } else {
+                process.probe_packs
+            };
+            value(list(vec![entry; count], Nil))
+        }
+        "loaded/0" | "code:all_loaded/0" => {
+            let module = atom("ephyra_probe");
+            let entry = if name == "erlang:loaded/0" {
+                module
+            } else {
+                Tuple(vec![module, atom("undefined")])
+            };
+            value(list(vec![entry; usize::from(process.probe_loaded)], Nil))
+        }
+        "module_loaded/1"
+        | "get_module_info/1"
+        | "get_module_info/2"
+        | "code:ensure_loaded/1"
+        | "code:get_object_code/1" => {
+            let BifArg::Term(module @ Atom(_)) = &args[0] else {
+                return error("badarg");
+            };
+            let probe = *module == atom("ephyra_probe");
+            if name.starts_with("code:") {
+                if !probe || process.probe_packs == 0 {
+                    return if name == "code:ensure_loaded/1" {
+                        atoms.insert(b"embedded".to_vec());
+                        value(Tuple(vec![atom("error"), atom("embedded")]))
+                    } else {
+                        value(atom("error"))
+                    };
+                }
+                process.probe_loaded = true;
+                atoms.insert(b"probe".to_vec());
+                return if name == "code:ensure_loaded/1" {
+                    value(Tuple(vec![atom("module"), module.clone()]))
+                } else {
+                    value(Tuple(vec![
+                        module.clone(),
+                        Binary(atomvm_ephyra::nif_probe_beam()),
+                        byte_list(b"ephyra_probe.beam"),
+                    ]))
+                };
+            }
+            if name == "erlang:module_loaded/1" {
+                return boolean(probe && process.probe_loaded);
+            }
+            if !probe || !process.probe_loaded {
+                return error("badarg");
+            }
+            let info = [
+                ("module", module.clone()),
+                (
+                    "exports",
+                    list(vec![Tuple(vec![atom("probe"), CompareTerm::Int(1)])], Nil),
+                ),
+                ("attributes", Nil),
+                ("compile", Nil),
+            ];
+            let mut entries = Vec::new();
+            for (key, item) in info {
+                if args.get(1) == Some(&BifArg::atom(key.as_bytes())) {
+                    return value(item);
+                }
+                entries.push(Tuple(vec![atom(key), item]));
+            }
+            if args.len() == 1 {
+                value(list(entries, Nil))
+            } else {
+                error("badarg")
+            }
+        }
         "register/2" | "unregister/1" | "whereis/1" => {
             let BifArg::Term(key @ Atom(_)) = &args[0] else {
                 return error("badarg");
@@ -1845,6 +1937,8 @@ fn check(case: &BifCase) {
         registered_name: None,
         trap_exit: false,
         group_leader: 1,
+        probe_packs: 0,
+        probe_loaded: false,
     };
     // Run the reference formatter first. Darwin's printf caches allocations
     // depending on both value and precision, even when the output is too long.

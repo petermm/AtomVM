@@ -12554,7 +12554,8 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 132] = [
+pub const NIF_NAMES: [&str; 138] = [
+    "atomvm:add_avm_pack_binary/2",
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12580,6 +12581,8 @@ pub const NIF_NAMES: [&str; 132] = [
     "calendar:system_time_to_universal_time/2",
     "code:all_available/0",
     "code:all_loaded/0",
+    "code:ensure_loaded/1",
+    "code:get_object_code/1",
     "erlang:++/2",
     "erlang:--/2",
     "erlang:atom_to_binary/1",
@@ -12611,6 +12614,8 @@ pub const NIF_NAMES: [&str; 132] = [
     "erlang:function_exported/3",
     "erlang:garbage_collect/0",
     "erlang:garbage_collect/1",
+    "erlang:get_module_info/1",
+    "erlang:get_module_info/2",
     "erlang:group_leader/0",
     "erlang:group_leader/2",
     "erlang:insert_element/3",
@@ -12631,6 +12636,7 @@ pub const NIF_NAMES: [&str; 132] = [
     "erlang:loaded/0",
     "erlang:make_fun/3",
     "erlang:make_tuple/2",
+    "erlang:module_loaded/1",
     "erlang:nif_error/1",
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
@@ -12924,6 +12930,15 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
     BifArg::Term(nif_list(items, gen_nif_tail(g)))
 }
 
+pub fn nif_probe_beam() -> Vec<u8> {
+    encode_module_beam(&BeamCase {
+        atoms: vec![b"ephyra_probe".to_vec(), b"probe".to_vec()],
+        long_format: false,
+        imports: vec![],
+        exports: vec![(2, 1, 1)],
+    })
+}
+
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
@@ -13102,6 +13117,41 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 }
             };
             vec![BifArg::Term(iterator)]
+        }
+        "atomvm:add_avm_pack_binary/2" => {
+            let pack = encode_avmpack(&AvmPackCase {
+                sections: vec![AvmPackSection {
+                    name: b"ephyra_probe.beam".to_vec(),
+                    flags: 2,
+                    data: nif_probe_beam(),
+                }],
+                end_name: b"end".to_vec(),
+                include_end: true,
+                trailing_len: 0,
+                flag_mask: 0,
+                flag_value: 0,
+                name_query: vec![],
+            });
+            vec![
+                BifArg::Term(CompareTerm::Binary(pack)),
+                BifArg::Term(CompareTerm::Nil),
+            ]
+        }
+        "erlang:module_loaded/1"
+        | "erlang:get_module_info/1"
+        | "erlang:get_module_info/2"
+        | "code:ensure_loaded/1"
+        | "code:get_object_code/1" => {
+            let module = if g.bool_with(0.8) {
+                "ephyra_probe"
+            } else {
+                "ephyra_missing"
+            };
+            let key = g.pick(&["module", "attributes", "compile", "exports", "invalid"]);
+            vec![
+                BifArg::atom(module.as_bytes()),
+                BifArg::atom(key.as_bytes()),
+            ]
         }
         "code:all_available/0"
         | "code:all_loaded/0"
@@ -13518,8 +13568,21 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "erlang:group_leader/2",
             "erlang:group_leader/0",
         ];
+        let module_calls = [
+            "atomvm:add_avm_pack_binary/2",
+            "erlang:module_loaded/1",
+            "erlang:get_module_info/1",
+            "erlang:get_module_info/2",
+            "code:ensure_loaded/1",
+            "code:get_object_code/1",
+            "code:all_available/0",
+            "code:all_loaded/0",
+            "erlang:loaded/0",
+        ];
         let names = if g.bool_with(0.2) {
             &process_calls[..]
+        } else if g.bool_with(0.2) {
+            &module_calls[..]
         } else {
             &NIF_NAMES[..]
         };
