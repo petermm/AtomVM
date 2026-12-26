@@ -1749,9 +1749,37 @@ fn model(
             BifArg::Term(Atom(key)) => match key.as_slice() {
                 b"process_count" => small(1),
                 b"port_count" => small(0),
+                b"atom_count" => small(atoms.len()),
                 b"wordsize" => small(std::mem::size_of::<usize>()),
                 b"machine" => value(byte_list(b"ATOM")),
-                _ => error("badarg"),
+                b"avm_floatsize" => small(atomvm_ephyra::avm_floatsize()),
+                b"system_architecture" => {
+                    value(Binary(atomvm_ephyra::system_architecture().to_vec()))
+                }
+                b"atomvm_version" => value(Binary(atomvm_ephyra::atomvm_version().to_vec())),
+                b"system_version" => {
+                    let version = std::str::from_utf8(atomvm_ephyra::atomvm_version()).unwrap();
+                    let bits = std::mem::size_of::<usize>() * 8;
+                    let text = if atomvm_ephyra::avm_no_smp() {
+                        format!("AtomVM {version} [{bits}-bit] [nosmp]\n")
+                    } else {
+                        let processors = atomvm_ephyra::online_processors();
+                        format!("AtomVM {version} [{bits}-bit] [smp:{processors}:{processors}]\n")
+                    };
+                    value(byte_list(text.as_bytes()))
+                }
+                b"refc_binary_info" => value(Nil),
+                b"otp_release" => value(byte_list(b"27")),
+                b"break_ignored" => boolean(true),
+                b"schedulers" | b"schedulers_online" => {
+                    small(atomvm_ephyra::online_processors())
+                }
+                b"emu_flavor" => value(atom(if atomvm_ephyra::avm_no_emu() {
+                    "jit"
+                } else {
+                    "emu"
+                })),
+                _ => value(atom("undefined")),
             },
             _ => error("badarg"),
         },
@@ -2831,6 +2859,9 @@ fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
 
 fn check(case: &BifCase) {
     let mut atoms: HashSet<Vec<u8>> = default_atom_names().iter().cloned().collect();
+    atoms.extend(atomvm_ephyra::platform_default_atom_names().iter().cloned());
+    atoms.insert(b"erlang".to_vec());
+    atoms.insert(b"apply".to_vec());
     let mut ref_ticks = case.ref_ticks;
     let mut process = Process {
         registered_name: None,
@@ -3074,6 +3105,37 @@ fn unique_integer_with_a_box() {
             calls: vec![BifCall::new(name, args); 4],
         });
     }
+}
+
+#[test]
+fn system_info_keys() {
+    for key in [
+        "process_count",
+        "port_count",
+        "atom_count",
+        "wordsize",
+        "machine",
+        "avm_floatsize",
+        "system_architecture",
+        "atomvm_version",
+        "system_version",
+        "otp_release",
+        "break_ignored",
+        "schedulers",
+        "schedulers_online",
+        "emu_flavor",
+        "no_such_key",
+    ] {
+        check_nif("erlang:system_info/1", vec![BifArg::atom(key.as_bytes())]);
+    }
+    check_nif(
+        "erlang:system_info/1",
+        vec![BifArg::atom(b"refc_binary_info")],
+    );
+    check_nif(
+        "erlang:system_info/1",
+        vec![BifArg::Term(CompareTerm::Int(1))],
+    );
 }
 
 #[test]

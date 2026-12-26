@@ -372,6 +372,42 @@ fn main() {
     if defines.iter().any(|d| d == "-DATOMVM_HAS_MBEDTLS") {
         println!("cargo:rustc-cfg=has_mbedtls");
     }
+
+    let version_header_path = build_dir.join("src/platforms/generic_unix/libAtomVM/avm_version.h");
+    let version_header = fs::read_to_string(&version_header_path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", version_header_path.display()));
+    let version_define = |name: &str| -> String {
+        version_header
+            .lines()
+            .find_map(|line| {
+                let rest = line.trim().strip_prefix("#define ")?.strip_prefix(name)?;
+                rest.trim().strip_prefix('"')?.strip_suffix('"').map(str::to_string)
+            })
+            .unwrap_or_else(|| panic!("{name} is not defined in {}", version_header_path.display()))
+    };
+    println!(
+        "cargo:rustc-env=EPHYRA_ATOMVM_VERSION={}",
+        version_define("ATOMVM_VERSION")
+    );
+    println!(
+        "cargo:rustc-env=EPHYRA_SYSTEM_ARCHITECTURE_STRING={}",
+        version_define("SYSTEM_ARCHITECTURE_STRING")
+    );
+    let has_define = |name: &str| defines.iter().any(|d| d == name);
+    let floatsize = if has_define("-DAVM_USE_SINGLE_PRECISION") {
+        4
+    } else {
+        8
+    };
+    println!("cargo:rustc-env=EPHYRA_AVM_FLOATSIZE={floatsize}");
+    println!(
+        "cargo:rustc-env=EPHYRA_AVM_NO_SMP={}",
+        u8::from(has_define("-DAVM_NO_SMP"))
+    );
+    println!(
+        "cargo:rustc-env=EPHYRA_AVM_NO_EMU={}",
+        u8::from(has_define("-DAVM_NO_EMU"))
+    );
     let mut shim = cc::Build::new();
     shim.file(manifest_dir.join("csrc/avm_shim.c"))
         .include(atomvm_root.join("src/platforms/generic_unix/lib"))

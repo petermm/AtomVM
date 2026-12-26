@@ -259,7 +259,9 @@ existing C test suite.
   and default tuples.
   Dictionary calls check stored pairs and creation, ignoring the order of
   `get/0` and `erase/0`. Time calls check units, date and time shapes, and
-  values against the wall clock. Display strings check devices and
+  values against the wall clock. System info calls cover every key AtomVM
+  answers, including build and host values and `undefined` for unknown keys.
+  Display strings check devices and
   character data.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of

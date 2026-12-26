@@ -12235,6 +12235,58 @@ pub fn default_atom_names() -> &'static Vec<Vec<u8>> {
     })
 }
 
+pub fn platform_default_atom_names() -> &'static Vec<Vec<u8>> {
+    use std::sync::OnceLock;
+    static NAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        include_str!("../../../src/platforms/generic_unix/lib/platform_defaultatoms.def")
+            .lines()
+            .filter(|line| line.starts_with("X("))
+            .map(|line| line.split('"').nth(3).unwrap().as_bytes().to_vec())
+            .collect()
+    })
+}
+
+/// Values reported by `erlang:system_info/1`, from the C build and the host.
+pub fn atomvm_version() -> &'static [u8] {
+    env!("EPHYRA_ATOMVM_VERSION").as_bytes()
+}
+
+pub fn system_architecture() -> &'static [u8] {
+    env!("EPHYRA_SYSTEM_ARCHITECTURE_STRING").as_bytes()
+}
+
+pub fn avm_floatsize() -> usize {
+    env!("EPHYRA_AVM_FLOATSIZE").parse().unwrap()
+}
+
+pub fn avm_no_smp() -> bool {
+    env!("EPHYRA_AVM_NO_SMP") == "1"
+}
+
+pub fn avm_no_emu() -> bool {
+    env!("EPHYRA_AVM_NO_EMU") == "1"
+}
+
+pub fn online_processors() -> usize {
+    if avm_no_smp() {
+        return 1;
+    }
+    #[cfg(unix)]
+    {
+        let processors = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+        if processors > 0 {
+            processors as usize
+        } else {
+            1
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+    }
+}
+
 fn gen_bif_big(g: &mut Source) -> Big {
     // Limits of integers without a box, boxed integers and big integers, on
     // 32 and 64 bit platforms
@@ -13778,7 +13830,23 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             args
         }
         "erlang:system_info/1" => {
-            let keys = ["process_count", "port_count", "wordsize", "machine"];
+            let keys = [
+                "process_count",
+                "port_count",
+                "atom_count",
+                "wordsize",
+                "machine",
+                "avm_floatsize",
+                "system_architecture",
+                "atomvm_version",
+                "system_version",
+                "otp_release",
+                "break_ignored",
+                "schedulers",
+                "schedulers_online",
+                "emu_flavor",
+                "no_such_key",
+            ];
             vec![BifArg::atom(g.pick(&keys).as_bytes())]
         }
         "erlang:make_fun/3" => {
