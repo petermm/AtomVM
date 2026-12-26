@@ -34,6 +34,7 @@ start() ->
                     ok = test_literal_resolver(),
                     ok = test_type_resolver(),
                     ok = test_import_resolver(),
+                    ok = test_code_chunk(),
                     ok = test_error_cases();
                 emu ->
                     ok
@@ -85,6 +86,17 @@ test_atom_resolver_limits() ->
     ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, 4) end),
     ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, -1) end),
     ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, 1 bsl 32) end),
+    ok.
+
+%% Test code_server:code_chunk/1
+test_code_chunk() ->
+    Beam = resolver_code_beam(),
+    {module, resolver_code_mod} = code:load_binary(resolver_code_mod, "", Beam),
+    <<0:160, 3:8>> = code_server:code_chunk(resolver_code_mod),
+    ok = expect_badarg(fun() -> code_server:code_chunk(non_existent_module_12345) end),
+    ok = expect_badarg(fun() -> code_server:code_chunk(123) end),
+    % This module is precompiled with native code and has no Code chunk.
+    ok = expect_badarg(fun() -> code_server:code_chunk(?MODULE) end),
     ok.
 
 %% Test code_server:literal_resolver/2
@@ -256,6 +268,15 @@ resolver_literal_beam_data(Entries) ->
         {<<"ImpT">>, <<0:32>>},
         {<<"ExpT">>, <<0:32>>},
         {<<"LitU">>, Table}
+    ]).
+
+resolver_code_beam() ->
+    Atoms = <<1:32, 17:8, "resolver_code_mod">>,
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>}
     ]).
 
 resolver_type_beam(Chunk) ->

@@ -7112,6 +7112,9 @@ static term nif_code_server_code_chunk(Context *ctx, int argc, term argv[])
     if (IS_NULL_PTR(mod)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+    if (IS_NULL_PTR(mod->code)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
     size_t code_size = ENDIAN_SWAP_32(mod->code->size);
     const void *code = &mod->code->info_size;
     if (UNLIKELY(memory_ensure_free_opt(ctx, TERM_BOXED_REFC_BINARY_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
