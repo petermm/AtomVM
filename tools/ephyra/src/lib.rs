@@ -12616,7 +12616,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 186] = [
+pub const NIF_NAMES: [&str; 187] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12735,6 +12735,7 @@ pub const NIF_NAMES: [&str; 186] = [
     "erlang:send/2",
     "erlang:setelement/3",
     "erlang:split_binary/2",
+    "erlang:system_flag/2",
     "erlang:system_info/1",
     "erlang:system_time/0",
     "erlang:system_time/1",
@@ -13828,6 +13829,25 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 }));
             }
             args
+        }
+        "erlang:system_flag/2" => {
+            let key = match g.index(6) {
+                0..=3 => BifArg::atom(b"schedulers_online"),
+                4 => BifArg::atom(b"no_such_flag"),
+                5 => int(1),
+                _ => BifArg::Term(CompareTerm::Nil),
+            };
+            let processors = online_processors() as i64;
+            let value = match g.index(8) {
+                0..=1 => int(1),
+                2 => int(processors),
+                3 => int(0),
+                4 => int(-1),
+                5 => int(processors + 1),
+                6 => int(2),
+                _ => BifArg::atom(b"bad"),
+            };
+            vec![key, value]
         }
         "erlang:system_info/1" => {
             let keys = [

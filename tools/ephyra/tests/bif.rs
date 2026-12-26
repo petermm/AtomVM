@@ -882,6 +882,7 @@ struct Process {
     probe_loaded: bool,
     tables: Vec<EtsTable>,
     dictionary: Vec<(CompareTerm, CompareTerm)>,
+    online_schedulers: usize,
 }
 
 fn model(
@@ -1764,16 +1765,18 @@ fn model(
                         format!("AtomVM {version} [{bits}-bit] [nosmp]\n")
                     } else {
                         let processors = atomvm_ephyra::online_processors();
-                        format!("AtomVM {version} [{bits}-bit] [smp:{processors}:{processors}]\n")
+                        format!(
+                            "AtomVM {version} [{bits}-bit] [smp:{}:{processors}]\n",
+                            process.online_schedulers
+                        )
                     };
                     value(byte_list(text.as_bytes()))
                 }
                 b"refc_binary_info" => value(Nil),
                 b"otp_release" => value(byte_list(b"27")),
                 b"break_ignored" => boolean(true),
-                b"schedulers" | b"schedulers_online" => {
-                    small(atomvm_ephyra::online_processors())
-                }
+                b"schedulers" => small(atomvm_ephyra::online_processors()),
+                b"schedulers_online" => small(process.online_schedulers),
                 b"emu_flavor" => value(atom(if atomvm_ephyra::avm_no_emu() {
                     "jit"
                 } else {
@@ -1783,6 +1786,27 @@ fn model(
             },
             _ => error("badarg"),
         },
+        "system_flag/2" => {
+            if atomvm_ephyra::avm_no_smp() {
+                return error("badarg");
+            }
+            let (BifArg::Term(Atom(key)), value) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            if key.as_slice() != b"schedulers_online" {
+                return error("badarg");
+            }
+            let Some(new_value) = small_int(value) else {
+                return error("badarg");
+            };
+            let processors = atomvm_ephyra::online_processors() as i64;
+            if !(1..=processors).contains(&new_value) {
+                return error("badarg");
+            }
+            let old_value = process.online_schedulers;
+            process.online_schedulers = new_value as usize;
+            small(old_value)
+        }
         "node/0" => value(atom("nonode@nohost")),
         "node/1" => match &args[0] {
             BifArg::Term(Pid(_) | Port(_) | Ref(_)) => value(atom("nonode@nohost")),
@@ -2871,6 +2895,7 @@ fn check(case: &BifCase) {
         probe_loaded: false,
         tables: Vec::new(),
         dictionary: Vec::new(),
+        online_schedulers: atomvm_ephyra::online_processors(),
     };
     // Run the reference formatter first. Darwin's printf caches allocations
     // depending on both value and precision, even when the output is too long.
@@ -3136,6 +3161,40 @@ fn system_info_keys() {
         "erlang:system_info/1",
         vec![BifArg::Term(CompareTerm::Int(1))],
     );
+}
+
+#[test]
+fn system_flag_schedulers_online() {
+    let key = BifArg::atom(b"schedulers_online");
+    let processors = atomvm_ephyra::online_processors() as i64;
+    if atomvm_ephyra::avm_no_smp() {
+        check_nif("erlang:system_flag/2", vec![key, int(1)]);
+        return;
+    }
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:system_flag/2", vec![key.clone(), int(1)]),
+            BifCall::new(
+                "erlang:system_info/1",
+                vec![BifArg::atom(b"schedulers_online")],
+            ),
+            BifCall::new("erlang:system_flag/2", vec![key.clone(), int(0)]),
+            BifCall::new(
+                "erlang:system_flag/2",
+                vec![key.clone(), int(processors + 1)],
+            ),
+            BifCall::new(
+                "erlang:system_flag/2",
+                vec![key.clone(), BifArg::atom(b"bad")],
+            ),
+            BifCall::new(
+                "erlang:system_info/1",
+                vec![BifArg::atom(b"system_version")],
+            ),
+            BifCall::new("erlang:system_flag/2", vec![key, int(processors)]),
+        ],
+    });
 }
 
 #[test]

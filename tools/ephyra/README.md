@@ -261,6 +261,7 @@ existing C test suite.
   `get/0` and `erase/0`. Time calls check units, date and time shapes, and
   values against the wall clock. System info calls cover every key AtomVM
   answers, including build and host values and `undefined` for unknown keys.
+  Scheduler flag calls update the online scheduler count used by later calls.
   Display strings check devices and
   character data.
   Math calls check float results and distinguish overflow and domain errors
