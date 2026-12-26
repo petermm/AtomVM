@@ -9,6 +9,9 @@
 //! - loaded `ephyra_probe` modules come from the generated AVM pack.
 //! - an external fun needs the generated `erlang` module with `apply/2`, and
 //!   raises `undef` without it.
+//! - `{request, ...}` is AtomVM's internal spawn request option. A connection
+//!   handle that is not a dist connection resource raises `badarg`; the shim
+//!   provides one generated connection handle for valid requests.
 
 use atomvm_ephyra::{
     compare_term_values, encode_bif_calls, ffi, nif_erlang_pack, nif_probe_pack,
@@ -106,9 +109,22 @@ fn non_negative(term: &CompareTerm) -> Option<i64> {
     }
 }
 
-fn spawn_options_monitor(term: &CompareTerm) -> Result<bool, &'static str> {
+#[derive(PartialEq, Eq)]
+enum Request {
+    None,
+    Invalid,
+    Valid,
+}
+
+struct SpawnOptions {
+    monitor: bool,
+    request: Request,
+}
+
+fn spawn_options(term: &CompareTerm) -> Result<SpawnOptions, &'static str> {
     let options = proper_list(term).ok_or("badarg")?;
     let mut monitor = false;
+    let mut request = Request::None;
     let mut min_heap_size: Option<i64> = None;
     let mut max_heap_size: Option<i64> = None;
     for option in options {
@@ -203,6 +219,13 @@ fn spawn_options_monitor(term: &CompareTerm) -> Result<bool, &'static str> {
                         if parts.len() < 5 {
                             return Err("badarg");
                         }
+                        if request == Request::None {
+                            request = if matches!(parts.first(), Some(CompareTerm::DistHandle)) {
+                                Request::Valid
+                            } else {
+                                Request::Invalid
+                            };
+                        }
                     }
                     _ => return Err("badarg"),
                 }
@@ -215,7 +238,19 @@ fn spawn_options_monitor(term: &CompareTerm) -> Result<bool, &'static str> {
             return Err("badarg");
         }
     }
-    Ok(monitor)
+    Ok(SpawnOptions { monitor, request })
+}
+
+fn has_dist_handle(term: &CompareTerm) -> bool {
+    match term {
+        CompareTerm::DistHandle => true,
+        CompareTerm::Tuple(items) => items.iter().any(has_dist_handle),
+        CompareTerm::List(heads, tail) => heads.iter().any(has_dist_handle) || has_dist_handle(tail),
+        CompareTerm::Map(entries) => entries
+            .iter()
+            .any(|(key, value)| has_dist_handle(key) || has_dist_handle(value)),
+        _ => false,
+    }
 }
 
 struct State {
@@ -223,6 +258,7 @@ struct State {
     probe_loaded: bool,
     erlang_pack: bool,
     erlang_apply_export: bool,
+    dist_handle_created: bool,
     next_pid: u32,
     ref_ticks: u64,
 }
@@ -234,8 +270,23 @@ impl State {
             probe_loaded: false,
             erlang_pack: false,
             erlang_apply_export: false,
+            dist_handle_created: false,
             next_pid: 2,
             ref_ticks,
+        }
+    }
+
+    fn prepare(&mut self, call: &BifCall) {
+        if !self.dist_handle_created
+            && call.args.iter().any(|arg| match arg {
+                BifArg::Term(term) => has_dist_handle(term),
+                _ => false,
+            })
+        {
+            // erlang:setnode/3 takes a reference tick for the connection id and
+            // one for the monitor of the connection process.
+            self.ref_ticks += 2;
+            self.dist_handle_created = true;
         }
     }
 
@@ -307,7 +358,7 @@ impl State {
                 {
                     return Err("badarg");
                 }
-                let monitor = spawn_options_monitor(options)?;
+                let options = spawn_options(options)?;
                 let Some(args) = proper_list(args) else {
                     return Err("badarg");
                 };
@@ -321,7 +372,13 @@ impl State {
                 if !module_ok || function.as_slice() != b"probe" || args.len() != 1 {
                     return Ok(atom("undefined"));
                 }
-                Ok(self.spawn_result(id, monitor))
+                if options.request == Request::Invalid {
+                    return Err("badarg");
+                }
+                if options.request == Request::Valid && !options.monitor {
+                    return Ok(CompareTerm::Pid(id));
+                }
+                Ok(self.spawn_result(id, options.monitor))
             }
             "erlang:spawn_opt/2" => {
                 let [fun, BifArg::Term(options)] = call.args.as_slice() else {
@@ -333,13 +390,19 @@ impl State {
                 if !matches!(options, CompareTerm::Nil | CompareTerm::List(..)) {
                     return Err("badarg");
                 }
-                let monitor = spawn_options_monitor(options)?;
+                let options = spawn_options(options)?;
                 if !self.erlang_pack || !self.erlang_apply_export {
                     return Err("undef");
                 }
                 let id = self.next_pid;
                 self.next_pid += 1;
-                Ok(self.spawn_result(id, monitor))
+                if options.request == Request::Invalid {
+                    return Err("badarg");
+                }
+                if options.request == Request::Valid && !options.monitor {
+                    return Ok(CompareTerm::Pid(id));
+                }
+                Ok(self.spawn_result(id, options.monitor))
             }
             _ => unreachable!("unexpected call {}", call.name),
         }
@@ -352,6 +415,7 @@ fn spawn_opt_matches_model(case: BifCase) {
     let mut state = State::new(case.ref_ticks);
     let mut expected = Vec::new();
     for call in &case.calls {
+        state.prepare(call);
         expected.push(state.model(call));
     }
     for (call, (result, expected)) in case.calls.iter().zip(results.into_iter().zip(expected)) {

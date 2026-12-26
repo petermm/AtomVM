@@ -163,7 +163,8 @@ existing C test suite.
   are not covered.
 - `tests/spawn.rs` calls `erlang:spawn_opt/2` and `erlang:spawn_opt/4`
   through the BIF shim with generated module packs, funs, argument lists and
-  options, and compares the returned pids, monitor references and errors with
+  options, including spawn request tuples with a generated dist connection
+  handle, and compares the returned pids, monitor references and errors with
   a model of OTP option validation and process allocation.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets

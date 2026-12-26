@@ -1439,7 +1439,13 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_REF 10
 #define AVM_SHIM_DESC_PID 11
 #define AVM_SHIM_DESC_PORT 12
+#define AVM_SHIM_DESC_DIST_HANDLE 13
 #define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
+
+// A connection resource for the BIF shim, created on demand by a descriptor
+// in a generated spawn request. The connection list keeps it alive.
+static _Thread_local void *avm_shim_bif_dist_connection;
+static _Thread_local bool avm_shim_dist_handle_seen;
 
 static bool avm_shim_take_u8(const uint8_t **p, const uint8_t *end, uint8_t *out)
 {
@@ -1623,6 +1629,12 @@ static bool avm_shim_external_desc_heap_bound(
             }
             return true;
         }
+        case AVM_SHIM_DESC_DIST_HANDLE:
+            if (!allow_special) {
+                return false;
+            }
+            avm_shim_dist_handle_seen = true;
+            return avm_shim_add_heap_bound(bound, TERM_BOXED_REFERENCE_RESOURCE_SIZE);
         default:
             return false;
     }
@@ -1808,6 +1820,11 @@ static term avm_shim_build_external_desc(
             }
             return term_port_from_local_process_id((uint32_t) bits);
         }
+        case AVM_SHIM_DESC_DIST_HANDLE:
+            if (IS_NULL_PTR(avm_shim_bif_dist_connection)) {
+                return term_invalid_term();
+            }
+            return term_from_resource(avm_shim_bif_dist_connection, heap);
         default:
             return term_invalid_term();
     }
@@ -7404,6 +7421,36 @@ static term avm_shim_bif_call(Context *ctx, const struct ExportedFunction *func,
     }
 }
 
+static bool avm_shim_bif_create_dist_connection(Context *ctx)
+{
+    const struct Nif *nif = nifs_get("erlang:setnode/3");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    term node = globalcontext_make_atom(ctx->global, ATOM_STR("\xD", "ephyra@nohost"));
+    if (memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK) {
+        return false;
+    }
+    term creation = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(creation, 0, term_from_int(0));
+    term_put_tuple_element(creation, 1, term_from_int(1));
+    ctx->x[0] = node;
+    ctx->x[1] = term_from_local_process_id(ctx->process_id);
+    ctx->x[2] = creation;
+    context_clear_exception(ctx);
+    term result = nif->nif_ptr(ctx, 3, ctx->x);
+    if (term_is_invalid_term(result)) {
+        return false;
+    }
+    void *connection = NULL;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), result,
+            ctx->global->dist_connection_resource_type, &connection)) {
+        return false;
+    }
+    avm_shim_bif_dist_connection = connection;
+    return true;
+}
+
 static bool avm_shim_bif_step(
     Context *ctx, const uint8_t **p, const uint8_t *end, struct AvmShimDescWriter *writer)
 {
@@ -7431,6 +7478,7 @@ static bool avm_shim_bif_step(
 
     const uint8_t *scan = *p;
     size_t heap_words = TUPLE_SIZE(argc);
+    avm_shim_dist_handle_seen = false;
     for (uint8_t i = 0; i < argc; i++) {
         if (scan < end && *scan == AVM_SHIM_BIF_DESC_FUN) {
             scan += 2;
@@ -7438,6 +7486,10 @@ static bool avm_shim_bif_step(
         } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
             return false;
         }
+    }
+    if (avm_shim_dist_handle_seen && IS_NULL_PTR(avm_shim_bif_dist_connection)
+        && !avm_shim_bif_create_dist_connection(ctx)) {
+        return false;
     }
     if (scan > end || memory_ensure_free(ctx, heap_words) != MEMORY_GC_OK) {
         return false;
@@ -7513,6 +7565,7 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     // does not allocate atoms during the leak check.
     globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
     globalcontext_make_atom(glb, ATOM_STR("\x5", "apply"));
+    avm_shim_bif_dist_connection = NULL;
     ctx->heap_growth_strategy = MinimumHeapGrowth;
     struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
     const uint8_t *p = ops;
@@ -7521,6 +7574,7 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     while (ok && p < end) {
         ok = avm_shim_bif_step(ctx, &p, end, &writer);
     }
+    avm_shim_bif_dist_connection = NULL;
     context_destroy(ctx);
     globalcontext_destroy(glb);
     *out_len = writer.pos;

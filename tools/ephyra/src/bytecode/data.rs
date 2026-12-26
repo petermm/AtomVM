@@ -179,7 +179,10 @@ pub fn encode_etf(term: &CompareTerm, out: &mut Vec<u8>) {
                 encode_etf(value, out);
             }
         }
-        CompareTerm::Ref(_) | CompareTerm::Pid(_) | CompareTerm::Port(_) => {
+        CompareTerm::Ref(_)
+        | CompareTerm::Pid(_)
+        | CompareTerm::Port(_)
+        | CompareTerm::DistHandle => {
             unreachable!("not a literal: {term:?}")
         }
     }

@@ -2716,6 +2716,7 @@ const COMPARE_DESC_ATOM: u8 = 9;
 const COMPARE_DESC_REF: u8 = 10;
 const COMPARE_DESC_PID: u8 = 11;
 const COMPARE_DESC_PORT: u8 = 12;
+const COMPARE_DESC_DIST_HANDLE: u8 = 13;
 
 /// A term model that mirrors the ordering implemented by `term_compare`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2727,6 +2728,8 @@ pub enum CompareTerm {
     Ref(u64),
     Pid(u32),
     Port(u32),
+    /// A resource handle of the shim's generated dist connection.
+    DistHandle,
     Binary(Vec<u8>),
     Bitstring { bytes: Vec<u8>, bits: usize },
     Tuple(Vec<CompareTerm>),
@@ -2748,6 +2751,7 @@ impl CompareTerm {
             CompareTerm::Nil => 10,
             CompareTerm::List(_, _) => 11,
             CompareTerm::Binary(_) | CompareTerm::Bitstring { .. } => 12,
+            CompareTerm::DistHandle => 13,
         }
     }
 
@@ -2885,6 +2889,7 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
         }
         (CompareTerm::Pid(a), CompareTerm::Pid(b)) => a.cmp(b),
         (CompareTerm::Port(a), CompareTerm::Port(b)) => a.cmp(b),
+        (CompareTerm::DistHandle, CompareTerm::DistHandle) => Ordering::Equal,
         (CompareTerm::Binary(a), CompareTerm::Binary(b)) => {
             compare_bits(a, a.len() * 8, b, b.len() * 8)
         }
@@ -3045,6 +3050,7 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
             }
             Some(CompareTerm::Port(id as u32))
         }
+        COMPARE_DESC_DIST_HANDLE => Some(CompareTerm::DistHandle),
         _ => None,
     }
 }
@@ -3146,6 +3152,7 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
             out.push(COMPARE_DESC_PORT);
             out.extend_from_slice(&(*id as u64).to_le_bytes());
         }
+        CompareTerm::DistHandle => out.push(COMPARE_DESC_DIST_HANDLE),
     }
 }
 
@@ -3649,6 +3656,7 @@ pub fn compare_term_heap_words(term: &CompareTerm, term_bytes: usize) -> u64 {
         | CompareTerm::Atom(_)
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_) => 0,
+        CompareTerm::DistHandle => 2,
         CompareTerm::Int(value) => {
             if term_bytes == 8 {
                 if (-(1i64 << 59)..(1i64 << 59)).contains(value) {
@@ -3826,9 +3834,11 @@ pub fn compare_term_empty_tuple_savings(term: &CompareTerm) -> u64 {
 
 fn compare_term_platform_independent(term: &CompareTerm) -> bool {
     match term {
-        CompareTerm::Nil | CompareTerm::Atom(_) | CompareTerm::Pid(_) | CompareTerm::Port(_) => {
-            true
-        }
+        CompareTerm::Nil
+        | CompareTerm::Atom(_)
+        | CompareTerm::Pid(_)
+        | CompareTerm::Port(_)
+        | CompareTerm::DistHandle => true,
         CompareTerm::Int(_) => {
             compare_term_heap_words(term, 4) == compare_term_heap_words(term, 8)
         }
@@ -14217,12 +14227,52 @@ fn gen_spawn_heap_size(g: &mut Source) -> CompareTerm {
     }
 }
 
+fn gen_spawn_request_tuple(g: &mut Source, arity: usize) -> CompareTerm {
+    let dhandle = match g.index(6) {
+        0 => CompareTerm::Int(g.int(-1i64..=1)),
+        1 => type_atom(b"bad"),
+        2 => CompareTerm::Pid(g.int(1u32..=3)),
+        3 => CompareTerm::Ref(g.int(0u64..=2)),
+        _ => CompareTerm::DistHandle,
+    };
+    let request_opts = if matches!(dhandle, CompareTerm::DistHandle) {
+        CompareTerm::Nil
+    } else {
+        match g.index(4) {
+            0 => CompareTerm::Nil,
+            1 => nif_list(vec![type_atom(b"monitor")], CompareTerm::Nil),
+            2 => nif_list(vec![type_atom(b"link")], CompareTerm::Nil),
+            _ => type_atom(b"bad"),
+        }
+    };
+    let mut parts = vec![
+        dhandle,
+        match g.index(3) {
+            0 => CompareTerm::Ref(g.int(0u64..=2)),
+            1 => type_atom(b"ref"),
+            _ => CompareTerm::Int(g.int(-1i64..=2)),
+        },
+        CompareTerm::Pid(g.int(1u32..=3)),
+        match g.index(4) {
+            0..=1 => CompareTerm::Pid(g.int(1u32..=3)),
+            2 => type_atom(b"leader"),
+            _ => CompareTerm::Int(1),
+        },
+        request_opts,
+    ];
+    while parts.len() < arity {
+        parts.push(CompareTerm::Int(g.int(-1i64..=3)));
+    }
+    parts.truncate(arity);
+    CompareTerm::Tuple(parts)
+}
+
 fn gen_spawn_bif_options(g: &mut Source) -> CompareTerm {
     let pair = |key: &[u8], value: CompareTerm| {
         CompareTerm::Tuple(vec![type_atom(key), value])
     };
     let list = |items: Vec<CompareTerm>| nif_list(items, CompareTerm::Nil);
-    match g.index(28) {
+    match g.index(33) {
         0 => list(vec![]),
         1 => list(vec![type_atom(b"link")]),
         2 => list(vec![type_atom(b"monitor")]),
@@ -14305,6 +14355,29 @@ fn gen_spawn_bif_options(g: &mut Source) -> CompareTerm {
             ),
             pair(b"atomvm_heap_growth", type_atom(b"fibonacci")),
         ]),
+        27 => {
+            let arity = g.int(5usize..=7);
+            list(vec![pair(b"request", gen_spawn_request_tuple(g, arity))])
+        }
+        28 => {
+            let arity = g.int(5usize..=7);
+            list(vec![
+                pair(b"request", gen_spawn_request_tuple(g, arity)),
+                type_atom(b"link"),
+            ])
+        }
+        29 => {
+            let arity = g.int(5usize..=7);
+            list(vec![
+                pair(b"request", gen_spawn_request_tuple(g, arity)),
+                type_atom(b"monitor"),
+            ])
+        }
+        30 => list(vec![pair(b"request", CompareTerm::Int(1))]),
+        31 => {
+            let arity = g.int(0usize..=4);
+            list(vec![pair(b"request", gen_spawn_request_tuple(g, arity))])
+        }
         _ => list(vec![
             pair(b"min_heap_size", CompareTerm::Int(0)),
             pair(b"max_heap_size", CompareTerm::Int(1000)),
@@ -14361,18 +14434,14 @@ pub fn spawn_cases() -> impl Gen<Value = BifCase> {
         let mut calls = Vec::new();
         if g.bool_with(0.75) {
             calls.push(spawn_pack_call());
-            if g.bool_with(0.6) {
-                calls.push(spawn_ensure_loaded_call(b"ephyra_probe"));
-            }
+            calls.push(spawn_ensure_loaded_call(b"ephyra_probe"));
         } else if g.bool_with(0.2) {
             calls.push(spawn_ensure_loaded_call(b"ephyra_probe"));
         }
         if g.bool_with(0.85) {
             let apply_export = g.bool_with(0.8);
             calls.push(spawn_erlang_pack_call(apply_export));
-            if !apply_export {
-                calls.push(spawn_ensure_loaded_call(b"erlang"));
-            }
+            calls.push(spawn_ensure_loaded_call(b"erlang"));
         }
         let count = g.int(1usize..=4);
         for _ in 0..count {
