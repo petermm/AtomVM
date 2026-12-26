@@ -8643,7 +8643,7 @@ fn shrink_beam_case(case: &BeamCase) -> Vec<BeamCase> {
     candidates
 }
 
-fn flatten_iolist_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
+pub fn flatten_iolist_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
     fn flatten_element(term: &CompareTerm) -> Option<Vec<u8>> {
         match term {
             CompareTerm::Int(value) if (0..=255).contains(value) => Some(vec![*value as u8]),
@@ -12660,7 +12660,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 191] = [
+pub const NIF_NAMES: [&str; 192] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12852,6 +12852,7 @@ pub const NIF_NAMES: [&str; 191] = [
     "unicode:characters_to_binary/3",
     "unicode:characters_to_list/1",
     "unicode:characters_to_list/2",
+    "zlib:compress/1",
 ];
 
 fn nif_list(items: Vec<CompareTerm>, tail: CompareTerm) -> CompareTerm {
@@ -13792,6 +13793,48 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 }),
             };
             vec![unit]
+        }
+        "zlib:compress/1" => {
+            let input = match g.index(12) {
+                0 => CompareTerm::Binary(vec![]),
+                1 => CompareTerm::Nil,
+                2 => CompareTerm::Binary(b"hello".to_vec()),
+                3 => CompareTerm::List(
+                    vec![CompareTerm::Binary(b"hello".to_vec())],
+                    Box::new(CompareTerm::Nil),
+                ),
+                4 => CompareTerm::List(
+                    vec![
+                        CompareTerm::Int(104),
+                        CompareTerm::Binary(b"ell".to_vec()),
+                        CompareTerm::List(
+                            vec![CompareTerm::Int(111)],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                    ],
+                    Box::new(CompareTerm::Nil),
+                ),
+                5 => CompareTerm::Binary(vec![b'a'; 100]),
+                6 => CompareTerm::List(
+                    vec![
+                        CompareTerm::Binary(vec![b'a'; 50]),
+                        CompareTerm::Binary(vec![b'a'; 50]),
+                    ],
+                    Box::new(CompareTerm::Nil),
+                ),
+                7 => CompareTerm::List(
+                    vec![CompareTerm::Int(256)],
+                    Box::new(CompareTerm::Nil),
+                ),
+                8 => CompareTerm::List(
+                    vec![CompareTerm::Atom(b"x".to_vec())],
+                    Box::new(CompareTerm::Nil),
+                ),
+                9 => CompareTerm::Int(1),
+                10 => CompareTerm::Atom(b"x".to_vec()),
+                _ => CompareTerm::Tuple(vec![]),
+            };
+            vec![BifArg::Term(input)]
         }
         "erlang:localtime/1" => {
             let text = b"UTC"

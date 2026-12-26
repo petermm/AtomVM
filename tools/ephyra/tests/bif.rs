@@ -21,9 +21,9 @@ use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, code_load_binary_cases, compare_term_values, default_atom_names, encode_bif_big,
     encode_bif_calls, encode_compare_desc, encode_module_beam, encode_module_table_case, ffi,
-    nif_cases, open_port_cases, parse_compare_desc, registered_bif_names, BeamCase, BifArg,
-    BifCall, BifCase, CompareTerm, LiteralSpec, ModuleCorruption, ModuleTableCase,
-    BIF_MAX_INT_LIMBS, NIF_NAMES,
+    flatten_iolist_bytes, nif_cases, open_port_cases, parse_compare_desc, registered_bif_names,
+    BeamCase, BifArg, BifCall, BifCase, CompareTerm, LiteralSpec, ModuleCorruption,
+    ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -1845,6 +1845,26 @@ fn model(
                 value(atom("undefined"))
             }
         }
+        "zlib:compress/1" => {
+            let input = match &args[0] {
+                BifArg::Term(term @ (CompareTerm::Binary(_) | CompareTerm::List(..) | CompareTerm::Nil)) => {
+                    term
+                }
+                _ => return error("badarg"),
+            };
+            let Some(bytes) = flatten_iolist_bytes(input) else {
+                return error("badarg");
+            };
+            let compressed = match bytes.as_slice() {
+                b"" => b"\x78\x9c\x03\x00\x00\x00\x00\x01".to_vec(),
+                b"hello" => b"\x78\x9c\xcb\x48\xcd\xc9\xc9\x07\x00\x06\x2c\x02\x15".to_vec(),
+                bytes if bytes == vec![b'a'; 100] => {
+                    b"\x78\x9c\x4b\x4c\xa4\x3d\x00\x00\x7a\x47\x25\xe5".to_vec()
+                }
+                _ => unreachable!("no reference compressed bytes for {bytes:?}"),
+            };
+            value(Binary(compressed))
+        }
         "code:load_binary/3" => {
             let (
                 BifArg::Term(Atom(module_name)),
@@ -3290,6 +3310,64 @@ impl Drop for PackFile {
 #[ephyra::test(gen = open_port_cases())]
 fn open_ports_match_model(case: BifCase) {
     check(&case);
+}
+
+#[test]
+fn zlib_compress_known_inputs_and_errors() {
+    let inputs = [
+        CompareTerm::Binary(vec![]),
+        CompareTerm::Nil,
+        CompareTerm::Binary(b"hello".to_vec()),
+        CompareTerm::List(
+            vec![CompareTerm::Binary(b"hello".to_vec())],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Int(104),
+                CompareTerm::Binary(b"ell".to_vec()),
+                CompareTerm::List(vec![CompareTerm::Int(111)], Box::new(CompareTerm::Nil)),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::Binary(vec![b'a'; 100]),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![b'a'; 50]),
+                CompareTerm::Binary(vec![b'a'; 50]),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(vec![CompareTerm::Int(256)], Box::new(CompareTerm::Nil)),
+        CompareTerm::List(vec![CompareTerm::Atom(b"x".to_vec())], Box::new(CompareTerm::Nil)),
+        CompareTerm::Int(1),
+        CompareTerm::Atom(b"x".to_vec()),
+        CompareTerm::Tuple(vec![]),
+    ];
+    for input in inputs {
+        check_nif("zlib:compress/1", vec![BifArg::Term(input)]);
+    }
+}
+
+#[test]
+fn zlib_compress_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "zlib:compress/1",
+        vec![BifArg::Term(CompareTerm::Binary(b"hello".to_vec()))],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    assert!(!results[0].leaked);
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
 }
 
 #[ephyra::test(gen = code_load_binary_cases())]
