@@ -33,6 +33,11 @@ open_pack() ->
 
 start() ->
     ok = open_pack(),
+    [Name] = [N || {N, _, false} <- code:all_available(), N =:= <<"export_test_module">>],
+    erlang:garbage_collect(),
+    ok = atomvm:close_avm_pack(mypack, []),
+    <<"export_test_module">> = Name,
+    ok = open_pack(),
     {error, _} = code:ensure_loaded(missing_pack_module),
     ok = atomvm:close_avm_pack(mypack, []),
     0 =
