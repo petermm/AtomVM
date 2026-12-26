@@ -7314,7 +7314,8 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 }
 
 // Calls of BIFs and NIFs, as from bytecode. The stream is a sequence of:
-//   name length u8, name, fail_label u8, argument count u8, arguments
+//   name length u8, name, flags u8, argument count u8, arguments
+// Bit 0 of flags is the fail label; bit 1 denies heap growth during the call.
 // Arguments are term descriptors or AVM_SHIM_BIF_DESC_FUN and an arity, for
 // fun erlang:self/Arity. The heap of the process has no free term when the BIF
 // is called, so that one that needs more memory than it asked for writes past
@@ -7456,7 +7457,7 @@ static bool avm_shim_bif_step(
 {
     GlobalContext *glb = ctx->global;
     uint8_t name_len;
-    uint8_t fail_label;
+    uint8_t flags;
     uint8_t argc;
     char name[UINT8_MAX + 1];
     if (!avm_shim_take_u8(p, end, &name_len) || (size_t) (end - *p) < name_len) {
@@ -7470,11 +7471,13 @@ static bool avm_shim_bif_step(
         const struct Nif *nif = nifs_get(name);
         func = IS_NULL_PTR(nif) ? NULL : &nif->base;
     }
-    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &fail_label)
+    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &flags) || flags > 3
         || !avm_shim_take_u8(p, end, &argc) || argc > AVM_SHIM_BIF_MAX_ARGS
         || name[name_len - 1] != '0' + argc) {
         return false;
     }
+    uint8_t fail_label = flags & 1;
+    bool deny_growth = flags & 2;
 
     const uint8_t *scan = *p;
     size_t heap_words = TUPLE_SIZE(argc);
@@ -7519,7 +7522,12 @@ static bool avm_shim_bif_step(
     context_clear_exception(ctx);
     int block_count = 0;
     avm_shim_count_blocks(&block_count);
+    if (deny_growth) {
+        ctx->has_max_heap_size = 1;
+        ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
+    }
     term result = avm_shim_bif_call(ctx, func, fail_label, argc, live);
+    ctx->has_max_heap_size = 0;
     bool failed = term_is_invalid_term(result);
     bool raised = ctx->exception_class != 0;
     uint8_t kind = !failed ? 0 : !fail_label ? 1 : !raised ? 2 : 3;
@@ -8227,6 +8235,9 @@ int avm_shim_intn_to_string(const uint32_t *num, size_t len, int32_t sign, int b
 //  17 net_kernel aborts a connection attempt: index, 0 is the last one (no slot)
 //  18 net_kernel: 0 terminates, 1 starts again (no slot)
 //  19 exit/2 with a process that is not on this node: slot, reason
+//  20 exit/2 with a process of this node: slot, target, reason
+//  21 exit/2 with a target that is not a pid: slot, reason
+//  22 remove the registered name of a process: slot
 // A process that waits for the answer to process_info can only process signals.
 // Slots 4 and 5 are processes of another node, and slot 6 had the creation of a
 // previous instance of this node. They can only be linked, sent messages and
@@ -9138,6 +9149,14 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             ctx->x[0] = term_from_int(1);
             ctx->x[1] = s->reason[op[3]];
             ret = avm_shim_links_call(ctx, "erlang:exit/2", 2);
+            break;
+        case 22:
+            if (op[1] >= AVM_SHIM_LINKS_SLOTS) {
+                return false;
+            }
+            ret = globalcontext_unregister_process(s->glb, term_to_atom_index(s->name[op[1]]))
+                ? TRUE_ATOM
+                : FALSE_ATOM;
             break;
         case 8:
         case 9:

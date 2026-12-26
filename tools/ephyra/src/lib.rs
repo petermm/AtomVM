@@ -12134,6 +12134,8 @@ pub struct BifCall {
     pub name: String,
     /// Called from a guard, where errors must not raise.
     pub fail_label: bool,
+    /// The heap of the process may not grow during the call.
+    pub deny_growth: bool,
     pub args: Vec<BifArg>,
 }
 
@@ -12142,6 +12144,7 @@ impl BifCall {
         BifCall {
             name: name.to_string(),
             fail_label: false,
+            deny_growth: false,
             args,
         }
     }
@@ -12160,7 +12163,7 @@ pub fn encode_bif_calls(case: &BifCase) -> Vec<u8> {
     for call in &case.calls {
         out.push(call.name.len() as u8);
         out.extend_from_slice(call.name.as_bytes());
-        out.push(u8::from(call.fail_label));
+        out.push(u8::from(call.fail_label) | (u8::from(call.deny_growth) << 1));
         out.push(call.args.len() as u8);
         for arg in &call.args {
             arg.encode(&mut out);
@@ -12602,6 +12605,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
                 BifCall {
                     name: name.clone(),
                     fail_label: g.bool_with(0.3),
+                    deny_growth: false,
                     args,
                 }
             })
@@ -13879,7 +13883,14 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             let mut args = vec![target];
             if name == "erlang:process_info/2" {
                 // message_queue_len needs a running scheduler to reply.
-                let keys = ["links", "monitored_by", "registered_name", "trap_exit", "invalid"];
+                let keys = [
+                    "links",
+                    "monitored_by",
+                    "registered_name",
+                    "trap_exit",
+                    "current_stacktrace",
+                    "invalid",
+                ];
                 args.push(BifArg::Term(if g.bool_with(0.5) {
                     type_atom(g.pick(&keys).as_bytes())
                 } else {
@@ -14809,6 +14820,8 @@ pub enum LinksOp {
     Exit2(u8, u8, u8),
     /// `exit/2` with a target that is not a pid or port.
     Exit2Invalid(u8),
+    /// Remove the registered name of a process.
+    Unregister(u8),
     Info(u8, u8, InfoQuery),
     /// `link/1` in a process of the other node.
     RemoteLink(u8, u8),
@@ -14914,6 +14927,7 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::Exit(slot, reason) => [10, slot, reason, 0, 0],
         LinksOp::Exit2(slot, target, reason) => [20, slot, target, reason, 0],
         LinksOp::Exit2Invalid(slot) => [21, slot, 0, 0, 0],
+        LinksOp::Unregister(slot) => [22, slot, 0, 0, 0],
         LinksOp::Info(slot, target, query) => {
             let (kind, items) = match query {
                 InfoQuery::Item(item) => (0, item as u8),
@@ -14962,7 +14976,7 @@ pub fn links_case_support(case: &LinksCase) -> bool {
                     && target < LINKS_SLOTS
                     && (reason <= 3 || reason == LINKS_KILL)
             }
-            LinksOp::Exit2Invalid(slot) => slot < LINKS_SLOTS,
+            LinksOp::Exit2Invalid(slot) | LinksOp::Unregister(slot) => slot < LINKS_SLOTS,
             LinksOp::RemoteLink(slot, target) | LinksOp::RemoteUnlink(slot, target) => {
                 is_remote(slot) && is_known(target)
             }

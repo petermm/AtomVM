@@ -159,9 +159,9 @@ existing C test suite.
   `net_kernel`. The other node can also send packets for a process from
   before this node was restarted, monitor processes by pid or by name,
   registered or not, and call `exit/2`. `exit/2` between processes of this
-  node is covered, including traps, self-signals and invalid targets. The
-  memory and stacktrace items and the code of `net_kernel.erl` are not
-  covered.
+  node is covered, including traps, self-signals and invalid targets. A
+  process can lose its registered name, after which `process_info/2` reports
+  `[]` for it. The code of `net_kernel.erl` is not covered.
 - `tests/spawn.rs` calls `erlang:spawn_opt/2` and `erlang:spawn_opt/4`
   through the BIF shim with generated module packs, funs, argument lists and
   options, including spawn request tuples with a generated dist connection
@@ -265,7 +265,10 @@ existing C test suite.
   Scheduler flag calls update the online scheduler count used by later calls.
   Display strings check devices and
   character data. Console print calls check binaries, iodata, nested lists,
-  improper tails and invalid terms.
+  improper tails and invalid terms. Process info calls cover every key,
+  including the heap, stack and memory sizes and an empty stacktrace, return
+  `[]` for an empty request and `undefined` for dead processes, and return
+  `out_of_memory` when the heap cannot grow.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The

@@ -1729,7 +1729,7 @@ fn model(
             for key in keys {
                 let info = match &key {
                     Atom(k) => match k.as_slice() {
-                        b"links" | b"monitored_by" => Nil,
+                        b"links" | b"monitored_by" | b"current_stacktrace" => Nil,
                         b"registered_name" => process.registered_name.clone().unwrap_or(Nil),
                         b"trap_exit" => atom(if process.trap_exit { "true" } else { "false" }),
                         _ => return error("badarg"),
@@ -3186,6 +3186,143 @@ fn console_print_iodata() {
             check_nif(name, vec![BifArg::Term(term.clone())]);
         }
     }
+}
+
+fn process_info_call_value(name: &str, args: Vec<BifArg>) -> CompareTerm {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(name, args)],
+    });
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].leaked);
+    match &results[0].outcome {
+        Outcome::Value(bytes) => {
+            atomvm_ephyra::parse_compare_desc(bytes).expect("invalid result descriptor")
+        }
+        other => panic!("expected a value, got {other:?}"),
+    }
+}
+
+fn assert_process_info_size(result: &CompareTerm, key: &str) {
+    let CompareTerm::Tuple(parts) = result else {
+        panic!("expected a tuple for {key}, got {result:?}");
+    };
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0], atom(key));
+    let CompareTerm::Int(value) = parts[1] else {
+        panic!("expected an integer for {key}, got {:?}", parts[1]);
+    };
+    let minimum = if key == "stack_size" { 0 } else { 1 };
+    assert!(value >= minimum, "process_info({key}) = {value}");
+}
+
+#[test]
+fn process_info_all_keys() {
+    let pid = BifArg::Term(CompareTerm::Pid(1));
+    for key in ["heap_size", "total_heap_size", "stack_size", "memory"] {
+        let result =
+            process_info_call_value("erlang:process_info/2", vec![pid.clone(), BifArg::atom(key.as_bytes())]);
+        assert_process_info_size(&result, key);
+    }
+    let exact = [
+        ("current_stacktrace", CompareTerm::Nil),
+        ("registered_name", CompareTerm::Nil),
+        ("links", CompareTerm::Nil),
+        ("monitored_by", CompareTerm::Nil),
+        ("trap_exit", atom("false")),
+    ];
+    for (key, value) in &exact {
+        let result =
+            process_info_call_value("erlang:process_info/2", vec![pid.clone(), BifArg::atom(key.as_bytes())]);
+        let expected = if *key == "registered_name" {
+            CompareTerm::Nil
+        } else {
+            CompareTerm::Tuple(vec![atom(key), value.clone()])
+        };
+        assert_eq!(result, expected);
+    }
+    let keys = [
+        "heap_size",
+        "total_heap_size",
+        "stack_size",
+        "memory",
+        "current_stacktrace",
+        "registered_name",
+        "links",
+        "monitored_by",
+        "trap_exit",
+    ];
+    let query = list(keys.iter().map(|key| atom(key)).collect(), CompareTerm::Nil);
+    let result =
+        process_info_call_value("erlang:process_info/2", vec![pid, BifArg::Term(query)]);
+    let CompareTerm::List(items, tail) = result else {
+        panic!("expected a list, got {result:?}");
+    };
+    assert_eq!(*tail, CompareTerm::Nil);
+    assert_eq!(items.len(), keys.len());
+    for (item, key) in items.iter().zip(keys) {
+        if matches!(key, "heap_size" | "total_heap_size" | "stack_size" | "memory") {
+            assert_process_info_size(item, key);
+        } else {
+            let expected = match key {
+                "current_stacktrace" | "registered_name" | "links" | "monitored_by" => {
+                    CompareTerm::Tuple(vec![atom(key), CompareTerm::Nil])
+                }
+                _ => CompareTerm::Tuple(vec![atom(key), atom("false")]),
+            };
+            assert_eq!(*item, expected);
+        }
+    }
+}
+
+#[test]
+fn process_info_out_of_memory_when_heap_cannot_grow() {
+    let pid = BifArg::Term(CompareTerm::Pid(1));
+    let limited = |args: Vec<BifArg>| {
+        let mut call = BifCall::new("erlang:process_info/2", args);
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            limited(vec![pid.clone(), BifArg::atom(b"trap_exit")]),
+            limited(vec![
+                pid.clone(),
+                BifArg::Term(list(
+                    vec![atom("heap_size"), atom("trap_exit")],
+                    CompareTerm::Nil,
+                )),
+            ]),
+            limited(vec![pid.clone(), BifArg::Term(CompareTerm::Nil)]),
+            limited(vec![
+                BifArg::Term(CompareTerm::Pid(2)),
+                BifArg::atom(b"trap_exit"),
+            ]),
+            BifCall::new("erlang:process_info/2", vec![pid, BifArg::atom(b"trap_exit")]),
+        ],
+    });
+    let value = |result: &CallResult| match &result.outcome {
+        Outcome::Value(bytes) => {
+            atomvm_ephyra::parse_compare_desc(bytes).expect("invalid result descriptor")
+        }
+        other => panic!("expected a value, got {other:?}"),
+    };
+    let reason = |result: &CallResult| match &result.outcome {
+        Outcome::Raise { reason, .. } => {
+            atomvm_ephyra::parse_compare_desc(reason).expect("invalid result descriptor")
+        }
+        other => panic!("expected a raise, got {other:?}"),
+    };
+    assert!(results.iter().all(|result| !result.leaked));
+    assert_eq!(reason(&results[0]), atom("out_of_memory"));
+    assert_eq!(reason(&results[1]), atom("out_of_memory"));
+    assert_eq!(value(&results[2]), CompareTerm::Nil);
+    assert_eq!(value(&results[3]), atom("undefined"));
+    assert_eq!(
+        value(&results[4]),
+        CompareTerm::Tuple(vec![atom("trap_exit"), atom("false")])
+    );
 }
 
 #[test]

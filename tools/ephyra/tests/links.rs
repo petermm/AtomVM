@@ -62,6 +62,7 @@ enum Info {
     /// Minimum and maximum. AtomVM also counts messages that arrived with the
     /// request but after it, which OTP does not.
     MessageQueueLen(u8, u8),
+    /// Slot, or the slot count when the process is not registered.
     RegisteredName(u8),
 }
 
@@ -234,6 +235,8 @@ struct RemoteReference {
 #[derive(Default)]
 struct Process {
     trap_exit: bool,
+    /// Its registered name was removed.
+    unregistered: bool,
     /// Called `process_info/2`, and did not handle the answer yet.
     waiting: bool,
     answer: Option<Answer>,
@@ -294,9 +297,16 @@ impl Process {
                 let len = self.messages.len();
                 Info::MessageQueueLen(len as u8, (len + later) as u8)
             }
-            InfoItem::RegisteredName => Info::RegisteredName(slot),
+            InfoItem::RegisteredName => Info::RegisteredName(if self.unregistered {
+                LINKS_SLOTS
+            } else {
+                slot
+            }),
         };
         match query {
+            InfoQuery::Item(InfoItem::RegisteredName) if self.unregistered => {
+                Answer::List(Vec::new())
+            }
             InfoQuery::Item(item) => Answer::Item(info(item)),
             InfoQuery::EmptyList => Answer::List(Vec::new()),
             InfoQuery::List(item) => Answer::List(vec![info(item)]),
@@ -996,6 +1006,7 @@ impl Model {
             | LinksOp::Exit(slot, _)
             | LinksOp::Exit2(slot, ..)
             | LinksOp::Exit2Invalid(slot)
+            | LinksOp::Unregister(slot)
             | LinksOp::SendRemote(slot, ..)
             | LinksOp::Exit2Remote(slot, ..)
             | LinksOp::Info(slot, ..) => (slot, None),
@@ -1206,6 +1217,13 @@ impl Model {
             }
             LinksOp::Exit2(_, target, reason) => self.local_exit2(slot, target, reason),
             LinksOp::Exit2Invalid(_) => OpResult::Raised,
+            LinksOp::Unregister(_) => match self.get(slot) {
+                Some(process) if !process.unregistered => {
+                    process.unregistered = true;
+                    OpResult::True
+                }
+                _ => OpResult::False,
+            },
             LinksOp::Info(_, target, query) => {
                 let queue_len = InfoItem::MessageQueueLen;
                 let has_queue_len = match query {
@@ -1519,6 +1537,21 @@ fn message_queue_len_excludes_messages_to_inactive_aliases() {
         send(2),
         Info(0, 0, InfoQuery::Item(InfoItem::MessageQueueLen)),
         Receive(0),
+    ]);
+}
+
+#[test]
+fn registered_name_is_empty_when_unregistered() {
+    use LinksOp::*;
+    check_ops(&[
+        Unregister(1),
+        Unregister(1),
+        Info(0, 1, InfoQuery::Item(InfoItem::RegisteredName)),
+        Process(1),
+        Process(0),
+        Info(0, 1, InfoQuery::List(InfoItem::RegisteredName)),
+        Process(1),
+        Process(0),
     ]);
 }
 
