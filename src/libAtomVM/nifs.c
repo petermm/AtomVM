@@ -5898,12 +5898,9 @@ static term nif_erlang_setnode_2(Context *ctx, int argc, term argv[])
     UNUSED(argc);
 
     VALIDATE_VALUE(argv[0], term_is_atom);
-    VALIDATE_VALUE(argv[1], term_is_any_integer);
+    VALIDATE_VALUE(argv[1], term_is_uint32);
 
-    avm_int64_t creation = term_maybe_unbox_int64(argv[1]);
-    if (UNLIKELY(creation < 0 || creation > ((avm_int64_t) 1) << 32)) {
-        RAISE_ERROR(BADARG_ATOM);
-    }
+    uint32_t creation = term_to_uint32(argv[1]);
 
     term netkernel_pid = globalcontext_get_registered_process(ctx->global, NET_KERNEL_ATOM_INDEX);
     if (UNLIKELY(netkernel_pid == UNDEFINED_ATOM)) {
@@ -5922,7 +5919,7 @@ static term nif_erlang_setnode_2(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     ctx->global->node_name = argv[0];
-    ctx->global->creation = (uint32_t) creation;
+    ctx->global->creation = creation;
 
     context_update_flags(net_kernel, ~NoFlags, Distribution);
     globalcontext_get_process_unlock(ctx->global, net_kernel);

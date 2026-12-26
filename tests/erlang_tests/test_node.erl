@@ -48,6 +48,18 @@ test_node_distribution() ->
         [monitor]
     ),
     register(net_kernel, NetKernelPid),
+    ok = assert_badarg(fun() -> erlang:setnode(test@test_node, -1) end),
+    ok = assert_badarg(fun() -> erlang:setnode(test@test_node, -(1 bsl 64)) end),
+    ok = assert_badarg(fun() -> erlang:setnode(test@test_node, 1 bsl 64) end),
+    ok = assert_badarg(fun() -> erlang:setnode(test@test_node, foo) end),
+    ok = assert_badarg(fun() -> erlang:setnode(test@test_node, 1.0) end),
+    ok = assert_badarg(fun() -> erlang:setnode(42, 42) end),
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            ok = assert_badarg(fun() -> erlang:setnode(test@test_node, 1 bsl 32) end);
+        "BEAM" ->
+            ok
+    end,
     true = erlang:setnode(test@test_node, 42),
     42 = get_creation(),
     test@test_node = node(),
