@@ -42,18 +42,21 @@ test_os_getenv() ->
         end,
     false = os:getenv("NON_EXISTENT_VAR"),
     false = os:getenv(""),
-    ok =
-        try
-            os:getenv(not_a_string)
-        catch
-            error:badarg -> ok;
-            Class:Reason:Stacktrace -> erlang:raise(Class, Reason, Stacktrace)
-        end,
+    ok = invalid_name(not_a_string),
+    ok = invalid_name("PATH" ++ [0, $X]),
+    ok = invalid_name("A=B"),
     case Machine of
         "ATOM" -> false = os:getenv("ZAŻÓŁĆ_GĘŚLĄ_JAŹŃ");
         "BEAM" -> ok
     end,
     ok.
+
+invalid_name(Name) ->
+    try os:getenv(Name) of
+        _ -> unexpected
+    catch
+        error:badarg -> ok
+    end.
 
 validate_path("/" ++ _Rest) -> ok;
 validate_path(_String) -> error.

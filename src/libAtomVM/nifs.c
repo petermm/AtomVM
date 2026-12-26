@@ -2302,11 +2302,16 @@ static term nif_os_getenv_1(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(env_var_list, term_is_list);
 
     interop_utf8_string_result_t utf8_result;
-    char *env_var = interop_list_to_utf8_string(env_var_list, NULL, &utf8_result);
+    size_t name_len;
+    char *env_var = interop_list_to_utf8_string(env_var_list, &name_len, &utf8_result);
     if (UNLIKELY(IS_NULL_PTR(env_var))) {
         if (utf8_result == InteropUTF8StringMemoryAllocFail) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    if (UNLIKELY(memchr(env_var, '\0', name_len) || memchr(env_var, '=', name_len))) {
+        free(env_var);
         RAISE_ERROR(BADARG_ATOM);
     }
 
