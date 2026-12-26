@@ -682,6 +682,61 @@ fn model(
             _ => error("badarg"),
         },
         "processes/0" => value(list(vec![Pid(1)], Nil)),
+        "make_ref/0" | "alias/0" | "alias/1" | "monitor/2" | "monitor/3" => {
+            if name == "erlang:alias/1" {
+                let Some((opts, Nil)) = as_list(&args[0]) else {
+                    return error("badarg");
+                };
+                if opts
+                    .iter()
+                    .any(|opt| *opt != atom("reply") && *opt != atom("explicit_unalias"))
+                {
+                    return error("badarg");
+                }
+            } else if name.starts_with("erlang:monitor/") {
+                let valid = match &args[1] {
+                    BifArg::Term(Pid(_)) => args[0] == BifArg::atom(b"process"),
+                    BifArg::Term(Port(_)) => args[0] == BifArg::atom(b"port"),
+                    BifArg::Term(Atom(_)) => {
+                        args[0] == BifArg::atom(b"process") || args[0] == BifArg::atom(b"port")
+                    }
+                    _ => false,
+                };
+                if !valid {
+                    return error("badarg");
+                }
+                if args.len() == 3 {
+                    let Some((opts, Nil)) = as_list(&args[2]) else {
+                        return error("badarg");
+                    };
+                    for opt in opts {
+                        if !["explicit_unalias", "demonitor", "reply_demonitor"]
+                            .iter()
+                            .any(|mode| opt == Tuple(vec![atom("alias"), atom(mode)]))
+                        {
+                            return error("badarg");
+                        }
+                    }
+                }
+            }
+            *ref_ticks += 1;
+            value(Ref(*ref_ticks))
+        }
+        // These references have no active monitor or alias on this node.
+        "demonitor/1" | "demonitor/2" | "unalias/1" => {
+            if !matches!(args[0], BifArg::Term(Ref(_))) {
+                return error("badarg");
+            }
+            if args.len() == 1 {
+                return boolean(name == "erlang:demonitor/1");
+            }
+            match as_list(&args[1]) {
+                Some((opts, Nil)) if opts.iter().all(|opt| *opt == atom("info")) => {
+                    boolean(opts.is_empty())
+                }
+                _ => error("badarg"),
+            }
+        }
         // Each generated pack makes the same module available without loading it.
         "atomvm:add_avm_pack_binary/2" | "atomvm:add_avm_pack_file/2" => {
             let file = name == "atomvm:add_avm_pack_file/2";

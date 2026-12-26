@@ -242,6 +242,9 @@ existing C test suite.
   temporary files, look up the start module, read private data and close
   packs. The model tracks which packs supply loaded code or private data
   and must stay open.
+  Process calls check reference allocation, monitor target types, alias
+  options and inactive references. The links suite checks active monitors
+  and the messages left after `demonitor/2` with `flush`.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The

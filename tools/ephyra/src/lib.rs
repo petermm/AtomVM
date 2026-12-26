@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 142] = [
+pub const NIF_NAMES: [&str; 150] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12589,6 +12589,8 @@ pub const NIF_NAMES: [&str; 142] = [
     "code:get_object_code/1",
     "erlang:++/2",
     "erlang:--/2",
+    "erlang:alias/0",
+    "erlang:alias/1",
     "erlang:atom_to_binary/1",
     "erlang:atom_to_binary/2",
     "erlang:atom_to_list/1",
@@ -12605,6 +12607,8 @@ pub const NIF_NAMES: [&str; 142] = [
     "erlang:crc32/2",
     "erlang:crc32_combine/3",
     "erlang:delete_element/2",
+    "erlang:demonitor/1",
+    "erlang:demonitor/2",
     "erlang:error/1",
     "erlang:error/2",
     "erlang:error/3",
@@ -12639,8 +12643,11 @@ pub const NIF_NAMES: [&str; 142] = [
     "erlang:list_to_tuple/1",
     "erlang:loaded/0",
     "erlang:make_fun/3",
+    "erlang:make_ref/0",
     "erlang:make_tuple/2",
     "erlang:module_loaded/1",
+    "erlang:monitor/2",
+    "erlang:monitor/3",
     "erlang:nif_error/1",
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
@@ -12657,6 +12664,7 @@ pub const NIF_NAMES: [&str; 142] = [
     "erlang:term_to_binary/2",
     "erlang:throw/1",
     "erlang:tuple_to_list/1",
+    "erlang:unalias/1",
     "erlang:unregister/1",
     "erlang:whereis/1",
     "erts_debug:flat_size/1",
@@ -13195,10 +13203,51 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         }
         "code:all_available/0"
         | "code:all_loaded/0"
+        | "erlang:alias/0"
+        | "erlang:make_ref/0"
         | "erlang:loaded/0"
         | "erlang:garbage_collect/0"
         | "erlang:group_leader/0"
         | "erlang:processes/0" => vec![],
+        "erlang:monitor/2" | "erlang:monitor/3" => {
+            let kind = if g.bool_with(0.5) {
+                BifArg::atom(b"process")
+            } else {
+                BifArg::atom(b"port")
+            };
+            let target = match g.index(5) {
+                0 => CompareTerm::Pid(1),
+                1 => CompareTerm::Pid(2),
+                2 => CompareTerm::Port(2),
+                3 => type_atom(b"first"),
+                _ => CompareTerm::Nil,
+            };
+            let mode = *g.pick(&["demonitor", "reply_demonitor", "explicit_unalias", "bad"]);
+            let option = CompareTerm::Tuple(vec![type_atom(b"alias"), type_atom(mode.as_bytes())]);
+            vec![
+                kind,
+                BifArg::Term(target),
+                BifArg::Term(nif_list(vec![option], CompareTerm::Nil)),
+            ]
+        }
+        "erlang:alias/1" | "erlang:demonitor/2" => {
+            // Flush traps are exercised by the links suite, which processes signals.
+            let choices = if name == "erlang:alias/1" {
+                &["reply", "explicit_unalias", "bad"][..]
+            } else {
+                &["info", "bad"][..]
+            };
+            let options = (0..g.index(4))
+                .map(|_| type_atom(g.pick(choices).as_bytes()))
+                .collect();
+            let opts = BifArg::Term(nif_list(options, gen_nif_tail(g)));
+            if name == "erlang:alias/1" {
+                vec![opts]
+            } else {
+                vec![BifArg::Term(CompareTerm::Ref(100)), opts]
+            }
+        }
+        "erlang:demonitor/1" | "erlang:unalias/1" => vec![BifArg::Term(CompareTerm::Ref(100))],
         "erlang:register/2" | "erlang:unregister/1" | "erlang:whereis/1" => {
             let key = match g.index(8) {
                 0 => gen_compare_atom(g),
@@ -13600,6 +13649,14 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
         let count = g.int(0usize..=16);
         // Draw related calls together so later queries observe earlier changes.
         let process_calls = [
+            "erlang:alias/0",
+            "erlang:alias/1",
+            "erlang:unalias/1",
+            "erlang:make_ref/0",
+            "erlang:monitor/2",
+            "erlang:monitor/3",
+            "erlang:demonitor/1",
+            "erlang:demonitor/2",
             "erlang:register/2",
             "erlang:unregister/1",
             "erlang:whereis/1",
