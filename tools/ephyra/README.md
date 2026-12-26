@@ -264,7 +264,8 @@ existing C test suite.
   answers, including build and host values and `undefined` for unknown keys.
   Scheduler flag calls update the online scheduler count used by later calls.
   Display strings check devices and
-  character data.
+  character data. Console print calls check binaries, iodata, nested lists,
+  improper tails and invalid terms.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The

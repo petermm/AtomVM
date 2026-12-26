@@ -12616,7 +12616,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 187] = [
+pub const NIF_NAMES: [&str; 189] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12650,6 +12650,8 @@ pub const NIF_NAMES: [&str; 187] = [
     "code:all_loaded/0",
     "code:ensure_loaded/1",
     "code:get_object_code/1",
+    "console:print/1",
+    "console:print_err/1",
     "erlang:display_string/1",
     "erlang:display_string/2",
     "erlang:!/2",
@@ -12903,6 +12905,62 @@ fn gen_nif_iodata(g: &mut Source) -> CompareTerm {
         CompareTerm::Binary(draw_bytes(g, len))
     } else {
         gen_nif_iolist(g, 0, false)
+    }
+}
+
+/// Short printable binaries, so that console output stays readable.
+fn gen_console_print_bytes(g: &mut Source, len: usize) -> Vec<u8> {
+    (0..len).map(|_| *g.pick(b"ab \n\0")).collect()
+}
+
+/// Nested lists of bytes and binaries, with invalid elements and tails.
+fn gen_console_print_list(g: &mut Source, depth: usize) -> CompareTerm {
+    let count = g.int(0usize..=4);
+    let items = (0..count)
+        .map(|_| match g.index(12) {
+            0 => CompareTerm::Int(g.int(0i64..=255)),
+            1..=3 if depth < 2 => gen_console_print_list(g, depth + 1),
+            4..=6 => {
+                let len = g.int(0usize..=4);
+                CompareTerm::Binary(gen_console_print_bytes(g, len))
+            }
+            7 => CompareTerm::Int(*g.pick(&[-1i64, 256, 1 << 32])),
+            8 => CompareTerm::Bitstring {
+                bytes: vec![0xaa],
+                bits: 3,
+            },
+            9 => CompareTerm::Atom(b"bad".to_vec()),
+            10 => CompareTerm::Tuple(vec![CompareTerm::Int(1)]),
+            _ => CompareTerm::Int(*g.pick(&[0, 10, 255, 65, 97])),
+        })
+        .collect();
+    let tail = match g.index(8) {
+        0..=1 => {
+            let len = g.int(0usize..=3);
+            CompareTerm::Binary(gen_console_print_bytes(g, len))
+        }
+        2 => CompareTerm::Int(65),
+        3 => CompareTerm::Atom(b"bad".to_vec()),
+        _ => CompareTerm::Nil,
+    };
+    nif_list(items, tail)
+}
+
+/// A binary, an iolist, or a term that is neither.
+fn gen_console_print_data(g: &mut Source) -> CompareTerm {
+    match g.index(12) {
+        0..=3 => {
+            let len = g.int(0usize..=6);
+            CompareTerm::Binary(gen_console_print_bytes(g, len))
+        }
+        4..=7 => gen_console_print_list(g, 0),
+        8 => CompareTerm::Nil,
+        9 => CompareTerm::Int(*g.pick(&[-1i64, 0, 256])),
+        10 => CompareTerm::Bitstring {
+            bytes: vec![0xaa, 0xbb],
+            bits: 9,
+        },
+        _ => CompareTerm::Atom(b"bad".to_vec()),
     }
 }
 
@@ -14119,6 +14177,9 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
             BifArg::Term(gen_nif_options(g, &["global", "global", "global", "trim"])),
         ],
+        "console:print/1" | "console:print_err/1" => {
+            vec![BifArg::Term(gen_console_print_data(g))]
+        }
         "erlang:list_to_bitstring/1" => vec![BifArg::Term(gen_nif_iolist(g, 0, true))],
         "binary:list_to_bin/1"
         | "erlang:iolist_size/1"

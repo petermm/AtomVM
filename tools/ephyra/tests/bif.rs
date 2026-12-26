@@ -1229,6 +1229,11 @@ fn model(
                 error("badarg")
             }
         }
+        "console:print/1" | "console:print_err/1" => match &args[0] {
+            BifArg::Term(Binary(_)) => value(atom("ok")),
+            BifArg::Term(List(..) | Nil) if iodata(&args[0]).is_some() => value(atom("ok")),
+            _ => error("badarg"),
+        },
         "localtime/0" | "localtime/1" => {
             if args.len() == 1 {
                 let valid = match &args[0] {
@@ -3129,6 +3134,57 @@ fn unique_integer_with_a_box() {
             ref_ticks: (1 << 59) - 2,
             calls: vec![BifCall::new(name, args); 4],
         });
+    }
+}
+
+#[test]
+fn console_print_iodata() {
+    let good = [
+        CompareTerm::Binary(b"hello\n".to_vec()),
+        CompareTerm::Binary(vec![]),
+        CompareTerm::Nil,
+        list(
+            vec![
+                CompareTerm::Int(65),
+                CompareTerm::Binary(b"bc".to_vec()),
+            ],
+            CompareTerm::Nil,
+        ),
+        list(
+            vec![
+                list(vec![CompareTerm::Int(10)], CompareTerm::Nil),
+                CompareTerm::Binary(vec![]),
+            ],
+            CompareTerm::Binary(b"z".to_vec()),
+        ),
+    ];
+    let bad = [
+        CompareTerm::Int(-1),
+        CompareTerm::Int(256),
+        CompareTerm::Int(1 << 32),
+        atom("bad"),
+        CompareTerm::Tuple(vec![CompareTerm::Int(1)]),
+        list(vec![CompareTerm::Int(256)], CompareTerm::Nil),
+        list(vec![CompareTerm::Int(65)], CompareTerm::Int(66)),
+        list(
+            vec![CompareTerm::Bitstring {
+                bytes: vec![0xaa],
+                bits: 3,
+            }],
+            CompareTerm::Nil,
+        ),
+        CompareTerm::Bitstring {
+            bytes: vec![0xaa],
+            bits: 3,
+        },
+    ];
+    for name in ["console:print/1", "console:print_err/1"] {
+        for term in &good {
+            check_nif(name, vec![BifArg::Term(term.clone())]);
+        }
+        for term in &bad {
+            check_nif(name, vec![BifArg::Term(term.clone())]);
+        }
     }
 }
 
