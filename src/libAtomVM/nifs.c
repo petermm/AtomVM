@@ -7528,9 +7528,8 @@ static term nif_unicode_characters_to_list(Context *ctx, int argc, term argv[])
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     term result = term_nil();
-    uint32_t *crsr = chars + len - 1;
     for (size_t index_list = len; index_list > 0; index_list--) {
-        result = term_list_prepend(term_from_int(*crsr--), result, &ctx->heap);
+        result = term_list_prepend(term_from_int(chars[index_list - 1]), result, &ctx->heap);
     }
     free(chars);
     if (LIKELY(conv_result == UnicodeOk)) {
