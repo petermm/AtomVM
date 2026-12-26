@@ -5608,7 +5608,17 @@ static term nif_erlang_link(Context *ctx, int argc, term argv[])
         int local_process_id = term_to_local_process_id(target_pid);
         Context *target = globalcontext_get_process_lock(ctx->global, local_process_id);
         if (IS_NULL_PTR(target)) {
-            RAISE_ERROR(NOPROC_ATOM);
+            if (!ctx->trap_exit) {
+                RAISE_ERROR(NOPROC_ATOM);
+            }
+            BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3), heap)
+            term message = term_alloc_tuple(3, &heap);
+            term_put_tuple_element(message, 0, EXIT_ATOM);
+            term_put_tuple_element(message, 1, target_pid);
+            term_put_tuple_element(message, 2, NOPROC_ATOM);
+            mailbox_send(ctx, message);
+            END_WITH_STACK_HEAP(heap, ctx->global)
+            return TRUE_ATOM;
         }
 
         struct Monitor *self_link = monitor_link_new(target_pid);

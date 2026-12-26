@@ -267,7 +267,24 @@ test_monitor_noproc() ->
             Other -> {unexpected, Other}
         after 5000 -> timeout
         end,
-    ok.
+    Previous = process_flag(trap_exit, false),
+    try
+        noproc =
+            try
+                link(Pid)
+            catch
+                error:Reason -> Reason
+            end,
+        false = process_flag(trap_exit, true),
+        true = link(Pid),
+        {'EXIT', Pid, noproc} = recv_one(),
+        true = link(Pid),
+        {'EXIT', Pid, noproc} = recv_one(),
+        true = unlink(Pid),
+        ok = assert_no_message()
+    after
+        process_flag(trap_exit, Previous)
+    end.
 
 test_monitor_registered() ->
     Pid = spawn_opt(fun() -> normal_loop() end, []),

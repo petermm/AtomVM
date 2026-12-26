@@ -34,6 +34,11 @@ start() ->
             {'EXIT', Port, Reason} -> Reason
         after 2000 -> timeout
         end,
+    true = link(Port),
+    receive
+        {'EXIT', Port, noproc} -> ok
+    after 2000 -> error(missing_exit)
+    end,
     process_flag(trap_exit, PreviousProcessFlag),
     0.
 
