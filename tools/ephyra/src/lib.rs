@@ -13902,15 +13902,39 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)]
         }
         "atomvm:read_priv/2" => {
-            let path = if g.bool_with(0.7) {
-                b"data".as_slice()
-            } else {
-                b"missing"
+            let app = match g.index(8) {
+                0..=5 => BifArg::atom(b"probe"),
+                6 => BifArg::atom(b"other"),
+                7 => BifArg::Term(CompareTerm::Int(1)),
+                _ => BifArg::Term(CompareTerm::Binary(b"probe".to_vec())),
             };
-            vec![
-                BifArg::atom(b"probe"),
-                BifArg::Term(CompareTerm::Binary(path.to_vec())),
-            ]
+            let char_list = |bytes: &[u8]| {
+                CompareTerm::List(
+                    bytes
+                        .iter()
+                        .map(|&b| CompareTerm::Int(b as i64))
+                        .collect(),
+                    Box::new(CompareTerm::Nil),
+                )
+            };
+            let path = match g.index(12) {
+                0..=4 => CompareTerm::Binary(b"data".to_vec()),
+                5..=6 => CompareTerm::Binary(b"missing".to_vec()),
+                7 => CompareTerm::Binary(vec![]),
+                8 => char_list(b"data"),
+                9 => CompareTerm::List(
+                    vec![
+                        CompareTerm::Binary(b"da".to_vec()),
+                        CompareTerm::Int(b't' as i64),
+                        CompareTerm::Binary(b"a".to_vec()),
+                    ],
+                    Box::new(CompareTerm::Nil),
+                ),
+                10 => CompareTerm::Nil,
+                11 => CompareTerm::Int(1),
+                _ => CompareTerm::Atom(b"data".to_vec()),
+            };
+            vec![app, BifArg::Term(path)]
         }
         "erlang:module_loaded/1"
         | "erlang:get_module_info/1"

@@ -500,6 +500,7 @@ fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
 struct ProbePack {
     start: bool,
     busy: bool,
+    has_priv: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1957,6 +1958,7 @@ fn model(
             ) {
                 return error("badarg");
             }
+            let has_priv;
             if file {
                 let BifArg::Term(term) = &args[0] else {
                     return error("badarg");
@@ -1978,6 +1980,7 @@ fn model(
                         AvmPackFixtureKind::Valid => {}
                     }
                 }
+                has_priv = true;
             } else {
                 let bytes = match &args[0] {
                     BifArg::Term(Binary(bytes)) | BifArg::ConstBinary(bytes) => bytes,
@@ -1988,6 +1991,7 @@ fn model(
                 {
                     return error("badarg");
                 }
+                has_priv = *bytes == atomvm_ephyra::nif_probe_pack(false);
             }
             let opts = list(vec![Tuple(vec![atom("name"), atom("pack")])], Nil);
             if args[1] != BifArg::Term(opts) {
@@ -1996,6 +2000,7 @@ fn model(
             let pack = ProbePack {
                 start: file,
                 busy: false,
+                has_priv,
             };
             if file {
                 process.probe_packs.insert(0, pack);
@@ -2037,12 +2042,23 @@ fn model(
             value(Tuple(vec![atom("error"), atom(reason)]))
         }
         "atomvm:read_priv/2" => {
-            if process.probe_packs.is_empty() || args[0] != BifArg::atom(b"probe") {
+            let BifArg::Term(Atom(app)) = &args[0] else {
+                return error("badarg");
+            };
+            if process.probe_packs.is_empty() {
                 return error("badarg");
             }
-            if args[1] == BifArg::Term(Binary(b"data".to_vec())) {
-                process.probe_packs[0].busy = true;
-                value(Binary(vec![1, 0, 2]))
+            let Some(path) = iodata(&args[1]) else {
+                return error("badarg");
+            };
+            let path = path.split(|&b| b == 0).next().unwrap_or(&[]);
+            if app.as_slice() == b"probe" && path == b"data" {
+                if let Some(pack) = process.probe_packs.iter_mut().find(|pack| pack.has_priv) {
+                    pack.busy = true;
+                    value(Binary(vec![1, 0, 2]))
+                } else {
+                    value(atom("undefined"))
+                }
             } else {
                 value(atom("undefined"))
             }
@@ -5197,6 +5213,173 @@ fn avm_pack_binary_accepts_valid_binary_kinds() {
             close(),
         ],
     });
+}
+
+#[test]
+fn atomvm_read_priv_validates_arguments_and_paths() {
+    let opts = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+            CompareTerm::Nil,
+        ))
+    };
+    let add = |pack: Vec<u8>| {
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![BifArg::Term(CompareTerm::Binary(pack)), opts()],
+        )
+    };
+    let read = |app: BifArg, path: CompareTerm| {
+        BifCall::new(
+            "atomvm:read_priv/2",
+            vec![app, BifArg::Term(path)],
+        )
+    };
+    let probe = || BifArg::atom(b"probe");
+    let char_list = |bytes: &[u8]| {
+        CompareTerm::List(
+            bytes
+                .iter()
+                .map(|&b| CompareTerm::Int(b as i64))
+                .collect(),
+            Box::new(CompareTerm::Nil),
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            read(probe(), CompareTerm::Binary(b"data".to_vec())),
+            read(probe(), CompareTerm::Int(1)),
+            read(BifArg::Term(CompareTerm::Int(1)), CompareTerm::Binary(b"data".to_vec())),
+        ],
+    });
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            add(atomvm_ephyra::nif_probe_pack(false)),
+            read(probe(), CompareTerm::Binary(b"data".to_vec())),
+            read(probe(), CompareTerm::Binary(b"missing".to_vec())),
+            read(BifArg::atom(b"other"), CompareTerm::Binary(b"data".to_vec())),
+            read(probe(), CompareTerm::Binary(vec![])),
+            read(probe(), CompareTerm::Nil),
+            read(probe(), CompareTerm::Int(1)),
+            read(probe(), CompareTerm::Atom(b"data".to_vec())),
+            read(probe(), char_list(b"data")),
+            read(
+                probe(),
+                CompareTerm::List(
+                    vec![
+                        CompareTerm::Binary(b"da".to_vec()),
+                        CompareTerm::Int(b't' as i64),
+                        CompareTerm::Binary(b"a".to_vec()),
+                    ],
+                    Box::new(CompareTerm::Nil),
+                ),
+            ),
+            read(
+                probe(),
+                CompareTerm::List(
+                    vec![CompareTerm::Int(256)],
+                    Box::new(CompareTerm::Nil),
+                ),
+            ),
+            read(
+                probe(),
+                CompareTerm::List(
+                    vec![CompareTerm::Int(100)],
+                    Box::new(CompareTerm::Int(1)),
+                ),
+            ),
+        ],
+    });
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            add(atomvm_ephyra::nif_minimal_avm_pack()),
+            read(probe(), CompareTerm::Binary(b"data".to_vec())),
+            read(BifArg::atom(b"other"), CompareTerm::Binary(b"data".to_vec())),
+        ],
+    });
+}
+
+#[test]
+fn atomvm_read_priv_invalid_packs_and_out_of_memory() {
+    let pack_with = |name: &[u8], data: Vec<u8>| {
+        atomvm_ephyra::encode_avmpack(&atomvm_ephyra::AvmPackCase {
+            sections: vec![atomvm_ephyra::AvmPackSection {
+                name: name.to_vec(),
+                flags: 0,
+                data,
+            }],
+            end_name: b"end".to_vec(),
+            include_end: true,
+            trailing_len: 0,
+            flag_mask: 0,
+            flag_value: 0,
+            name_query: vec![],
+        })
+    };
+    let add = |pack: Vec<u8>| {
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(pack)),
+                BifArg::Term(list(
+                    vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+                    CompareTerm::Nil,
+                )),
+            ],
+        )
+    };
+    let read = |path: &[u8]| {
+        BifCall::new(
+            "atomvm:read_priv/2",
+            vec![
+                BifArg::atom(b"probe"),
+                BifArg::Term(CompareTerm::Binary(path.to_vec())),
+            ],
+        )
+    };
+    let assert_ok = |result: &CallResult| match &result.outcome {
+        Outcome::Value(bytes) => assert_eq!(parse_compare_desc(bytes), Some(atom("ok"))),
+        other => panic!("expected ok, got {other:?}"),
+    };
+    let assert_error = |result: &CallResult, reason_name: &str| {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom(reason_name)));
+            }
+            other => panic!("expected error:{reason_name}, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            add(pack_with(b"probe/priv/short", vec![])),
+            read(b"short"),
+        ],
+    });
+    assert_ok(&results[0]);
+    assert_error(&results[1], "invalid_avm");
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            add(pack_with(b"probe/priv/long", vec![0, 0, 0, 5])),
+            read(b"long"),
+        ],
+    });
+    assert_ok(&results[0]);
+    assert_error(&results[1], "invalid_avm");
+    let mut limited_read = read(b"data");
+    limited_read.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![add(atomvm_ephyra::nif_probe_pack(false)), limited_read],
+    });
+    assert_ok(&results[0]);
+    assert_error(&results[1], "out_of_memory");
 }
 
 #[ephyra::test(gen = nif_cases())]
