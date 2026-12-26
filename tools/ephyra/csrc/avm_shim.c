@@ -5133,6 +5133,261 @@ bool avm_shim_mailbox_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     return ok;
 }
 
+// Runs the echo and console port drivers and their native handlers.
+// Every op is 4 bytes:
+//   0 open: slot, driver (0 echo, 1 console), 0
+//   1 send: slot, message kind, value (0..9)
+//   2 run:  slot, 0, 0
+// Output: open writes 0 and a u64le process id, or 1; send writes nothing;
+// run writes the handler result (0 continue, 1 terminate), then the count of
+// messages it sent to the caller and their term descriptors.
+// Message kinds: 0 echo value, 1 close, 2 put_chars, 3 put_chars invalid,
+// 4 put_chars bad arity, 5 io bad request, 6 io bad outer, 7 gen flush,
+// 8 gen puts, 9 gen puts invalid, 10 gen bad put, 11 gen bad request atom,
+// 12 gen bad request tuple, 13 gen bad from, 14 gen bad type,
+// 15 gen bad pid, 16 gen bad reference, 17 bare atom, 18 other tuple.
+#define AVM_SHIM_PORT_SLOTS 4
+#define AVM_SHIM_PORT_OP_OPEN 0
+#define AVM_SHIM_PORT_OP_SEND 1
+#define AVM_SHIM_PORT_OP_RUN 2
+#define AVM_SHIM_PORT_MESSAGES 19
+#define AVM_SHIM_PORT_ECHO_DRIVER 0
+#define AVM_SHIM_PORT_CONSOLE_DRIVER 1
+
+struct AvmShimPort
+{
+    GlobalContext *glb;
+    Context *main;
+    Context *ports[AVM_SHIM_PORT_SLOTS];
+    int32_t ids[AVM_SHIM_PORT_SLOTS];
+    term spawn_atom;
+    term bad_atom;
+    term foo_atom;
+};
+
+static term avm_shim_port_tuple(Heap *heap, int arity, const term *elements)
+{
+    term tuple = term_alloc_tuple(arity, heap);
+    for (int i = 0; i < arity; i++) {
+        term_put_tuple_element(tuple, i, elements[i]);
+    }
+    return tuple;
+}
+
+static term avm_shim_port_message(struct AvmShimPort *s, uint8_t kind, uint8_t value)
+{
+    Context *ctx = s->main;
+    Heap *heap = &ctx->heap;
+    GlobalContext *glb = s->glb;
+    term pid = term_from_local_process_id(ctx->process_id);
+    term ref = term_from_ref_ticks(100 + value, heap);
+    uint8_t ch = (uint8_t) ('a' + value % 26);
+    term ch_bin = term_from_literal_binary(&ch, 1, heap, glb);
+    term close = avm_shim_port_tuple(heap, 2, (const term[]) { pid, CLOSE_ATOM });
+    term from = avm_shim_port_tuple(heap, 2, (const term[]) { pid, ref });
+    term req;
+    switch (kind) {
+        case 0:
+            return avm_shim_port_tuple(heap, 2, (const term[]) { pid, term_from_int(value) });
+        case 1:
+            return close;
+        case 2:
+            req = avm_shim_port_tuple(heap, 3, (const term[]) { PUT_CHARS_ATOM, LATIN1_ATOM, ch_bin });
+            return avm_shim_port_tuple(heap, 4, (const term[]) { IO_REQUEST_ATOM, pid, ref, req });
+        case 3:
+            req = avm_shim_port_tuple(heap, 3, (const term[]) { PUT_CHARS_ATOM, LATIN1_ATOM, s->bad_atom });
+            return avm_shim_port_tuple(heap, 4, (const term[]) { IO_REQUEST_ATOM, pid, ref, req });
+        case 4:
+            req = avm_shim_port_tuple(heap, 2, (const term[]) { PUT_CHARS_ATOM, LATIN1_ATOM });
+            return avm_shim_port_tuple(heap, 4, (const term[]) { IO_REQUEST_ATOM, pid, ref, req });
+        case 5:
+            return avm_shim_port_tuple(heap, 4, (const term[]) { IO_REQUEST_ATOM, pid, ref, s->foo_atom });
+        case 6:
+            return avm_shim_port_tuple(heap, 3, (const term[]) { IO_REQUEST_ATOM, pid, ref });
+        case 7:
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, from, FLUSH_ATOM });
+        case 8:
+            req = avm_shim_port_tuple(heap, 2, (const term[]) { PUTS_ATOM, ch_bin });
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, from, req });
+        case 9:
+            req = avm_shim_port_tuple(heap, 2, (const term[]) { PUTS_ATOM, s->bad_atom });
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, from, req });
+        case 10:
+            req = avm_shim_port_tuple(heap, 2, (const term[]) { s->foo_atom, term_from_int(value) });
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, from, req });
+        case 11:
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, from, s->foo_atom });
+        case 12:
+            req = avm_shim_port_tuple(heap, 3, (const term[]) { s->foo_atom, s->foo_atom, s->foo_atom });
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, from, req });
+        case 13:
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, pid, FLUSH_ATOM });
+        case 14:
+            return avm_shim_port_tuple(heap, 3, (const term[]) { s->foo_atom, from, FLUSH_ATOM });
+        case 15: {
+            term bad_from = avm_shim_port_tuple(heap, 2, (const term[]) { term_from_int(1), ref });
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, bad_from, FLUSH_ATOM });
+        }
+        case 16: {
+            term bad_from = avm_shim_port_tuple(heap, 2, (const term[]) { pid, term_from_int(1) });
+            return avm_shim_port_tuple(heap, 3, (const term[]) { CALL_ATOM, bad_from, FLUSH_ATOM });
+        }
+        case 17:
+            return s->foo_atom;
+        case 18:
+            return avm_shim_port_tuple(heap, 2, (const term[]) { pid, term_from_int(value) });
+        default:
+            return term_invalid_term();
+    }
+}
+
+bool avm_shim_port_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len % 4 != 0 || ops_len > 262144 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    struct AvmShimPort s = { .glb = glb };
+    s.main = context_new(glb);
+    if (IS_NULL_PTR(s.main)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    s.spawn_atom = globalcontext_make_atom(glb, ATOM_STR("\x5", "spawn"));
+    s.bad_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "bad"));
+    s.foo_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "foo"));
+    const struct Nif *open_port = nifs_get("erlang:open_port/2");
+    if (IS_NULL_PTR(open_port)) {
+        context_destroy(s.main);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = true;
+    size_t op_count = 0;
+    for (size_t pos = 0; ok && pos < ops_len; pos += 4) {
+        if (++op_count > 4096) {
+            ok = false;
+            break;
+        }
+        const uint8_t *op = ops + pos;
+        uint8_t slot = op[1];
+        if (slot >= AVM_SHIM_PORT_SLOTS) {
+            ok = false;
+            break;
+        }
+        switch (op[0]) {
+            case AVM_SHIM_PORT_OP_OPEN: {
+                uint8_t driver = op[2];
+                if (s.ports[slot] != NULL || driver > AVM_SHIM_PORT_CONSOLE_DRIVER
+                    || memory_ensure_free_opt(s.main, TUPLE_SIZE(2) + 32, MEMORY_CAN_SHRINK)
+                        != MEMORY_GC_OK) {
+                    ok = false;
+                    break;
+                }
+                const char *driver_name = driver == AVM_SHIM_PORT_ECHO_DRIVER ? "echo" : "console";
+                term name = term_from_literal_binary(driver_name, strlen(driver_name), &s.main->heap, glb);
+                term port_name = avm_shim_port_tuple(&s.main->heap, 2, (const term[]) { s.spawn_atom, name });
+                s.main->x[0] = port_name;
+                s.main->x[1] = term_nil();
+                context_clear_exception(s.main);
+                term result = open_port->nif_ptr(s.main, 2, s.main->x);
+                context_clean_registers(s.main, 0);
+                if (!term_is_local_port(result)) {
+                    ok = false;
+                    break;
+                }
+                int32_t id = term_to_local_process_id(result);
+                Context *port = globalcontext_get_process_lock(glb, id);
+                if (IS_NULL_PTR(port)) {
+                    ok = false;
+                    break;
+                }
+                globalcontext_get_process_unlock(glb, port);
+                s.ports[slot] = port;
+                s.ids[slot] = id;
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) id);
+                break;
+            }
+            case AVM_SHIM_PORT_OP_SEND: {
+                uint8_t kind = op[2];
+                uint8_t value = op[3];
+                if (s.ports[slot] == NULL || kind >= AVM_SHIM_PORT_MESSAGES || value > 9
+                    || memory_ensure_free_opt(s.main, 96, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+                    ok = false;
+                    break;
+                }
+                term message = avm_shim_port_message(&s, kind, value);
+                if (term_is_invalid_term(message)) {
+                    ok = false;
+                    break;
+                }
+                globalcontext_send_message(glb, s.ids[slot], message);
+                break;
+            }
+            case AVM_SHIM_PORT_OP_RUN: {
+                Context *port = s.ports[slot];
+                if (IS_NULL_PTR(port)
+                    || mailbox_process_outer_list_native(&port->mailbox) != NULL) {
+                    ok = false;
+                    break;
+                }
+                NativeHandlerResult result = port->native_handler(port);
+                if (mailbox_process_outer_list_native(&s.main->mailbox) != NULL
+                    || !avm_shim_desc_write_u8(&writer, result == NativeTerminate ? 1 : 0)) {
+                    ok = false;
+                    break;
+                }
+                size_t count_pos = writer.pos;
+                uint8_t count = 0;
+                if (!avm_shim_desc_write_u8(&writer, 0)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_reset(&s.main->mailbox);
+                term message;
+                while (ok && mailbox_peek(s.main, &message)) {
+                    if (count == UINT8_MAX
+                        || !avm_shim_write_term_desc(&writer, message, glb, 0)) {
+                        ok = false;
+                        break;
+                    }
+                    count++;
+                    mailbox_remove_message(&s.main->mailbox, &s.main->heap);
+                }
+                writer.out[count_pos] = count;
+                if (ok && result == NativeTerminate) {
+                    scheduler_terminate(port);
+                    s.ports[slot] = NULL;
+                    s.ids[slot] = 0;
+                }
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    for (int i = 0; i < AVM_SHIM_PORT_SLOTS; i++) {
+        if (s.ports[i] != NULL) {
+            scheduler_terminate(s.ports[i]);
+        }
+    }
+    context_destroy(s.main);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 static bool avm_shim_module_write_atom(
     struct AvmShimDescWriter *writer, GlobalContext *glb, term atom)
 {

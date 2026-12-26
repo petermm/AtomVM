@@ -144,6 +144,12 @@ existing C test suite.
   ordering, unsent signal disposal, mailbox destruction and GC collection,
   and validates refc binary counts/refcounts/payload bytes around disposal
   and collection.
+- `tests/port.rs` opens echo and console ports through `erlang:open_port/2`,
+  sends messages to them and runs their native handlers, comparing the
+  replies in the caller's mailbox with a model of both drivers. It covers
+  echo and close, console writes, replies, malformed and invalid messages,
+  queued messages and reopening a port slot. The allocation failure branches
+  of the handlers are not covered.
 - `tests/links.rs` drives four processes through the link, unlink, monitor,
   demonitor, alias, unalias, send, `exit/2`, `process_flag` and
   `process_info/2` NIFs, and compares results, messages, links, monitors and

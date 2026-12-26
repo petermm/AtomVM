@@ -668,6 +668,13 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_port_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_module_load(
             glb: *mut core::ffi::c_void,
             beam: *const u8,
@@ -14434,6 +14441,324 @@ pub fn open_port_cases() -> impl Gen<Value = BifCase> {
         BifCase { ref_ticks: 0, calls }
     })
     .with_shrink(shrink_bif_case)
+}
+
+// ---------------------------------------------------------------------------
+// echo and console port drivers
+// ---------------------------------------------------------------------------
+
+pub const PORT_SLOTS: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortKind {
+    Echo,
+    Console,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortMessage {
+    Echo(u8),
+    Close,
+    PutChars(u8),
+    PutCharsInvalid(u8),
+    PutCharsBadArity(u8),
+    IoBadRequest(u8),
+    IoBadOuter(u8),
+    GenFlush(u8),
+    GenPuts(u8),
+    GenPutsInvalid(u8),
+    GenBadPut(u8),
+    GenBadRequest(u8),
+    GenBadRequestTuple(u8),
+    GenBadFrom(u8),
+    GenBadType(u8),
+    GenBadPid(u8),
+    GenBadRef(u8),
+    Bare,
+    Other(u8),
+}
+
+impl PortMessage {
+    fn encode(self) -> (u8, u8) {
+        match self {
+            PortMessage::Echo(v) => (0, v),
+            PortMessage::Close => (1, 0),
+            PortMessage::PutChars(v) => (2, v),
+            PortMessage::PutCharsInvalid(v) => (3, v),
+            PortMessage::PutCharsBadArity(v) => (4, v),
+            PortMessage::IoBadRequest(v) => (5, v),
+            PortMessage::IoBadOuter(v) => (6, v),
+            PortMessage::GenFlush(v) => (7, v),
+            PortMessage::GenPuts(v) => (8, v),
+            PortMessage::GenPutsInvalid(v) => (9, v),
+            PortMessage::GenBadPut(v) => (10, v),
+            PortMessage::GenBadRequest(v) => (11, v),
+            PortMessage::GenBadRequestTuple(v) => (12, v),
+            PortMessage::GenBadFrom(v) => (13, v),
+            PortMessage::GenBadType(v) => (14, v),
+            PortMessage::GenBadPid(v) => (15, v),
+            PortMessage::GenBadRef(v) => (16, v),
+            PortMessage::Bare => (17, 0),
+            PortMessage::Other(v) => (18, v),
+        }
+    }
+
+    fn payload(self) -> Option<u8> {
+        match self {
+            PortMessage::Close | PortMessage::Bare => None,
+            PortMessage::Echo(v)
+            | PortMessage::PutChars(v)
+            | PortMessage::PutCharsInvalid(v)
+            | PortMessage::PutCharsBadArity(v)
+            | PortMessage::IoBadRequest(v)
+            | PortMessage::IoBadOuter(v)
+            | PortMessage::GenFlush(v)
+            | PortMessage::GenPuts(v)
+            | PortMessage::GenPutsInvalid(v)
+            | PortMessage::GenBadPut(v)
+            | PortMessage::GenBadRequest(v)
+            | PortMessage::GenBadRequestTuple(v)
+            | PortMessage::GenBadFrom(v)
+            | PortMessage::GenBadType(v)
+            | PortMessage::GenBadPid(v)
+            | PortMessage::GenBadRef(v)
+            | PortMessage::Other(v) => Some(v),
+        }
+    }
+
+    pub fn fits(self, kind: PortKind) -> bool {
+        match kind {
+            PortKind::Echo => matches!(self, PortMessage::Echo(_) | PortMessage::Close),
+            PortKind::Console => !matches!(self, PortMessage::Echo(_)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortOp {
+    Open { slot: u8, kind: PortKind },
+    Send { slot: u8, message: PortMessage },
+    Run { slot: u8 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PortCase {
+    pub ops: Vec<PortOp>,
+}
+
+pub fn encode_port_ops(case: &PortCase) -> Vec<u8> {
+    let mut out = Vec::with_capacity(case.ops.len() * 4);
+    for op in &case.ops {
+        let bytes = match op {
+            PortOp::Open { slot, kind } => [0, *slot, match kind {
+                PortKind::Echo => 0,
+                PortKind::Console => 1,
+            }, 0],
+            PortOp::Send { slot, message } => {
+                let (kind, value) = message.encode();
+                [1, *slot, kind, value]
+            }
+            PortOp::Run { slot } => [2, *slot, 0, 0],
+        };
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+type PortStates = [Option<(PortKind, Vec<PortMessage>)>; PORT_SLOTS as usize];
+
+fn port_apply(ports: &mut PortStates, op: PortOp) -> bool {
+    match op {
+        PortOp::Open { slot, kind } => {
+            if slot >= PORT_SLOTS || ports[slot as usize].is_some() {
+                return false;
+            }
+            ports[slot as usize] = Some((kind, Vec::new()));
+        }
+        PortOp::Send { slot, message } => {
+            if slot >= PORT_SLOTS || message.payload().is_some_and(|v| v > 9) {
+                return false;
+            }
+            match &mut ports[slot as usize] {
+                Some((kind, queue)) if message.fits(*kind) => queue.push(message),
+                _ => return false,
+            }
+        }
+        PortOp::Run { slot } => {
+            if slot >= PORT_SLOTS {
+                return false;
+            }
+            let Some((kind, queue)) = &mut ports[slot as usize] else {
+                return false;
+            };
+            match kind {
+                PortKind::Echo => {
+                    if queue.is_empty() {
+                        return false;
+                    }
+                    let message = queue.remove(0);
+                    if message == PortMessage::Close {
+                        ports[slot as usize] = None;
+                    }
+                }
+                PortKind::Console => {
+                    if queue.contains(&PortMessage::Close) {
+                        ports[slot as usize] = None;
+                    } else {
+                        queue.clear();
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+pub fn port_case_support(case: &PortCase) -> bool {
+    if case.ops.is_empty() || case.ops.len() > 32 {
+        return false;
+    }
+    let mut ports: PortStates = std::array::from_fn(|_| None);
+    case.ops.iter().all(|op| port_apply(&mut ports, *op))
+}
+
+fn gen_port_message(g: &mut Source, kind: PortKind) -> PortMessage {
+    let v = g.int(0u8..=9);
+    match kind {
+        PortKind::Echo => {
+            if g.bool_with(0.15) {
+                PortMessage::Close
+            } else {
+                PortMessage::Echo(v)
+            }
+        }
+        PortKind::Console => match g.index(18) {
+            0..=1 => PortMessage::Close,
+            2..=4 => PortMessage::PutChars(v),
+            5 => PortMessage::PutCharsInvalid(v),
+            6 => PortMessage::PutCharsBadArity(v),
+            7 => PortMessage::IoBadRequest(v),
+            8..=10 => PortMessage::GenFlush(v),
+            11..=13 => PortMessage::GenPuts(v),
+            14 => PortMessage::GenPutsInvalid(v),
+            15 => PortMessage::GenBadPut(v),
+            16 => PortMessage::GenBadRequest(v),
+            _ => PortMessage::GenBadRequestTuple(v),
+        },
+    }
+}
+
+#[ephyra::generator(port_case_support)]
+pub fn port_cases() -> impl Gen<Value = PortCase> {
+    (|g: &mut Source| {
+        let mut ops = Vec::new();
+        let mut ports: PortStates = std::array::from_fn(|_| None);
+        let initial = g.int(1usize..=2);
+        for slot in 0..initial {
+            let kind = if g.bool_with(0.5) {
+                PortKind::Echo
+            } else {
+                PortKind::Console
+            };
+            let op = PortOp::Open {
+                slot: slot as u8,
+                kind,
+            };
+            port_apply(&mut ports, op);
+            ops.push(op);
+        }
+        let count = g.int(1usize..=24);
+        for _ in 0..count {
+            let free: Vec<u8> = (0..PORT_SLOTS)
+                .filter(|slot| ports[*slot as usize].is_none())
+                .collect();
+            let alive: Vec<u8> = (0..PORT_SLOTS)
+                .filter(|slot| ports[*slot as usize].is_some())
+                .collect();
+            if alive.is_empty() {
+                if let Some(&slot) = free.get(g.int(0usize..free.len())) {
+                    let kind = if g.bool_with(0.5) {
+                        PortKind::Echo
+                    } else {
+                        PortKind::Console
+                    };
+                    let op = PortOp::Open { slot, kind };
+                    if port_apply(&mut ports, op) {
+                        ops.push(op);
+                    }
+                }
+                continue;
+            }
+            let send = |g: &mut Source, slot: u8| {
+                let kind = match &ports[slot as usize] {
+                    Some((kind, _)) => *kind,
+                    None => unreachable!(),
+                };
+                PortOp::Send {
+                    slot,
+                    message: gen_port_message(g, kind),
+                }
+            };
+            let op = match g.index(10) {
+                0 if !free.is_empty() => {
+                    let slot = free[g.int(0usize..free.len())];
+                    let kind = if g.bool_with(0.5) {
+                        PortKind::Echo
+                    } else {
+                        PortKind::Console
+                    };
+                    PortOp::Open { slot, kind }
+                }
+                1..=5 => {
+                    let slot = alive[g.int(0usize..alive.len())];
+                    send(g, slot)
+                }
+                _ => {
+                    let runnable: Vec<u8> = alive
+                        .iter()
+                        .copied()
+                        .filter(|slot| match &ports[*slot as usize] {
+                            Some((PortKind::Echo, queue)) => !queue.is_empty(),
+                            Some((PortKind::Console, _)) => true,
+                            None => false,
+                        })
+                        .collect();
+                    if runnable.is_empty() {
+                        let slot = alive[g.int(0usize..alive.len())];
+                        send(g, slot)
+                    } else {
+                        PortOp::Run {
+                            slot: runnable[g.int(0usize..runnable.len())],
+                        }
+                    }
+                }
+            };
+            if port_apply(&mut ports, op) {
+                ops.push(op);
+            }
+        }
+        PortCase { ops }
+    })
+    .with_shrink(shrink_port_case)
+}
+
+#[ephyra::shrinker]
+fn shrink_port_case(case: &PortCase) -> Vec<PortCase> {
+    let mut candidates = Vec::new();
+    for i in 0..case.ops.len() {
+        let ops = case
+            .ops
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, op)| *op)
+            .collect();
+        let candidate = PortCase { ops };
+        if port_case_support(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    candidates
 }
 
 // ---------------------------------------------------------------------------
