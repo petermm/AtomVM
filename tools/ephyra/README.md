@@ -132,9 +132,9 @@ existing C test suite.
   all four types under a real `GlobalContext`/`Context`, with a model for
   set replacement, bag duplicate suppression, duplicate bags, exact-key
   matching, lookup ordering, BadAccess on deleted tables, set-only
-  update defaults, and immediate-integer spec/counter validation. Named
-  slots resolve by name, so the generator never reuses a named table's
-  name.
+  update defaults, default-tuple arity, and immediate-integer spec/counter
+  validation. Named slots resolve by name, so the generator never reuses
+  a named table's name.
 - `tests/mailbox.rs` replays generated send/process/peek/next/remove/reset/
   first/length sequences against a process mailbox under a real
   `Context`, modelling the LIFO outer list, FIFO inner list, receive cursor
@@ -249,6 +249,9 @@ existing C test suite.
   registered names and `{Name, node()}`. The links suite checks active
   monitors, link exits with `noproc`, and the messages left after
   `demonitor/2` with `flush`.
+  ETS calls create named tables and exercise table options, option
+  precedence, key positions, inserts, lookups, takes, updates, deletes
+  and default tuples.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The

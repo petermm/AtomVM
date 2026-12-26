@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 154] = [
+pub const NIF_NAMES: [&str; 169] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12673,6 +12673,21 @@ pub const NIF_NAMES: [&str; 154] = [
     "erlang:whereis/1",
     "erts_debug:flat_size/1",
     "erts_internal:cmp_term/2",
+    "ets:delete/1",
+    "ets:delete/2",
+    "ets:delete_object/2",
+    "ets:insert/2",
+    "ets:insert_new/2",
+    "ets:lookup/2",
+    "ets:lookup_element/3",
+    "ets:lookup_element/4",
+    "ets:member/2",
+    "ets:new/2",
+    "ets:take/2",
+    "ets:update_counter/3",
+    "ets:update_counter/4",
+    "ets:update_element/3",
+    "ets:update_element/4",
     "lists:flatten/1",
     "lists:keyfind/3",
     "lists:keymember/3",
@@ -12978,9 +12993,297 @@ pub fn nif_probe_pack(start: bool) -> Vec<u8> {
     })
 }
 
+fn gen_ets_bif_key(g: &mut Source) -> CompareTerm {
+    match g.index(8) {
+        0..=3 => type_atom(b"a"),
+        4..=5 => type_atom(b"b"),
+        6 => CompareTerm::Int(0),
+        _ => CompareTerm::Int(1),
+    }
+}
+
+fn gen_ets_bif_value(g: &mut Source) -> CompareTerm {
+    match g.index(8) {
+        0..=5 => CompareTerm::Int(g.int(-2i64..=20)),
+        6..=7 => gen_ets_bif_key(g),
+        _ => type_atom(b"v"),
+    }
+}
+
+fn gen_ets_bif_name(g: &mut Source) -> CompareTerm {
+    match g.index(12) {
+        0..=4 => type_atom(b"t1"),
+        5..=7 => type_atom(b"t2"),
+        8..=9 => type_atom(b"t3"),
+        10 => CompareTerm::Int(1),
+        11 => CompareTerm::Binary(vec![0]),
+        _ => CompareTerm::Pid(1),
+    }
+}
+
+fn gen_ets_bif_table(g: &mut Source) -> CompareTerm {
+    match g.index(12) {
+        0..=5 => type_atom(b"t1"),
+        6..=8 => type_atom(b"t2"),
+        9 => type_atom(b"t3"),
+        10 => CompareTerm::Ref(0),
+        11 => CompareTerm::Pid(1),
+        _ => CompareTerm::Int(1),
+    }
+}
+
+fn gen_ets_bif_entry(g: &mut Source) -> CompareTerm {
+    match g.index(10) {
+        0 | 1 => CompareTerm::Tuple(vec![gen_ets_bif_key(g), gen_ets_bif_value(g)]),
+        2..=4 => CompareTerm::Tuple(vec![
+            gen_ets_bif_key(g),
+            gen_ets_bif_key(g),
+            gen_ets_bif_value(g),
+        ]),
+        5 => CompareTerm::Tuple(vec![gen_ets_bif_key(g)]),
+        6 => CompareTerm::Tuple(vec![
+            gen_ets_bif_key(g),
+            gen_ets_bif_key(g),
+            gen_ets_bif_value(g),
+            gen_ets_bif_value(g),
+        ]),
+        7 => CompareTerm::Tuple(vec![]),
+        8 => type_atom(b"entry"),
+        _ => CompareTerm::Int(1),
+    }
+}
+
+fn gen_ets_bif_default(g: &mut Source) -> CompareTerm {
+    match g.index(10) {
+        0..=4 => CompareTerm::Tuple(vec![gen_ets_bif_key(g), gen_ets_bif_value(g)]),
+        5..=7 => CompareTerm::Tuple(vec![
+            gen_ets_bif_key(g),
+            gen_ets_bif_key(g),
+            gen_ets_bif_value(g),
+        ]),
+        8 => CompareTerm::Tuple(vec![gen_ets_bif_key(g)]),
+        9 => CompareTerm::Tuple(vec![]),
+        _ => CompareTerm::Int(0),
+    }
+}
+
+fn gen_ets_bif_pos(g: &mut Source) -> CompareTerm {
+    match g.index(12) {
+        0..=4 => CompareTerm::Int(1),
+        5..=7 => CompareTerm::Int(2),
+        8 => CompareTerm::Int(3),
+        9 => CompareTerm::Int(0),
+        10 => CompareTerm::Int(-1),
+        11 => CompareTerm::Float(1.0f64.to_bits()),
+        _ => type_atom(b"pos"),
+    }
+}
+
+fn gen_ets_bif_spec(g: &mut Source) -> CompareTerm {
+    let one = |g: &mut Source| {
+        CompareTerm::Tuple(vec![gen_ets_bif_pos(g), gen_ets_bif_value(g)])
+    };
+    match g.index(10) {
+        0..=4 => one(g),
+        5..=7 => CompareTerm::List(vec![one(g)], Box::new(CompareTerm::Nil)),
+        8..=9 => CompareTerm::List(vec![one(g), one(g)], Box::new(CompareTerm::Nil)),
+        _ => CompareTerm::Int(0),
+    }
+}
+
+fn gen_ets_bif_op(g: &mut Source) -> CompareTerm {
+    let pos = |g: &mut Source| match g.index(4) {
+        0..=2 => CompareTerm::Int(2),
+        _ => gen_ets_bif_pos(g),
+    };
+    let delta = |g: &mut Source| CompareTerm::Int(g.int(-5i64..=5));
+    let simple = |g: &mut Source| CompareTerm::Tuple(vec![pos(g), delta(g)]);
+    match g.index(10) {
+        0 => CompareTerm::Int(g.int(-5i64..=5)),
+        1..=4 => simple(g),
+        5..=7 => CompareTerm::Tuple(vec![
+            pos(g),
+            delta(g),
+            CompareTerm::Int(g.int(-10i64..=10)),
+            CompareTerm::Int(g.int(-10i64..=10)),
+        ]),
+        8 => CompareTerm::List(vec![simple(g)], Box::new(CompareTerm::Nil)),
+        9 => CompareTerm::List(vec![simple(g), simple(g)], Box::new(CompareTerm::Nil)),
+        _ => type_atom(b"op"),
+    }
+}
+
+fn gen_ets_bif_options(g: &mut Source) -> CompareTerm {
+    let mut opts = Vec::new();
+    if g.bool_with(0.9) {
+        opts.push(type_atom(b"named_table"));
+    }
+    match g.index(10) {
+        0 => opts.push(type_atom(b"set")),
+        1 => opts.push(type_atom(b"bag")),
+        2 => opts.push(type_atom(b"duplicate_bag")),
+        3 => {
+            opts.push(type_atom(b"set"));
+            opts.push(type_atom(b"bag"));
+        }
+        4 => {
+            opts.push(type_atom(b"bag"));
+            opts.push(type_atom(b"set"));
+        }
+        5 => {
+            opts.push(type_atom(b"duplicate_bag"));
+            opts.push(type_atom(b"bag"));
+        }
+        6 => {
+            opts.push(type_atom(b"bag"));
+            opts.push(type_atom(b"duplicate_bag"));
+        }
+        7 => {
+            opts.push(type_atom(b"duplicate_bag"));
+            opts.push(type_atom(b"set"));
+        }
+        _ => (),
+    }
+    match g.index(10) {
+        0 => opts.push(type_atom(b"private")),
+        1 => opts.push(type_atom(b"public")),
+        2 => opts.push(type_atom(b"protected")),
+        3 => {
+            opts.push(type_atom(b"private"));
+            opts.push(type_atom(b"public"));
+        }
+        4 => {
+            opts.push(type_atom(b"public"));
+            opts.push(type_atom(b"private"));
+        }
+        5 => {
+            opts.push(type_atom(b"private"));
+            opts.push(type_atom(b"protected"));
+        }
+        6 => {
+            opts.push(type_atom(b"public"));
+            opts.push(type_atom(b"protected"));
+        }
+        _ => (),
+    }
+    match g.index(10) {
+        0..=2 => (),
+        3 => opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(1)])),
+        4 | 5 => opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(2)])),
+        6 => {
+            opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(2)]));
+            opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(1)]));
+        }
+        7 => {
+            opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(1)]));
+            opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(2)]));
+        }
+        8 => opts.push(CompareTerm::Tuple(vec![type_atom(b"keypos"), CompareTerm::Int(3)])),
+        _ => (),
+    }
+    if g.bool_with(0.08) {
+        opts.push(type_atom(b"compressed"));
+    }
+    if g.bool_with(0.05) {
+        opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"write_concurrency"),
+            type_atom(b"true"),
+        ]));
+    }
+    match g.index(14) {
+        0 => opts.push(type_atom(b"bad_option")),
+        1 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"named_table"),
+            type_atom(b"true"),
+        ])),
+        2 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"named_table"),
+            type_atom(b"false"),
+        ])),
+        3 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"private"),
+            type_atom(b"true"),
+        ])),
+        4 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"public"),
+            type_atom(b"x"),
+        ])),
+        5 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"foo"),
+            type_atom(b"true"),
+        ])),
+        6 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"keypos"),
+            CompareTerm::Int(0),
+        ])),
+        7 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"keypos"),
+            CompareTerm::Int(-1),
+        ])),
+        8 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"keypos"),
+            CompareTerm::Float(1.0f64.to_bits()),
+        ])),
+        9 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"keypos"),
+            CompareTerm::Int(1),
+            CompareTerm::Int(2),
+        ])),
+        10 => opts.push(CompareTerm::Int(1)),
+        11 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"heir"),
+            type_atom(b"notpid"),
+        ])),
+        12 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"read_concurrency"),
+            type_atom(b"bad"),
+        ])),
+        _ => (),
+    }
+    if g.bool_with(0.03) {
+        if opts.is_empty() {
+            opts.push(type_atom(b"named_table"));
+        }
+        CompareTerm::List(opts, Box::new(type_atom(b"bad_tail")))
+    } else {
+        nif_list(opts, CompareTerm::Nil)
+    }
+}
+
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "ets:new/2" => vec![
+            BifArg::Term(gen_ets_bif_name(g)),
+            BifArg::Term(gen_ets_bif_options(g)),
+        ],
+        "ets:insert/2" | "ets:insert_new/2" | "ets:delete_object/2" => vec![
+            BifArg::Term(gen_ets_bif_table(g)),
+            BifArg::Term(gen_ets_bif_entry(g)),
+        ],
+        "ets:lookup/2" | "ets:member/2" | "ets:take/2" | "ets:delete/2" => vec![
+            BifArg::Term(gen_ets_bif_table(g)),
+            BifArg::Term(gen_ets_bif_key(g)),
+        ],
+        "ets:delete/1" => vec![BifArg::Term(gen_ets_bif_table(g))],
+        "ets:lookup_element/3" | "ets:lookup_element/4" => vec![
+            BifArg::Term(gen_ets_bif_table(g)),
+            BifArg::Term(gen_ets_bif_key(g)),
+            BifArg::Term(gen_ets_bif_pos(g)),
+            BifArg::Term(gen_ets_bif_default(g)),
+        ],
+        "ets:update_element/3" | "ets:update_element/4" => vec![
+            BifArg::Term(gen_ets_bif_table(g)),
+            BifArg::Term(gen_ets_bif_key(g)),
+            BifArg::Term(gen_ets_bif_spec(g)),
+            BifArg::Term(gen_ets_bif_default(g)),
+        ],
+        "ets:update_counter/3" | "ets:update_counter/4" => vec![
+            BifArg::Term(gen_ets_bif_table(g)),
+            BifArg::Term(gen_ets_bif_key(g)),
+            BifArg::Term(gen_ets_bif_op(g)),
+            BifArg::Term(gen_ets_bif_default(g)),
+        ],
         "erts_debug:flat_size/1" => vec![BifArg::Term(gen_compare_term(g, 0))],
         "erts_internal:cmp_term/2" => {
             let a = gen_bif_any(g);
@@ -13685,6 +13988,25 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "erlang:group_leader/2",
             "erlang:group_leader/0",
         ];
+        let ets_calls = [
+            "ets:new/2",
+            "ets:new/2",
+            "ets:new/2",
+            "ets:lookup/2",
+            "ets:lookup_element/3",
+            "ets:lookup_element/4",
+            "ets:member/2",
+            "ets:insert/2",
+            "ets:insert_new/2",
+            "ets:take/2",
+            "ets:update_element/3",
+            "ets:update_element/4",
+            "ets:update_counter/3",
+            "ets:update_counter/4",
+            "ets:delete/1",
+            "ets:delete/2",
+            "ets:delete_object/2",
+        ];
         let module_calls = [
             "atomvm:add_avm_pack_binary/2",
             "atomvm:add_avm_pack_file/2",
@@ -13704,6 +14026,8 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             &process_calls[..]
         } else if g.bool_with(0.2) {
             &module_calls[..]
+        } else if g.bool_with(0.35) {
+            &ets_calls[..]
         } else {
             &NIF_NAMES[..]
         };

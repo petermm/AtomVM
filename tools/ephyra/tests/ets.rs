@@ -325,6 +325,14 @@ fn lookup_or_default_items(
     if table.table_type != 0 {
         return Err(ETS_BAD_ACCESS);
     }
+    if let Some(default) = default {
+        let CompareTerm::Tuple(items) = default else {
+            return Err(4); // EtsBadEntry
+        };
+        if items.len() <= table.key_index as usize {
+            return Err(4);
+        }
+    }
     if let Some(entry) = table
         .entries
         .iter()
@@ -339,11 +347,8 @@ fn lookup_or_default_items(
         return Err(3); // EtsTupleNotExists
     };
     let CompareTerm::Tuple(items) = default else {
-        return Err(4); // EtsBadEntry (unreachable for generated defaults)
+        unreachable!("default checked above")
     };
-    if items.len() <= table.key_index as usize {
-        return Err(4);
-    }
     let mut items = items.clone();
     items[table.key_index as usize] = key.clone();
     Ok(items)

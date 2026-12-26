@@ -471,12 +471,255 @@ struct ProbePack {
     busy: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EtsKind {
+    Set,
+    Bag,
+    DuplicateBag,
+}
+
+#[derive(Clone, Debug)]
+struct EtsTable {
+    kind: EtsKind,
+    key_index: usize,
+    named: bool,
+    name: Vec<u8>,
+    ref_id: u64,
+    entries: Vec<CompareTerm>,
+}
+
+fn ets_exact_eq(a: &CompareTerm, b: &CompareTerm) -> bool {
+    compare_term_values(a, b, true) == Ordering::Equal
+}
+
+fn ets_proper_list(term: &CompareTerm) -> Option<Vec<CompareTerm>> {
+    match canonical(term) {
+        CompareTerm::Nil => Some(Vec::new()),
+        CompareTerm::List(heads, tail) => match *tail {
+            CompareTerm::Nil => Some(heads),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ets_entry_key<'a>(entry: &'a CompareTerm, key_index: usize) -> Option<&'a CompareTerm> {
+    match entry {
+        CompareTerm::Tuple(items) => items.get(key_index),
+        _ => None,
+    }
+}
+
+fn ets_matching<'a>(table: &'a EtsTable, key: &CompareTerm) -> Vec<&'a CompareTerm> {
+    table
+        .entries
+        .iter()
+        .filter(|entry| {
+            ets_entry_key(entry, table.key_index).is_some_and(|k| ets_exact_eq(k, key))
+        })
+        .collect()
+}
+
+fn ets_find_table(tables: &[EtsTable], id: &CompareTerm) -> Option<usize> {
+    match id {
+        CompareTerm::Atom(name) => tables.iter().position(|t| t.named && t.name == *name),
+        CompareTerm::Ref(ticks) => tables.iter().position(|t| !t.named && t.ref_id == *ticks),
+        _ => None,
+    }
+}
+
+fn ets_replace_entry(table: &mut EtsTable, key: &CompareTerm, items: Vec<CompareTerm>) {
+    let key_index = table.key_index;
+    table
+        .entries
+        .retain(|entry| ets_entry_key(entry, key_index).is_none_or(|k| !ets_exact_eq(k, key)));
+    table.entries.push(CompareTerm::Tuple(items));
+}
+
+fn ets_insert_entry(
+    table: &mut EtsTable,
+    entry: &CompareTerm,
+    as_new: bool,
+) -> Result<bool, &'static str> {
+    let Some(key) = ets_entry_key(entry, table.key_index).cloned() else {
+        return Err("badarg");
+    };
+    let exists = table
+        .entries
+        .iter()
+        .any(|e| ets_entry_key(e, table.key_index).is_some_and(|k| ets_exact_eq(k, &key)));
+    if as_new && exists {
+        return Ok(false);
+    }
+    match table.kind {
+        EtsKind::Set => {
+            let key_index = table.key_index;
+            table
+                .entries
+                .retain(|e| ets_entry_key(e, key_index).is_none_or(|k| !ets_exact_eq(k, &key)));
+            table.entries.push(entry.clone());
+        }
+        EtsKind::Bag => {
+            if !table.entries.iter().any(|e| ets_exact_eq(e, entry)) {
+                table.entries.push(entry.clone());
+            }
+        }
+        EtsKind::DuplicateBag => table.entries.push(entry.clone()),
+    }
+    Ok(true)
+}
+
+fn ets_items_for_update(
+    table: &EtsTable,
+    key: &CompareTerm,
+    default: Option<&CompareTerm>,
+) -> Result<Option<Vec<CompareTerm>>, &'static str> {
+    if table.kind != EtsKind::Set {
+        return Err("badarg");
+    }
+    if let Some(default) = default {
+        let CompareTerm::Tuple(items) = default else {
+            return Err("badarg");
+        };
+        if items.len() <= table.key_index {
+            return Err("badarg");
+        }
+    }
+    if let Some(entry) = table
+        .entries
+        .iter()
+        .find(|e| ets_entry_key(e, table.key_index).is_some_and(|k| ets_exact_eq(k, key)))
+    {
+        let CompareTerm::Tuple(items) = entry else {
+            return Err("badarg");
+        };
+        return Ok(Some(items.clone()));
+    }
+    if let Some(default) = default {
+        let CompareTerm::Tuple(mut items) = default.clone() else {
+            return Err("badarg");
+        };
+        items[table.key_index] = key.clone();
+        return Ok(Some(items));
+    }
+    Ok(None)
+}
+
+fn ets_apply_spec(
+    items: &mut Vec<CompareTerm>,
+    spec: &CompareTerm,
+    key_index: usize,
+) -> Result<(), &'static str> {
+    let specs = match spec {
+        CompareTerm::Tuple(_) => vec![spec.clone()],
+        CompareTerm::List(_, _) => ets_proper_list(spec).ok_or("badarg")?,
+        _ => return Err("badarg"),
+    };
+    for one in specs {
+        let CompareTerm::Tuple(parts) = one else {
+            return Err("badarg");
+        };
+        if parts.len() != 2 {
+            return Err("badarg");
+        }
+        let CompareTerm::Int(pos) = &parts[0] else {
+            return Err("badarg");
+        };
+        let index = *pos - 1;
+        if index < 0 || index as usize >= items.len() || index as usize == key_index {
+            return Err("badarg");
+        }
+        items[index as usize] = parts[1].clone();
+    }
+    Ok(())
+}
+
+fn ets_small_int(value: i64) -> bool {
+    (-(1i64 << 59)..(1i64 << 59)).contains(&value)
+}
+
+fn ets_counter_tuple(
+    items: &mut Vec<CompareTerm>,
+    op: &CompareTerm,
+    key_index: usize,
+) -> Result<CompareTerm, &'static str> {
+    let CompareTerm::Tuple(parts) = op else {
+        return Err("badarg");
+    };
+    if parts.len() != 2 && parts.len() != 4 {
+        return Err("badarg");
+    }
+    let (CompareTerm::Int(pos), CompareTerm::Int(delta)) = (&parts[0], &parts[1]) else {
+        return Err("badarg");
+    };
+    let index = *pos - 1;
+    if index < 0 || index as usize >= items.len() || index as usize == key_index {
+        return Err("badarg");
+    }
+    let CompareTerm::Int(current) = &items[index as usize] else {
+        return Err("badarg");
+    };
+    let mut new_value = current.checked_add(*delta).ok_or("overflow")?;
+    if parts.len() == 4 {
+        let (CompareTerm::Int(threshold), CompareTerm::Int(set_value)) = (&parts[2], &parts[3])
+        else {
+            return Err("badarg");
+        };
+        if (*delta >= 0 && new_value > *threshold) || (*delta < 0 && new_value < *threshold) {
+            new_value = *set_value;
+        }
+    }
+    if !ets_small_int(new_value) {
+        return Err("overflow");
+    }
+    items[index as usize] = CompareTerm::Int(new_value);
+    Ok(CompareTerm::Int(new_value))
+}
+
+fn ets_counter_op(
+    items: &mut Vec<CompareTerm>,
+    op: &CompareTerm,
+    key_index: usize,
+) -> Result<CompareTerm, &'static str> {
+    match op {
+        CompareTerm::Int(delta) => {
+            let index = key_index + 1;
+            if index >= items.len() {
+                return Err("badarg");
+            }
+            let CompareTerm::Int(current) = &items[index] else {
+                return Err("badarg");
+            };
+            let new_value = current.checked_add(*delta).ok_or("overflow")?;
+            if !ets_small_int(new_value) {
+                return Err("overflow");
+            }
+            items[index] = CompareTerm::Int(new_value);
+            Ok(CompareTerm::Int(new_value))
+        }
+        CompareTerm::Tuple(_) => ets_counter_tuple(items, op, key_index),
+        CompareTerm::List(_, _) => {
+            let ops = ets_proper_list(op).ok_or("badarg")?;
+            let mut results = Vec::new();
+            for one in ops {
+                if !matches!(&one, CompareTerm::Tuple(_)) {
+                    return Err("badarg");
+                }
+                results.push(ets_counter_tuple(items, &one, key_index)?);
+            }
+            Ok(list(results, CompareTerm::Nil))
+        }
+        _ => Err("badarg"),
+    }
+}
+
 struct Process {
     registered_name: Option<CompareTerm>,
     trap_exit: bool,
     group_leader: u32,
     probe_packs: Vec<ProbePack>,
     probe_loaded: bool,
+    tables: Vec<EtsTable>,
 }
 
 fn model(
@@ -505,6 +748,267 @@ fn model(
         _ => error("badarith"),
     };
     match name.strip_prefix("erlang:").unwrap_or(name) {
+        "ets:new/2" => {
+            let (BifArg::Term(Atom(name)), BifArg::Term(options)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(options) = ets_proper_list(options) else {
+                return error("badarg");
+            };
+            let mut named = false;
+            let mut kind = EtsKind::Set;
+            let mut key_index = 0usize;
+            for option in options {
+                match option {
+                    Atom(atom_name) => match atom_name.as_slice() {
+                        b"named_table" => named = true,
+                        b"private" | b"protected" | b"public" | b"set" | b"compressed" => {}
+                        b"bag" => kind = EtsKind::Bag,
+                        b"duplicate_bag" => kind = EtsKind::DuplicateBag,
+                        _ => return error("badarg"),
+                    },
+                    Tuple(parts) => match parts.as_slice() {
+                        [Atom(atom_name), v] if atom_name.as_slice() == b"keypos" => {
+                            let CompareTerm::Int(pos) = v else {
+                                return error("badarg");
+                            };
+                            if *pos <= 0 {
+                                return error("badarg");
+                            }
+                            key_index = (*pos - 1) as usize;
+                        }
+                        [Atom(atom_name), Atom(none)] if atom_name.as_slice() == b"heir" => {
+                            if none.as_slice() != b"none" {
+                                return error("badarg");
+                            }
+                        }
+                        [Atom(atom_name), Atom(value)]
+                            if atom_name.as_slice() == b"write_concurrency" =>
+                        {
+                            if !matches!(value.as_slice(), b"true" | b"false" | b"auto") {
+                                return error("badarg");
+                            }
+                        }
+                        [Atom(atom_name), Atom(value)]
+                            if atom_name.as_slice() == b"read_concurrency"
+                                || atom_name.as_slice() == b"decentralized_counters" =>
+                        {
+                            if !matches!(value.as_slice(), b"true" | b"false") {
+                                return error("badarg");
+                            }
+                        }
+                        [Atom(atom_name), Pid(_), _] if atom_name.as_slice() == b"heir" => {}
+                        _ => return error("badarg"),
+                    },
+                    _ => return error("badarg"),
+                }
+            }
+            if named && process.tables.iter().any(|t| t.named && t.name == *name) {
+                return error("badarg");
+            }
+            *ref_ticks += 1;
+            process.tables.push(EtsTable {
+                kind,
+                key_index,
+                named,
+                name: name.to_vec(),
+                ref_id: *ref_ticks,
+                entries: Vec::new(),
+            });
+            value(if named { Atom(name.clone()) } else { Ref(*ref_ticks) })
+        }
+        "ets:insert/2" | "ets:insert_new/2" => {
+            let (BifArg::Term(id), BifArg::Term(entry)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let as_new = name == "ets:insert_new/2";
+            match ets_insert_entry(&mut process.tables[index], entry, as_new) {
+                Ok(result) => boolean(result),
+                Err(reason) => error(reason),
+            }
+        }
+        "ets:lookup/2" | "ets:member/2" => {
+            let (BifArg::Term(id), BifArg::Term(key)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let found: Vec<CompareTerm> = ets_matching(&process.tables[index], key)
+                .into_iter()
+                .cloned()
+                .collect();
+            if name == "ets:lookup/2" {
+                value(list(found, Nil))
+            } else {
+                boolean(!found.is_empty())
+            }
+        }
+        "ets:take/2" => {
+            let (BifArg::Term(id), BifArg::Term(key)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let table = &mut process.tables[index];
+            let found: Vec<CompareTerm> = ets_matching(table, key).into_iter().cloned().collect();
+            if found.is_empty() {
+                return value(Nil);
+            }
+            let key_index = table.key_index;
+            table.entries.retain(|entry| {
+                ets_entry_key(entry, key_index).is_none_or(|k| !ets_exact_eq(k, key))
+            });
+            value(list(found, Nil))
+        }
+        "ets:delete/1" => {
+            let BifArg::Term(id) = &args[0] else {
+                return error("badarg");
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            process.tables.remove(index);
+            boolean(true)
+        }
+        "ets:delete/2" => {
+            let (BifArg::Term(id), BifArg::Term(key)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let table = &mut process.tables[index];
+            let key_index = table.key_index;
+            table.entries.retain(|entry| {
+                ets_entry_key(entry, key_index).is_none_or(|k| !ets_exact_eq(k, key))
+            });
+            boolean(true)
+        }
+        "ets:delete_object/2" => {
+            let (BifArg::Term(id), BifArg::Term(tuple)) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let table = &mut process.tables[index];
+            if ets_entry_key(tuple, table.key_index).is_none() {
+                return error("badarg");
+            }
+            table.entries.retain(|entry| !ets_exact_eq(entry, tuple));
+            boolean(true)
+        }
+        "ets:lookup_element/3" | "ets:lookup_element/4" => {
+            let (BifArg::Term(id), BifArg::Term(key), BifArg::Term(pos)) =
+                (&args[0], &args[1], &args[2])
+            else {
+                return error("badarg");
+            };
+            let default = if args.len() == 4 {
+                match &args[3] {
+                    BifArg::Term(term) => Some(term),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let CompareTerm::Int(pos) = pos else {
+                return error("badarg");
+            };
+            if *pos <= 0 {
+                return error("badarg");
+            }
+            let offset = (*pos - 1) as usize;
+            let table = &process.tables[index];
+            let matched = ets_matching(table, key);
+            if matched.is_empty() {
+                return match default {
+                    Some(default) => value(default.clone()),
+                    None => error("badarg"),
+                };
+            }
+            let mut elements = Vec::new();
+            for entry in matched {
+                let Tuple(items) = entry else {
+                    return error("badarg");
+                };
+                let Some(element) = items.get(offset) else {
+                    return error("badarg");
+                };
+                elements.push(element.clone());
+            }
+            match table.kind {
+                EtsKind::Set => value(elements.into_iter().next().unwrap()),
+                _ => value(list(elements, Nil)),
+            }
+        }
+        "ets:update_element/3" | "ets:update_element/4" => {
+            let (BifArg::Term(id), BifArg::Term(key), BifArg::Term(spec)) =
+                (&args[0], &args[1], &args[2])
+            else {
+                return error("badarg");
+            };
+            let default = if args.len() == 4 {
+                match &args[3] {
+                    BifArg::Term(term) => Some(term),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let key_index = process.tables[index].key_index;
+            let mut items = match ets_items_for_update(&process.tables[index], key, default) {
+                Ok(Some(items)) => items,
+                Ok(None) => return boolean(false),
+                Err(reason) => return error(reason),
+            };
+            if let Err(reason) = ets_apply_spec(&mut items, spec, key_index) {
+                return error(reason);
+            }
+            ets_replace_entry(&mut process.tables[index], key, items);
+            boolean(true)
+        }
+        "ets:update_counter/3" | "ets:update_counter/4" => {
+            let (BifArg::Term(id), BifArg::Term(key), BifArg::Term(op)) =
+                (&args[0], &args[1], &args[2])
+            else {
+                return error("badarg");
+            };
+            let default = if args.len() == 4 {
+                match &args[3] {
+                    BifArg::Term(term) => Some(term),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(index) = ets_find_table(&process.tables, id) else {
+                return error("badarg");
+            };
+            let key_index = process.tables[index].key_index;
+            let mut items = match ets_items_for_update(&process.tables[index], key, default) {
+                Ok(Some(items)) => items,
+                Ok(None) => return error("badarg"),
+                Err(reason) => return error(reason),
+            };
+            let result = match ets_counter_op(&mut items, op, key_index) {
+                Ok(result) => result,
+                Err(reason) => return error(reason),
+            };
+            ets_replace_entry(&mut process.tables[index], key, items);
+            value(result)
+        }
         "os:getenv/1" => {
             let Some((items, Nil)) = as_list(&args[0]) else {
                 return error("badarg");
@@ -2081,6 +2585,7 @@ fn check(case: &BifCase) {
         group_leader: 1,
         probe_packs: Vec::new(),
         probe_loaded: false,
+        tables: Vec::new(),
     };
     // Run the reference formatter first. Darwin's printf caches allocations
     // depending on both value and precision, even when the output is too long.
@@ -2395,6 +2900,93 @@ fn calendar_limits() {
                 "calendar:system_time_to_universal_time/2",
                 vec![int(time), BifArg::atom(unit.as_bytes())],
             )],
+        });
+    }
+}
+
+#[test]
+fn ets_new_orders_table_options() {
+    let tuple = |items: Vec<CompareTerm>| CompareTerm::Tuple(items);
+    let options = list(
+        vec![
+            atom("named_table"),
+            tuple(vec![atom("keypos"), CompareTerm::Int(1)]),
+            tuple(vec![atom("keypos"), CompareTerm::Int(2)]),
+            atom("duplicate_bag"),
+            atom("bag"),
+        ],
+        CompareTerm::Nil,
+    );
+    let entry = CompareTerm::Tuple(vec![atom("a"), atom("b"), CompareTerm::Int(1)]);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(options)],
+            ),
+            BifCall::new(
+                "ets:insert/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(entry.clone())],
+            ),
+            BifCall::new(
+                "ets:insert/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(entry)],
+            ),
+            BifCall::new(
+                "ets:lookup/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"b")],
+            ),
+        ],
+    });
+}
+
+#[test]
+fn ets_update_validates_default_tuple_before_lookup() {
+    let options = list(
+        vec![
+            atom("named_table"),
+            CompareTerm::Tuple(vec![atom("keypos"), CompareTerm::Int(2)]),
+        ],
+        CompareTerm::Nil,
+    );
+    let entry = CompareTerm::Tuple(vec![
+        CompareTerm::Int(10),
+        atom("k"),
+        CompareTerm::Int(20),
+    ]);
+    let default = CompareTerm::Tuple(vec![atom("only")]);
+    for (update_name, op) in [
+        (
+            "ets:update_element/4",
+            CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(99)]),
+        ),
+        (
+            "ets:update_counter/4",
+            CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(5)]),
+        ),
+    ] {
+        check(&BifCase {
+            ref_ticks: 0,
+            calls: vec![
+                BifCall::new(
+                    "ets:new/2",
+                    vec![BifArg::atom(b"t1"), BifArg::Term(options.clone())],
+                ),
+                BifCall::new(
+                    "ets:insert/2",
+                    vec![BifArg::atom(b"t1"), BifArg::Term(entry.clone())],
+                ),
+                BifCall::new(
+                    update_name,
+                    vec![
+                        BifArg::atom(b"t1"),
+                        BifArg::atom(b"k"),
+                        BifArg::Term(op),
+                        BifArg::Term(default.clone()),
+                    ],
+                ),
+            ],
         });
     }
 }
