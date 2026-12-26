@@ -19,9 +19,11 @@
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
-    bif_cases, compare_term_values, default_atom_names, encode_bif_big, encode_bif_calls,
-    encode_compare_desc, ffi, nif_cases, open_port_cases, registered_bif_names, BifArg, BifCall,
-    BifCase, CompareTerm, LiteralSpec, BIF_MAX_INT_LIMBS, NIF_NAMES,
+    bif_cases, code_load_binary_cases, compare_term_values, default_atom_names, encode_bif_big,
+    encode_bif_calls, encode_compare_desc, encode_module_beam, encode_module_table_case, ffi,
+    nif_cases, open_port_cases, parse_compare_desc, registered_bif_names, BeamCase, BifArg,
+    BifCall, BifCase, CompareTerm, LiteralSpec, ModuleCorruption, ModuleTableCase,
+    BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -915,12 +917,203 @@ fn dict_pairs_equal(a: &CompareTerm, b: &CompareTerm) -> bool {
     true
 }
 
+fn read_be_u32(bytes: &[u8], pos: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        bytes.get(pos..pos + 4)?.try_into().ok()?,
+    ))
+}
+
+/// Decodes the compact literal operands this model generates, returning the
+/// value and number of bytes consumed.
+fn decode_compact_literal(bytes: &[u8]) -> Option<(u32, usize)> {
+    let first = *bytes.first()?;
+    if first & 0x8 == 0 {
+        Some(((first >> 4) as u32, 1))
+    } else if first & 0x10 == 0 {
+        Some(((((first >> 5) as u32) << 8) | *bytes.get(1)? as u32, 2))
+    } else if first & 0x18 == 0x18 && bytes.len() >= 5 {
+        Some((u32::from_be_bytes(bytes[1..5].try_into().ok()?), 5))
+    } else {
+        None
+    }
+}
+
+/// The module name of a loadable generated BEAM binary, as
+/// `scan_beam_module` and the module loader validate it.
+fn code_load_beam_module_name(beam: &[u8]) -> Option<Vec<u8>> {
+    if beam.len() < 12 || &beam[..4] != b"FOR1" {
+        return None;
+    }
+    let iff_size = read_be_u32(beam, 4)? as usize;
+    if beam.len() < iff_size {
+        return None;
+    }
+    let scan_limit = if beam.len() - iff_size >= 8 {
+        iff_size + 8
+    } else {
+        beam.len()
+    };
+    let mut atoms_chunk = None;
+    let mut code_chunk = None;
+    let mut exports_chunk = None;
+    let mut locals_chunk = None;
+    let mut imports_chunk = None;
+    let mut funs_chunk = None;
+    let mut native_chunk = None;
+    let mut pos = 12usize;
+    while pos + 8 <= scan_limit {
+        let name = beam.get(pos..pos + 4)?;
+        let size = read_be_u32(beam, pos + 4)? as usize;
+        let chunk = (pos, size);
+        match name {
+            b"AtU8" => atoms_chunk = Some(chunk),
+            b"Code" => code_chunk = Some(chunk),
+            b"ExpT" => exports_chunk = Some(chunk),
+            b"LocT" => locals_chunk = Some(chunk),
+            b"ImpT" => imports_chunk = Some(chunk),
+            b"FunT" => funs_chunk = Some(chunk),
+            b"avmN" => native_chunk = Some(chunk),
+            _ => {}
+        }
+        if size > scan_limit - pos - 8 {
+            return None;
+        }
+        pos += 8 + ((size + 3) / 4) * 4;
+    }
+    let atoms_chunk = atoms_chunk?;
+    let imports_chunk = imports_chunk?;
+    let exports_chunk = exports_chunk?;
+    if atoms_chunk.1 < 4 || imports_chunk.1 < 4 || exports_chunk.1 < 4 {
+        return None;
+    }
+    if locals_chunk.is_some_and(|chunk| chunk.1 < 4)
+        || funs_chunk.is_some_and(|chunk| chunk.1 < 4)
+    {
+        return None;
+    }
+    let code_chunk = match code_chunk {
+        Some(chunk) if chunk.1 >= 20 => Some(chunk),
+        Some(_) => return None,
+        None if native_chunk.is_some() => None,
+        None => return None,
+    };
+    let chunk_data = |chunk: (usize, usize)| beam.get(chunk.0 + 8..chunk.0 + 8 + chunk.1);
+
+    let atoms_table = chunk_data(atoms_chunk)?;
+    let raw_count = read_be_u32(atoms_table, 0)?;
+    let long_format = raw_count & 0x8000_0000 != 0;
+    let atoms_count = if long_format {
+        raw_count.wrapping_neg()
+    } else {
+        raw_count
+    };
+    if atoms_count == 0 {
+        return None;
+    }
+    let mut atoms_pos = 4usize;
+    let mut module_name = None;
+    for index in 0..atoms_count {
+        if atoms_pos >= atoms_table.len() {
+            return None;
+        }
+        let mut atom_len = atoms_table[atoms_pos] as usize;
+        atoms_pos += 1;
+        if long_format {
+            if atom_len & 0x8 == 0 {
+                atom_len >>= 4;
+            } else if atom_len & 0x10 == 0 && atoms_pos < atoms_table.len() {
+                atom_len = ((atom_len >> 5) << 8) | atoms_table[atoms_pos] as usize;
+                atoms_pos += 1;
+            } else {
+                return None;
+            }
+        }
+        if atom_len > atoms_table.len() - atoms_pos {
+            return None;
+        }
+        if index == 0 {
+            module_name = Some(atoms_table[atoms_pos..atoms_pos + atom_len].to_vec());
+        }
+        atoms_pos += atom_len;
+    }
+
+    let imports = chunk_data(imports_chunk)?;
+    let import_count = read_be_u32(imports, 0)? as usize;
+    if import_count > (imports.len() - 4) / 12 {
+        return None;
+    }
+    for i in 0..import_count {
+        let entry = 4 + i * 12;
+        let module_atom = read_be_u32(imports, entry)?;
+        if module_atom == 0 || module_atom > atoms_count {
+            return None;
+        }
+        let function_atom = read_be_u32(imports, entry + 4)?;
+        if function_atom == 0 || function_atom > atoms_count {
+            return None;
+        }
+    }
+
+    let labels_count = match code_chunk {
+        Some((loc, _)) => read_be_u32(beam, loc + 8 + 12)?,
+        None => u32::MAX,
+    };
+    let check_functions = |table: &[u8], entry_size: usize| -> Option<()> {
+        let count = read_be_u32(table, 0)? as usize;
+        if count > (table.len() - 4) / entry_size {
+            return None;
+        }
+        for i in 0..count {
+            let entry = 4 + i * entry_size;
+            let atom = read_be_u32(table, entry)?;
+            let label = read_be_u32(table, entry + 8)?;
+            if atom == 0 || atom > atoms_count || label >= labels_count {
+                return None;
+            }
+        }
+        Some(())
+    };
+    check_functions(chunk_data(exports_chunk)?, 12)?;
+    if let Some(chunk) = locals_chunk {
+        check_functions(chunk_data(chunk)?, 12)?;
+    }
+    if let Some(chunk) = funs_chunk {
+        check_functions(chunk_data(chunk)?, 24)?;
+    }
+    if let Some(chunk) = code_chunk {
+        let code = chunk_data(chunk)?;
+        let mut pos = 20usize;
+        while pos < code.len() {
+            let opcode = code[pos];
+            pos += 1;
+            match opcode {
+                1 => {
+                    let (label, consumed) = decode_compact_literal(&code[pos..])?;
+                    pos += consumed;
+                    if label >= labels_count {
+                        return None;
+                    }
+                }
+                3 => {
+                    if pos != code.len() {
+                        return None;
+                    }
+                    break;
+                }
+                _ => return None,
+            }
+        }
+    }
+    module_name
+}
+
 struct Process {
     registered_name: Option<CompareTerm>,
     trap_exit: bool,
     group_leader: u32,
     probe_packs: Vec<ProbePack>,
     probe_loaded: bool,
+    loaded_modules: Vec<Vec<u8>>,
     tables: Vec<EtsTable>,
     dictionary: Vec<(CompareTerm, CompareTerm)>,
     online_schedulers: usize,
@@ -1652,6 +1845,26 @@ fn model(
                 value(atom("undefined"))
             }
         }
+        "code:load_binary/3" => {
+            let (
+                BifArg::Term(Atom(module_name)),
+                _file_name,
+                BifArg::Term(Binary(beam)),
+            ) = (&args[0], &args[1], &args[2])
+            else {
+                return error("badarg");
+            };
+            let Some(loaded_name) = code_load_beam_module_name(beam) else {
+                return value(Tuple(vec![atom("error"), atom("badfile")]));
+            };
+            if !process.loaded_modules.contains(&loaded_name) {
+                process.loaded_modules.push(loaded_name);
+            }
+            value(Tuple(vec![
+                atom("module"),
+                CompareTerm::Atom(module_name.clone()),
+            ]))
+        }
         "code:all_available/0" => {
             let entry = Tuple(vec![
                 Binary(b"ephyra_probe".to_vec()),
@@ -1712,7 +1925,16 @@ fn model(
                 };
             }
             if name == "erlang:module_loaded/1" {
-                return boolean(probe && process.probe_loaded);
+                let CompareTerm::Atom(module_name) = module else {
+                    unreachable!()
+                };
+                return boolean(
+                    (probe && process.probe_loaded)
+                        || process
+                            .loaded_modules
+                            .iter()
+                            .any(|loaded| loaded.as_slice() == module_name.as_slice()),
+                );
             }
             if !probe || !process.probe_loaded {
                 return error("badarg");
@@ -2970,6 +3192,7 @@ fn check(case: &BifCase) {
         group_leader: 1,
         probe_packs: Vec::new(),
         probe_loaded: false,
+        loaded_modules: Vec::new(),
         tables: Vec::new(),
         dictionary: Vec::new(),
         online_schedulers: atomvm_ephyra::online_processors(),
@@ -3067,6 +3290,160 @@ impl Drop for PackFile {
 #[ephyra::test(gen = open_port_cases())]
 fn open_ports_match_model(case: BifCase) {
     check(&case);
+}
+
+#[ephyra::test(gen = code_load_binary_cases())]
+fn code_load_binary_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
+#[test]
+fn code_load_binary_validates_generated_module_tables() {
+    let module = ModuleTableCase {
+        atoms: vec![b"m".to_vec(), b"f".to_vec()],
+        long_format: true,
+        imports: vec![[1, 2, 0]],
+        exports: vec![[2, 0, 1]],
+        locals: Some(vec![[2, 1, 2]]),
+        funs: Some(vec![[2, 0, 2, 0, 0, 42]]),
+        labels_count: 3,
+        code_labels: vec![1, 2],
+        corruption: None,
+    };
+    let invalid_code = ModuleTableCase {
+        corruption: Some(ModuleCorruption::CodeLabel {
+            entry: 1,
+            value: 3,
+        }),
+        ..module.clone()
+    };
+    let call = |beam: Vec<u8>| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"requested"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam)),
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(encode_module_table_case(&module)),
+            call(encode_module_table_case(&invalid_code)),
+        ],
+    });
+}
+
+#[test]
+fn code_load_binary_out_of_memory_when_heap_cannot_grow() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"loaded".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let limited = |binary: Vec<u8>| {
+        let mut call = BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(binary)),
+            ],
+        );
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![limited(beam), limited(b"not a beam file".to_vec())],
+    });
+    // The loaded module stays in the global context until it is destroyed.
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(
+                    parse_compare_desc(reason),
+                    Some(atom("out_of_memory"))
+                );
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn code_load_binary_tracks_loaded_modules() {
+    let beam = |name: &[u8], long_format: bool| {
+        BifArg::Term(CompareTerm::Binary(encode_module_beam(&BeamCase {
+            atoms: vec![name.to_vec()],
+            long_format,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        })))
+    };
+    let call = |module: BifArg, file: BifArg, binary: BifArg| {
+        BifCall::new("code:load_binary/3", vec![module, file, binary])
+    };
+    let malformed = |bytes: &[u8]| BifArg::Term(CompareTerm::Binary(bytes.to_vec()));
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(
+                BifArg::atom(b"requested"),
+                BifArg::atom(b"loaded.beam"),
+                beam(b"internal", false),
+            ),
+            // Reloading a module replaces the entry in the module table.
+            call(
+                BifArg::atom(b"requested_again"),
+                BifArg::Term(CompareTerm::Nil),
+                beam(b"internal", true),
+            ),
+            call(
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Int(0)),
+                beam(b"other", false),
+            ),
+            call(
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                malformed(b""),
+            ),
+            call(
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                malformed(b"FOR1"),
+            ),
+            call(
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                malformed(b"FOR1\0\0\0\x04BEAM"),
+            ),
+            call(
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                malformed(b"not a beam file"),
+            ),
+            call(
+                BifArg::Term(CompareTerm::Int(1)),
+                BifArg::Term(CompareTerm::Nil),
+                beam(b"loaded", false),
+            ),
+            call(
+                BifArg::atom(b"loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Int(1)),
+            ),
+            BifCall::new(
+                "erlang:module_loaded/1",
+                vec![BifArg::atom(b"internal")],
+            ),
+        ],
+    });
 }
 
 #[ephyra::test(gen = nif_cases())]

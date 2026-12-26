@@ -12660,7 +12660,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 190] = [
+pub const NIF_NAMES: [&str; 191] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12694,6 +12694,7 @@ pub const NIF_NAMES: [&str; 190] = [
     "code:all_loaded/0",
     "code:ensure_loaded/1",
     "code:get_object_code/1",
+    "code:load_binary/3",
     "console:print/1",
     "console:print_err/1",
     "erlang:display_string/1",
@@ -14459,11 +14460,14 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "code:all_loaded/0",
             "erlang:loaded/0",
         ];
-        // open_port creates a live process id, which the stateful calls do not model.
+        // open_port creates a live process id, which the stateful calls do not
+        // model, and code:load_binary mutates the module table.
         let nif_names: Vec<&str> = NIF_NAMES
             .iter()
             .copied()
-            .filter(|name| *name != "erlang:open_port/2")
+            .filter(|name| {
+                !matches!(*name, "erlang:open_port/2" | "code:load_binary/3")
+            })
             .collect();
         let names = if g.bool_with(0.2) {
             &process_calls[..]
@@ -14489,6 +14493,82 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             ref_ticks: 0,
             calls,
         }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+fn gen_code_load_binary_beam(g: &mut Source) -> CompareTerm {
+    let module_names: [&[u8]; 3] = [b"loaded", b"ephyra_loaded", b"beam_mod"];
+    match g.index(12) {
+        0..=6 => {
+            let module = *g.pick(&module_names);
+            let long_format = g.bool_with(0.25);
+            CompareTerm::Binary(encode_module_beam(&BeamCase {
+                atoms: vec![module.to_vec()],
+                long_format,
+                imports: Vec::new(),
+                exports: Vec::new(),
+            }))
+        }
+        7 => CompareTerm::Binary(vec![]),
+        8 => CompareTerm::Binary(b"FOR1".to_vec()),
+        9 => CompareTerm::Binary(b"FOR1\0\0\0\x04BEAM".to_vec()),
+        10 => {
+            let valid = encode_module_beam(&BeamCase {
+                atoms: vec![b"loaded".to_vec()],
+                long_format: false,
+                imports: Vec::new(),
+                exports: Vec::new(),
+            });
+            CompareTerm::Binary(valid[..valid.len() / 2].to_vec())
+        }
+        _ => CompareTerm::Binary(b"not a beam file".to_vec()),
+    }
+}
+
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn code_load_binary_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let module_names: [&[u8]; 3] = [b"loaded", b"ephyra_loaded", b"beam_mod"];
+        let count = g.int(1usize..=4);
+        let calls = (0..count)
+            .map(|_| {
+                let module = match g.index(10) {
+                    0..=6 => BifArg::atom(*g.pick(&module_names)),
+                    7 => BifArg::Term(CompareTerm::Int(g.int(-1i64..=2))),
+                    8 => BifArg::Term(CompareTerm::Nil),
+                    9 => BifArg::Term(CompareTerm::Binary(b"loaded".to_vec())),
+                    _ => BifArg::Term(CompareTerm::Tuple(vec![])),
+                };
+                let file = match g.index(6) {
+                    0 => CompareTerm::Nil,
+                    1 => CompareTerm::Binary(b"loaded.beam".to_vec()),
+                    2 => CompareTerm::Atom(b"loaded".to_vec()),
+                    3 => CompareTerm::Int(0),
+                    4 => CompareTerm::List(
+                        vec![CompareTerm::Int(108)],
+                        Box::new(CompareTerm::Nil),
+                    ),
+                    _ => CompareTerm::Tuple(vec![]),
+                };
+                let binary = match g.index(12) {
+                    0..=7 => gen_code_load_binary_beam(g),
+                    8 => CompareTerm::Int(1),
+                    9 => CompareTerm::Atom(b"binary".to_vec()),
+                    10 => CompareTerm::Nil,
+                    _ => CompareTerm::Tuple(vec![]),
+                };
+                BifCall::new(
+                    "code:load_binary/3",
+                    vec![
+                        module,
+                        BifArg::Term(file),
+                        BifArg::Term(binary),
+                    ],
+                )
+            })
+            .collect();
+        BifCase { ref_ticks: 0, calls }
     })
     .with_shrink(shrink_bif_case)
 }
