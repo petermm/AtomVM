@@ -161,10 +161,10 @@ existing C test suite.
   registered or not, and call `exit/2`. `exit/2` between processes of this
   node, the memory and stacktrace items, and the code of `net_kernel.erl`
   are not covered.
-- `tests/spawn.rs` calls `erlang:spawn_opt/4` through the BIF shim with
-  generated module packs, argument lists and options, and compares the
-  returned pids, monitor references and errors with a model of OTP option
-  validation and process allocation.
+- `tests/spawn.rs` calls `erlang:spawn_opt/2` and `erlang:spawn_opt/4`
+  through the BIF shim with generated module packs, funs, argument lists and
+  options, and compares the returned pids, monitor references and errors with
+  a model of OTP option validation and process allocation.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the

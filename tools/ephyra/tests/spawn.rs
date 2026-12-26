@@ -1,16 +1,18 @@
-//! Properties for `erlang:spawn_opt/4` in `src/libAtomVM/nifs.c`, called
-//! through the BIF shim against a model of OTP option parsing and process
-//! allocation.
+//! Properties for `erlang:spawn_opt/2` and `erlang:spawn_opt/4` in
+//! `src/libAtomVM/nifs.c`, called through the BIF shim against a model of OTP
+//! option parsing and process allocation.
 //!
 //! The model follows AtomVM where it differs from OTP on purpose:
 //! - `atomvm_heap_growth` is accepted as an extension.
 //! - a missing module or function returns `undefined` instead of a pid whose
 //!   process exits with `undef`.
 //! - loaded `ephyra_probe` modules come from the generated AVM pack.
+//! - an external fun needs the generated `erlang` module with `apply/2`, and
+//!   raises `undef` without it.
 
 use atomvm_ephyra::{
-    compare_term_values, encode_bif_calls, ffi, parse_compare_desc_prefix, spawn_cases, BifArg,
-    BifCall, BifCase, CompareTerm,
+    compare_term_values, encode_bif_calls, ffi, nif_erlang_pack, nif_probe_pack,
+    parse_compare_desc_prefix, spawn_cases, BifArg, BifCall, BifCase, CompareTerm,
 };
 use std::cmp::Ordering;
 
@@ -217,8 +219,10 @@ fn spawn_options_monitor(term: &CompareTerm) -> Result<bool, &'static str> {
 }
 
 struct State {
-    pack: bool,
-    loaded: bool,
+    probe_pack: bool,
+    probe_loaded: bool,
+    erlang_pack: bool,
+    erlang_apply_export: bool,
     next_pid: u32,
     ref_ticks: u64,
 }
@@ -226,28 +230,64 @@ struct State {
 impl State {
     fn new(ref_ticks: u64) -> Self {
         Self {
-            pack: false,
-            loaded: false,
+            probe_pack: false,
+            probe_loaded: false,
+            erlang_pack: false,
+            erlang_apply_export: false,
             next_pid: 2,
             ref_ticks,
+        }
+    }
+
+    fn spawn_result(&mut self, id: u32, monitor: bool) -> CompareTerm {
+        if monitor {
+            self.ref_ticks += 1;
+            tuple(vec![
+                CompareTerm::Pid(id),
+                CompareTerm::Ref(self.ref_ticks),
+            ])
+        } else {
+            CompareTerm::Pid(id)
         }
     }
 
     fn model(&mut self, call: &BifCall) -> Result<CompareTerm, &'static str> {
         match call.name.as_str() {
             "atomvm:add_avm_pack_binary/2" => {
-                self.pack = true;
+                let [BifArg::Term(CompareTerm::Binary(bytes)), BifArg::Term(options)] =
+                    call.args.as_slice()
+                else {
+                    return Err("badarg");
+                };
+                if !matches!(options, CompareTerm::Nil | CompareTerm::List(..)) {
+                    return Err("badarg");
+                }
+                if *bytes == nif_probe_pack(false) {
+                    self.probe_pack = true;
+                } else if *bytes == nif_erlang_pack(true) {
+                    self.erlang_pack = true;
+                    self.erlang_apply_export = true;
+                } else if *bytes == nif_erlang_pack(false) {
+                    self.erlang_pack = true;
+                } else {
+                    panic!("unexpected AVM pack");
+                }
                 Ok(atom("ok"))
             }
             "code:ensure_loaded/1" => {
                 let [BifArg::Term(CompareTerm::Atom(module))] = call.args.as_slice() else {
                     return Err("badarg");
                 };
-                if module.as_slice() != b"ephyra_probe" || !self.pack {
-                    return Ok(tuple(vec![atom("error"), atom("embedded")]));
+                match module.as_slice() {
+                    b"ephyra_probe" if self.probe_pack => {
+                        self.probe_loaded = true;
+                        Ok(tuple(vec![atom("module"), atom("ephyra_probe")]))
+                    }
+                    b"erlang" if self.erlang_pack => {
+                        Ok(tuple(vec![atom("module"), atom("erlang")]))
+                    }
+                    _ => Ok(tuple(vec![atom("error"), atom("embedded")])),
                 }
-                self.loaded = true;
-                Ok(tuple(vec![atom("module"), atom("ephyra_probe")]))
             }
             "erlang:spawn_opt/4" => {
                 let [module, function, BifArg::Term(args), BifArg::Term(options)] =
@@ -255,8 +295,10 @@ impl State {
                 else {
                     return Err("badarg");
                 };
-                let (BifArg::Term(CompareTerm::Atom(module)), BifArg::Term(CompareTerm::Atom(function))) =
-                    (module, function)
+                let (
+                    BifArg::Term(CompareTerm::Atom(module)),
+                    BifArg::Term(CompareTerm::Atom(function)),
+                ) = (module, function)
                 else {
                     return Err("badarg");
                 };
@@ -272,22 +314,32 @@ impl State {
                 let id = self.next_pid;
                 self.next_pid += 1;
                 let module_ok = module.as_slice() == b"ephyra_probe"
-                    && (self.loaded || self.pack);
-                if module_ok && self.pack {
-                    self.loaded = true;
+                    && (self.probe_loaded || self.probe_pack);
+                if module_ok && self.probe_pack {
+                    self.probe_loaded = true;
                 }
                 if !module_ok || function.as_slice() != b"probe" || args.len() != 1 {
                     return Ok(atom("undefined"));
                 }
-                if monitor {
-                    self.ref_ticks += 1;
-                    Ok(tuple(vec![
-                        CompareTerm::Pid(id),
-                        CompareTerm::Ref(self.ref_ticks),
-                    ]))
-                } else {
-                    Ok(CompareTerm::Pid(id))
+                Ok(self.spawn_result(id, monitor))
+            }
+            "erlang:spawn_opt/2" => {
+                let [fun, BifArg::Term(options)] = call.args.as_slice() else {
+                    return Err("badarg");
+                };
+                if !matches!(fun, BifArg::Fun(_)) {
+                    return Err("badarg");
                 }
+                if !matches!(options, CompareTerm::Nil | CompareTerm::List(..)) {
+                    return Err("badarg");
+                }
+                let monitor = spawn_options_monitor(options)?;
+                if !self.erlang_pack || !self.erlang_apply_export {
+                    return Err("undef");
+                }
+                let id = self.next_pid;
+                self.next_pid += 1;
+                Ok(self.spawn_result(id, monitor))
             }
             _ => unreachable!("unexpected call {}", call.name),
         }

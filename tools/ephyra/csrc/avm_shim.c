@@ -7508,6 +7508,11 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
         return false;
     }
     glb->ref_ticks = ref_ticks;
+    // The erlang module is part of AtomVM, and its atoms are interned in a
+    // running system. Seed them so looking up the module in a failed spawn
+    // does not allocate atoms during the leak check.
+    globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+    globalcontext_make_atom(glb, ATOM_STR("\x5", "apply"));
     ctx->heap_growth_strategy = MinimumHeapGrowth;
     struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
     const uint8_t *p = ops;

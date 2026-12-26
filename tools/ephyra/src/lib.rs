@@ -13010,6 +13010,34 @@ pub fn nif_probe_pack(start: bool) -> Vec<u8> {
     })
 }
 
+/// An `erlang` module, with or without an `apply/2` export, for spawning funs.
+pub fn nif_erlang_pack(apply_export: bool) -> Vec<u8> {
+    let (atoms, exports) = if apply_export {
+        (vec![b"erlang".to_vec(), b"apply".to_vec()], vec![(2, 2, 1)])
+    } else {
+        (vec![b"erlang".to_vec()], vec![])
+    };
+    let beam = encode_module_beam(&BeamCase {
+        atoms,
+        long_format: false,
+        imports: vec![],
+        exports,
+    });
+    encode_avmpack(&AvmPackCase {
+        sections: vec![AvmPackSection {
+            name: b"erlang.beam".to_vec(),
+            flags: 2,
+            data: beam,
+        }],
+        end_name: b"end".to_vec(),
+        include_end: true,
+        trailing_len: 0,
+        flag_mask: 0,
+        flag_value: 0,
+        name_query: vec![],
+    })
+}
+
 fn gen_dict_bif_key(g: &mut Source) -> CompareTerm {
     match g.index(12) {
         0..=3 => type_atom(b"a"),
@@ -14161,16 +14189,18 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
 // ---------------------------------------------------------------------------
 
 pub fn spawn_case_support(case: &BifCase) -> bool {
-    case.calls.len() <= 10
+    case.calls.len() <= 12
         && case.calls.iter().all(|call| {
             matches!(
                 call.name.as_str(),
                 "atomvm:add_avm_pack_binary/2"
                     | "code:ensure_loaded/1"
+                    | "erlang:spawn_opt/2"
                     | "erlang:spawn_opt/4"
             ) && call.args.len() == bif_arity(&call.name)
-                && call.args.iter().all(|arg| match arg {
+                && call.args.iter().enumerate().all(|(index, arg)| match arg {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
+                    BifArg::Fun(_) => call.name == "erlang:spawn_opt/2" && index == 0,
                     _ => false,
                 })
         })
@@ -14304,10 +14334,24 @@ fn spawn_pack_call() -> BifCall {
     )
 }
 
-fn spawn_ensure_loaded_call() -> BifCall {
+fn spawn_ensure_loaded_call(module: &[u8]) -> BifCall {
+    BifCall::new("code:ensure_loaded/1", vec![BifArg::atom(module)])
+}
+
+fn spawn_erlang_pack_call(apply_export: bool) -> BifCall {
+    let options = nif_list(
+        vec![CompareTerm::Tuple(vec![
+            type_atom(b"name"),
+            type_atom(b"erlang"),
+        ])],
+        CompareTerm::Nil,
+    );
     BifCall::new(
-        "code:ensure_loaded/1",
-        vec![BifArg::atom(b"ephyra_probe")],
+        "atomvm:add_avm_pack_binary/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(nif_erlang_pack(apply_export))),
+            BifArg::Term(options),
+        ],
     )
 }
 
@@ -14315,53 +14359,71 @@ fn spawn_ensure_loaded_call() -> BifCall {
 pub fn spawn_cases() -> impl Gen<Value = BifCase> {
     (|g: &mut Source| {
         let mut calls = Vec::new();
-        match g.index(5) {
-            0 => {}
-            1 => calls.push(spawn_pack_call()),
-            2 | 3 => {
-                calls.push(spawn_pack_call());
-                calls.push(spawn_ensure_loaded_call());
+        if g.bool_with(0.75) {
+            calls.push(spawn_pack_call());
+            if g.bool_with(0.6) {
+                calls.push(spawn_ensure_loaded_call(b"ephyra_probe"));
             }
-            _ => calls.push(spawn_ensure_loaded_call()),
+        } else if g.bool_with(0.2) {
+            calls.push(spawn_ensure_loaded_call(b"ephyra_probe"));
+        }
+        if g.bool_with(0.85) {
+            let apply_export = g.bool_with(0.8);
+            calls.push(spawn_erlang_pack_call(apply_export));
+            if !apply_export {
+                calls.push(spawn_ensure_loaded_call(b"erlang"));
+            }
         }
         let count = g.int(1usize..=4);
         for _ in 0..count {
-            let module = match g.index(8) {
-                0..=4 => BifArg::atom(b"ephyra_probe"),
-                5..=6 => BifArg::atom(b"ephyra_missing"),
-                _ => BifArg::Term(CompareTerm::Int(1)),
-            };
-            let function = match g.index(8) {
-                0..=4 => BifArg::atom(b"probe"),
-                5..=6 => BifArg::atom(b"missing"),
-                _ => BifArg::Term(CompareTerm::Int(1)),
-            };
-            let args = match g.index(10) {
-                0..=4 => nif_list(
-                    vec![CompareTerm::Int(g.int(-2i64..=2))],
-                    CompareTerm::Nil,
-                ),
-                5 => CompareTerm::Nil,
-                6..=7 => nif_list(
-                    vec![CompareTerm::Int(1), CompareTerm::Int(2)],
-                    CompareTerm::Nil,
-                ),
-                8 => CompareTerm::List(
-                    vec![CompareTerm::Int(1)],
-                    Box::new(type_atom(b"bad")),
-                ),
-                _ => CompareTerm::Int(1),
-            };
             let opts = gen_spawn_bif_options(g);
-            calls.push(BifCall::new(
-                "erlang:spawn_opt/4",
-                vec![
-                    module,
-                    function,
-                    BifArg::Term(args),
-                    BifArg::Term(opts),
-                ],
-            ));
+            if g.bool_with(0.6) {
+                let module = match g.index(8) {
+                    0..=4 => BifArg::atom(b"ephyra_probe"),
+                    5..=6 => BifArg::atom(b"ephyra_missing"),
+                    _ => BifArg::Term(CompareTerm::Int(1)),
+                };
+                let function = match g.index(8) {
+                    0..=4 => BifArg::atom(b"probe"),
+                    5..=6 => BifArg::atom(b"missing"),
+                    _ => BifArg::Term(CompareTerm::Int(1)),
+                };
+                let args = match g.index(10) {
+                    0..=4 => nif_list(
+                        vec![CompareTerm::Int(g.int(-2i64..=2))],
+                        CompareTerm::Nil,
+                    ),
+                    5 => CompareTerm::Nil,
+                    6..=7 => nif_list(
+                        vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+                        CompareTerm::Nil,
+                    ),
+                    8 => CompareTerm::List(
+                        vec![CompareTerm::Int(1)],
+                        Box::new(type_atom(b"bad")),
+                    ),
+                    _ => CompareTerm::Int(1),
+                };
+                calls.push(BifCall::new(
+                    "erlang:spawn_opt/4",
+                    vec![
+                        module,
+                        function,
+                        BifArg::Term(args),
+                        BifArg::Term(opts),
+                    ],
+                ));
+            } else {
+                let fun = if g.bool_with(0.75) {
+                    BifArg::Fun(g.int(0u8..=4))
+                } else {
+                    BifArg::Term(CompareTerm::Int(1))
+                };
+                calls.push(BifCall::new(
+                    "erlang:spawn_opt/2",
+                    vec![fun, BifArg::Term(opts)],
+                ));
+            }
         }
         BifCase { ref_ticks: 0, calls }
     })
