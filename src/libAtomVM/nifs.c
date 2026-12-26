@@ -5548,9 +5548,18 @@ static term nif_erlang_demonitor(Context *ctx, int argc, term argv[])
 
     if (argc == 2) {
         term options = argv[1];
-        VALIDATE_VALUE(options, term_is_list);
-        flush = interop_proplist_get_value_default(options, FLUSH_ATOM, FALSE_ATOM) == TRUE_ATOM;
-        info = interop_proplist_get_value_default(options, INFO_ATOM, FALSE_ATOM) == TRUE_ATOM;
+        while (term_is_nonempty_list(options)) {
+            term option = term_get_list_head(options);
+            if (option == FLUSH_ATOM) {
+                flush = true;
+            } else if (option == INFO_ATOM) {
+                info = true;
+            } else {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+            options = term_get_list_tail(options);
+        }
+        VALIDATE_VALUE(options, term_is_nil);
     }
 
     VALIDATE_VALUE(ref, term_is_local_reference);
@@ -5559,12 +5568,10 @@ static term nif_erlang_demonitor(Context *ctx, int argc, term argv[])
     bool is_monitoring;
     term monitor_pid = context_get_monitor_pid(ctx, ref_ticks, &is_monitoring);
     bool result;
-    if (UNLIKELY(term_is_invalid_term(monitor_pid))) {
+    // An incoming monitor is not ours to remove, but flush still applies to our mailbox.
+    if (UNLIKELY(term_is_invalid_term(monitor_pid) || !is_monitoring)) {
         result = false;
     } else {
-        if (UNLIKELY(!is_monitoring)) {
-            return !info ? TRUE_ATOM : FALSE_ATOM;
-        }
         context_demonitor(ctx, ref_ticks);
         int local_process_id = term_to_local_process_id(monitor_pid);
         Context *target = globalcontext_get_process_lock(ctx->global, local_process_id);
@@ -5575,7 +5582,7 @@ static term nif_erlang_demonitor(Context *ctx, int argc, term argv[])
         // If target is dead, its unprocessed 'DOWN' is dropped now that the monitor is removed
         result = true;
     }
-    if (flush) {
+    if (flush && !result) {
         mailbox_send_ref_signal(ctx, info ? FlushInfoMonitorSignal : FlushMonitorSignal, ref_ticks);
         context_update_flags(ctx, ~NoFlags, Trap);
         return term_invalid_term();
