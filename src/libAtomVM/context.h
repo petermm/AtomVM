@@ -68,6 +68,9 @@ enum ContextFlags
     Trap = 32,
     Distribution = 64,
     Spawning = 128,
+    // Set with Trap while waiting for the code server to compile a module,
+    // so a stale resume signal is ignored by other traps.
+    TrapCodeServer = 256,
 };
 
 enum HeapGrowthStrategy
@@ -539,8 +542,10 @@ term context_process_alias_message_signal(Context *ctx, struct TermSignal *signa
  * @brief Resume execution after module has been loaded
  *
  * @param ctx the context being executed
+ * @return true if the process was trapped waiting for the code server and
+ *         resumed, false if the signal was stale
  */
-void context_process_code_server_resume_signal(Context *ctx);
+bool context_process_code_server_resume_signal(Context *ctx);
 
 /**
  * @brief Parse a process information key.

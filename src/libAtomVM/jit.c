@@ -715,6 +715,15 @@ enum TrapAndLoadResult jit_trap_and_load(Context *ctx, Module *mod, uint32_t lab
     } else {
         return TRAP_AND_LOAD_CODE_SERVER_NOT_FOUND;
     }
+    // Commit the trap state before sending the load request, so a fast code
+    // server cannot make the resume look stale.
+    ctx->saved_module = mod;
+    // We exceptionally store the label in this field, used by context_process_code_server_resume_signal
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+    ctx->saved_function_ptr = (NativeContinuation) (uintptr_t) label;
+#pragma GCC diagnostic pop
+    context_update_flags(ctx, ~NoFlags, Trap | TrapCodeServer);
     BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3), heap);
     term code_server_tuple = term_alloc_tuple(3, &heap);
     term_put_tuple_element(code_server_tuple, 0, LOAD_ATOM);
@@ -722,13 +731,6 @@ enum TrapAndLoadResult jit_trap_and_load(Context *ctx, Module *mod, uint32_t lab
     term_put_tuple_element(code_server_tuple, 2, term_from_local_process_id(ctx->process_id));
     globalcontext_send_message(ctx->global, code_server_process_id, code_server_tuple);
     END_WITH_STACK_HEAP(heap, ctx->global);
-    ctx->saved_module = mod;
-    // We exceptionally store the label in this field, used by context_process_code_server_resume_signal
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-    ctx->saved_function_ptr = (NativeContinuation) (uintptr_t) label;
-#pragma GCC diagnostic pop
-    context_update_flags(ctx, ~NoFlags, Trap);
     return TRAP_AND_LOAD_OK;
 }
 
@@ -1184,7 +1186,7 @@ static Context *jit_process_signal_messages(Context *ctx, JITState *jit_state)
             case TrapExceptionSignal: {
                 struct ImmediateSignal *trap_exception
                     = CONTAINER_OF(signal_message, struct ImmediateSignal, base);
-                context_update_flags(ctx, ~Trap, NoFlags);
+                context_update_flags(ctx, ~(Trap | TrapCodeServer), NoFlags);
                 set_error(ctx, jit_state, 0, trap_exception->immediate);
                 handle_error = true;
                 break;
@@ -1275,7 +1277,9 @@ static Context *jit_process_signal_messages(Context *ctx, JITState *jit_state)
                 // Save it before context_process_code_server_resume_signal converts it
                 uint32_t resume_label = (uint32_t) ctx->saved_function_ptr;
 #endif
-                context_process_code_server_resume_signal(ctx);
+                if (!context_process_code_server_resume_signal(ctx)) {
+                    break;
+                }
 #ifdef JIT_JUMPTABLE_IS_DATA
                 // WASM: continuation expects (label + 1) encoding
                 jit_state->continuation = (NativeContinuation) (resume_label + 1);

@@ -7080,7 +7080,7 @@ static term nif_code_server_resume(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
     term process_pid = argv[0];
-    if (UNLIKELY(!term_is_pid(process_pid))) {
+    if (UNLIKELY(!term_is_local_pid(process_pid))) {
         RAISE_ERROR(BADARG_ATOM);
     }
     term load_result = argv[1];

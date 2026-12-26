@@ -28,6 +28,7 @@ start() ->
         "BEAM" ->
             ok;
         "ATOM" ->
+            ok = test_resume(),
             case erlang:system_info(emu_flavor) of
                 jit ->
                     ok = test_atom_resolver(),
@@ -72,6 +73,77 @@ test_is_loaded_atom() ->
     ok = atomvm:add_avm_pack_binary(<<Header/binary, Section/binary, End/binary>>, []),
     false = code_server:is_loaded(is_loaded_mod),
     false = erlang:module_loaded(is_loaded_mod),
+    ok.
+
+%% Test code_server:resume/2
+test_resume() ->
+    ok = expect_badarg(fun() -> code_server:resume(123, ok) end),
+    ok = expect_badarg(fun() -> code_server:resume(make_ref(), ok) end),
+    ExternalPid = binary_to_term(
+        <<131, 88, 119, 10, "other@host", 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0>>
+    ),
+    ok = expect_badarg(fun() -> code_server:resume(ExternalPid, ok) end),
+    {DeadPid, DeadRef} = spawn_opt(fun() -> ok end, [monitor]),
+    ok =
+        receive
+            {'DOWN', DeadRef, process, DeadPid, normal} -> ok
+        after 5000 -> timeout
+        end,
+    ok = expect_badarg(fun() -> code_server:resume(DeadPid, ok) end),
+    Parent = self(),
+    % Resuming an untrapped process installs nothing and does not disturb it.
+    {OkPid, OkRef} = spawn_opt(
+        fun() ->
+            Parent ! {ready, self()},
+            receive
+                finish -> ok
+            after 5000 -> timeout
+            end
+        end,
+        [monitor]
+    ),
+    ok =
+        receive
+            {ready, OkPid} -> ok
+        after 5000 -> timeout
+        end,
+    true = code_server:resume(OkPid, ok),
+    OkPid ! finish,
+    ok =
+        receive
+            {'DOWN', OkRef, process, OkPid, normal} -> ok
+        after 5000 -> timeout
+        end,
+    true = code_server:resume(self(), ok),
+    receive
+    after 10 -> ok
+    end,
+    % A non-ok result raises that reason in the target process.
+    {ErrorPid, ErrorRef} = spawn_opt(
+        fun() ->
+            try
+                Parent ! {ready, self()},
+                receive
+                    never -> ok
+                after 5000 -> timeout
+                end
+            catch
+                error:resume_error -> caught
+            end
+        end,
+        [monitor]
+    ),
+    ok =
+        receive
+            {ready, ErrorPid} -> ok
+        after 5000 -> timeout
+        end,
+    true = code_server:resume(ErrorPid, resume_error),
+    ok =
+        receive
+            {'DOWN', ErrorRef, process, ErrorPid, normal} -> ok
+        after 5000 -> timeout
+        end,
     ok.
 
 %% Test code_server:atom_resolver/2

@@ -824,7 +824,7 @@ static void clear_extended_registers(Context *ctx, unsigned int live)
                 case TrapExceptionSignal: {                                                     \
                     struct ImmediateSignal *trap_exception                                      \
                         = CONTAINER_OF(signal_message, struct ImmediateSignal, base);           \
-                    context_update_flags(ctx, ~Trap, NoFlags);                                  \
+                    context_update_flags(ctx, ~(Trap | TrapCodeServer), NoFlags);               \
                     SET_ERROR(trap_exception->immediate);                                       \
                     handle_error = true;                                                        \
                     break;                                                                      \
@@ -911,8 +911,9 @@ static void clear_extended_registers(Context *ctx, unsigned int live)
                     break;                                                                      \
                 }                                                                               \
                 case CodeServerResumeSignal: {                                                  \
-                    context_process_code_server_resume_signal(ctx);                             \
-                    RESUME();                                                                   \
+                    if (context_process_code_server_resume_signal(ctx)) {                       \
+                        RESUME();                                                               \
+                    }                                                                           \
                     break;                                                                      \
                 }                                                                               \
                 case AliasMessageSignal:                                                        \

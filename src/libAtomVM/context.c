@@ -484,7 +484,7 @@ done:
 
 void context_process_signal_trap_answer(Context *ctx, struct TermSignal *signal)
 {
-    context_update_flags(ctx, ~Trap, NoFlags);
+    context_update_flags(ctx, ~(Trap | TrapCodeServer), NoFlags);
     ctx->x[0] = signal->signal_term;
 }
 
@@ -501,7 +501,7 @@ bool context_process_signal_set_group_leader(Context *ctx, const struct TermSign
 
 void context_process_flush_monitor_signal(Context *ctx, uint64_t ref_ticks, bool info)
 {
-    context_update_flags(ctx, ~Trap, NoFlags);
+    context_update_flags(ctx, ~(Trap | TrapCodeServer), NoFlags);
     mailbox_reset(&ctx->mailbox);
     term msg;
     while (mailbox_peek(ctx, &msg)) {
@@ -670,8 +670,13 @@ term context_process_alias_message_signal(Context *ctx, struct TermSignal *signa
     return message;
 }
 
-void context_process_code_server_resume_signal(Context *ctx)
+bool context_process_code_server_resume_signal(Context *ctx)
 {
+    if (context_get_flags(ctx, Trap | TrapCodeServer) != (Trap | TrapCodeServer)) {
+        // A stale resume can arrive after the process resumed or while it is
+        // trapped on something else. Never derive a label from those traps.
+        return false;
+    }
 #ifndef AVM_NO_JIT
     // jit_trap_and_load stores the label in saved_function_ptr
     uint32_t label = (uint32_t) (uintptr_t) ctx->saved_function_ptr;
@@ -699,7 +704,8 @@ void context_process_code_server_resume_signal(Context *ctx)
         ctx->cp = module_address(module->module_index, module->end_instruction_ii);
     }
 #endif
-    context_update_flags(ctx, ~Trap, NoFlags);
+    context_update_flags(ctx, ~(Trap | TrapCodeServer), NoFlags);
+    return true;
 }
 
 void context_update_flags(Context *ctx, int mask, int value) CLANG_THREAD_SANITIZE_SAFE
