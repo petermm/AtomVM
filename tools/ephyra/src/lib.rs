@@ -13729,14 +13729,35 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 b"microsecond",
                 b"nanosecond",
                 b"native",
+                b"perf_counter",
             ];
-            let unit = match g.index(10) {
-                0..=7 => type_atom(g.pick(&units)),
-                8 => type_atom(b"minute"),
-                9 => type_atom(b"bad"),
-                _ => CompareTerm::Int(g.int(0i64..=2)),
+            let unit = match g.index(12) {
+                0..=6 => BifArg::Term(type_atom(g.pick(&units))),
+                7 => BifArg::atom(b"minute"),
+                8 => int(*g.pick(&[
+                    1i64,
+                    2,
+                    3,
+                    10,
+                    1000,
+                    1_000_000,
+                    1_000_000_000,
+                    1_500_000_000,
+                ])),
+                9 => int(match g.index(4) {
+                    0 => 0,
+                    1 => -1,
+                    2 => -1000,
+                    _ => i64::MIN,
+                }),
+                10 => BifArg::Big(Big::power_of_two(64, 0)),
+                _ => BifArg::Term(match g.index(3) {
+                    0 => CompareTerm::Float(1.5f64.to_bits()),
+                    1 => CompareTerm::Tuple(vec![]),
+                    _ => CompareTerm::Binary(b"second".to_vec()),
+                }),
             };
-            vec![BifArg::Term(unit)]
+            vec![unit]
         }
         "erlang:localtime/1" => {
             let text = b"UTC"
@@ -14299,15 +14320,41 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 1 => *g.pick(&[i64::MIN, i64::MAX, 971_890_963_200, -62_167_219_201]),
                 _ => (draw_u64(g) as i64) >> g.int(0u32..=40),
             };
-            let units: [&[u8]; 6] = [
+            let units: [&[u8]; 7] = [
                 b"second",
                 b"millisecond",
                 b"microsecond",
                 b"nanosecond",
                 b"native",
+                b"perf_counter",
                 b"minute",
             ];
-            vec![int(time), BifArg::atom(g.pick(&units))]
+            let unit = match g.index(12) {
+                0..=8 => BifArg::atom(g.pick(&units)),
+                9 => int(*g.pick(&[
+                    1i64,
+                    2,
+                    3,
+                    10,
+                    1000,
+                    1_000_000,
+                    1_000_000_000,
+                    1_500_000_000,
+                ])),
+                10 => int(match g.index(4) {
+                    0 => 0,
+                    1 => -1,
+                    2 => -1000,
+                    _ => i64::MIN,
+                }),
+                11 => BifArg::Big(Big::power_of_two(64, 0)),
+                _ => BifArg::Term(match g.index(3) {
+                    0 => CompareTerm::Float(1.5f64.to_bits()),
+                    1 => CompareTerm::Tuple(vec![]),
+                    _ => CompareTerm::Binary(b"second".to_vec()),
+                }),
+            };
+            vec![int(time), unit]
         }
         _ => unreachable!("no arguments for {name}"),
     };

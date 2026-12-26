@@ -14,6 +14,8 @@
 //! - `lists:reverse/1` always raises `badarg`
 //! - `binary:split/3` has no `scope` option, and `binary:replace/3,4` takes
 //!   a single pattern
+//! - time BIFs raise `badarg` instead of returning a bignum when a time unit
+//!   frequency would overflow an int64
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
@@ -771,6 +773,47 @@ fn date_time_seconds(term: &CompareTerm) -> Option<i64> {
     Some(days_from_civil(*year, *month, *day) * 86400 + hour * 3600 + minute * 60 + second)
 }
 
+fn time_unit_frequency(arg: &BifArg) -> Option<i128> {
+    match arg {
+        BifArg::Term(CompareTerm::Atom(unit)) => match unit.as_slice() {
+            b"second" => Some(1),
+            b"millisecond" => Some(1_000),
+            b"microsecond" => Some(1_000_000),
+            b"nanosecond" | b"native" | b"perf_counter" => Some(1_000_000_000),
+            _ => None,
+        },
+        BifArg::Term(CompareTerm::Int(freq)) if *freq > 0 => Some(*freq as i128),
+        _ => None,
+    }
+}
+
+fn clock_timespec(clock: libc::clockid_t) -> (i128, i128) {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let result = unsafe { libc::clock_gettime(clock, &mut ts) };
+    assert_eq!(result, 0, "clock_gettime failed");
+    (ts.tv_sec as i128, ts.tv_nsec as i128)
+}
+
+fn time_bif_unit_ok(unit: &BifArg, monotonic: bool) -> bool {
+    let Some(freq) = time_unit_frequency(unit) else {
+        return false;
+    };
+    let (sec, nsec) = clock_timespec(if monotonic {
+        libc::CLOCK_MONOTONIC
+    } else {
+        libc::CLOCK_REALTIME
+    });
+    if sec != 0 && freq > i128::from(i64::MAX) / sec {
+        return false;
+    }
+    let result = sec * freq;
+    let rem_part = nsec * (freq / 1_000_000_000) + nsec * (freq % 1_000_000_000) / 1_000_000_000;
+    rem_part <= i128::from(i64::MAX) - result
+}
+
 fn time_value_valid(
     name: &str,
     args: &[BifArg],
@@ -790,17 +833,15 @@ fn time_value_valid(
             let CompareTerm::Int(value) = actual else {
                 return false;
             };
-            let factor: i128 = match args.first() {
-                None => 1,
-                Some(BifArg::Term(CompareTerm::Atom(unit))) => match unit.as_slice() {
-                    b"second" => 1_000_000_000,
-                    b"millisecond" => 1_000_000,
-                    b"microsecond" => 1_000,
-                    _ => 1,
+            let freq = match args.first() {
+                None => 1_000_000_000,
+                Some(arg) => match time_unit_frequency(arg) {
+                    Some(freq) => freq,
+                    None => return false,
                 },
-                _ => return false,
             };
-            in_window(*value as i128 * factor, 60_000_000_000)
+            let ns = (*value as i128) * 1_000_000_000 / freq;
+            in_window(ns, 60_000_000_000)
         }
         "erlang:timestamp/0" => {
             let CompareTerm::Tuple(parts) = actual else {
@@ -1255,17 +1296,15 @@ fn model(
             }
             value(atom("$time"))
         }
-        "monotonic_time/0"
-        | "monotonic_time/1"
-        | "system_time/0"
-        | "system_time/1"
-        | "os:system_time/0"
-        | "os:system_time/1" => {
-            if args.len() == 1 {
-                let valid = matches!(&args[0], BifArg::Term(Atom(unit)) if matches!(unit.as_slice(), b"second" | b"millisecond" | b"microsecond" | b"nanosecond" | b"native"));
-                if !valid {
-                    return error("badarg");
-                }
+        "monotonic_time/0" | "monotonic_time/1" => {
+            if args.len() == 1 && !time_bif_unit_ok(&args[0], true) {
+                return error("badarg");
+            }
+            value(atom("$time"))
+        }
+        "system_time/0" | "system_time/1" | "os:system_time/0" | "os:system_time/1" => {
+            if args.len() == 1 && !time_bif_unit_ok(&args[0], false) {
+                return error("badarg");
             }
             value(atom("$time"))
         }
@@ -2672,16 +2711,18 @@ fn model(
             }
         }
         "calendar:system_time_to_universal_time/2" => {
-            let (BifArg::Term(CompareTerm::Int(time)), BifArg::Term(Atom(unit))) =
-                (&args[0], &args[1])
-            else {
+            let BifArg::Term(CompareTerm::Int(time)) = &args[0] else {
                 return error("badarg");
             };
-            let per_second = match &unit[..] {
-                b"second" => 1,
-                b"millisecond" => 1_000,
-                b"microsecond" => 1_000_000,
-                b"nanosecond" | b"native" => 1_000_000_000,
+            let per_second = match &args[1] {
+                BifArg::Term(Atom(unit)) => match unit.as_slice() {
+                    b"second" => 1,
+                    b"millisecond" => 1_000,
+                    b"microsecond" => 1_000_000,
+                    b"nanosecond" | b"native" | b"perf_counter" => 1_000_000_000,
+                    _ => return error("badarg"),
+                },
+                BifArg::Term(CompareTerm::Int(freq)) if *freq > 0 => *freq,
                 _ => return error("badarg"),
             };
             match universal_time(time.div_euclid(per_second)) {
@@ -3559,6 +3600,85 @@ fn empty_data() {
     check_nif("erlang:crc32/2", vec![int(5), binary(b"")]);
     check_nif("binary:replace/3", vec![binary(b""), binary(b"a"), binary(b"b")]);
     check_nif("binary:split/2", vec![binary(b""), binary(b"a")]);
+}
+
+#[test]
+fn time_bif_units() {
+    for name in [
+        "erlang:monotonic_time/1",
+        "erlang:system_time/1",
+        "os:system_time/1",
+    ] {
+        for unit in [
+            "second",
+            "millisecond",
+            "microsecond",
+            "nanosecond",
+            "native",
+            "perf_counter",
+        ] {
+            check_nif(name, vec![BifArg::atom(unit.as_bytes())]);
+        }
+        for freq in [
+            1i64,
+            2,
+            3,
+            10,
+            1000,
+            1_000_000,
+            1_000_000_000,
+            1_500_000_000,
+        ] {
+            check_nif(name, vec![int(freq)]);
+        }
+        for unit in [
+            int(0),
+            int(-1),
+            int(-1000),
+            int(i64::MIN),
+            int(i64::MAX),
+            int(1i64 << 60),
+            BifArg::atom(b"minute"),
+            BifArg::atom(b"bad"),
+            BifArg::Term(CompareTerm::Float(1.5f64.to_bits())),
+            BifArg::Term(CompareTerm::Tuple(vec![])),
+            BifArg::Big(Big::power_of_two(64, 0)),
+        ] {
+            check_nif(name, vec![unit]);
+        }
+    }
+}
+
+#[test]
+fn calendar_time_units() {
+    for (time, unit) in [
+        (1_000_000_000i64, BifArg::atom(b"perf_counter")),
+        (-1, BifArg::atom(b"perf_counter")),
+        (i64::MAX, BifArg::atom(b"perf_counter")),
+        (i64::MIN, BifArg::atom(b"perf_counter")),
+        (1_500, int(1000)),
+        (3, int(2)),
+        (-1, int(1000)),
+        (-1, int(2)),
+        (-2, int(2)),
+        (-3, int(2)),
+        (i64::MAX, int(2)),
+        (i64::MIN, int(2)),
+        (i64::MIN, int(i64::MAX)),
+        (0, int(0)),
+        (0, int(-10)),
+        (0, int(i64::MIN)),
+        (0, int(i64::MAX)),
+        (0, BifArg::Big(Big::power_of_two(64, 0))),
+        (0, BifArg::Term(CompareTerm::Float(1.5f64.to_bits()))),
+        (0, BifArg::Term(CompareTerm::Tuple(vec![]))),
+        (0, BifArg::atom(b"minute")),
+    ] {
+        check_nif(
+            "calendar:system_time_to_universal_time/2",
+            vec![int(time), unit],
+        );
+    }
 }
 
 #[test]
