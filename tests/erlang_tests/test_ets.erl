@@ -24,6 +24,7 @@
 
 start() ->
     ok = isolated(fun test_ets_new/0),
+    ok = isolated(fun test_ets_new_options/0),
     ok = isolated(fun test_permissions/0),
     ok = isolated(fun test_keys/0),
     ok = isolated(fun test_bitstring_keys/0),
@@ -807,6 +808,61 @@ test_delete_object() ->
     assert_badarg(fun() -> ets:delete_object(TErr, {}) end),
     assert_badarg(fun() -> ets:delete_object(TErr, {bad_keypos}) end),
 
+    ok.
+
+test_ets_new_options() ->
+    assert_badarg(fun() -> ets:new(tbad, [bad_opt]) end),
+    assert_badarg(fun() -> ets:new(tbad, [set | bad]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{named_table, true}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{named_table, false}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{read_concurrency, bad}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{write_concurrency, bad}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{decentralized_counters, bad}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{heir, bad}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{heir, not_pid, data}]) end),
+    assert_badarg(fun() -> ets:new(tbad, [{keypos, 18446744073709551616}]) end),
+
+    TPubPriv = ets:new(t_pub_priv, [public, private]),
+    isolated(fun() ->
+        assert_operation(TPubPriv, lookup, [badarg]),
+        assert_operation(TPubPriv, insert, [badarg])
+    end),
+
+    TPrivPub = ets:new(t_priv_pub, [private, public]),
+    isolated(fun() ->
+        assert_operation(TPrivPub, lookup, []),
+        assert_operation(TPrivPub, insert, [])
+    end),
+
+    TPrivProt = ets:new(t_priv_prot, [private, protected]),
+    isolated(fun() ->
+        assert_operation(TPrivProt, lookup, [badarg])
+    end),
+
+    TPubProt = ets:new(t_pub_prot, [public, protected]),
+    isolated(fun() ->
+        assert_operation(TPubProt, insert, [])
+    end),
+
+    TBag1 = ets:new(t_bag1, [set, bag]),
+    true = ets:insert(TBag1, [{k, 1}, {k, 2}]),
+    [{k, 1}, {k, 2}] = ets:lookup(TBag1, k),
+
+    TBag2 = ets:new(t_bag2, [bag, set]),
+    true = ets:insert(TBag2, [{k, 1}, {k, 2}]),
+    [{k, 1}, {k, 2}] = ets:lookup(TBag2, k),
+
+    TDupBag = ets:new(t_dupbag, [bag, duplicate_bag]),
+    true = ets:insert(TDupBag, [{k, 1}, {k, 1}]),
+    [{k, 1}, {k, 1}] = ets:lookup(TDupBag, k),
+
+    TBagAfterDup = ets:new(t_bag_after_dup, [duplicate_bag, bag]),
+    true = ets:insert(TBagAfterDup, [{k, 1}, {k, 1}]),
+    [{k, 1}] = ets:lookup(TBagAfterDup, k),
+
+    TKeypos2 = ets:new(t_kp2, [{keypos, 1}, {keypos, 2}]),
+    true = ets:insert(TKeypos2, {a, b}),
+    [{a, b}] = ets:lookup(TKeypos2, b),
     ok.
 
 assert_insert_badargs(T, Insert) ->
