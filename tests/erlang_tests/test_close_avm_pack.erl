@@ -40,4 +40,9 @@ start() ->
             _Any -> -1
         catch
             error:undef -> 0
-        end.
+        end,
+    ok = open_pack(),
+    24 = export_test_module:exported_func(4),
+    error = atomvm:close_avm_pack(mypack, []),
+    {error, no_start_beam} = atomvm:get_start_beam(mypack),
+    0.

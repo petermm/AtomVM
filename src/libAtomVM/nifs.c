@@ -6016,6 +6016,7 @@ static term nif_atomvm_close_avm_pack(Context *ctx, int argc, term argv[])
         struct AVMPackData *avmpack_data = GET_LIST_ENTRY(item, struct AVMPackData, avmpack_head);
         if (avmpack_data->name_atom_id == name_atom_id) {
             if (UNLIKELY(avmpack_data->in_use)) {
+                synclist_unlock(&ctx->global->avmpack_data);
                 return ERROR_ATOM;
             }
             found = true;
