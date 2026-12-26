@@ -1365,6 +1365,10 @@ static int calculate_simple_heap_usage(const uint8_t *external_term_buf, size_t 
             if (UNLIKELY(remaining < NEW_FLOAT_EXT_SIZE)) {
                 return INVALID_TERM_SIZE;
             }
+            // An all-ones binary64 exponent encodes infinity or NaN.
+            if (UNLIKELY((READ_16_UNALIGNED(external_term_buf + 1) & 0x7FF0) == 0x7FF0)) {
+                return INVALID_TERM_SIZE;
+            }
             *eterm_size = NEW_FLOAT_EXT_SIZE;
             return FLOAT_SIZE;
         }

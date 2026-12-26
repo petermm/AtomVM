@@ -3683,22 +3683,24 @@ static term nif_erlang_system_flag(Context *ctx, int argc, term argv[])
 
 static term nif_erlang_binary_to_term(Context *ctx, int argc, term argv[])
 {
-    if (argc == 2 && !term_is_list(argv[1])) {
-        RAISE_ERROR(BADARG_ATOM);
-    }
     term binary = argv[0];
-    if (!term_is_binary(binary)) {
-        RAISE_ERROR(BADARG_ATOM);
-    }
-    uint8_t return_used = 0;
+    VALIDATE_VALUE(binary, term_is_binary);
+    bool return_used = false;
     external_term_read_opts_t read_opts = ExternalTermReadNoOpts;
     if (argc == 2) {
-        if (interop_proplist_get_value_default(argv[1], USED_ATOM, FALSE_ATOM) == TRUE_ATOM) {
-            return_used = 1;
+        term options = argv[1];
+        while (term_is_nonempty_list(options)) {
+            term option = term_get_list_head(options);
+            if (option == USED_ATOM) {
+                return_used = true;
+            } else if (option == SAFE_ATOM) {
+                read_opts |= ExternalTermReadSafe;
+            } else {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+            options = term_get_list_tail(options);
         }
-        if (interop_proplist_get_value_default(argv[1], SAFE_ATOM, FALSE_ATOM) == TRUE_ATOM) {
-            read_opts |= ExternalTermReadSafe;
-        }
+        VALIDATE_VALUE(options, term_is_nil);
     }
 
     GlobalContext *glb = ctx->global;

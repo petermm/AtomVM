@@ -34,6 +34,8 @@
 ]).
 
 start() ->
+    ok = test_binary_to_term_options(),
+    ok = test_external_floats(),
     test_reverse(foo, <<131, 119, 3, 102, 111, 111>>),
     test_reverse(bar, <<131, 119, 3, 98, 97, 114>>),
     test_reverse(
@@ -191,6 +193,22 @@ test_bitstring_used_offset() ->
     T = erlang:binary_to_term(Bin),
     {T, Used} = erlang:binary_to_term(Bin, [used]),
     Used = byte_size(Bin),
+    ok.
+
+test_binary_to_term_options() ->
+    Bin = ?MODULE:id(<<131, 97, 42, 0>>),
+    {42, 3} = binary_to_term(Bin, [used, safe, used]),
+    ok = expect_badarg(fun() -> binary_to_term(Bin, [used, unknown]) end),
+    ok = expect_badarg(fun() -> binary_to_term(Bin, [{safe, false}]) end),
+    ok = expect_badarg(fun() -> binary_to_term(Bin, [safe | bad]) end),
+    ok.
+
+test_external_floats() ->
+    -0.0 = binary_to_term(?MODULE:id(<<131, 70, 16#8000000000000000:64>>)),
+    [
+        ok = expect_badarg(fun() -> binary_to_term(<<131, 70, Bits:64>>) end)
+     || Bits <- [16#7FF0000000000000, 16#FFF0000000000000, 16#7FF8000000000000, 16#7FF0000000000001]
+    ],
     ok.
 
 test_term_to_binary_options() ->
