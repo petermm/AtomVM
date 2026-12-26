@@ -19,17 +19,17 @@
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
-    bif_cases, code_load_binary_cases, code_server_atom_resolver_cases,
+    bif_cases, code_load_abs_cases, code_load_binary_cases, code_server_atom_resolver_cases,
     code_server_code_chunk_cases, code_server_import_resolver_cases,
     code_server_is_loaded_cases, code_server_literal_resolver_cases,
-    code_server_set_native_code_cases,
-    code_server_type_resolver_cases, compare_term_values,
+    code_server_set_native_code_cases, code_server_type_resolver_cases, compare_term_values,
     default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc,
     encode_literal_chunk_payload, encode_literal_table, encode_module_beam,
     encode_module_beam_with_chunks, encode_module_beam_with_type, encode_module_table_case,
-    encode_native_only_module_beam, ffi, flatten_iolist_bytes, module_type_expected, nif_cases,
-    open_port_cases, parse_compare_desc, registered_bif_names, BeamCase, BifArg, BifCall,
-    BifCase, CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec, ModuleCorruption,
+    encode_native_only_module_beam, ffi, flatten_iolist_bytes, load_abs_fixture_path,
+    module_type_expected, nif_cases, open_port_cases, parse_compare_desc,
+    parse_load_abs_fixture_path, registered_bif_names, BeamCase, BifArg, BifCall, BifCase,
+    CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec, LoadAbsFixtureKind, ModuleCorruption,
     ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
@@ -2024,6 +2024,30 @@ fn model(
             };
             value(Binary(compressed))
         }
+        "code:load_abs/1" => {
+            let BifArg::Term(term) = &args[0] else {
+                return error("badarg");
+            };
+            let Some(path) = charlist_bytes(term) else {
+                return error("badarg");
+            };
+            match parse_load_abs_fixture_path(&path) {
+                Some((LoadAbsFixtureKind::Valid, module)) => {
+                    let loaded = code_load_beam_module(&load_abs_beam(&module)).unwrap();
+                    let module_name = loaded.name.clone();
+                    match process
+                        .loaded_modules
+                        .iter_mut()
+                        .find(|entry| entry.name == module_name)
+                    {
+                        Some(entry) => *entry = loaded,
+                        None => process.loaded_modules.push(loaded),
+                    }
+                    value(Tuple(vec![atom("module"), Atom(module_name)]))
+                }
+                _ => value(atom("error")),
+            }
+        }
         "code:load_binary/3" => {
             let (
                 BifArg::Term(Atom(module_name)),
@@ -3295,6 +3319,37 @@ fn byte_list(bytes: &[u8]) -> CompareTerm {
     list(items, CompareTerm::Nil)
 }
 
+fn charlist_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut current = term;
+    loop {
+        match current {
+            CompareTerm::Nil => return Some(bytes),
+            CompareTerm::List(items, tail) => {
+                for item in items {
+                    match item {
+                        CompareTerm::Int(value) if (0..=255).contains(value) => {
+                            bytes.push(*value as u8);
+                        }
+                        _ => return None,
+                    }
+                }
+                current = tail;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn load_abs_beam(module: &[u8]) -> Vec<u8> {
+    encode_module_beam(&BeamCase {
+        atoms: vec![module.to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    })
+}
+
 fn as_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
     match term {
         CompareTerm::Binary(bytes) => Some(bytes.clone()),
@@ -3614,6 +3669,55 @@ impl Drop for PackFile {
     }
 }
 
+struct LoadAbsFixtures {
+    files: Vec<std::path::PathBuf>,
+}
+
+impl LoadAbsFixtures {
+    fn prepare(case: &BifCase) -> Self {
+        let mut files = Vec::new();
+        for call in &case.calls {
+            if call.name != "code:load_abs/1" {
+                continue;
+            }
+            let Some(BifArg::Term(term)) = call.args.first() else {
+                continue;
+            };
+            let Some(path) = charlist_bytes(term) else {
+                continue;
+            };
+            let Some((kind, module)) = parse_load_abs_fixture_path(&path) else {
+                continue;
+            };
+            if kind == LoadAbsFixtureKind::Missing {
+                continue;
+            }
+            let mut file_path = path.clone();
+            file_path.extend_from_slice(b".beam");
+            let Ok(file_path) = std::str::from_utf8(&file_path) else {
+                continue;
+            };
+            let file_path = std::path::PathBuf::from(file_path);
+            let data = match kind {
+                LoadAbsFixtureKind::Valid => load_abs_beam(&module),
+                LoadAbsFixtureKind::Invalid => b"not a beam file".to_vec(),
+                LoadAbsFixtureKind::Missing => unreachable!(),
+            };
+            std::fs::write(&file_path, data).unwrap();
+            files.push(file_path);
+        }
+        Self { files }
+    }
+}
+
+impl Drop for LoadAbsFixtures {
+    fn drop(&mut self) {
+        for path in &self.files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[ephyra::test(gen = open_port_cases())]
 fn open_ports_match_model(case: BifCase) {
     check(&case);
@@ -3679,6 +3783,12 @@ fn zlib_compress_out_of_memory_when_heap_cannot_grow() {
 
 #[ephyra::test(gen = code_load_binary_cases())]
 fn code_load_binary_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
+#[ephyra::test(gen = code_load_abs_cases())]
+fn code_load_abs_cases_match_model(case: BifCase) {
+    let _fixtures = LoadAbsFixtures::prepare(&case);
     check(&case);
 }
 
@@ -4677,6 +4787,103 @@ fn code_server_is_loaded_does_not_load_from_avm_pack() {
         ref_ticks: 0,
         calls: vec![add, query(), module_loaded, query()],
     });
+}
+
+#[test]
+fn code_load_abs_loads_valid_beams_and_returns_error_for_bad_paths() {
+    let valid = load_abs_fixture_path(LoadAbsFixtureKind::Valid, b"load_abs_mod");
+    let invalid = load_abs_fixture_path(LoadAbsFixtureKind::Invalid, b"load_abs_other");
+    let missing = load_abs_fixture_path(LoadAbsFixtureKind::Missing, b"load_abs_third");
+    let load_abs = |path: &[u8]| {
+        BifCall::new(
+            "code:load_abs/1",
+            vec![BifArg::Term(byte_list(path))],
+        )
+    };
+    let loaded = |module: &str| {
+        BifCall::new(
+            "erlang:module_loaded/1",
+            vec![BifArg::atom(module.as_bytes())],
+        )
+    };
+    let bad_args = [
+        BifArg::Term(CompareTerm::Int(123)),
+        BifArg::Term(CompareTerm::Binary(b"load_abs_mod".to_vec())),
+        BifArg::Term(CompareTerm::Float(1.5f64.to_bits())),
+        BifArg::Term(CompareTerm::Atom(b"load_abs_mod".to_vec())),
+        BifArg::Term(CompareTerm::Nil),
+        BifArg::Term(CompareTerm::List(
+            vec![CompareTerm::Int(300)],
+            Box::new(CompareTerm::Nil),
+        )),
+        BifArg::Term(CompareTerm::List(
+            vec![CompareTerm::Atom(b"a".to_vec())],
+            Box::new(CompareTerm::Nil),
+        )),
+        BifArg::Term(CompareTerm::List(
+            vec![CompareTerm::Int(108)],
+            Box::new(CompareTerm::Int(1)),
+        )),
+    ];
+    let mut calls = vec![
+        loaded("load_abs_mod"),
+        load_abs(&missing),
+        load_abs(&missing),
+        load_abs(&invalid),
+        loaded("load_abs_other"),
+        load_abs(&valid),
+        loaded("load_abs_mod"),
+        load_abs(&valid),
+        load_abs(&missing),
+        loaded("load_abs_mod"),
+    ];
+    calls.extend(
+        bad_args
+            .into_iter()
+            .map(|arg| BifCall::new("code:load_abs/1", vec![arg])),
+    );
+    let case = BifCase {
+        ref_ticks: 0,
+        calls,
+    };
+    let _fixtures = LoadAbsFixtures::prepare(&case);
+    check(&case);
+}
+
+#[test]
+fn code_load_abs_out_of_memory_when_heap_cannot_grow() {
+    let valid = load_abs_fixture_path(LoadAbsFixtureKind::Valid, b"load_abs_oom");
+    let mut load_call = BifCall::new(
+        "code:load_abs/1",
+        vec![BifArg::Term(byte_list(&valid))],
+    );
+    load_call.deny_growth = true;
+    let case = BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load_call,
+            BifCall::new(
+                "erlang:module_loaded/1",
+                vec![BifArg::atom(b"load_abs_oom")],
+            ),
+        ],
+    };
+    let _fixtures = LoadAbsFixtures::prepare(&case);
+    let results = run(&case);
+    assert!(!results[0].leaked);
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    match &results[1].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("false")));
+        }
+        other => panic!("expected false, got {other:?}"),
+    }
 }
 
 #[ephyra::test(gen = nif_cases())]

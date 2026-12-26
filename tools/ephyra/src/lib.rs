@@ -12710,7 +12710,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 199] = [
+pub const NIF_NAMES: [&str; 200] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12744,6 +12744,7 @@ pub const NIF_NAMES: [&str; 199] = [
     "code:all_loaded/0",
     "code:ensure_loaded/1",
     "code:get_object_code/1",
+    "code:load_abs/1",
     "code:load_binary/3",
     "code_server:atom_resolver/2",
     "code_server:code_chunk/1",
@@ -13210,6 +13211,62 @@ pub fn nif_probe_beam() -> Vec<u8> {
         imports: vec![],
         exports: vec![(2, 1, 1)],
     })
+}
+
+/// Kinds of files used by the `code:load_abs/1` properties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadAbsFixtureKind {
+    Valid,
+    Invalid,
+    Missing,
+}
+
+/// A path without the `.beam` suffix whose basename records how the test
+/// fixtures prepare it.
+pub fn load_abs_fixture_path(kind: LoadAbsFixtureKind, module: &[u8]) -> Vec<u8> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let kind = match kind {
+        LoadAbsFixtureKind::Valid => b"valid".as_slice(),
+        LoadAbsFixtureKind::Invalid => b"invalid".as_slice(),
+        LoadAbsFixtureKind::Missing => b"missing".as_slice(),
+    };
+    let mut path = std::env::temp_dir().to_string_lossy().into_owned().into_bytes();
+    path.extend_from_slice(b"/ephyra-load-abs-");
+    path.extend_from_slice(kind);
+    path.push(b'-');
+    path.extend_from_slice(module);
+    path.push(b'-');
+    path.extend_from_slice(std::process::id().to_string().as_bytes());
+    path.push(b'-');
+    path.extend_from_slice(
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .to_string()
+            .as_bytes(),
+    );
+    path
+}
+
+/// Reads the fixture kind and module name from a path made by
+/// `load_abs_fixture_path`.
+pub fn parse_load_abs_fixture_path(path: &[u8]) -> Option<(LoadAbsFixtureKind, Vec<u8>)> {
+    let name = path.rsplit(|&b| b == b'/').next()?;
+    let rest = name.strip_prefix(b"ephyra-load-abs-")?;
+    let mut parts = rest.split(|&b| b == b'-');
+    let kind = match parts.next()? {
+        b"valid" => LoadAbsFixtureKind::Valid,
+        b"invalid" => LoadAbsFixtureKind::Invalid,
+        b"missing" => LoadAbsFixtureKind::Missing,
+        _ => return None,
+    };
+    let module = parts.next()?;
+    if module.is_empty()
+        || parts.next().is_none_or(<[u8]>::is_empty)
+        || parts.next().is_none_or(<[u8]>::is_empty)
+        || parts.next().is_some()
+    {
+        return None;
+    }
+    Some((kind, module.to_vec()))
 }
 
 pub fn nif_probe_pack(start: bool) -> Vec<u8> {
@@ -13814,6 +13871,42 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             5 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
             6 => BifArg::Term(CompareTerm::Nil),
             _ => BifArg::Term(CompareTerm::Binary(b"loaded".to_vec())),
+        }],
+        "code:load_abs/1" => vec![match g.index(16) {
+            0..=7 => {
+                let kind = match g.index(8) {
+                    0..=4 => LoadAbsFixtureKind::Valid,
+                    5..=6 => LoadAbsFixtureKind::Invalid,
+                    _ => LoadAbsFixtureKind::Missing,
+                };
+                let module = *g.pick(&[
+                    &b"load_abs_mod"[..],
+                    b"load_abs_other",
+                    b"load_abs_third",
+                ]);
+                let path = load_abs_fixture_path(kind, module)
+                    .into_iter()
+                    .map(|byte| CompareTerm::Int(byte as i64))
+                    .collect();
+                BifArg::Term(nif_list(path, CompareTerm::Nil))
+            }
+            8 => BifArg::Term(CompareTerm::Nil),
+            9 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=300))),
+            10 => BifArg::Term(CompareTerm::Binary(b"load_abs_mod".to_vec())),
+            11 => BifArg::Term(CompareTerm::Float(1.5f64.to_bits())),
+            12 => BifArg::Term(CompareTerm::Atom(b"load_abs_mod".to_vec())),
+            13 => BifArg::Term(CompareTerm::List(
+                vec![CompareTerm::Int(300)],
+                Box::new(CompareTerm::Nil),
+            )),
+            14 => BifArg::Term(CompareTerm::List(
+                vec![CompareTerm::Atom(b"a".to_vec())],
+                Box::new(CompareTerm::Nil),
+            )),
+            _ => BifArg::Term(CompareTerm::List(
+                vec![CompareTerm::Int(108)],
+                Box::new(CompareTerm::Int(1)),
+            )),
         }],
         "code_server:is_loaded/1" => vec![match g.index(8) {
             0..=4 => BifArg::atom(*g.pick(&[
@@ -14637,7 +14730,10 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             .iter()
             .copied()
             .filter(|name| {
-                !matches!(*name, "erlang:open_port/2" | "code:load_binary/3")
+                !matches!(
+                    *name,
+                    "erlang:open_port/2" | "code:load_abs/1" | "code:load_binary/3"
+                )
             })
             .collect();
         let names = if g.bool_with(0.2) {
@@ -14739,6 +14835,65 @@ pub fn code_load_binary_cases() -> impl Gen<Value = BifCase> {
                 )
             })
             .collect();
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+/// Paths passed to `code:load_abs/1` with the fixture files prepared by the
+/// test harness, covering valid, invalid and missing beam paths and invalid
+/// argument lists.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn code_load_abs_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let modules: [&[u8]; 3] = [
+            b"load_abs_mod",
+            b"load_abs_other",
+            b"load_abs_third",
+        ];
+        let mut calls = Vec::new();
+        for _ in 0..g.int(1usize..=4) {
+            let arg = match g.index(16) {
+                0..=7 => {
+                    let kind = match g.index(8) {
+                        0..=4 => LoadAbsFixtureKind::Valid,
+                        5..=6 => LoadAbsFixtureKind::Invalid,
+                        _ => LoadAbsFixtureKind::Missing,
+                    };
+                    let module = *g.pick(&modules);
+                    let path = load_abs_fixture_path(kind, module)
+                        .into_iter()
+                        .map(|byte| CompareTerm::Int(byte as i64))
+                        .collect();
+                    BifArg::Term(nif_list(path, CompareTerm::Nil))
+                }
+                8 => BifArg::Term(CompareTerm::Nil),
+                9 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=300))),
+                10 => BifArg::Term(CompareTerm::Binary(b"load_abs_mod".to_vec())),
+                11 => BifArg::Term(CompareTerm::Float(1.5f64.to_bits())),
+                12 => BifArg::Term(CompareTerm::Atom(b"load_abs_mod".to_vec())),
+                13 => BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Int(300)],
+                    Box::new(CompareTerm::Nil),
+                )),
+                14 => BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Atom(b"a".to_vec())],
+                    Box::new(CompareTerm::Nil),
+                )),
+                _ => BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Int(108)],
+                    Box::new(CompareTerm::Int(1)),
+                )),
+            };
+            calls.push(BifCall::new("code:load_abs/1", vec![arg]));
+            if g.bool_with(0.4) {
+                let module = *g.pick(&modules);
+                calls.push(BifCall::new(
+                    "erlang:module_loaded/1",
+                    vec![BifArg::atom(module)],
+                ));
+            }
+        }
         BifCase { ref_ticks: 0, calls }
     })
     .with_shrink(shrink_bif_case)
