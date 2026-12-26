@@ -140,6 +140,31 @@ test_type_resolver() ->
     any = code_server:type_resolver(?MODULE, 0),
     t_atom = code_server:type_resolver(?MODULE, 1),
     true = test_type_resolver0(2),
+    ok = test_type_resolver_bounds(),
+    ok.
+
+test_type_resolver_bounds() ->
+    Chunk = <<4:32, 3:32, 0:16, 1:16, 16#8002:16, 7:8>>,
+    {module, resolver_type_mod} = code:load_binary(
+        resolver_type_mod, "", resolver_type_beam(Chunk)
+    ),
+    any = code_server:type_resolver(resolver_type_mod, 0),
+    t_atom = code_server:type_resolver(resolver_type_mod, 1),
+    {t_bs_matchable, 8} = code_server:type_resolver(resolver_type_mod, 2),
+    any = code_server:type_resolver(resolver_type_mod, 3),
+    any = code_server:type_resolver(resolver_type_mod, -1),
+    any = code_server:type_resolver(resolver_type_mod, 1 bsl 32),
+    any = code_server:type_resolver(resolver_type_mod, (1 bsl 32) + 1),
+    any = code_server:type_resolver(resolver_type_mod, -(1 bsl 32) + 1),
+    ok = expect_badarg(fun() -> code_server:type_resolver(resolver_type_mod, 1 bsl 100) end),
+    ok = expect_badarg(fun() -> code_server:type_resolver(resolver_type_mod, an_atom) end),
+    ok = expect_badarg(fun() -> code_server:type_resolver(resolver_type_mod, 1.0) end),
+    ok = expect_badarg(fun() -> code_server:type_resolver(123, 0) end),
+    {module, resolver_type_none_mod} = code:load_binary(
+        resolver_type_none_mod, "", resolver_type_none_beam()
+    ),
+    any = code_server:type_resolver(resolver_type_none_mod, 0),
+    any = code_server:type_resolver(resolver_type_none_mod, (1 bsl 32) + 1),
     ok.
 
 test_type_resolver0(N) ->
@@ -231,6 +256,25 @@ resolver_literal_beam_data(Entries) ->
         {<<"ImpT">>, <<0:32>>},
         {<<"ExpT">>, <<0:32>>},
         {<<"LitU">>, Table}
+    ]).
+
+resolver_type_beam(Chunk) ->
+    Atoms = <<1:32, 17:8, "resolver_type_mod">>,
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>},
+        {<<"Type">>, Chunk}
+    ]).
+
+resolver_type_none_beam() ->
+    Atoms = <<1:32, 22:8, "resolver_type_none_mod">>,
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>}
     ]).
 
 beam_from_chunks(Chunks) ->

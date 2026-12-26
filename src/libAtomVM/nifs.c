@@ -7171,7 +7171,7 @@ static term nif_code_server_type_resolver(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
     VALIDATE_VALUE(argv[0], term_is_atom);
-    VALIDATE_VALUE(argv[1], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_int64);
 
     term module_name = argv[0];
     Module *mod = globalcontext_get_module(ctx->global, term_to_atom_index(module_name));
@@ -7179,8 +7179,11 @@ static term nif_code_server_type_resolver(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    int type_index = term_to_int(argv[1]);
-    return module_get_type_by_index(mod, type_index, ctx);
+    avm_int64_t type_index = term_maybe_unbox_int64(argv[1]);
+    if (type_index < 0 || type_index > INT_MAX) {
+        return globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "any"));
+    }
+    return module_get_type_by_index(mod, (int) type_index, ctx);
 }
 
 static term nif_code_server_import_resolver(Context *ctx, int argc, term argv[])
