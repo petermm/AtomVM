@@ -1491,6 +1491,92 @@ static term parse_monitor_opts(Context *ctx, term monitor_opts, bool *is_alias, 
     return OK_ATOM;
 }
 
+static term validate_spawn_options(Context *ctx, term options)
+{
+    bool has_min_heap_size = false;
+    bool has_max_heap_size = false;
+    avm_int_t min_heap_size = 0;
+    avm_int_t max_heap_size = 0;
+
+    term opts = options;
+    while (term_is_nonempty_list(opts)) {
+        term opt = term_get_list_head(opts);
+        if (term_is_atom(opt)) {
+            if (opt != LINK_ATOM && opt != MONITOR_ATOM) {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+        } else if (term_is_tuple(opt) && term_get_tuple_arity(opt) == 2) {
+            term key = term_get_tuple_element(opt, 0);
+            term val = term_get_tuple_element(opt, 1);
+            if (key == MONITOR_ATOM) {
+                if (UNLIKELY(!term_is_list(val))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+                bool is_alias;
+                context_monitor_alias_type_t alias_type;
+                if (UNLIKELY(term_is_invalid_term(parse_monitor_opts(ctx, val, &is_alias, &alias_type)))) {
+                    return term_invalid_term();
+                }
+            } else if (key == PRIORITY_ATOM) {
+                if (UNLIKELY(!term_is_atom(val)
+                        || (!globalcontext_is_term_equal_to_atom_string(ctx->global, val, ATOM_STR("\x3", "low"))
+                            && !globalcontext_is_term_equal_to_atom_string(ctx->global, val, ATOM_STR("\x6", "normal"))
+                            && !globalcontext_is_term_equal_to_atom_string(ctx->global, val, ATOM_STR("\x4", "high"))
+                            && !globalcontext_is_term_equal_to_atom_string(ctx->global, val, ATOM_STR("\x3", "max"))))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            } else if (key == MIN_HEAP_SIZE_ATOM || key == MAX_HEAP_SIZE_ATOM) {
+                if (UNLIKELY(!term_is_non_neg_int(val))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+                if (key == MIN_HEAP_SIZE_ATOM && !has_min_heap_size) {
+                    has_min_heap_size = true;
+                    min_heap_size = term_to_int(val);
+                } else if (key == MAX_HEAP_SIZE_ATOM && !has_max_heap_size) {
+                    has_max_heap_size = true;
+                    max_heap_size = term_to_int(val);
+                }
+            } else if (globalcontext_is_term_equal_to_atom_string(ctx->global, key, ATOM_STR("\xF", "fullsweep_after"))
+                || globalcontext_is_term_equal_to_atom_string(ctx->global, key, ATOM_STR("\x12", "min_bin_vheap_size"))) {
+                if (UNLIKELY(!term_is_non_neg_int(val))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            } else if (key == ATOMVM_HEAP_GROWTH_ATOM) {
+                if (UNLIKELY(!term_is_atom(val)
+                        || (val != BOUNDED_FREE_ATOM && val != MINIMUM_ATOM && val != FIBONACCI_ATOM))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            } else if (globalcontext_is_term_equal_to_atom_string(ctx->global, key, ATOM_STR("\x12", "message_queue_data"))) {
+                if (UNLIKELY(!term_is_atom(val)
+                        || (!globalcontext_is_term_equal_to_atom_string(ctx->global, val, ATOM_STR("\x8", "off_heap"))
+                            && !globalcontext_is_term_equal_to_atom_string(ctx->global, val, ATOM_STR("\x7", "on_heap"))))) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            } else if (globalcontext_is_term_equal_to_atom_string(ctx->global, key, ATOM_STR("\xA", "async_dist"))) {
+                if (UNLIKELY(val != TRUE_ATOM && val != FALSE_ATOM)) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            } else if (key == REQUEST_ATOM) {
+                if (UNLIKELY(!term_is_tuple(val) || term_get_tuple_arity(val) < 5)) {
+                    RAISE_ERROR(BADARG_ATOM);
+                }
+            } else {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+        } else {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        opts = term_get_list_tail(opts);
+    }
+    if (UNLIKELY(!term_is_nil(opts))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    if (has_min_heap_size && has_max_heap_size && min_heap_size > max_heap_size) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    return OK_ATOM;
+}
+
 // Common handling of spawn/1, spawn/3, spawn_opt/2, spawn_opt/4
 // opts_term is [] for spawn/1,3
 static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_freeze, term opts_term)
@@ -1726,6 +1812,9 @@ static term nif_erlang_spawn_fun_opt(Context *ctx, int argc, term argv[])
     term opts_term = argv[1];
     VALIDATE_VALUE(fun_term, term_is_function);
     VALIDATE_VALUE(opts_term, term_is_list);
+    if (UNLIKELY(term_is_invalid_term(validate_spawn_options(ctx, opts_term)))) {
+        return term_invalid_term();
+    }
 
     const term *boxed_value = term_to_const_term_ptr(fun_term);
     // a fun decoded when its module was not loaded cannot be run
@@ -1808,6 +1897,9 @@ term nif_erlang_spawn_opt(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(function_term, term_is_atom);
     VALIDATE_VALUE(args_term, term_is_list);
     VALIDATE_VALUE(opts_term, term_is_list);
+    if (UNLIKELY(term_is_invalid_term(validate_spawn_options(ctx, opts_term)))) {
+        return term_invalid_term();
+    }
 
     int proper;
     int args_len = term_list_length(args_term, &proper);
