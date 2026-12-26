@@ -12161,6 +12161,8 @@ pub const BIF_MAX_INT_LIMBS: usize = 8;
 
 /// `BIF_DESC_FUN` in the shim.
 const BIF_DESC_FUN: u8 = 13;
+/// `BIF_DESC_JIT_STREAM` in the shim.
+const BIF_DESC_JIT_STREAM: u8 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArg {
@@ -12169,6 +12171,8 @@ pub enum BifArg {
     Big(Big),
     /// `fun erlang:self/Arity`
     Fun(u8),
+    /// A fresh `jit_stream_mmap` resource of this size, in bytes.
+    JitStream(u16),
 }
 
 impl BifArg {
@@ -12196,6 +12200,10 @@ impl BifArg {
             BifArg::Term(term) => encode_compare_term(term, out),
             BifArg::Big(value) => encode_bif_big(value, out),
             BifArg::Fun(arity) => out.extend_from_slice(&[BIF_DESC_FUN, *arity]),
+            BifArg::JitStream(size) => {
+                out.push(BIF_DESC_JIT_STREAM);
+                out.extend_from_slice(&size.to_le_bytes());
+            }
         }
     }
 }
@@ -12279,7 +12287,7 @@ pub fn bif_case_support(case: &BifCase) -> bool {
                             && value.mag.len() <= BIF_MAX_INT_LIMBS
                             && value.mag.last() != Some(&0)
                     }
-                    BifArg::Fun(_) => true,
+                    BifArg::Fun(_) | BifArg::JitStream(_) => true,
                 })
         })
 }
@@ -12702,7 +12710,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 197] = [
+pub const NIF_NAMES: [&str; 198] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12741,6 +12749,7 @@ pub const NIF_NAMES: [&str; 197] = [
     "code_server:code_chunk/1",
     "code_server:import_resolver/2",
     "code_server:literal_resolver/2",
+    "code_server:set_native_code/3",
     "code_server:type_resolver/2",
     "console:print/1",
     "console:print_err/1",
@@ -13830,6 +13839,32 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 _ => BifArg::Term(CompareTerm::Binary(vec![0])),
             };
             vec![module, index]
+        }
+        "code_server:set_native_code/3" => {
+            let module = match g.index(8) {
+                0..=4 => BifArg::atom(*g.pick(&[&b"loaded"[..], b"ephyra_loaded", b"missing"])),
+                5 => BifArg::atom(b"set_native_mod"),
+                6 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+                7 => BifArg::Term(CompareTerm::Nil),
+                _ => BifArg::Term(CompareTerm::Binary(b"loaded".to_vec())),
+            };
+            let labels = match g.index(12) {
+                0..=4 => int(g.int(-2i64..=4)),
+                5 => int(1),
+                6 => int(0),
+                7 => int(0xFFFF_FFFF),
+                8 => int(1i64 << 32),
+                9 => int(1i64 << 59),
+                10 => BifArg::Big(Big::power_of_two(64, 0)),
+                _ => BifArg::Term(CompareTerm::Atom(b"labels".to_vec())),
+            };
+            let stream = match g.index(8) {
+                0..=4 => BifArg::JitStream(g.int(1u16..=64)),
+                5 => BifArg::Term(CompareTerm::Nil),
+                6 => int(0),
+                _ => BifArg::Term(CompareTerm::Atom(b"stream".to_vec())),
+            };
+            vec![module, labels, stream]
         }
         "erlang:put/2" => vec![
             BifArg::Term(gen_dict_bif_key(g)),
@@ -15188,6 +15223,94 @@ pub fn code_server_code_chunk_cases() -> impl Gen<Value = BifCase> {
     .with_shrink(shrink_bif_case)
 }
 
+/// Modules loaded through `code:load_binary/3` and published through
+/// `code_server:set_native_code/3`, including invalid arguments, modules with
+/// only a host native code chunk and modules reloaded over native code.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn code_server_set_native_code_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let module_names: [&[u8]; 3] = [
+            b"set_native_mod",
+            b"set_native_other",
+            b"set_native_third",
+        ];
+        let native_beam = encode_native_only_module_beam();
+        let mut calls = Vec::new();
+        let mut last_module: Option<Vec<u8>> = None;
+        for _ in 0..g.int(1usize..=2) {
+            let native = native_beam.is_some() && g.bool_with(0.15);
+            let beam_name = if native {
+                b"m".to_vec()
+            } else {
+                match last_module.as_ref() {
+                    Some(previous) if g.bool_with(0.4) => previous.clone(),
+                    _ => g.pick(&module_names).to_vec(),
+                }
+            };
+            last_module = Some(beam_name.clone());
+            let requested_name = *g.pick(&module_names);
+            let beam = if native {
+                native_beam.clone().unwrap()
+            } else {
+                encode_module_beam(&BeamCase {
+                    atoms: vec![beam_name.clone()],
+                    long_format: g.bool_with(0.3),
+                    imports: Vec::new(),
+                    exports: Vec::new(),
+                })
+            };
+            calls.push(BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(requested_name),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ));
+            for _ in 0..g.int(1usize..=4) {
+                let module_arg = match g.index(10) {
+                    0..=5 => BifArg::atom(&beam_name),
+                    6 => BifArg::atom(requested_name),
+                    7 => BifArg::atom(*g.pick(&[
+                        &b"missing_module"[..],
+                        b"other_module",
+                        b"set_native_requested",
+                    ])),
+                    8 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+                    9 => BifArg::Term(CompareTerm::Nil),
+                    _ => BifArg::Term(CompareTerm::Binary(beam_name.clone())),
+                };
+                let labels_arg = match g.index(16) {
+                    0..=5 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=4))),
+                    6 => BifArg::Term(CompareTerm::Int(0)),
+                    7 => BifArg::Term(CompareTerm::Int(1)),
+                    8 => BifArg::Term(CompareTerm::Int(0xFFFF_FFFFi64)),
+                    9 => BifArg::Term(CompareTerm::Int(1i64 << 32)),
+                    10 => BifArg::Term(CompareTerm::Int((1i64 << 32) + g.int(0i64..=2))),
+                    11 => BifArg::Term(CompareTerm::Int((1i64 << 59) - 1)),
+                    12 => BifArg::Term(CompareTerm::Int(-(1i64 << 59))),
+                    13 => BifArg::Big(Big::power_of_two(64, 0)),
+                    14 => BifArg::Term(CompareTerm::Float(1.0f64.to_bits())),
+                    15 => BifArg::Term(CompareTerm::Atom(b"labels".to_vec())),
+                    _ => BifArg::Term(CompareTerm::Nil),
+                };
+                let stream_arg = match g.index(8) {
+                    0..=4 => BifArg::JitStream(g.int(1u16..=64)),
+                    5 => BifArg::Term(CompareTerm::Nil),
+                    6 => BifArg::Term(CompareTerm::Int(0)),
+                    _ => BifArg::Term(CompareTerm::Atom(b"stream".to_vec())),
+                };
+                calls.push(BifCall::new(
+                    "code_server:set_native_code/3",
+                    vec![module_arg, labels_arg, stream_arg],
+                ));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
 pub fn open_port_case_support(case: &BifCase) -> bool {
     case.calls.len() <= 6
         && case.calls.iter().all(|call| {
@@ -15195,7 +15318,7 @@ pub fn open_port_case_support(case: &BifCase) -> bool {
                 && call.args.len() == 2
                 && call.args.iter().all(|arg| match arg {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
-                    BifArg::Big(_) | BifArg::Fun(_) => false,
+                    BifArg::Big(_) | BifArg::Fun(_) | BifArg::JitStream(_) => false,
                 })
         })
 }

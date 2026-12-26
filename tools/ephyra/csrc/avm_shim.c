@@ -7599,10 +7599,11 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 // Calls of BIFs and NIFs, as from bytecode. The stream is a sequence of:
 //   name length u8, name, flags u8, argument count u8, arguments
 // Bit 0 of flags is the fail label; bit 1 denies heap growth during the call.
-// Arguments are term descriptors or AVM_SHIM_BIF_DESC_FUN and an arity, for
-// fun erlang:self/Arity. The heap of the process has no free term when the BIF
-// is called, so that one that needs more memory than it asked for writes past
-// the end of the heap. Each call appends:
+// Arguments are term descriptors, AVM_SHIM_BIF_DESC_FUN and an arity, for
+// fun erlang:self/Arity, or AVM_SHIM_BIF_DESC_JIT_STREAM and a u16le size, for
+// a fresh jit_stream_mmap stream. The heap of the process has no free term when
+// the BIF is called, so that one that needs more memory than it asked for
+// writes past the end of the heap. Each call appends:
 //   0 and the result, 1 and the reason of the error, 2 when the BIF failed
 //   with a fail label, or 3 when it also raised with a fail label
 //   1 if a call that should not keep memory did not free it, 0 otherwise
@@ -7610,6 +7611,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 //   if it raised or is a NIF
 // where terms are the length of a descriptor as u16le and the descriptor.
 #define AVM_SHIM_BIF_DESC_FUN 13
+#define AVM_SHIM_BIF_DESC_JIT_STREAM 16
 #define AVM_SHIM_BIF_MAX_ARGS 4
 
 // Number of blocks allocated and not freed by the current thread during a call.
@@ -7769,6 +7771,13 @@ static bool avm_shim_bif_step(
         if (scan < end && *scan == AVM_SHIM_BIF_DESC_FUN) {
             scan += 2;
             heap_words += FUNCTION_REFERENCE_SIZE;
+        } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_JIT_STREAM) {
+            scan++;
+            uint16_t stream_size;
+            if (!avm_shim_take_u16le(&scan, end, &stream_size) || stream_size == 0
+                || !avm_shim_add_heap_bound(&heap_words, TERM_BOXED_REFERENCE_RESOURCE_SIZE)) {
+                return false;
+            }
         } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
             return false;
         }
@@ -7787,6 +7796,18 @@ static bool avm_shim_bif_step(
             ctx->x[i] = term_make_function_reference(
                 globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang")), self, term_from_int((*p)[1]), &ctx->heap);
             *p += 2;
+        } else if (**p == AVM_SHIM_BIF_DESC_JIT_STREAM) {
+            *p += 1;
+            uint16_t stream_size;
+            const struct Nif *new_nif = nifs_get("jit_stream_mmap:new/1");
+            if (!avm_shim_take_u16le(p, end, &stream_size) || IS_NULL_PTR(new_nif)) {
+                return false;
+            }
+            term size_term = term_from_int((avm_int_t) stream_size);
+            ctx->x[i] = new_nif->nif_ptr(ctx, 1, &size_term);
+            if (term_is_invalid_term(ctx->x[i])) {
+                return false;
+            }
         } else {
             ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
             if (term_is_invalid_term(ctx->x[i])) {

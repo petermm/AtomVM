@@ -21,7 +21,8 @@ use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, code_load_binary_cases, code_server_atom_resolver_cases,
     code_server_code_chunk_cases, code_server_import_resolver_cases,
-    code_server_literal_resolver_cases, code_server_type_resolver_cases, compare_term_values,
+    code_server_literal_resolver_cases, code_server_set_native_code_cases,
+    code_server_type_resolver_cases, compare_term_values,
     default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc,
     encode_literal_chunk_payload, encode_literal_table, encode_module_beam,
     encode_module_beam_with_chunks, encode_module_beam_with_type, encode_module_table_case,
@@ -146,6 +147,11 @@ fn encode(arg: &BifArg) -> Vec<u8> {
             atom("self"),
             CompareTerm::Int(*arity as i64),
         ])),
+        BifArg::JitStream(size) => {
+            let mut out = vec![16];
+            out.extend_from_slice(&size.to_le_bytes());
+            out
+        }
     }
 }
 
@@ -291,7 +297,7 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         BifArg::Term(term) => term.clone(),
         BifArg::Big(value) if value.neg => CompareTerm::Int(i64::MIN),
         BifArg::Big(_) => CompareTerm::Int(i64::MAX),
-        BifArg::Fun(_) => unreachable!("compared before"),
+        BifArg::Fun(_) | BifArg::JitStream(_) => unreachable!("compared before"),
     };
     let before_fun = |arg: &BifArg| {
         as_float(arg).is_some()
@@ -957,6 +963,8 @@ struct LoadedModule {
     type_chunk: Option<Vec<u8>>,
     /// Raw Code chunk payload, when the module has one.
     code: Option<Vec<u8>>,
+    /// Whether the module was loaded with compatible native code.
+    native_code: bool,
 }
 
 /// Decodes the external term format subset that `LiteralSpec::encode_etf`
@@ -1247,6 +1255,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
         literals,
         type_chunk,
         code,
+        native_code: native_chunk.is_some(),
     })
 }
 
@@ -2048,6 +2057,34 @@ fn model(
                 Some(code) => value(CompareTerm::Binary(code.clone())),
                 None => error("badarg"),
             }
+        }
+        "code_server:set_native_code/3" => {
+            let (BifArg::Term(Atom(module_name)), labels, stream) =
+                (&args[0], &args[1], &args[2])
+            else {
+                return error("badarg");
+            };
+            let Some(labels) = labels.as_int().and_then(|n| n.to_i64()) else {
+                return error("badarg");
+            };
+            if labels < 0 || labels > u32::MAX as i64 {
+                return error("badarg");
+            }
+            let Some(module) = process
+                .loaded_modules
+                .iter_mut()
+                .find(|loaded| loaded.name == *module_name)
+            else {
+                return error("badarg");
+            };
+            if module.native_code {
+                return value(atom("ok"));
+            }
+            if !matches!(stream, BifArg::JitStream(_)) {
+                return error("badarg");
+            }
+            module.native_code = true;
+            value(atom("ok"))
         }
         "code_server:atom_resolver/2" => {
             let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
@@ -3478,7 +3515,7 @@ fn check(case: &BifCase) {
                 BifArg::Fun(_) => {
                     atoms.insert(b"self".to_vec());
                 }
-                BifArg::Big(_) => {}
+                BifArg::Big(_) | BifArg::JitStream(_) => {}
             }
         }
         outcomes.push(
@@ -3647,6 +3684,11 @@ fn code_server_type_resolver_cases_match_model(case: BifCase) {
 
 #[ephyra::test(gen = code_server_code_chunk_cases())]
 fn code_server_code_chunk_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
+#[ephyra::test(gen = code_server_set_native_code_cases())]
+fn code_server_set_native_code_cases_match_model(case: BifCase) {
     check(&case);
 }
 
@@ -4383,6 +4425,150 @@ fn code_server_code_chunk_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected out_of_memory, got {other:?}"),
     }
+}
+
+#[test]
+fn code_server_set_native_code_publishes_and_keeps_repeated_streams() {
+    let beam = |name: &[u8]| {
+        encode_module_beam(&BeamCase {
+            atoms: vec![name.to_vec()],
+            long_format: false,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        })
+    };
+    let load = |name: &[u8]| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(name),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam(name))),
+            ],
+        )
+    };
+    let set = |labels: i64, stream: BifArg| {
+        BifCall::new(
+            "code_server:set_native_code/3",
+            vec![
+                BifArg::atom(b"set_native_mod"),
+                BifArg::Term(CompareTerm::Int(labels)),
+                stream,
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(b"set_native_mod"),
+            set(1, BifArg::JitStream(64)),
+            // The module already has native code: the stream is not taken.
+            set(2, BifArg::JitStream(64)),
+            set(1, BifArg::Term(CompareTerm::Nil)),
+            load(b"set_native_mod"),
+            set(1, BifArg::Term(CompareTerm::Nil)),
+            set(1, BifArg::JitStream(32)),
+        ],
+    });
+}
+
+#[test]
+fn code_server_set_native_code_validates_arguments_and_boundaries() {
+    let beam = |name: &[u8]| {
+        encode_module_beam(&BeamCase {
+            atoms: vec![name.to_vec()],
+            long_format: false,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        })
+    };
+    let load = |name: &[u8]| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(name),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam(name))),
+            ],
+        )
+    };
+    let set = |module: BifArg, labels: BifArg, stream: BifArg| {
+        BifCall::new("code_server:set_native_code/3", vec![module, labels, stream])
+    };
+    let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
+    let module = || BifArg::atom(b"set_native_mod");
+    let stream = || BifArg::JitStream(32);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(b"set_native_mod"),
+            set(BifArg::atom(b"missing_module"), int(1), stream()),
+            set(int(1), int(1), stream()),
+            set(BifArg::Term(CompareTerm::Nil), int(1), stream()),
+            set(module(), BifArg::Term(CompareTerm::Atom(b"labels".to_vec())), stream()),
+            set(module(), BifArg::Term(CompareTerm::Float(1.0f64.to_bits())), stream()),
+            set(module(), BifArg::Term(CompareTerm::Nil), stream()),
+            set(module(), BifArg::Big(Big::power_of_two(64, 0)), stream()),
+            set(module(), int(-1), stream()),
+            set(module(), int(1i64 << 32), stream()),
+            set(module(), int((1i64 << 32) + 1), stream()),
+            set(module(), int((1i64 << 59) - 1), stream()),
+            set(module(), int(-(1i64 << 59)), stream()),
+            set(module(), int(1), BifArg::Term(CompareTerm::Nil)),
+            set(module(), int(1), int(123)),
+            load(b"set_native_two"),
+            set(BifArg::atom(b"set_native_two"), int(0), stream()),
+            // Labels are validated even when the module already has native code.
+            set(BifArg::atom(b"set_native_two"), int(-1), stream()),
+            set(BifArg::atom(b"set_native_two"), int(1), BifArg::Term(CompareTerm::Nil)),
+            load(b"set_native_three"),
+            set(BifArg::atom(b"set_native_three"), int(0xFFFF_FFFF), stream()),
+        ],
+    });
+}
+
+#[test]
+fn code_server_set_native_code_skips_stream_for_loaded_native_module() {
+    let Some(native) = encode_native_only_module_beam() else {
+        return;
+    };
+    let normal = encode_module_beam(&BeamCase {
+        atoms: vec![b"m".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let load = |beam: Vec<u8>| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam)),
+            ],
+        )
+    };
+    let set = |labels: i64, stream: BifArg| {
+        BifCall::new(
+            "code_server:set_native_code/3",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Int(labels)),
+                stream,
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(native),
+            set(1, BifArg::JitStream(64)),
+            set(-1, BifArg::JitStream(64)),
+            set(1, BifArg::Term(CompareTerm::Nil)),
+            load(normal),
+            set(1, BifArg::JitStream(64)),
+        ],
+    });
 }
 
 #[ephyra::test(gen = nif_cases())]
