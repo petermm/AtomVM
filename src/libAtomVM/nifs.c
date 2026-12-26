@@ -5740,7 +5740,7 @@ static term nif_erlang_get_module_info(Context *ctx, int argc, term argv[])
         VALIDATE_VALUE(argv[1], term_is_atom);
     }
     term module = argv[0];
-    Module *target_module = globalcontext_get_module(ctx->global, term_to_atom_index(module));
+    Module *target_module = globalcontext_get_loaded_module(ctx->global, term_to_atom_index(module));
     if (IS_NULL_PTR(target_module)) {
         RAISE_ERROR(BADARG_ATOM);
     }
@@ -6651,7 +6651,6 @@ static term nif_code_all_loaded(Context *ctx, int argc, term argv[])
 struct CodeAllAvailableAcc
 {
     Context *ctx;
-    struct AVMPackData *avmpack_data;
     term result;
     size_t acc_count;
 };
@@ -6668,21 +6667,11 @@ static void *nif_code_all_available_fold(void *accum, const void *section_ptr, u
     if (flags & BEAM_CODE_FLAG && section_name_len > 5 && section_name_len < 260) {
         size_t module_name_len = section_name_len - 5;
         if (memcmp(".beam", section_name + module_name_len, 5) == 0) {
-            bool loaded;
-            if (acc->avmpack_data->in_use) {
-                // Check if module is loaded
-                atom_index_t module_name_ix;
-                enum AtomTableEnsureAtomResult ensure_result = atom_table_ensure_atom(acc->ctx->global->atom_table, (const uint8_t *) section_name, module_name_len, AtomTableAlreadyExisting, &module_name_ix);
-                if (UNLIKELY(ensure_result != AtomTableEnsureAtomOk)) {
-                    loaded = false;
-                } else {
-                    Module *loaded_module = globalcontext_get_module(acc->ctx->global, module_name_ix);
-                    loaded = loaded_module != NULL;
-                }
-            } else {
-                loaded = false;
-            }
-            if (!loaded) {
+            // A module can already be loaded from a different pack.
+            atom_index_t module_name_ix;
+            GlobalContext *global = acc->ctx->global;
+            if (atom_table_ensure_atom(global->atom_table, (const uint8_t *) section_name, module_name_len, AtomTableAlreadyExisting, &module_name_ix) != AtomTableEnsureAtomOk
+                || !globalcontext_get_loaded_module(global, module_name_ix)) {
                 acc->acc_count++;
                 if (!term_is_invalid_term(acc->result)) {
                     term module_tuple = term_alloc_tuple(3, &acc->ctx->heap);
@@ -6712,7 +6701,6 @@ static term nif_code_all_available(Context *ctx, int argc, term argv[])
     acc.acc_count = 0;
     LIST_FOR_EACH (item, avmpack_data) {
         struct AVMPackData *avmpack_data = GET_LIST_ENTRY(item, struct AVMPackData, avmpack_head);
-        acc.avmpack_data = avmpack_data;
         avmpack_fold(&acc, avmpack_data->data, avmpack_data->size, nif_code_all_available_fold);
     }
 
@@ -6728,7 +6716,6 @@ static term nif_code_all_available(Context *ctx, int argc, term argv[])
     acc.result = term_nil();
     LIST_FOR_EACH (item, avmpack_data) {
         struct AVMPackData *avmpack_data = GET_LIST_ENTRY(item, struct AVMPackData, avmpack_head);
-        acc.avmpack_data = avmpack_data;
         avmpack_fold(&acc, avmpack_data->data, avmpack_data->size, nif_code_all_available_fold);
     }
     synclist_unlock(&ctx->global->avmpack_data);
@@ -7223,7 +7210,7 @@ static term nif_erlang_module_loaded(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(module_atom, term_is_atom);
 
     atom_index_t module_name_ix = term_to_atom_index(module_atom);
-    Module *module = globalcontext_get_module(ctx->global, module_name_ix);
+    Module *module = globalcontext_get_loaded_module(ctx->global, module_name_ix);
 
     return module != NULL ? TRUE_ATOM : FALSE_ATOM;
 }

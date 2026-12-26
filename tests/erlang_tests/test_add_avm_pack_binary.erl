@@ -29,5 +29,21 @@ load_pack_data() ->
 
 start() ->
     Bin = load_pack_data(),
-    _ = atomvm:add_avm_pack_binary(Bin, []),
-    export_test_module:exported_func(4).
+    ok = atomvm:add_avm_pack_binary(Bin, []),
+    false = erlang:module_loaded(export_test_module),
+    ok =
+        try erlang:get_module_info(export_test_module) of
+            _ -> unexpected
+        catch
+            error:badarg -> ok
+        end,
+    % Search the pack without loading its module, then list its contents.
+    {error, _} = code:ensure_loaded(missing_pack_module),
+    [false] = [Loaded || {<<"export_test_module">>, _, Loaded} <- code:all_available()],
+    false = erlang:module_loaded(export_test_module),
+    Result = export_test_module:exported_func(4),
+    true = erlang:module_loaded(export_test_module),
+    export_test_module = erlang:get_module_info(export_test_module, module),
+    ok = atomvm:add_avm_pack_binary(Bin, []),
+    [true] = [Loaded || {<<"export_test_module">>, _, Loaded} <- code:all_available()],
+    Result.

@@ -538,6 +538,9 @@ int globalcontext_insert_module(GlobalContext *global, Module *module);
  */
 Module *globalcontext_get_module_by_index(GlobalContext *global, int index);
 
+/** @brief Look up a loaded module without searching AVM packs or the filesystem. */
+Module *globalcontext_get_loaded_module(GlobalContext *global, atom_index_t module_name_atom);
+
 /**
  * @brief Returns the module with the given name
  *
