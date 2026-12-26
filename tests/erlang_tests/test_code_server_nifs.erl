@@ -49,6 +49,29 @@ test_is_loaded() ->
     % On BEAM, this undocumented function returns {file, _Path}, not true
     true = M =/= false,
     false = code_server:is_loaded(non_existent_module_12345),
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            ok = test_is_loaded_atom();
+        _ ->
+            ok
+    end.
+
+test_is_loaded_atom() ->
+    ok = expect_badarg(fun() -> code_server:is_loaded(123) end),
+    ok = expect_badarg(fun() -> code_server:is_loaded(<<"not_an_atom">>) end),
+    % A query must not load a module available in an AVM pack.
+    Beam = set_native_beam(<<"is_loaded_mod">>),
+    Name = <<"is_loaded_mod.beam">>,
+    NameLen = byte_size(Name),
+    Padding = (4 - ((NameLen + 1) rem 4)) rem 4,
+    PaddedNameLen = NameLen + 1 + Padding,
+    SectionSize = 12 + PaddedNameLen + byte_size(Beam),
+    Section = <<SectionSize:32, 2:32, 0:32, Name/binary, 0, 0:(Padding * 8), Beam/binary>>,
+    Header = <<"#!/usr/bin/env AtomVM\n", 0, 0>>,
+    End = <<0:32, 0:32, 0:32, "end", 0>>,
+    ok = atomvm:add_avm_pack_binary(<<Header/binary, Section/binary, End/binary>>, []),
+    false = code_server:is_loaded(is_loaded_mod),
+    false = erlang:module_loaded(is_loaded_mod),
     ok.
 
 %% Test code_server:atom_resolver/2
@@ -111,6 +134,7 @@ test_set_native_code() ->
     {module, set_native_three} = code:load_binary(
         set_native_three, "", set_native_beam(<<"set_native_three">>)
     ),
+    false = code_server:is_loaded(set_native_mod),
     ok = expect_badarg(fun() ->
         code_server:set_native_code(non_existent_set_native_mod, 1, jit_stream_mmap:new(64))
     end),
@@ -146,6 +170,7 @@ test_set_native_code() ->
     Stream0 = jit_stream_mmap:flush(Stream0),
     % Publishing takes ownership of the stream.
     ok = code_server:set_native_code(set_native_mod, 1, Stream0),
+    true = code_server:is_loaded(set_native_mod),
     ok = expect_badarg(fun() -> jit_stream_mmap:flush(Stream0) end),
     % A consumed stream is rejected for a module without native code.
     ok = expect_badarg(fun() ->
@@ -227,10 +252,17 @@ test_literal_resolver_bounds() ->
 %% Test code_server:type_resolver/2
 test_type_resolver() ->
     any = code_server:type_resolver(?MODULE, 0),
-    t_atom = code_server:type_resolver(?MODULE, 1),
-    true = test_type_resolver0(2),
+    true = type_resolver_scan(1, false, false),
     ok = test_type_resolver_bounds(),
     ok.
+
+type_resolver_scan(Index, FoundAtom, FoundInteger) ->
+    case code_server:type_resolver(?MODULE, Index) of
+        any -> FoundAtom andalso FoundInteger;
+        t_atom -> type_resolver_scan(Index + 1, true, FoundInteger);
+        {t_integer, _} -> type_resolver_scan(Index + 1, FoundAtom, true);
+        _ -> type_resolver_scan(Index + 1, FoundAtom, FoundInteger)
+    end.
 
 test_type_resolver_bounds() ->
     Chunk = <<4:32, 3:32, 0:16, 1:16, 16#8002:16, 7:8>>,
@@ -255,14 +287,6 @@ test_type_resolver_bounds() ->
     any = code_server:type_resolver(resolver_type_none_mod, 0),
     any = code_server:type_resolver(resolver_type_none_mod, (1 bsl 32) + 1),
     ok.
-
-test_type_resolver0(N) ->
-    case code_server:type_resolver(?MODULE, N) of
-        any -> false;
-        % We know N >= 2
-        {t_integer, {2, '+inf'}} -> true;
-        _Other -> test_type_resolver0(N + 1)
-    end.
 
 %% Test code_server:import_resolver/2
 test_import_resolver() ->

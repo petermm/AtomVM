@@ -7062,7 +7062,7 @@ static term nif_code_server_is_loaded(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    Module *found_module = globalcontext_get_module(ctx->global, term_to_atom_index(module_atom));
+    Module *found_module = globalcontext_get_loaded_module(ctx->global, term_to_atom_index(module_atom));
 
     if (UNLIKELY(!found_module)) {
         return FALSE_ATOM;
