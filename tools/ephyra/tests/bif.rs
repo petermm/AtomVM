@@ -19,7 +19,8 @@
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
-    avm_pack_fixture_path, avm_pack_file_cases, bif_cases, code_load_abs_cases,
+    avm_pack_binary_cases, avm_pack_fixture_path, avm_pack_file_cases, bif_cases,
+    code_load_abs_cases,
     code_load_binary_cases, code_server_atom_resolver_cases, code_server_code_chunk_cases,
     code_server_import_resolver_cases, code_server_is_loaded_cases,
     code_server_literal_resolver_cases, code_server_set_native_code_cases,
@@ -151,6 +152,12 @@ fn encode(arg: &BifArg) -> Vec<u8> {
         BifArg::JitStream(size) => {
             let mut out = vec![16];
             out.extend_from_slice(&size.to_le_bytes());
+            out
+        }
+        BifArg::ConstBinary(bytes) => {
+            let mut out = vec![17];
+            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(bytes);
             out
         }
     }
@@ -299,6 +306,7 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         BifArg::Big(value) if value.neg => CompareTerm::Int(i64::MIN),
         BifArg::Big(_) => CompareTerm::Int(i64::MAX),
         BifArg::Fun(_) | BifArg::JitStream(_) => unreachable!("compared before"),
+        BifArg::ConstBinary(bytes) => CompareTerm::Binary(bytes.clone()),
     };
     let before_fun = |arg: &BifArg| {
         as_float(arg).is_some()
@@ -1968,8 +1976,16 @@ fn model(
                         AvmPackFixtureKind::Valid => {}
                     }
                 }
-            } else if !matches!(&args[0], BifArg::Term(Binary(_))) {
-                return error("badarg");
+            } else {
+                let bytes = match &args[0] {
+                    BifArg::Term(Binary(bytes)) | BifArg::ConstBinary(bytes) => bytes,
+                    _ => return error("badarg"),
+                };
+                if *bytes != atomvm_ephyra::nif_probe_pack(false)
+                    && *bytes != atomvm_ephyra::nif_minimal_avm_pack()
+                {
+                    return error("badarg");
+                }
             }
             let opts = list(vec![Tuple(vec![atom("name"), atom("pack")])], Nil);
             if args[1] != BifArg::Term(opts) {
@@ -3615,7 +3631,7 @@ fn check(case: &BifCase) {
                 BifArg::Fun(_) => {
                     atoms.insert(b"self".to_vec());
                 }
-                BifArg::Big(_) | BifArg::JitStream(_) => {}
+                BifArg::Big(_) | BifArg::JitStream(_) | BifArg::ConstBinary(_) => {}
             }
         }
         outcomes.push(
@@ -3870,6 +3886,11 @@ fn code_load_abs_cases_match_model(case: BifCase) {
 #[ephyra::test(gen = avm_pack_file_cases())]
 fn avm_pack_file_cases_match_model(case: BifCase) {
     let _fixtures = AvmPackFixtures::prepare(&case);
+    check(&case);
+}
+
+#[ephyra::test(gen = avm_pack_binary_cases())]
+fn avm_pack_binary_cases_match_model(case: BifCase) {
     check(&case);
 }
 
@@ -5053,6 +5074,73 @@ fn avm_pack_file_error_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected error, got {other:?}"),
     }
+}
+
+#[test]
+fn avm_pack_binary_accepts_valid_binary_kinds() {
+    let opts = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+            CompareTerm::Nil,
+        ))
+    };
+    let valid = || {
+        BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false)))
+    };
+    let minimal = || {
+        BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_minimal_avm_pack()))
+    };
+    let const_valid = || BifArg::ConstBinary(atomvm_ephyra::nif_probe_pack(false));
+    let const_minimal = || BifArg::ConstBinary(atomvm_ephyra::nif_minimal_avm_pack());
+    let mut truncated = atomvm_ephyra::nif_probe_pack(false);
+    truncated.pop();
+    let mut trailing = atomvm_ephyra::nif_probe_pack(false);
+    trailing.push(0);
+    let add = |pack: BifArg, opts: BifArg| {
+        BifCall::new("atomvm:add_avm_pack_binary/2", vec![pack, opts])
+    };
+    let close = || {
+        BifCall::new(
+            "atomvm:close_avm_pack/2",
+            vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            add(valid(), opts()),
+            close(),
+            add(minimal(), opts()),
+            close(),
+            add(const_valid(), opts()),
+            close(),
+            add(const_minimal(), opts()),
+            close(),
+            add(
+                BifArg::Term(CompareTerm::Binary(b"not an avm pack".to_vec())),
+                opts(),
+            ),
+            add(BifArg::Term(CompareTerm::Binary(truncated)), opts()),
+            add(BifArg::Term(CompareTerm::Binary(trailing)), opts()),
+            add(BifArg::Term(CompareTerm::Binary(vec![])), opts()),
+            add(BifArg::Term(CompareTerm::Int(1)), opts()),
+            add(
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Int(1)),
+            ),
+            add(
+                valid(),
+                BifArg::Term(list(
+                    vec![CompareTerm::Tuple(vec![
+                        atom("name"),
+                        CompareTerm::Int(42),
+                    ])],
+                    CompareTerm::Nil,
+                )),
+            ),
+            close(),
+        ],
+    });
 }
 
 #[ephyra::test(gen = nif_cases())]

@@ -7623,6 +7623,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 // where terms are the length of a descriptor as u16le and the descriptor.
 #define AVM_SHIM_BIF_DESC_FUN 13
 #define AVM_SHIM_BIF_DESC_JIT_STREAM 16
+#define AVM_SHIM_BIF_DESC_CONST_BINARY 17
 #define AVM_SHIM_BIF_MAX_ARGS 4
 
 // Number of blocks allocated and not freed by the current thread during a call.
@@ -7789,6 +7790,14 @@ static bool avm_shim_bif_step(
                 || !avm_shim_add_heap_bound(&heap_words, TERM_BOXED_REFERENCE_RESOURCE_SIZE)) {
                 return false;
             }
+        } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_CONST_BINARY) {
+            scan++;
+            uint16_t bin_size;
+            if (!avm_shim_take_u16le(&scan, end, &bin_size) || (size_t) (end - scan) < bin_size
+                || !avm_shim_add_heap_bound(&heap_words, TERM_BOXED_REFC_BINARY_SIZE)) {
+                return false;
+            }
+            scan += bin_size;
         } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
             return false;
         }
@@ -7819,6 +7828,17 @@ static bool avm_shim_bif_step(
             if (term_is_invalid_term(ctx->x[i])) {
                 return false;
             }
+        } else if (**p == AVM_SHIM_BIF_DESC_CONST_BINARY) {
+            *p += 1;
+            uint16_t bin_size;
+            if (!avm_shim_take_u16le(p, end, &bin_size) || (size_t) (end - *p) < bin_size) {
+                return false;
+            }
+            ctx->x[i] = term_from_const_binary(*p, bin_size, &ctx->heap, glb);
+            if (term_is_invalid_term(ctx->x[i])) {
+                return false;
+            }
+            *p += bin_size;
         } else {
             ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
             if (term_is_invalid_term(ctx->x[i])) {

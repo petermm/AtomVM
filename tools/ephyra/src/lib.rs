@@ -12163,6 +12163,8 @@ pub const BIF_MAX_INT_LIMBS: usize = 8;
 const BIF_DESC_FUN: u8 = 13;
 /// `BIF_DESC_JIT_STREAM` in the shim.
 const BIF_DESC_JIT_STREAM: u8 = 16;
+/// `BIF_DESC_CONST_BINARY` in the shim.
+const BIF_DESC_CONST_BINARY: u8 = 17;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArg {
@@ -12173,6 +12175,8 @@ pub enum BifArg {
     Fun(u8),
     /// A fresh `jit_stream_mmap` resource of this size, in bytes.
     JitStream(u16),
+    /// A const refc binary whose data points into the encoded call.
+    ConstBinary(Vec<u8>),
 }
 
 impl BifArg {
@@ -12203,6 +12207,11 @@ impl BifArg {
             BifArg::JitStream(size) => {
                 out.push(BIF_DESC_JIT_STREAM);
                 out.extend_from_slice(&size.to_le_bytes());
+            }
+            BifArg::ConstBinary(bytes) => {
+                out.push(BIF_DESC_CONST_BINARY);
+                out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(bytes);
             }
         }
     }
@@ -12288,6 +12297,7 @@ pub fn bif_case_support(case: &BifCase) -> bool {
                             && value.mag.last() != Some(&0)
                     }
                     BifArg::Fun(_) | BifArg::JitStream(_) => true,
+                    BifArg::ConstBinary(bytes) => bytes.len() <= u16::MAX as usize,
                 })
         })
 }
@@ -13321,6 +13331,19 @@ pub fn parse_avm_pack_fixture_path(path: &[u8]) -> Option<(AvmPackFixtureKind, V
         return None;
     }
     Some((kind, tag.to_vec()))
+}
+
+/// A valid AVM pack with no sections, small enough to be a heap binary.
+pub fn nif_minimal_avm_pack() -> Vec<u8> {
+    encode_avmpack(&AvmPackCase {
+        sections: vec![],
+        end_name: b"end".to_vec(),
+        include_end: true,
+        trailing_len: 0,
+        flag_mask: 0,
+        flag_value: 0,
+        name_query: vec![],
+    })
 }
 
 pub fn nif_probe_pack(start: bool) -> Vec<u8> {
@@ -14953,6 +14976,63 @@ pub fn code_load_abs_cases() -> impl Gen<Value = BifCase> {
     .with_shrink(shrink_bif_case)
 }
 
+/// AVM pack binaries passed to `atomvm:add_avm_pack_binary/2`, covering heap,
+/// refc, const and invalid binaries and invalid options.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn avm_pack_binary_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let opts = nif_list(
+            vec![CompareTerm::Tuple(vec![
+                type_atom(b"name"),
+                type_atom(b"pack"),
+            ])],
+            CompareTerm::Nil,
+        );
+        let mut calls = Vec::new();
+        for _ in 0..g.int(1usize..=4) {
+            let pack_arg = match g.index(16) {
+                0..=4 => BifArg::Term(CompareTerm::Binary(nif_probe_pack(false))),
+                5..=7 => BifArg::Term(CompareTerm::Binary(nif_minimal_avm_pack())),
+                8..=9 => BifArg::ConstBinary(nif_probe_pack(false)),
+                10 => BifArg::ConstBinary(nif_minimal_avm_pack()),
+                11 => BifArg::Term(CompareTerm::Binary(b"not an avm pack".to_vec())),
+                12 => {
+                    let mut pack = nif_probe_pack(false);
+                    pack.pop();
+                    BifArg::Term(CompareTerm::Binary(pack))
+                }
+                13 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=42))),
+                14 => BifArg::Term(CompareTerm::Nil),
+                _ => BifArg::Term(CompareTerm::Binary(vec![])),
+            };
+            let opts_arg = match g.index(8) {
+                0..=5 => BifArg::Term(opts.clone()),
+                6 => BifArg::Term(nif_list(
+                    vec![CompareTerm::Tuple(vec![
+                        type_atom(b"name"),
+                        CompareTerm::Int(42),
+                    ])],
+                    CompareTerm::Nil,
+                )),
+                7 => BifArg::Term(CompareTerm::Int(1)),
+                _ => BifArg::Term(CompareTerm::Tuple(vec![])),
+            };
+            calls.push(BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![pack_arg, opts_arg],
+            ));
+            if g.bool_with(0.25) {
+                calls.push(BifCall::new(
+                    "atomvm:close_avm_pack/2",
+                    vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)],
+                ));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
 /// Paths passed to `atomvm:add_avm_pack_file/2` with the fixtures prepared by
 /// the test harness, covering valid, invalid and missing pack files and
 /// invalid path arguments.
@@ -15700,7 +15780,10 @@ pub fn open_port_case_support(case: &BifCase) -> bool {
                 && call.args.len() == 2
                 && call.args.iter().all(|arg| match arg {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
-                    BifArg::Big(_) | BifArg::Fun(_) | BifArg::JitStream(_) => false,
+                    BifArg::Big(_)
+                    | BifArg::Fun(_)
+                    | BifArg::JitStream(_)
+                    | BifArg::ConstBinary(_) => false,
                 })
         })
 }

@@ -503,7 +503,7 @@ pub fn binary_expected(case: &BinaryCase) -> Vec<u8> {
         match item {
             BifArg::Term(term) => out.extend(encode_compare_desc(&term)),
             BifArg::Big(value) => encode_bif_big(&value, &mut out),
-            BifArg::Fun(_) | BifArg::JitStream(_) => unreachable!(),
+            BifArg::Fun(_) | BifArg::JitStream(_) | BifArg::ConstBinary(_) => unreachable!(),
         }
     }
     out
@@ -517,6 +517,7 @@ pub fn encode_arg_etf(value: &BifArg, out: &mut Vec<u8>) {
             out.extend(value.mag.iter().flat_map(|limb| limb.to_le_bytes()));
         }
         BifArg::Fun(_) | BifArg::JitStream(_) => unreachable!(),
+        BifArg::ConstBinary(bytes) => encode_etf(&CompareTerm::Binary(bytes.clone()), out),
     }
 }
 
