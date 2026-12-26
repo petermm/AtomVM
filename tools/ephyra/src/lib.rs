@@ -8245,6 +8245,48 @@ pub fn encode_module_beam_with_chunks(extra_chunks: Vec<IffChunk>) -> Vec<u8> {
     encode_beam(&IffCase { chunks })
 }
 
+/// Encodes a minimal module named `m` with only a native code chunk for the
+/// host JIT architecture and variant, and no `Code` chunk.
+pub fn encode_native_only_module_beam() -> Option<Vec<u8>> {
+    let arch: u16 = if cfg!(target_arch = "aarch64") {
+        2
+    } else if cfg!(target_arch = "x86_64") {
+        1
+    } else {
+        return None;
+    };
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&16u32.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&arch.to_be_bytes());
+    payload.extend_from_slice(&1u16.to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&[0, 0, 0, 0]);
+    let atoms_data = vec![0, 0, 0, 1, 1, b'm'];
+    Some(encode_beam(&IffCase {
+        chunks: vec![
+            IffChunk {
+                name: *b"AtU8",
+                data: atoms_data,
+            },
+            IffChunk {
+                name: *b"ImpT",
+                data: 0u32.to_be_bytes().to_vec(),
+            },
+            IffChunk {
+                name: *b"ExpT",
+                data: 0u32.to_be_bytes().to_vec(),
+            },
+            IffChunk {
+                name: *b"avmN",
+                data: payload,
+            },
+        ],
+    }))
+}
+
 fn read_be_u16(bytes: &[u8], pos: usize) -> Option<u16> {
     let slice = bytes.get(pos..pos + 2)?;
     Some(u16::from_be_bytes([slice[0], slice[1]]))
@@ -12660,7 +12702,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 196] = [
+pub const NIF_NAMES: [&str; 197] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12696,6 +12738,7 @@ pub const NIF_NAMES: [&str; 196] = [
     "code:get_object_code/1",
     "code:load_binary/3",
     "code_server:atom_resolver/2",
+    "code_server:code_chunk/1",
     "code_server:import_resolver/2",
     "code_server:literal_resolver/2",
     "code_server:type_resolver/2",
@@ -13756,6 +13799,12 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         | "erlang:processes/0"
         | "erlang:timestamp/0"
         | "erlang:universaltime/0" => vec![],
+        "code_server:code_chunk/1" => vec![match g.index(8) {
+            0..=4 => BifArg::atom(*g.pick(&[&b"loaded"[..], b"ephyra_loaded", b"missing"])),
+            5 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+            6 => BifArg::Term(CompareTerm::Nil),
+            _ => BifArg::Term(CompareTerm::Binary(b"loaded".to_vec())),
+        }],
         "code_server:atom_resolver/2"
         | "code_server:import_resolver/2"
         | "code_server:literal_resolver/2"
@@ -15068,6 +15117,70 @@ pub fn code_server_type_resolver_cases() -> impl Gen<Value = BifCase> {
                     "code_server:type_resolver/2",
                     vec![module_arg, index_arg],
                 ));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+/// Modules loaded through `code:load_binary/3` and queried through
+/// `code_server:code_chunk/1`, including modules with only a host native
+/// code chunk and modules reloaded over them.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn code_server_code_chunk_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let module_names: [&[u8]; 3] = [b"code_mod", b"code_other", b"code_third"];
+        let native_beam = encode_native_only_module_beam();
+        let mut calls = Vec::new();
+        let mut last_module: Option<Vec<u8>> = None;
+        for _ in 0..g.int(1usize..=2) {
+            let native = native_beam.is_some() && g.bool_with(0.25);
+            let beam_name = if native {
+                b"m".to_vec()
+            } else {
+                match last_module.as_ref() {
+                    Some(previous) if g.bool_with(0.4) => previous.clone(),
+                    _ => g.pick(&module_names).to_vec(),
+                }
+            };
+            last_module = Some(beam_name.clone());
+            let requested_name = *g.pick(&module_names);
+            let beam = if native {
+                native_beam.clone().unwrap()
+            } else {
+                let exports = (0..g.int(0usize..=3))
+                    .map(|_| (1u32, g.int(0u32..=3), g.int(1u32..=8)))
+                    .collect();
+                encode_module_beam(&BeamCase {
+                    atoms: vec![beam_name.clone()],
+                    long_format: g.bool_with(0.3),
+                    imports: Vec::new(),
+                    exports,
+                })
+            };
+            calls.push(BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(requested_name),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ));
+            for _ in 0..g.int(1usize..=4) {
+                let module_arg = match g.index(10) {
+                    0..=5 => BifArg::atom(&beam_name),
+                    6 => BifArg::atom(requested_name),
+                    7 => BifArg::atom(*g.pick(&[
+                        &b"missing_module"[..],
+                        b"other_module",
+                        b"requested",
+                    ])),
+                    8 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+                    9 => BifArg::Term(CompareTerm::Nil),
+                    _ => BifArg::Term(CompareTerm::Binary(beam_name.clone())),
+                };
+                calls.push(BifCall::new("code_server:code_chunk/1", vec![module_arg]));
             }
         }
         BifCase { ref_ticks: 0, calls }
