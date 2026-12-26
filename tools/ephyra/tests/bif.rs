@@ -6290,6 +6290,53 @@ fn empty_data() {
 }
 
 #[test]
+fn erlang_memory_reports_refc_binary_size_and_validates_type() {
+    let memory = |arg: CompareTerm| BifCall::new("erlang:memory/1", vec![BifArg::Term(arg)]);
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            memory(CompareTerm::Atom(b"binary".to_vec())),
+            memory(CompareTerm::Atom(b"total".to_vec())),
+            memory(CompareTerm::Int(1)),
+            memory(CompareTerm::Nil),
+        ],
+    });
+    match &results[0].outcome {
+        Outcome::Value(bytes) => assert_eq!(parse_compare_desc(bytes), Some(CompareTerm::Int(0))),
+        other => panic!("expected 0, got {other:?}"),
+    }
+    for result in &results[1..] {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+    }
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:put/2",
+                vec![
+                    BifArg::atom(b"refc_key"),
+                    BifArg::Term(CompareTerm::Binary(vec![0x5a; 100])),
+                ],
+            ),
+            memory(CompareTerm::Atom(b"binary".to_vec())),
+        ],
+    });
+    match &results[1].outcome {
+        Outcome::Value(bytes) => assert_eq!(
+            parse_compare_desc(bytes),
+            Some(CompareTerm::Int(100))
+        ),
+        other => panic!("expected 100, got {other:?}"),
+    }
+}
+
+#[test]
 fn time_bif_units() {
     for name in [
         "erlang:monotonic_time/1",
