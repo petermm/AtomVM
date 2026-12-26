@@ -145,14 +145,29 @@ typedef enum
     ProcessInfoList,
 } process_info_mode_t;
 
+typedef enum
+{
+    ProcessInfoKeyInvalid = 0,
+    ProcessInfoKeyHeapSize,
+    ProcessInfoKeyTotalHeapSize,
+    ProcessInfoKeyStackSize,
+    ProcessInfoKeyMessageQueueLen,
+    ProcessInfoKeyRegisteredName,
+    ProcessInfoKeyMemory,
+    ProcessInfoKeyTrapExit,
+    ProcessInfoKeyLinks,
+    ProcessInfoKeyMonitoredBy,
+    ProcessInfoKeyCurrentStacktrace,
+} process_info_key_t;
+
 struct ProcessInfoRequestSignal
 {
     MailboxMessage base;
 
     int32_t sender_pid;
     process_info_mode_t mode;
-    size_t atoms_len;
-    term atoms[];
+    size_t keys_len;
+    process_info_key_t keys[];
 };
 
 struct RefSignal
@@ -300,13 +315,13 @@ void mailbox_send_immediate_signal(Context *c, enum MessageType type, term immed
  * @param c the process context.
  * @param sender_pid the sender of the signal (to get the answer)
  * @param mode whether the answer is a single item tuple or a list of them
- * @param atoms array of atom terms to query
- * @param atoms_len number of atoms in the array
+ * @param keys array of parsed process info keys to query
+ * @param keys_len number of keys in the array
  * @return true if the signal was sent, false on allocation failure, in
  * which case no answer will ever be sent back
  */
-bool mailbox_send_process_info_request_signal(
-    Context *c, int32_t sender_pid, process_info_mode_t mode, const term atoms[], size_t atoms_len);
+bool mailbox_send_process_info_request_signal(Context *c, int32_t sender_pid, process_info_mode_t mode,
+    const process_info_key_t keys[], size_t keys_len);
 
 /**
  * @brief Sends a ref signal to a certain mailbox.

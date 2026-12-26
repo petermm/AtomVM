@@ -429,12 +429,8 @@ void context_process_process_info_request_signal(
     }
 
     if (signal->mode == ProcessInfoSingle) {
-        term atom = signal->atoms[0];
-        size_t term_size;
-        if (!context_get_process_info(ctx, NULL, &term_size, atom, NULL)) {
-            mailbox_send_immediate_signal(target, TrapExceptionSignal, BADARG_ATOM);
-            goto done;
-        }
+        process_info_key_t key = signal->keys[0];
+        size_t term_size = context_get_process_info_size(ctx, key);
 
         Heap heap;
         if (UNLIKELY(memory_init_heap(&heap, term_size) != MEMORY_GC_OK)) {
@@ -442,29 +438,20 @@ void context_process_process_info_request_signal(
             goto done;
         }
 
-        term ret;
-        if (context_get_process_info(ctx, &ret, NULL, atom, &heap)) {
-            // return [] when unregistered (BEAM compatibility)
-            if (atom == REGISTERED_NAME_ATOM && term_is_nil(term_get_tuple_element(ret, 1))) {
-                ret = term_nil();
-            }
-            mailbox_send_term_signal(target, TrapAnswerSignal, ret);
-        } else {
-            mailbox_send_immediate_signal(target, TrapExceptionSignal, ret);
+        term ret = context_get_process_info(ctx, key, &heap);
+        // return [] when unregistered (BEAM compatibility)
+        if (key == ProcessInfoKeyRegisteredName && term_is_nil(term_get_tuple_element(ret, 1))) {
+            ret = term_nil();
         }
+        mailbox_send_term_signal(target, TrapAnswerSignal, ret);
         memory_destroy_heap(&heap, ctx->global);
     } else {
         assert(signal->mode == ProcessInfoList);
-        assert(signal->atoms_len > 0);
+        assert(signal->keys_len > 0);
 
         size_t total_size = 0;
-        for (size_t i = 0; i < signal->atoms_len; i++) {
-            size_t item_size;
-            if (UNLIKELY(
-                    !context_get_process_info(ctx, NULL, &item_size, signal->atoms[i], NULL))) {
-                mailbox_send_immediate_signal(target, TrapExceptionSignal, BADARG_ATOM);
-                goto done;
-            }
+        for (size_t i = 0; i < signal->keys_len; i++) {
+            size_t item_size = context_get_process_info_size(ctx, signal->keys[i]);
             if (UNLIKELY(item_size > MEMORY_HEAP_MAX_TERMS - CONS_SIZE
                     || item_size + CONS_SIZE > MEMORY_HEAP_MAX_TERMS - total_size)) {
                 mailbox_send_immediate_signal(target, TrapExceptionSignal, OUT_OF_MEMORY_ATOM);
@@ -481,21 +468,11 @@ void context_process_process_info_request_signal(
 
         // Build list backwards to preserve input order
         term result = term_nil();
-        bool build_ok = true;
-        for (size_t i = signal->atoms_len; i-- > 0;) {
-            term item_result;
-            if (UNLIKELY(
-                    !context_get_process_info(ctx, &item_result, NULL, signal->atoms[i], &heap))) {
-                mailbox_send_immediate_signal(target, TrapExceptionSignal, item_result);
-                build_ok = false;
-                break;
-            }
-
+        for (size_t i = signal->keys_len; i-- > 0;) {
+            term item_result = context_get_process_info(ctx, signal->keys[i], &heap);
             result = term_list_prepend(item_result, result, &heap);
         }
-        if (LIKELY(build_ok)) {
-            mailbox_send_term_signal(target, TrapAnswerSignal, result);
-        }
+        mailbox_send_term_signal(target, TrapAnswerSignal, result);
         memory_destroy_heap(&heap, ctx->global);
     }
 
@@ -753,42 +730,79 @@ size_t context_size(Context *ctx)
         + memory_heap_memory_size(&ctx->heap) * BYTES_PER_TERM;
 }
 
-bool context_is_valid_process_info_key(term key)
+process_info_key_t context_process_info_key(term atom_key)
 {
-    // must accept exactly the keys context_get_process_info handles
-    switch (key) {
+    switch (atom_key) {
         case HEAP_SIZE_ATOM:
+            return ProcessInfoKeyHeapSize;
         case TOTAL_HEAP_SIZE_ATOM:
+            return ProcessInfoKeyTotalHeapSize;
         case STACK_SIZE_ATOM:
+            return ProcessInfoKeyStackSize;
         case MESSAGE_QUEUE_LEN_ATOM:
+            return ProcessInfoKeyMessageQueueLen;
         case REGISTERED_NAME_ATOM:
+            return ProcessInfoKeyRegisteredName;
         case MEMORY_ATOM:
+            return ProcessInfoKeyMemory;
         case TRAP_EXIT_ATOM:
+            return ProcessInfoKeyTrapExit;
         case LINKS_ATOM:
+            return ProcessInfoKeyLinks;
         case MONITORED_BY_ATOM:
+            return ProcessInfoKeyMonitoredBy;
         case CURRENT_STACKTRACE_ATOM:
-            return true;
+            return ProcessInfoKeyCurrentStacktrace;
         default:
-            return false;
+            return ProcessInfoKeyInvalid;
     }
 }
 
-bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term atom_key, Heap *heap)
+static term process_info_key_atom(process_info_key_t key)
 {
-    size_t ret_size;
-    switch (atom_key) {
-        case HEAP_SIZE_ATOM:
-        case TOTAL_HEAP_SIZE_ATOM:
-        case STACK_SIZE_ATOM:
-        case MESSAGE_QUEUE_LEN_ATOM:
-        case REGISTERED_NAME_ATOM:
-        case MEMORY_ATOM:
-        case TRAP_EXIT_ATOM:
-            ret_size = TUPLE_SIZE(2);
+    switch (key) {
+        case ProcessInfoKeyHeapSize:
+            return HEAP_SIZE_ATOM;
+        case ProcessInfoKeyTotalHeapSize:
+            return TOTAL_HEAP_SIZE_ATOM;
+        case ProcessInfoKeyStackSize:
+            return STACK_SIZE_ATOM;
+        case ProcessInfoKeyMessageQueueLen:
+            return MESSAGE_QUEUE_LEN_ATOM;
+        case ProcessInfoKeyRegisteredName:
+            return REGISTERED_NAME_ATOM;
+        case ProcessInfoKeyMemory:
+            return MEMORY_ATOM;
+        case ProcessInfoKeyTrapExit:
+            return TRAP_EXIT_ATOM;
+        case ProcessInfoKeyLinks:
+            return LINKS_ATOM;
+        case ProcessInfoKeyMonitoredBy:
+            return MONITORED_BY_ATOM;
+        case ProcessInfoKeyCurrentStacktrace:
+            return CURRENT_STACKTRACE_ATOM;
+        case ProcessInfoKeyInvalid:
             break;
-        case LINKS_ATOM: {
+    }
+    UNREACHABLE();
+}
+
+size_t context_get_process_info_size(Context *ctx, process_info_key_t key)
+{
+    switch (key) {
+        case ProcessInfoKeyHeapSize:
+        case ProcessInfoKeyTotalHeapSize:
+        case ProcessInfoKeyStackSize:
+        case ProcessInfoKeyMessageQueueLen:
+        case ProcessInfoKeyRegisteredName:
+        case ProcessInfoKeyMemory:
+        case ProcessInfoKeyTrapExit:
+        case ProcessInfoKeyCurrentStacktrace:
+            return TUPLE_SIZE(2);
+
+        case ProcessInfoKeyLinks: {
+            size_t ret_size = TUPLE_SIZE(2);
             struct ListHead *item;
-            ret_size = TUPLE_SIZE(2);
             LIST_FOR_EACH (item, &ctx->monitors_head) {
                 struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
                 if (monitor->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
@@ -803,11 +817,12 @@ bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term a
                     }
                 }
             }
-            break;
+            return ret_size;
         }
-        case MONITORED_BY_ATOM: {
+
+        case ProcessInfoKeyMonitoredBy: {
+            size_t ret_size = TUPLE_SIZE(2);
             struct ListHead *item;
-            ret_size = TUPLE_SIZE(2);
             LIST_FOR_EACH (item, &ctx->monitors_head) {
                 struct Monitor *monitor = GET_LIST_ENTRY(item, struct Monitor, monitor_list_head);
                 if (monitor->monitor_type == CONTEXT_MONITOR_MONITORED_LOCAL
@@ -817,84 +832,69 @@ bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term a
                     ret_size += CONS_SIZE + TERM_BOXED_REFERENCE_RESOURCE_SIZE;
                 }
             }
-            break;
+            return ret_size;
         }
-        case CURRENT_STACKTRACE_ATOM: {
-            ret_size = TUPLE_SIZE(2);
-            break;
-        }
-        default:
-            if (out != NULL) {
-                *out = BADARG_ATOM;
-            }
-            return false;
-    }
-    if (term_size != NULL) {
-        *term_size = ret_size;
-    }
-    if (out == NULL) {
-        return true;
-    }
 
+        case ProcessInfoKeyInvalid:
+            break;
+    }
+    UNREACHABLE();
+}
+
+term context_get_process_info(Context *ctx, process_info_key_t key, Heap *heap)
+{
     term ret = term_alloc_tuple(2, heap);
-    switch (atom_key) {
+    term_put_tuple_element(ret, 0, process_info_key_atom(key));
+    switch (key) {
         // heap_size size in words of the heap of the process
-        case HEAP_SIZE_ATOM: {
-            term_put_tuple_element(ret, 0, HEAP_SIZE_ATOM);
+        case ProcessInfoKeyHeapSize: {
             unsigned long value = memory_heap_youngest_size(&ctx->heap);
             term_put_tuple_element(ret, 1, term_from_int(value));
             break;
         }
 
         // registered_name for process or port..
-        case REGISTERED_NAME_ATOM: {
+        case ProcessInfoKeyRegisteredName: {
             term name = globalcontext_get_registered_name_process(ctx->global, ctx->process_id);
-            term_put_tuple_element(ret, 0, REGISTERED_NAME_ATOM);
             term_put_tuple_element(ret, 1, term_is_invalid_term(name) ? term_nil() : name);
             break;
         }
 
         // total_heap_size size in words of the heap of the process, including fragments
-        case TOTAL_HEAP_SIZE_ATOM: {
-            term_put_tuple_element(ret, 0, TOTAL_HEAP_SIZE_ATOM);
+        case ProcessInfoKeyTotalHeapSize: {
             unsigned long value = memory_heap_memory_size(&ctx->heap);
             term_put_tuple_element(ret, 1, term_from_int(value));
             break;
         }
 
         // stack_size stack size, in words, of the process
-        case STACK_SIZE_ATOM: {
-            term_put_tuple_element(ret, 0, STACK_SIZE_ATOM);
+        case ProcessInfoKeyStackSize: {
             unsigned long value = context_stack_size(ctx);
             term_put_tuple_element(ret, 1, term_from_int(value));
             break;
         }
 
         // message_queue_len number of messages currently in the message queue of the process
-        case MESSAGE_QUEUE_LEN_ATOM: {
-            term_put_tuple_element(ret, 0, MESSAGE_QUEUE_LEN_ATOM);
+        case ProcessInfoKeyMessageQueueLen: {
             unsigned long value = context_message_queue_len(ctx);
             term_put_tuple_element(ret, 1, term_from_int(value));
             break;
         }
 
         // memory size in bytes of the process. This includes call stack, heap, and internal structures.
-        case MEMORY_ATOM: {
-            term_put_tuple_element(ret, 0, MEMORY_ATOM);
+        case ProcessInfoKeyMemory: {
             unsigned long value = context_size(ctx);
             term_put_tuple_element(ret, 1, term_from_int(value));
             break;
         }
 
-        case TRAP_EXIT_ATOM: {
-            term_put_tuple_element(ret, 0, TRAP_EXIT_ATOM);
+        case ProcessInfoKeyTrapExit: {
             term_put_tuple_element(ret, 1, ctx->trap_exit ? TRUE_ATOM : FALSE_ATOM);
             break;
         }
 
         // pids of linked processes
-        case LINKS_ATOM: {
-            term_put_tuple_element(ret, 0, LINKS_ATOM);
+        case ProcessInfoKeyLinks: {
             term list = term_nil();
             struct ListHead *item;
             LIST_FOR_EACH (item, &ctx->monitors_head) {
@@ -916,8 +916,7 @@ bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term a
             break;
         }
         // pids of monitoring processes / resources
-        case MONITORED_BY_ATOM: {
-            term_put_tuple_element(ret, 0, MONITORED_BY_ATOM);
+        case ProcessInfoKeyMonitoredBy: {
             term list = term_nil();
             struct ListHead *item;
             LIST_FOR_EACH (item, &ctx->monitors_head) {
@@ -938,19 +937,17 @@ bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term a
             break;
         }
 
-        case CURRENT_STACKTRACE_ATOM: {
-            term_put_tuple_element(ret, 0, CURRENT_STACKTRACE_ATOM);
+        case ProcessInfoKeyCurrentStacktrace: {
             // FIXME: since it's not possible how to build stacktrace here with the current API,
             // this mock implementation returns an empty list
             term_put_tuple_element(ret, 1, term_nil());
             break;
         }
 
-        default:
+        case ProcessInfoKeyInvalid:
             UNREACHABLE();
     }
-    *out = ret;
-    return true;
+    return ret;
 }
 
 static struct Monitor *context_monitors_handle_terminate(Context *ctx)

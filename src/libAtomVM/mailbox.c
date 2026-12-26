@@ -312,20 +312,20 @@ void mailbox_send_immediate_signal(Context *c, enum MessageType type, term immed
     mailbox_post_message(c, &immediate_signal->base);
 }
 
-bool mailbox_send_process_info_request_signal(
-    Context *c, int32_t sender_pid, process_info_mode_t mode, const term atoms[], size_t atoms_len)
+bool mailbox_send_process_info_request_signal(Context *c, int32_t sender_pid, process_info_mode_t mode,
+    const process_info_key_t keys[], size_t keys_len)
 {
     struct ProcessInfoRequestSignal *signal
-        = malloc(sizeof(struct ProcessInfoRequestSignal) + atoms_len * sizeof(term));
+        = malloc(sizeof(struct ProcessInfoRequestSignal) + keys_len * sizeof(process_info_key_t));
     if (IS_NULL_PTR(signal)) {
         return false;
     }
     signal->base.type = ProcessInfoRequestSignal;
     signal->sender_pid = sender_pid;
     signal->mode = mode;
-    signal->atoms_len = atoms_len;
-    for (size_t i = 0; i < atoms_len; i++) {
-        signal->atoms[i] = atoms[i];
+    signal->keys_len = keys_len;
+    for (size_t i = 0; i < keys_len; i++) {
+        signal->keys[i] = keys[i];
     }
 
     mailbox_post_message(c, &signal->base);

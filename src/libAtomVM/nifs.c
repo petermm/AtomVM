@@ -3517,19 +3517,22 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
     // aliveness is considered, so a dead pid with an invalid argument is a
     // badarg, not undefined.
     size_t list_len = 0;
-    bool has_queue_len = argv[1] == MESSAGE_QUEUE_LEN_ATOM;
+    process_info_key_t single_key = ProcessInfoKeyInvalid;
+    bool has_queue_len = false;
     if (!term_is_list(argv[1])) {
-        if (UNLIKELY(!context_is_valid_process_info_key(argv[1]))) {
+        single_key = context_process_info_key(argv[1]);
+        if (UNLIKELY(single_key == ProcessInfoKeyInvalid)) {
             RAISE_ERROR(BADARG_ATOM);
         }
+        has_queue_len = single_key == ProcessInfoKeyMessageQueueLen;
     } else {
         term l = argv[1];
         for (; term_is_nonempty_list(l); l = term_get_list_tail(l), list_len++) {
-            term key = term_get_list_head(l);
-            if (UNLIKELY(!context_is_valid_process_info_key(key))) {
+            process_info_key_t key = context_process_info_key(term_get_list_head(l));
+            if (UNLIKELY(key == ProcessInfoKeyInvalid)) {
                 RAISE_ERROR(BADARG_ATOM);
             }
-            has_queue_len = has_queue_len || key == MESSAGE_QUEUE_LEN_ATOM;
+            has_queue_len = has_queue_len || key == ProcessInfoKeyMessageQueueLen;
         }
         if (UNLIKELY(!term_is_nil(l))) {
             RAISE_ERROR(BADARG_ATOM);
@@ -3547,31 +3550,23 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
     bool send_request = ctx != target || has_queue_len;
 
     if (!term_is_list(argv[1])) {
-        term item = argv[1];
         term ret = term_invalid_term();
         if (!send_request) {
-            size_t term_size;
-            // NOLINT(allocations-without-ensure-free) NULL heap call, only computes size
-            if (UNLIKELY(!context_get_process_info(ctx, NULL, &term_size, item, NULL))) {
-                globalcontext_get_process_unlock(ctx->global, target);
-                RAISE_ERROR(BADARG_ATOM);
-            }
+            size_t term_size = context_get_process_info_size(ctx, single_key);
             if (UNLIKELY(
                     memory_ensure_free_opt(ctx, term_size, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
                 globalcontext_get_process_unlock(ctx->global, target);
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
             }
-            if (UNLIKELY(!context_get_process_info(ctx, &ret, NULL, item, &ctx->heap))) {
-                globalcontext_get_process_unlock(ctx->global, target);
-                RAISE_ERROR(ret);
-            }
+            ret = context_get_process_info(ctx, single_key, &ctx->heap);
             // return [] when unregistered (BEAM compatibility)
-            if (item == REGISTERED_NAME_ATOM && term_is_nil(term_get_tuple_element(ret, 1))) {
+            if (single_key == ProcessInfoKeyRegisteredName
+                && term_is_nil(term_get_tuple_element(ret, 1))) {
                 ret = term_nil();
             }
         } else {
-            if (UNLIKELY(!mailbox_send_process_info_request_signal(
-                    target, ctx->process_id, ProcessInfoSingle, &item, 1))) {
+            if (UNLIKELY(!mailbox_send_process_info_request_signal(target, ctx->process_id,
+                    ProcessInfoSingle, &single_key, 1))) {
                 globalcontext_get_process_unlock(ctx->global, target);
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
             }
@@ -3588,45 +3583,36 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
         return term_nil();
     }
 
-    term *items_alloc = malloc(list_len * sizeof(term));
-    if (IS_NULL_PTR(items_alloc)) {
+    process_info_key_t *keys_alloc = malloc(list_len * sizeof(process_info_key_t));
+    if (IS_NULL_PTR(keys_alloc)) {
         globalcontext_get_process_unlock(ctx->global, target);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     term l = item_list;
     for (size_t i = 0; i < list_len; i++) {
-        items_alloc[i] = term_get_list_head(l);
+        keys_alloc[i] = context_process_info_key(term_get_list_head(l));
         l = term_get_list_tail(l);
     }
 
-    const term *items = items_alloc;
-    size_t items_len = list_len;
-
     if (send_request) {
         if (UNLIKELY(!mailbox_send_process_info_request_signal(
-                target, ctx->process_id, ProcessInfoList, items, items_len))) {
-            free(items_alloc);
+                target, ctx->process_id, ProcessInfoList, keys_alloc, list_len))) {
+            free(keys_alloc);
             globalcontext_get_process_unlock(ctx->global, target);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         context_update_flags(ctx, ~NoFlags, Trap);
-        free(items_alloc);
+        free(keys_alloc);
         globalcontext_get_process_unlock(ctx->global, target);
         return term_invalid_term();
     }
 
     size_t total_size = 0;
-    for (size_t i = 0; i < items_len; i++) {
-        size_t item_size;
-        // NOLINT(allocations-without-ensure-free) NULL heap call, only computes size
-        if (UNLIKELY(!context_get_process_info(ctx, NULL, &item_size, items[i], NULL))) {
-            free(items_alloc);
-            globalcontext_get_process_unlock(ctx->global, target);
-            RAISE_ERROR(BADARG_ATOM);
-        }
+    for (size_t i = 0; i < list_len; i++) {
+        size_t item_size = context_get_process_info_size(ctx, keys_alloc[i]);
         if (UNLIKELY(item_size > MEMORY_HEAP_MAX_TERMS - CONS_SIZE
                 || item_size + CONS_SIZE > MEMORY_HEAP_MAX_TERMS - total_size)) {
-            free(items_alloc);
+            free(keys_alloc);
             globalcontext_get_process_unlock(ctx->global, target);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
@@ -3634,25 +3620,18 @@ static term nif_erlang_process_info(Context *ctx, int argc, term argv[])
     }
 
     if (UNLIKELY(memory_ensure_free_opt(ctx, total_size, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        free(items_alloc);
+        free(keys_alloc);
         globalcontext_get_process_unlock(ctx->global, target);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
-    // Atoms in `items` are immediate, safe after GC
     term ret = term_nil();
-    for (size_t i = items_len; i-- > 0;) {
-        term item_result;
-        if (UNLIKELY(!context_get_process_info(ctx, &item_result, NULL, items[i], &ctx->heap))) {
-            free(items_alloc);
-            globalcontext_get_process_unlock(ctx->global, target);
-            RAISE_ERROR(item_result);
-        }
-
+    for (size_t i = list_len; i-- > 0;) {
+        term item_result = context_get_process_info(ctx, keys_alloc[i], &ctx->heap);
         ret = term_list_prepend(item_result, ret, &ctx->heap);
     }
 
-    free(items_alloc);
+    free(keys_alloc);
     globalcontext_get_process_unlock(ctx->global, target);
     return ret;
 }

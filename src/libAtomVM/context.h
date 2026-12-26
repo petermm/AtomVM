@@ -543,25 +543,31 @@ term context_process_alias_message_signal(Context *ctx, struct TermSignal *signa
 void context_process_code_server_resume_signal(Context *ctx);
 
 /**
- * @brief Check a process information key.
+ * @brief Parse a process information key.
  *
- * @param key the item key to check
- * @return \c true if the key is one context_get_process_info can answer
+ * @param atom_key the item key to parse
+ * @return the parsed key, or \c ProcessInfoKeyInvalid if the atom is not supported
  */
-bool context_is_valid_process_info_key(term key);
+process_info_key_t context_process_info_key(term atom_key);
+
+/**
+ * @brief Get the size of a process information answer.
+ *
+ * @param ctx the context being executed
+ * @param key the parsed key to get the size for
+ * @return the size of the answer term, in words
+ */
+size_t context_get_process_info_size(Context *ctx, process_info_key_t key);
 
 /**
  * @brief Get process information.
  *
  * @param ctx the context being executed
- * @param out the answer term. Can be NULL if only the size matters.
- * @param term_size the size of the answer term, in words.
- * @param atom_key the key representing the info to get
+ * @param key the parsed key to get
  * @param heap the heap to allocate the answer to
- * @return \c true if successful, \c false in case of an error in which case
- * *out is filled with an exception atom if it was not NULL
+ * @return the answer term
  */
-bool context_get_process_info(Context *ctx, term *out, size_t *term_size, term atom_key, Heap *heap);
+term context_get_process_info(Context *ctx, process_info_key_t key, Heap *heap);
 
 /**
  * @brief Half-link process to another process
