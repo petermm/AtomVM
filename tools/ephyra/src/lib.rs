@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 108] = [
+pub const NIF_NAMES: [&str; 112] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12590,6 +12590,8 @@ pub const NIF_NAMES: [&str; 108] = [
     "erlang:binary_to_integer/1",
     "erlang:binary_to_integer/2",
     "erlang:binary_to_list/1",
+    "erlang:binary_to_term/1",
+    "erlang:binary_to_term/2",
     "erlang:bitstring_to_list/1",
     "erlang:crc32/1",
     "erlang:crc32/2",
@@ -12631,6 +12633,8 @@ pub const NIF_NAMES: [&str; 108] = [
     "erlang:setelement/3",
     "erlang:split_binary/2",
     "erlang:system_info/1",
+    "erlang:term_to_binary/1",
+    "erlang:term_to_binary/2",
     "erlang:tuple_to_list/1",
     "erlang:whereis/1",
     "lists:flatten/1",
@@ -12896,6 +12900,63 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "erlang:binary_to_term/1" | "erlang:binary_to_term/2" => {
+            let mut bytes = match g.index(4) {
+                0 => vec![131, 97, g.int(0u8..=255)],
+                1 => vec![131, 119, 4, b't', b'r', b'u', b'e'],
+                mode => {
+                    let bits = if mode == 2 {
+                        draw_finite_float_bits(g)
+                    } else {
+                        draw_u64(g) | f64::INFINITY.to_bits()
+                    };
+                    let mut buf = vec![131, 70];
+                    buf.extend_from_slice(&bits.to_be_bytes());
+                    buf
+                }
+            };
+            if g.bool_with(0.2) {
+                bytes.truncate(g.int(0usize..bytes.len()));
+            } else if g.bool_with(0.5) {
+                bytes.push(42);
+            }
+            let count = g.int(0usize..=4);
+            let opts = (0..count)
+                .map(|_| match g.index(8) {
+                    0 => type_atom(b"unknown"),
+                    1 => CompareTerm::Tuple(vec![type_atom(b"safe"), type_atom(b"false")]),
+                    2..=4 => type_atom(b"safe"),
+                    _ => type_atom(b"used"),
+                })
+                .collect();
+            vec![
+                BifArg::Term(CompareTerm::Binary(bytes)),
+                BifArg::Term(nif_list(opts, gen_nif_tail(g))),
+            ]
+        }
+        "erlang:term_to_binary/1" | "erlang:term_to_binary/2" => {
+            let item = match g.index(3) {
+                0 => CompareTerm::Int(g.int(-512i64..=512)),
+                1 => CompareTerm::Binary(gen_nif_text(g)),
+                _ => gen_bif_float(g),
+            };
+            let opt = match g.index(4) {
+                0 => type_atom(b"deterministic"),
+                1 => type_atom(b"compressed"),
+                mode => CompareTerm::Tuple(vec![
+                    type_atom(if mode == 2 {
+                        b"compressed"
+                    } else {
+                        b"minor_version"
+                    }),
+                    CompareTerm::Int(g.int(-1i64..=10)),
+                ]),
+            };
+            vec![
+                BifArg::Term(item),
+                BifArg::Term(nif_list(vec![opt], gen_nif_tail(g))),
+            ]
+        }
         name if name.starts_with("math:") => (0..bif_arity(name))
             .map(|_| match g.index(5) {
                 0 => gen_bif_any(g),

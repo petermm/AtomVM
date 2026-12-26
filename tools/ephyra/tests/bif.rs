@@ -19,7 +19,7 @@ use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, compare_term_values, default_atom_names, encode_bif_big, encode_bif_calls,
     encode_compare_desc, ffi, nif_cases, registered_bif_names, BifArg, BifCall, BifCase, CompareTerm,
-    BIF_MAX_INT_LIMBS, NIF_NAMES,
+    LiteralSpec, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -475,6 +475,77 @@ fn model(
         _ => error("badarith"),
     };
     match name.strip_prefix("erlang:").unwrap_or(name) {
+        "binary_to_term/1" | "binary_to_term/2" => {
+            let mut used = false;
+            if let Some(options) = args.get(1) {
+                let Some((opts, Nil)) = as_list(options) else {
+                    return error("badarg");
+                };
+                for opt in opts {
+                    if opt == atom("used") {
+                        used = true;
+                    } else if opt != atom("safe") {
+                        return error("badarg");
+                    }
+                }
+            }
+            let BifArg::Term(Binary(bytes)) = &args[0] else {
+                return error("badarg");
+            };
+            let (term, size) = match bytes.as_slice() {
+                [131, 97, n, ..] => (CompareTerm::Int(*n as i64), 3),
+                [131, 119, 4, b't', b'r', b'u', b'e', ..] => (atom("true"), 7),
+                [131, 70, data @ ..] if data.len() >= 8 => {
+                    let bits = u64::from_be_bytes(data[..8].try_into().unwrap());
+                    if !f64::from_bits(bits).is_finite() {
+                        return error("badarg");
+                    }
+                    (Float(bits), 10)
+                }
+                _ => return error("badarg"),
+            };
+            value(if used {
+                Tuple(vec![term, CompareTerm::Int(size)])
+            } else {
+                term
+            })
+        }
+        "term_to_binary/1" | "term_to_binary/2" => {
+            if let Some(options) = args.get(1) {
+                let Some((opts, Nil)) = as_list(options) else {
+                    return error("badarg");
+                };
+                for opt in opts {
+                    let valid = match opt {
+                        Atom(key) => matches!(key.as_slice(), b"compressed" | b"deterministic"),
+                        Tuple(pair) => match pair.as_slice() {
+                            [Atom(k), CompareTerm::Int(n)] if k == b"compressed" => {
+                                (0..=9).contains(n)
+                            }
+                            [Atom(k), CompareTerm::Int(n)] if k == b"minor_version" => {
+                                (0..=2).contains(n)
+                            }
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if !valid {
+                        return error("badarg");
+                    }
+                }
+            }
+            // AtomVM always writes uncompressed ETF with NEW_FLOAT_EXT.
+            value(Binary(match &args[0] {
+                BifArg::Term(CompareTerm::Int(n)) => LiteralSpec::Int(*n as i32).encode_etf(),
+                BifArg::Term(Binary(bytes)) => LiteralSpec::Binary(bytes.clone()).encode_etf(),
+                BifArg::Term(Float(bits)) => {
+                    let mut bytes = vec![131, 70];
+                    bytes.extend_from_slice(&bits.to_be_bytes());
+                    bytes
+                }
+                _ => unreachable!(),
+            }))
+        }
         // The only process of the node
         "self/0" | "group_leader/0" => value(Pid(1)),
         "processes/0" => value(list(vec![Pid(1)], Nil)),
