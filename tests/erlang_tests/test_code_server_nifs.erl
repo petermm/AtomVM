@@ -98,6 +98,41 @@ test_literal_resolver() ->
         % If there are no literals, that's also acceptable
         error:badarg -> ok
     end,
+    ok = test_literal_resolver_bounds(),
+    ok.
+
+test_literal_resolver_bounds() ->
+    {module, resolver_nolit_mod} = code:load_binary(
+        resolver_nolit_mod, "", resolver_nolit_beam()
+    ),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_nolit_mod, 0) end),
+    {module, resolver_literal_mod} = code:load_binary(
+        resolver_literal_mod, "", resolver_literal_beam([])
+    ),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, 0) end),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, -1) end),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, 1 bsl 32) end),
+    {module, resolver_literal_mod} = code:load_binary(
+        resolver_literal_mod,
+        "",
+        resolver_literal_beam([ok, {a, 1}, <<"bin">>])
+    ),
+    ok = code_server:literal_resolver(resolver_literal_mod, 0),
+    {a, 1} = code_server:literal_resolver(resolver_literal_mod, 1),
+    <<"bin">> = code_server:literal_resolver(resolver_literal_mod, 2),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, 3) end),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, -1) end),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, 1 bsl 32) end),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, an_atom) end),
+    ok = expect_badarg(fun() -> code_server:literal_resolver(resolver_literal_mod, 1.5) end),
+    % An empty literal entry is invalid term data, not an index error.
+    {module, resolver_literal_mod} = code:load_binary(
+        resolver_literal_mod, "", resolver_literal_beam_data([<<>>])
+    ),
+    ok = expect_error(
+        fun() -> code_server:literal_resolver(resolver_literal_mod, 0) end,
+        out_of_memory
+    ),
     ok.
 
 %% Test code_server:type_resolver/2
@@ -172,6 +207,32 @@ resolver_atom_beam() ->
         {<<"ExpT">>, <<0:32>>}
     ]).
 
+resolver_nolit_beam() ->
+    Atoms = <<1:32, 18:8, "resolver_nolit_mod">>,
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>}
+    ]).
+
+resolver_literal_beam(Terms) ->
+    resolver_literal_beam_data([term_to_binary(Term) || Term <- Terms]).
+
+resolver_literal_beam_data(Entries) ->
+    Atoms = <<1:32, 20:8, "resolver_literal_mod">>,
+    Table = iolist_to_binary([
+        <<(length(Entries)):32>>,
+        [<<(byte_size(Entry)):32, Entry/binary>> || Entry <- Entries]
+    ]),
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>},
+        {<<"LitU">>, Table}
+    ]).
+
 beam_from_chunks(Chunks) ->
     Body = iolist_to_binary([<<"BEAM">>, [iff_chunk(Name, Data) || {Name, Data} <- Chunks]]),
     <<"FOR1", (byte_size(Body)):32, Body/binary>>.
@@ -188,11 +249,14 @@ collect_imports(Index, Acc) ->
     end.
 
 expect_badarg(Fun) ->
+    expect_error(Fun, badarg).
+
+expect_error(Fun, Reason) ->
     try
         Fun(),
         error(should_have_failed)
     catch
-        error:badarg -> ok
+        error:Reason -> ok
     end.
 
 %% Test error cases

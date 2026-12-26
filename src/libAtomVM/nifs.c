@@ -7155,8 +7155,16 @@ static term nif_code_server_literal_resolver(Context *ctx, int argc, term argv[]
     if (IS_NULL_PTR(mod)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    int literal_index = term_to_int(argv[1]);
-    return module_load_literal(mod, literal_index, ctx);
+    avm_int_t literal_index = term_to_int(argv[1]);
+    if (IS_NULL_PTR(mod->literals_table) || literal_index < 0
+        || (size_t) literal_index >= mod->literals_count) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    term literal = module_load_literal(mod, (int) literal_index, ctx);
+    if (UNLIKELY(term_is_invalid_term(literal))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    return literal;
 }
 
 static term nif_code_server_type_resolver(Context *ctx, int argc, term argv[])
