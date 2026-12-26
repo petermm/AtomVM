@@ -1276,6 +1276,8 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
 
 struct Process {
     registered_name: Option<CompareTerm>,
+    node_name: Vec<u8>,
+    creation: i64,
     trap_exit: bool,
     group_leader: u32,
     probe_packs: Vec<ProbePack>,
@@ -1575,7 +1577,7 @@ fn model(
             ets_replace_entry(&mut process.tables[index], key, items);
             value(result)
         }
-        "atomvm:get_creation/0" => value(CompareTerm::Int(0)),
+        "atomvm:get_creation/0" => value(CompareTerm::Int(process.creation)),
         "get/0" | "erase/0" => {
             let result = dict_pairs(&process.dictionary);
             if name == "erlang:erase/0" {
@@ -2490,11 +2492,32 @@ fn model(
             process.online_schedulers = new_value as usize;
             small(old_value)
         }
-        "node/0" => value(atom("nonode@nohost")),
+        "node/0" => value(Atom(process.node_name.clone())),
         "node/1" => match &args[0] {
-            BifArg::Term(Pid(_) | Port(_) | Ref(_)) => value(atom("nonode@nohost")),
+            BifArg::Term(Pid(_) | Port(_) | Ref(_)) => {
+                value(Atom(process.node_name.clone()))
+            }
             _ => error("badarg"),
         },
+        "setnode/2" => {
+            let (BifArg::Term(Atom(node)), BifArg::Term(CompareTerm::Int(creation))) =
+                (&args[0], &args[1])
+            else {
+                return error("badarg");
+            };
+            if !(0..=u32::MAX as i64).contains(creation) {
+                return error("badarg");
+            }
+            if !matches!(&process.registered_name, Some(Atom(name)) if name == b"net_kernel") {
+                return error("badarg");
+            }
+            if process.node_name != b"nonode@nohost" {
+                return error("badarg");
+            }
+            process.node_name = node.clone();
+            process.creation = *creation;
+            boolean(true)
+        }
         "make_fun/3" => {
             let (
                 BifArg::Term(module @ Atom(_)),
@@ -3610,6 +3633,8 @@ fn check(case: &BifCase) {
     let mut ref_ticks = case.ref_ticks;
     let mut process = Process {
         registered_name: None,
+        node_name: b"nonode@nohost".to_vec(),
+        creation: 0,
         trap_exit: false,
         group_leader: 1,
         probe_packs: Vec::new(),
@@ -5597,6 +5622,79 @@ fn system_flag_schedulers_online() {
                 vec![BifArg::atom(b"system_version")],
             ),
             BifCall::new("erlang:system_flag/2", vec![key, int(processors)]),
+        ],
+    });
+}
+
+#[test]
+fn setnode_validates_creation_and_sets_node() {
+    let setnode = |node: BifArg, creation: BifArg| {
+        BifCall::new("erlang:setnode/2", vec![node, creation])
+    };
+    let node_arg = || BifArg::atom(b"test@test_node");
+    let register_net_kernel = || {
+        BifCall::new(
+            "erlang:register/2",
+            vec![
+                BifArg::atom(b"net_kernel"),
+                BifArg::Term(CompareTerm::Pid(1)),
+            ],
+        )
+    };
+    let node0 = || BifCall::new("erlang:node/0", vec![]);
+    let node1 = |term: CompareTerm| BifCall::new("erlang:node/1", vec![BifArg::Term(term)]);
+    let creation = || BifCall::new("atomvm:get_creation/0", vec![]);
+    let big = |exp, offset| BifArg::Big(Big::power_of_two(exp, offset));
+    check(&BifCase {
+        ref_ticks: 100,
+        calls: vec![
+            setnode(node_arg(), int(42)),
+            setnode(int(1), int(42)),
+            setnode(BifArg::Term(CompareTerm::Nil), int(42)),
+            register_net_kernel(),
+            setnode(node_arg(), int(-1)),
+            setnode(node_arg(), int(i64::MIN)),
+            setnode(node_arg(), int(1i64 << 32)),
+            setnode(node_arg(), int(i64::MAX)),
+            setnode(node_arg(), big(32, 0)),
+            setnode(node_arg(), big(64, 0)),
+            setnode(node_arg(), BifArg::Big(Big::power_of_two(64, 0).negate())),
+            setnode(node_arg(), BifArg::Term(CompareTerm::Float(1.5f64.to_bits()))),
+            setnode(node_arg(), BifArg::Term(CompareTerm::Nil)),
+            node0(),
+            node1(CompareTerm::Pid(1)),
+            creation(),
+            BifCall::new("erlang:unregister/1", vec![BifArg::atom(b"net_kernel")]),
+            setnode(node_arg(), int(42)),
+        ],
+    });
+    check(&BifCase {
+        ref_ticks: 100,
+        calls: vec![
+            register_net_kernel(),
+            setnode(node_arg(), int(u32::MAX as i64)),
+            node0(),
+            node1(CompareTerm::Pid(1)),
+            node1(CompareTerm::Pid(2)),
+            node1(CompareTerm::Port(1)),
+            node1(CompareTerm::Ref(100)),
+            node1(CompareTerm::Int(1)),
+            creation(),
+            setnode(node_arg(), int(1)),
+            BifCall::new("erlang:unregister/1", vec![BifArg::atom(b"net_kernel")]),
+            setnode(node_arg(), int(1)),
+        ],
+    });
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            register_net_kernel(),
+            setnode(BifArg::atom(b"nonode@nohost"), int(0)),
+            node0(),
+            setnode(node_arg(), int(42)),
+            node0(),
+            creation(),
+            setnode(BifArg::atom(b"other@host"), int(42)),
         ],
     });
 }

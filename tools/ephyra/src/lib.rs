@@ -12720,7 +12720,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 200] = [
+pub const NIF_NAMES: [&str; 201] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12850,6 +12850,7 @@ pub const NIF_NAMES: [&str; 200] = [
     "erlang:register/2",
     "erlang:send/2",
     "erlang:setelement/3",
+    "erlang:setnode/2",
     "erlang:split_binary/2",
     "erlang:system_flag/2",
     "erlang:system_info/1",
@@ -13935,6 +13936,7 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         | "erlang:localtime/0"
         | "erlang:make_ref/0"
         | "erlang:monotonic_time/0"
+        | "erlang:node/0"
         | "erlang:system_time/0"
         | "os:system_time/0"
         | "erlang:loaded/0"
@@ -14049,6 +14051,43 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             };
             vec![module, labels, stream]
         }
+        "erlang:setnode/2" => {
+            let node = match g.index(8) {
+                0..=4 => BifArg::atom(*g.pick(&[
+                    &b"test@test_node"[..],
+                    b"other@host",
+                    b"nonode@nohost",
+                ])),
+                5 => BifArg::Term(CompareTerm::Int(g.int(-1i64..=1))),
+                6 => BifArg::Term(CompareTerm::Nil),
+                _ => BifArg::Term(CompareTerm::Float(1.5f64.to_bits())),
+            };
+            let creation = match g.index(16) {
+                0..=4 => int(g.int(-2i64..=100)),
+                5 => int(0),
+                6 => int(42),
+                7 => int(u32::MAX as i64),
+                8 => int(1i64 << 32),
+                9 => int(-1),
+                10 => int((1i64 << 59) - 1),
+                11 => int(i64::MAX),
+                12 => int(i64::MIN),
+                13 => BifArg::Big(Big::power_of_two(64, 0)),
+                14 => BifArg::Term(CompareTerm::Float(1.0f64.to_bits())),
+                _ => BifArg::Term(CompareTerm::Nil),
+            };
+            vec![node, creation]
+        }
+        "erlang:node/1" => vec![BifArg::Term(match g.index(8) {
+            0 => CompareTerm::Pid(1),
+            1 => CompareTerm::Pid(2),
+            2 => CompareTerm::Port(1),
+            3 => CompareTerm::Ref(100),
+            4 => CompareTerm::Pid(g.int(0u32..=0x0FFF_FFFF)),
+            5 => CompareTerm::Port(g.int(0u32..=0x0FFF_FFFF)),
+            6 => CompareTerm::Ref(draw_u64(g)),
+            _ => CompareTerm::Int(g.int(0i64..=2)),
+        })],
         "erlang:put/2" => vec![
             BifArg::Term(gen_dict_bif_key(g)),
             BifArg::Term(gen_compare_term(g, 1)),
@@ -14761,6 +14800,10 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "erlang:register/2",
             "erlang:unregister/1",
             "erlang:whereis/1",
+            "erlang:setnode/2",
+            "erlang:node/0",
+            "erlang:node/1",
+            "atomvm:get_creation/0",
             "erlang:process_info/2",
             "erlang:process_flag/2",
             "erlang:group_leader/2",
