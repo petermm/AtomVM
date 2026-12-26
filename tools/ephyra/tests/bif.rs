@@ -466,11 +466,16 @@ fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
     Some(text)
 }
 
+struct ProbePack {
+    start: bool,
+    busy: bool,
+}
+
 struct Process {
     registered_name: Option<CompareTerm>,
     trap_exit: bool,
     group_leader: u32,
-    probe_packs: usize,
+    probe_packs: Vec<ProbePack>,
     probe_loaded: bool,
 }
 
@@ -678,12 +683,70 @@ fn model(
         },
         "processes/0" => value(list(vec![Pid(1)], Nil)),
         // Each generated pack makes the same module available without loading it.
-        "atomvm:add_avm_pack_binary/2" => {
-            if !matches!(args[0], BifArg::Term(Binary(_))) {
+        "atomvm:add_avm_pack_binary/2" | "atomvm:add_avm_pack_file/2" => {
+            let file = name == "atomvm:add_avm_pack_file/2";
+            let opts = list(vec![Tuple(vec![atom("name"), atom("pack")])], Nil);
+            if args[1] != BifArg::Term(opts)
+                || !matches!(
+                    (&args[0], file),
+                    (BifArg::Term(Binary(_)), false) | (BifArg::Term(List(..)), true)
+                )
+            {
                 return error("badarg");
             }
-            process.probe_packs += 1;
+            let pack = ProbePack {
+                start: file,
+                busy: false,
+            };
+            if file {
+                process.probe_packs.insert(0, pack);
+            } else {
+                process.probe_packs.push(pack);
+            }
             value(atom("ok"))
+        }
+        "atomvm:close_avm_pack/2" => {
+            if args[0] != BifArg::atom(b"pack") {
+                return error("badarg");
+            }
+            let packs = &mut process.probe_packs;
+            if let Some(i) = packs.iter().position(|p| p.busy) {
+                packs.drain(..i);
+                value(atom("error"))
+            } else if packs.is_empty() {
+                value(atom("error"))
+            } else {
+                packs.clear();
+                value(atom("ok"))
+            }
+        }
+        "atomvm:get_start_beam/1" => {
+            if args[0] != BifArg::atom(b"pack") {
+                return error("badarg");
+            }
+            let reason = match process.probe_packs.first() {
+                Some(pack) if pack.start => {
+                    return value(Tuple(vec![
+                        atom("ok"),
+                        Binary(b"ephyra_probe.beam".to_vec()),
+                    ]))
+                }
+                Some(_) => "no_start_beam",
+                None => "avm_pack_not_found",
+            };
+            atoms.insert(reason.as_bytes().to_vec());
+            value(Tuple(vec![atom("error"), atom(reason)]))
+        }
+        "atomvm:read_priv/2" => {
+            if process.probe_packs.is_empty() || args[0] != BifArg::atom(b"probe") {
+                return error("badarg");
+            }
+            if args[1] == BifArg::Term(Binary(b"data".to_vec())) {
+                process.probe_packs[0].busy = true;
+                value(Binary(vec![1, 0, 2]))
+            } else {
+                value(atom("undefined"))
+            }
         }
         "code:all_available/0" => {
             let entry = Tuple(vec![
@@ -698,7 +761,7 @@ fn model(
             let count = if process.probe_loaded {
                 1
             } else {
-                process.probe_packs
+                process.probe_packs.len()
             };
             value(list(vec![entry; count], Nil))
         }
@@ -721,7 +784,7 @@ fn model(
             };
             let probe = *module == atom("ephyra_probe");
             if name.starts_with("code:") {
-                if !probe || process.probe_packs == 0 {
+                if !probe || process.probe_packs.is_empty() {
                     return if name == "code:ensure_loaded/1" {
                         atoms.insert(b"embedded".to_vec());
                         value(Tuple(vec![atom("error"), atom("embedded")]))
@@ -729,7 +792,10 @@ fn model(
                         value(atom("error"))
                     };
                 }
-                process.probe_loaded = true;
+                if !process.probe_loaded {
+                    process.probe_packs[0].busy = true;
+                    process.probe_loaded = true;
+                }
                 atoms.insert(b"probe".to_vec());
                 return if name == "code:ensure_loaded/1" {
                     value(Tuple(vec![atom("module"), module.clone()]))
@@ -1937,7 +2003,7 @@ fn check(case: &BifCase) {
         registered_name: None,
         trap_exit: false,
         group_leader: 1,
-        probe_packs: 0,
+        probe_packs: Vec::new(),
         probe_loaded: false,
     };
     // Run the reference formatter first. Darwin's printf caches allocations
@@ -2001,8 +2067,35 @@ fn bifs_match_model(case: BifCase) {
     check(&case);
 }
 
+struct PackFile(std::path::PathBuf);
+
+impl Drop for PackFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 #[ephyra::test(gen = nif_cases())]
 fn nifs_match_model(case: BifCase) {
+    use std::io::Write;
+    let mut case = case;
+    let mut fixture = None;
+    for call in &mut case.calls {
+        if call.name == "atomvm:add_avm_pack_file/2"
+            && call.args[0] == BifArg::Term(CompareTerm::Nil)
+        {
+            let path = fixture.get_or_insert_with(|| {
+                let path =
+                    std::env::temp_dir().join(format!("ephyra-probe-{}.avm", std::process::id()));
+                let mut file = std::fs::File::create_new(&path).unwrap();
+                let fixture = PackFile(path);
+                file.write_all(&atomvm_ephyra::nif_probe_pack(true))
+                    .unwrap();
+                fixture
+            });
+            call.args[0] = BifArg::Term(byte_list(path.0.as_os_str().as_encoded_bytes()));
+        }
+    }
     check(&case);
 }
 

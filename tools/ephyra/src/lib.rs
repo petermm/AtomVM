@@ -12554,8 +12554,12 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 138] = [
+pub const NIF_NAMES: [&str; 142] = [
     "atomvm:add_avm_pack_binary/2",
+    "atomvm:add_avm_pack_file/2",
+    "atomvm:close_avm_pack/2",
+    "atomvm:get_start_beam/1",
+    "atomvm:read_priv/2",
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12939,6 +12943,29 @@ pub fn nif_probe_beam() -> Vec<u8> {
     })
 }
 
+pub fn nif_probe_pack(start: bool) -> Vec<u8> {
+    encode_avmpack(&AvmPackCase {
+        sections: vec![
+            AvmPackSection {
+                name: b"ephyra_probe.beam".to_vec(),
+                flags: if start { 3 } else { 2 },
+                data: nif_probe_beam(),
+            },
+            AvmPackSection {
+                name: b"probe/priv/data".to_vec(),
+                flags: 0,
+                data: vec![0, 0, 0, 3, 1, 0, 2, 0],
+            },
+        ],
+        end_name: b"end".to_vec(),
+        include_end: true,
+        trailing_len: 0,
+        flag_mask: 0,
+        flag_value: 0,
+        name_query: vec![],
+    })
+}
+
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
@@ -13118,23 +13145,36 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             };
             vec![BifArg::Term(iterator)]
         }
-        "atomvm:add_avm_pack_binary/2" => {
-            let pack = encode_avmpack(&AvmPackCase {
-                sections: vec![AvmPackSection {
-                    name: b"ephyra_probe.beam".to_vec(),
-                    flags: 2,
-                    data: nif_probe_beam(),
-                }],
-                end_name: b"end".to_vec(),
-                include_end: true,
-                trailing_len: 0,
-                flag_mask: 0,
-                flag_value: 0,
-                name_query: vec![],
-            });
+        "atomvm:add_avm_pack_binary/2" | "atomvm:add_avm_pack_file/2" => {
+            let pack = if name == "atomvm:add_avm_pack_binary/2" {
+                CompareTerm::Binary(nif_probe_pack(false))
+            } else {
+                // The runner supplies the temporary file path.
+                CompareTerm::Nil
+            };
+            let id = if g.bool_with(0.2) {
+                CompareTerm::Int(42)
+            } else {
+                type_atom(b"pack")
+            };
+            let opts = nif_list(
+                vec![CompareTerm::Tuple(vec![type_atom(b"name"), id])],
+                CompareTerm::Nil,
+            );
+            vec![BifArg::Term(pack), BifArg::Term(opts)]
+        }
+        "atomvm:close_avm_pack/2" | "atomvm:get_start_beam/1" => {
+            vec![BifArg::atom(b"pack"), BifArg::Term(CompareTerm::Nil)]
+        }
+        "atomvm:read_priv/2" => {
+            let path = if g.bool_with(0.7) {
+                b"data".as_slice()
+            } else {
+                b"missing"
+            };
             vec![
-                BifArg::Term(CompareTerm::Binary(pack)),
-                BifArg::Term(CompareTerm::Nil),
+                BifArg::atom(b"probe"),
+                BifArg::Term(CompareTerm::Binary(path.to_vec())),
             ]
         }
         "erlang:module_loaded/1"
@@ -13570,6 +13610,10 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
         ];
         let module_calls = [
             "atomvm:add_avm_pack_binary/2",
+            "atomvm:add_avm_pack_file/2",
+            "atomvm:close_avm_pack/2",
+            "atomvm:get_start_beam/1",
+            "atomvm:read_priv/2",
             "erlang:module_loaded/1",
             "erlang:get_module_info/1",
             "erlang:get_module_info/2",

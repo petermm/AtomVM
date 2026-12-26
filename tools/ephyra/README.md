@@ -238,6 +238,10 @@ existing C test suite.
   The NIFs of `NIF_NAMES` are called in the same way: functions on tuples,
   lists, binaries and iolists of the `erlang`, `lists` and `binary` modules,
   CRC, `base64`, `maps`, `math` and `calendar:system_time_to_universal_time/2`.
+  Module queries run alongside calls that open AVM packs from binaries and
+  temporary files, look up the start module, read private data and close
+  packs. The model tracks which packs supply loaded code or private data
+  and must stay open.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The
