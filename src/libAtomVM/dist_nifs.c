@@ -930,6 +930,14 @@ term dist_send_message(term target, term payload, Context *ctx)
         if (UNLIKELY(!term_is_atom(registered_name_atom) || !term_is_atom(node_atom))) {
             RAISE_ERROR(BADARG_ATOM);
         }
+        if (node_atom == ctx->global->node_name) {
+            // Unlike a bare name, {Name, node()} silently drops a send to a missing name.
+            term recipient = globalcontext_get_registered_process(ctx->global, term_to_atom_index(registered_name_atom));
+            if (recipient != UNDEFINED_ATOM) {
+                globalcontext_send_message(ctx->global, term_to_local_process_id(recipient), payload);
+            }
+            return payload;
+        }
         node_atom_index = term_to_atom_index(node_atom);
     }
 

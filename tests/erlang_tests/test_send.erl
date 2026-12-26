@@ -43,7 +43,22 @@ start() ->
     T3 = send_bad_atom(bogus, 4),
     T4 = send_dead(Dead, 6),
     T5 = send_registered(8),
+    Local = {listen, node()},
+    first = erlang:send(Local, first),
+    second = (Local ! second),
+    true = unregister(listen),
+    dropped = erlang:send(Local, dropped),
+    self() ! done,
+    first = recv_one(),
+    second = recv_one(),
+    done = recv_one(),
     T1 + T2 + T3 + T4 + T5.
+
+recv_one() ->
+    receive
+        Message -> Message
+    after 500 -> timeout
+    end.
 
 send(A, B) ->
     try erlang:send(A, B) of
