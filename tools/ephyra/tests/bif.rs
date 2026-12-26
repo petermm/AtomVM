@@ -19,11 +19,12 @@
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
-    bif_cases, code_load_binary_cases, code_server_import_resolver_cases, compare_term_values,
-    default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc, encode_module_beam,
-    encode_module_table_case, ffi, flatten_iolist_bytes, nif_cases, open_port_cases,
-    parse_compare_desc, registered_bif_names, BeamCase, BifArg, BifCall, BifCase, CompareTerm,
-    LiteralSpec, ModuleCorruption, ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
+    bif_cases, code_load_binary_cases, code_server_atom_resolver_cases,
+    code_server_import_resolver_cases, compare_term_values, default_atom_names, encode_bif_big,
+    encode_bif_calls, encode_compare_desc, encode_module_beam, encode_module_table_case, ffi,
+    flatten_iolist_bytes, nif_cases, open_port_cases, parse_compare_desc, registered_bif_names,
+    BeamCase, BifArg, BifCall, BifCase, CompareTerm, LiteralSpec, ModuleCorruption,
+    ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -942,6 +943,8 @@ fn decode_compact_literal(bytes: &[u8]) -> Option<(u32, usize)> {
 /// `scan_beam_module` and the module loader validate it.
 struct LoadedModule {
     name: Vec<u8>,
+    /// Local atoms in table order, indexed from 1.
+    atoms: Vec<Vec<u8>>,
     /// Imported module atom, function atom and arity, in table order.
     imports: Vec<(Vec<u8>, Vec<u8>, u32)>,
 }
@@ -1118,6 +1121,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     }
     Some(LoadedModule {
         name: module_name,
+        atoms,
         imports: import_entries,
     })
 }
@@ -1904,6 +1908,25 @@ fn model(
                 atom("module"),
                 CompareTerm::Atom(module_name.clone()),
             ]))
+        }
+        "code_server:atom_resolver/2" => {
+            let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = small_int(index) else {
+                return error("badarg");
+            };
+            let Some(module) = process
+                .loaded_modules
+                .iter()
+                .find(|loaded| loaded.name == *module_name)
+            else {
+                return error("badarg");
+            };
+            if index < 1 || index as usize > module.atoms.len() {
+                return error("badarg");
+            }
+            value(Atom(module.atoms[index as usize - 1].clone()))
         }
         "code_server:import_resolver/2" => {
             let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
@@ -3424,6 +3447,11 @@ fn code_server_import_resolver_cases_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = code_server_atom_resolver_cases())]
+fn code_server_atom_resolver_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
 #[test]
 fn code_load_binary_validates_generated_module_tables() {
     let module = ModuleTableCase {
@@ -3704,6 +3732,104 @@ fn code_server_import_resolver_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected out_of_memory, got {other:?}"),
     }
+}
+
+#[test]
+fn code_server_atom_resolver_matches_atom_table() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![
+            b"resolver_atom_mod".to_vec(),
+            b"alpha".to_vec(),
+            b"long_atom_name_for_resolution".to_vec(),
+        ],
+        long_format: true,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"requested"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(beam)),
+        ],
+    );
+    let query = |module: BifArg, index: BifArg| {
+        BifCall::new("code_server:atom_resolver/2", vec![module, index])
+    };
+    let index = |value: i64| BifArg::Term(CompareTerm::Int(value));
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load,
+            query(BifArg::atom(b"resolver_atom_mod"), index(1)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(2)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(3)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(0)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(4)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(-1)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(1 << 32)),
+            query(BifArg::atom(b"resolver_atom_mod"), index((1 << 32) + 2)),
+            query(BifArg::atom(b"resolver_atom_mod"), index(1 << 59)),
+            query(
+                BifArg::atom(b"resolver_atom_mod"),
+                BifArg::Big(Big::power_of_two(64, 0)),
+            ),
+            query(
+                BifArg::atom(b"resolver_atom_mod"),
+                BifArg::Term(CompareTerm::Float(1.0f64.to_bits())),
+            ),
+            query(BifArg::atom(b"resolver_atom_mod"), BifArg::atom(b"one")),
+            query(BifArg::atom(b"requested"), index(1)),
+            query(BifArg::atom(b"missing_module"), index(1)),
+            query(BifArg::Term(CompareTerm::Int(1)), index(1)),
+        ],
+    });
+}
+
+#[test]
+fn code_server_atom_resolver_reloads_module_atoms() {
+    let beam = |atoms: &[&[u8]]| {
+        encode_module_beam(&BeamCase {
+            atoms: atoms.iter().map(|atom| atom.to_vec()).collect(),
+            long_format: false,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        })
+    };
+    let load = |atoms: &[&[u8]]| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"reload_atom_mod"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam(atoms))),
+            ],
+        )
+    };
+    let query = |index: i64| {
+        BifCall::new(
+            "code_server:atom_resolver/2",
+            vec![
+                BifArg::atom(b"reload_atom_mod"),
+                BifArg::Term(CompareTerm::Int(index)),
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(&[b"reload_atom_mod", b"a"]),
+            query(1),
+            query(2),
+            query(3),
+            load(&[b"reload_atom_mod", b"b", b"c"]),
+            query(1),
+            query(2),
+            query(3),
+            query(4),
+        ],
+    });
 }
 
 #[ephyra::test(gen = nif_cases())]
