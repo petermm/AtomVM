@@ -35,6 +35,7 @@ start() ->
     ok = isolated(fun test_insert_new/0),
     ok = isolated(fun test_update_element/0),
     ok = isolated(fun test_update_counter/0),
+    ok = isolated(fun test_update_default_tuple_arity/0),
     ok = isolated(fun test_update_counter_overflow/0),
     ok = isolated(fun test_take/0),
     ok = isolated(fun test_delete/0),
@@ -863,6 +864,17 @@ test_ets_new_options() ->
     TKeypos2 = ets:new(t_kp2, [{keypos, 1}, {keypos, 2}]),
     true = ets:insert(TKeypos2, {a, b}),
     [{a, b}] = ets:lookup(TKeypos2, b),
+    ok.
+
+test_update_default_tuple_arity() ->
+    if_otp_version(29, fun() ->
+        S2 = new_table(2, [{10, k, 20}]),
+        assert_badarg(fun() -> ets:update_element(S2, k, {1, 99}, {only}) end),
+        assert_badarg(fun() -> ets:update_element(S2, k, {1, 99}, {}) end),
+        assert_badarg(fun() -> ets:update_counter(S2, k, {1, 5}, {only}) end),
+        assert_badarg(fun() -> ets:update_counter(S2, k, {1, 5}, {}) end),
+        [{10, k, 20}] = ets:lookup(S2, k)
+    end),
     ok.
 
 assert_insert_badargs(T, Insert) ->
