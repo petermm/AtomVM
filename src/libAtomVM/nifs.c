@@ -1589,10 +1589,24 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
     term request_term = interop_proplist_get_value_default(opts_term, REQUEST_ATOM, UNDEFINED_ATOM);
     term group_leader;
     bool valid_request = false;
+    struct DistConnection *conn_obj = NULL;
+    term request_ref = term_invalid_term();
+    term request_from = term_invalid_term();
+    term request_opts = term_invalid_term();
 
     if (LIKELY(request_term == UNDEFINED_ATOM)) {
         group_leader = ctx->group_leader;
     } else if (term_is_tuple(request_term) && (term_get_tuple_arity(request_term) >= 5)) {
+        term dhandle = term_get_tuple_element(request_term, 0);
+        void *rsrc_obj_ptr;
+        if (UNLIKELY(!enif_get_resource(erl_nif_env_from_context(ctx), dhandle, ctx->global->dist_connection_resource_type, &rsrc_obj_ptr))) {
+            context_destroy(new_ctx);
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        conn_obj = (struct DistConnection *) rsrc_obj_ptr;
+        request_ref = term_get_tuple_element(request_term, 1);
+        request_from = term_get_tuple_element(request_term, 2);
+        request_opts = term_get_tuple_element(request_term, 4);
         valid_request = true;
         group_leader = term_get_tuple_element(request_term, 3);
     } else {
@@ -1775,19 +1789,9 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         // spawn_request requires that the reply is enqueued before
         // any message from the spawned process
 
-        term dhandle = term_get_tuple_element(request_term, 0);
-        term request_ref = term_get_tuple_element(request_term, 1);
-        term request_from = term_get_tuple_element(request_term, 2);
-        term request_opts = term_get_tuple_element(request_term, 4);
         monitor_term = interop_proplist_get_value(request_opts, MONITOR_ATOM);
         // TODO handle link with external nodes
         // link_term = interop_proplist_get_value(request_opts, LINK_ATOM);
-
-        void *rsrc_obj_ptr;
-        if (UNLIKELY(!enif_get_resource(erl_nif_env_from_context(ctx), dhandle, ctx->global->dist_connection_resource_type, &rsrc_obj_ptr))) {
-            RAISE_ERROR(BADARG_ATOM);
-        }
-        struct DistConnection *conn_obj = (struct DistConnection *) rsrc_obj_ptr;
 
         dist_spawn_reply(request_ref, request_from, false, monitor_term != term_nil(), new_pid, conn_obj, ctx->global);
 

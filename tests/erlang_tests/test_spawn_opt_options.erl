@@ -43,6 +43,16 @@ start() ->
     end),
     assert_badarg(fun() -> spawn_opt(?MODULE, f, [], not_a_list) end),
     assert_badarg(fun() -> spawn_opt(?MODULE, f, [], [1]) end),
+    Before = length(processes()),
+    BadRequest = {not_a_handle, make_ref(), self(), self(), []},
+    assert_badarg(fun() -> spawn_opt(?MODULE, f, [], [{request, BadRequest}]) end),
+    assert_badarg(fun() -> spawn_opt(?MODULE, f, [], [{request, BadRequest}, link]) end),
+    assert_badarg(fun() -> spawn_opt(?MODULE, f, [], [{request, BadRequest}, monitor]) end),
+    assert_badarg(fun() -> spawn_opt(?MODULE, f, [], [{request, not_a_tuple}]) end),
+    assert_badarg(fun() ->
+        spawn_opt(?MODULE, f, [], [{request, {not_a_handle, make_ref(), self(), self()}}])
+    end),
+    Before = length(processes()),
     Pid = spawn_opt(?MODULE, f, [], [link]),
     true = is_pid(Pid),
     {Pid2, Ref2} = spawn_opt(
