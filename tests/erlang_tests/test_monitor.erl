@@ -38,6 +38,7 @@ start() ->
     ok = test_monitor_registered(),
     ok = test_monitor_registered_noproc(),
 
+    ok = test_monitor_target_types(),
     ok = test_alias(),
     ok = test_multiple_aliases(),
     ok = test_multiple_unaliases(),
@@ -154,6 +155,67 @@ test_alias_ref_ordering() ->
     true = (ChildAlias < SelfAlias) xor (SelfAlias < ChildAlias),
     _ = [erlang:unalias(R) || R <- [A0, A1, Ea, Eb, SelfAlias]],
     ok.
+
+test_monitor_target_types() ->
+    {Dead, DeadRef} = spawn_opt(fun() -> ok end, [monitor]),
+    {'DOWN', DeadRef, process, Dead, normal} = recv_one(),
+    {Child, ChildRef} = spawn_opt(
+        fun() ->
+            receive
+                stop -> ok
+            end
+        end,
+        [monitor]
+    ),
+    try
+        [
+            begin
+                badarg =
+                    try
+                        monitor(port, Target)
+                    catch
+                        error:R -> R
+                    end,
+                [
+                    badarg =
+                        try
+                            monitor(port, Target, Options)
+                        catch
+                            error:R2 -> R2
+                        end
+                 || Options <- [[], [{alias, explicit_unalias}]]
+                ]
+            end
+         || Target <- [self(), Child, Dead]
+        ],
+        [
+            begin
+                true = register(test_monitor_target_name, Owner),
+                try
+                    [
+                        begin
+                            Ref = monitor(port, test_monitor_target_name, Options),
+                            {'DOWN', Ref, port, {test_monitor_target_name, Node}, noproc} = recv_one(),
+                            true = Node =:= node(),
+                            false = demonitor(Ref, [info]),
+                            HasAlias = Options =/= [],
+                            HasAlias = erlang:unalias(Ref)
+                        end
+                     || Options <- [[], [{alias, explicit_unalias}]]
+                    ]
+                after
+                    unregister(test_monitor_target_name)
+                end
+            end
+         || Owner <- [self(), Child]
+        ],
+        ok = assert_no_message()
+    after
+        Child ! stop,
+        receive
+            {'DOWN', ChildRef, process, Child, normal} -> ok
+        end
+    end.
 
 test_monitor_normal() ->
     Pid = spawn_opt(fun() -> normal_loop() end, []),
