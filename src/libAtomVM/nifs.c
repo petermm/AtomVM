@@ -1809,22 +1809,24 @@ term nif_erlang_spawn_opt(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(args_term, term_is_list);
     VALIDATE_VALUE(opts_term, term_is_list);
 
+    int proper;
+    int args_len = term_list_length(args_term, &proper);
+    if (UNLIKELY(!proper)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
     Context *new_ctx = context_new_spawning(ctx->global);
 
     Module *found_module = globalcontext_get_module(ctx->global, term_to_atom_index(module_term));
     if (UNLIKELY(!found_module)) {
+        context_destroy(new_ctx);
         return UNDEFINED_ATOM;
     }
 
-    int proper;
-    int args_len = term_list_length(argv[2], &proper);
-    if (UNLIKELY(!proper)) {
-        RAISE_ERROR(BADARG_ATOM);
-    }
-    int label = module_search_exported_function(found_module, term_to_atom_index(argv[1]), args_len);
-    // TODO: fail here if no function has been found
+    int label = module_search_exported_function(found_module, term_to_atom_index(function_term), args_len);
     if (UNLIKELY(label == 0)) {
-        AVM_ABORT();
+        context_destroy(new_ctx);
+        return UNDEFINED_ATOM;
     }
     new_ctx->saved_module = found_module;
 #ifndef AVM_NO_JIT
@@ -1841,6 +1843,7 @@ term nif_erlang_spawn_opt(Context *ctx, int argc, term argv[])
         new_ctx->saved_ip = found_module->labels[label];
 #else
     if (UNLIKELY(jit_trap_and_load(new_ctx, found_module, label) != TRAP_AND_LOAD_OK)) {
+        context_destroy(new_ctx);
         return UNDEFINED_ATOM;
     }
 #endif
