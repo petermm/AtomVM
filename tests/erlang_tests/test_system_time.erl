@@ -126,6 +126,14 @@ test_system_time_to_universal_time() ->
 
     {{2023, 7, 8}, {20, 19, 39}} = calendar:system_time_to_universal_time(1688847579, second),
 
+    % Integer units are frequencies (units per second).
+    {{1970, 1, 1}, {0, 0, 1}} = calendar:system_time_to_universal_time(id(1500), id(1000)),
+    {{1970, 1, 1}, {0, 0, 1}} = calendar:system_time_to_universal_time(id(3), id(2)),
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(id(-1), id(1000)),
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(id(-1), id(2)),
+    {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(id(-2), id(2)),
+    {{1969, 12, 31}, {23, 59, 58}} = calendar:system_time_to_universal_time(id(-3), id(2)),
+
     {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1, second),
     % Times before 1970 are rounded down too
     {{1969, 12, 31}, {23, 59, 59}} = calendar:system_time_to_universal_time(-1, millisecond),
@@ -155,6 +163,8 @@ test_universal_time_badarg() ->
     ok = expect(fun() -> calendar:system_time_to_universal_time(id(foo), second) end, badarg),
     ok = expect(fun() -> calendar:system_time_to_universal_time(id({1}), second) end, badarg),
     ok = expect(fun() -> calendar:system_time_to_universal_time(0, id(foo)) end, badarg),
+    ok = expect(fun() -> calendar:system_time_to_universal_time(0, id(0)) end, badarg),
+    ok = expect(fun() -> calendar:system_time_to_universal_time(0, id(-10)) end, badarg),
     ok.
 
 id(X) -> X.

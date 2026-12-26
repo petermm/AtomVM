@@ -2382,6 +2382,11 @@ term nif_calendar_system_time_to_universal_time_2(Context *ctx, int argc, term a
     } else if (
         argv[1] == NANOSECOND_ATOM || argv[1] == NATIVE_ATOM || argv[1] == PERF_COUNTER_ATOM) {
         units_per_second = INT64_C(1000000000);
+    } else if (term_is_int64(argv[1])) {
+        units_per_second = term_to_int64(argv[1]);
+        if (UNLIKELY(units_per_second <= 0)) {
+            RAISE_ERROR(BADARG_ATOM);
+        }
     } else {
         RAISE_ERROR(BADARG_ATOM);
     }
