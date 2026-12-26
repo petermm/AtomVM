@@ -475,6 +475,37 @@ impl Model {
         self.send(target, signal);
     }
 
+    fn local_exit2(&mut self, from: u8, target: u8, reason: u8) -> OpResult {
+        let trap_exit = match self.get(target) {
+            Some(process) => process.trap_exit,
+            None => return OpResult::True,
+        };
+        if reason == LINKS_KILL {
+            self.send(target, Signal::Kill { reason: KILLED });
+            if target == from {
+                self.get(from).unwrap().waiting = true;
+                OpResult::Raised
+            } else {
+                OpResult::True
+            }
+        } else if trap_exit {
+            self.send(
+                target,
+                Signal::Message(Message::Exit { from, reason }),
+            );
+            OpResult::True
+        } else if target == from {
+            self.send(target, Signal::Kill { reason });
+            self.get(from).unwrap().waiting = true;
+            OpResult::Raised
+        } else if reason != NORMAL {
+            self.send(target, Signal::Kill { reason });
+            OpResult::True
+        } else {
+            OpResult::True
+        }
+    }
+
     fn new_ref(&mut self, owner: u8) -> u8 {
         self.ref_owners.push(owner);
         (self.ref_owners.len() - 1) as u8
@@ -963,6 +994,8 @@ impl Model {
             | LinksOp::Process(slot)
             | LinksOp::Receive(slot)
             | LinksOp::Exit(slot, _)
+            | LinksOp::Exit2(slot, ..)
+            | LinksOp::Exit2Invalid(slot)
             | LinksOp::SendRemote(slot, ..)
             | LinksOp::Exit2Remote(slot, ..)
             | LinksOp::Info(slot, ..) => (slot, None),
@@ -1171,6 +1204,8 @@ impl Model {
                 self.exit(slot, reason, false);
                 OpResult::True
             }
+            LinksOp::Exit2(_, target, reason) => self.local_exit2(slot, target, reason),
+            LinksOp::Exit2Invalid(_) => OpResult::Raised,
             LinksOp::Info(_, target, query) => {
                 let queue_len = InfoItem::MessageQueueLen;
                 let has_queue_len = match query {
@@ -1860,6 +1895,56 @@ fn exit_from_other_node_is_a_message_when_trapping_exits() {
         // The reason is killed for linked processes
         Receive(1),
     ]);
+}
+
+#[test]
+fn exit2_local_delivers_exit_and_kills() {
+    use LinksOp::*;
+    check_ops(&[
+        // normal to a non-trapping process has no effect
+        Exit2(0, 1, NORMAL),
+        Exit2(0, 1, 1),
+        Process(1),
+        // a dead target succeeds
+        Exit2(0, 1, 1),
+        // a trapping target gets EXIT messages, normal included
+        TrapExit(2, true),
+        Exit2(0, 2, NORMAL),
+        Receive(2),
+        Exit2(0, 2, 1),
+        Receive(2),
+        // kill ignores trap_exit
+        Exit2(0, 2, LINKS_KILL),
+        Process(2),
+    ]);
+}
+
+#[test]
+fn exit2_local_self_waits_then_exits() {
+    use LinksOp::*;
+    check_ops(&[
+        Exit2(0, 0, 1),
+        Exit2(0, 1, 1),
+        Process(0),
+    ]);
+    check_ops(&[
+        Exit2(1, 1, NORMAL),
+        Process(1),
+    ]);
+    check_ops(&[
+        TrapExit(2, true),
+        Exit2(2, 2, 1),
+        Receive(2),
+    ]);
+    check_ops(&[
+        Exit2(3, 3, LINKS_KILL),
+        Process(3),
+    ]);
+}
+
+#[test]
+fn exit2_local_invalid_target_raises() {
+    check_ops(&[LinksOp::Exit2Invalid(0)]);
 }
 
 #[test]

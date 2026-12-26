@@ -159,8 +159,9 @@ existing C test suite.
   `net_kernel`. The other node can also send packets for a process from
   before this node was restarted, monitor processes by pid or by name,
   registered or not, and call `exit/2`. `exit/2` between processes of this
-  node, the memory and stacktrace items, and the code of `net_kernel.erl`
-  are not covered.
+  node is covered, including traps, self-signals and invalid targets. The
+  memory and stacktrace items and the code of `net_kernel.erl` are not
+  covered.
 - `tests/spawn.rs` calls `erlang:spawn_opt/2` and `erlang:spawn_opt/4`
   through the BIF shim with generated module packs, funs, argument lists and
   options, including spawn request tuples with a generated dist connection

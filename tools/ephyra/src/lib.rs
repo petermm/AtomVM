@@ -14744,6 +14744,10 @@ pub enum LinksOp {
     Receive(u8),
     /// Terminate with a reason, 0 is `normal`.
     Exit(u8, u8),
+    /// `exit/2` with a process of this node, with a reason.
+    Exit2(u8, u8, u8),
+    /// `exit/2` with a target that is not a pid or port.
+    Exit2Invalid(u8),
     Info(u8, u8, InfoQuery),
     /// `link/1` in a process of the other node.
     RemoteLink(u8, u8),
@@ -14847,6 +14851,8 @@ pub fn encode_links_op(op: LinksOp) -> [u8; 5] {
         LinksOp::Process(slot) => [8, slot, 0, 0, 0],
         LinksOp::Receive(slot) => [9, slot, 0, 0, 0],
         LinksOp::Exit(slot, reason) => [10, slot, reason, 0, 0],
+        LinksOp::Exit2(slot, target, reason) => [20, slot, target, reason, 0],
+        LinksOp::Exit2Invalid(slot) => [21, slot, 0, 0, 0],
         LinksOp::Info(slot, target, query) => {
             let (kind, items) = match query {
                 InfoQuery::Item(item) => (0, item as u8),
@@ -14890,6 +14896,12 @@ pub fn links_case_support(case: &LinksCase) -> bool {
                 slot < LINKS_SLOTS && target < LINKS_SLOTS
             }
             LinksOp::Exit(slot, reason) => slot < LINKS_SLOTS && reason <= 3,
+            LinksOp::Exit2(slot, target, reason) => {
+                slot < LINKS_SLOTS
+                    && target < LINKS_SLOTS
+                    && (reason <= 3 || reason == LINKS_KILL)
+            }
+            LinksOp::Exit2Invalid(slot) => slot < LINKS_SLOTS,
             LinksOp::RemoteLink(slot, target) | LinksOp::RemoteUnlink(slot, target) => {
                 is_remote(slot) && is_known(target)
             }
@@ -15014,6 +15026,11 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
             } else {
                 g.int(0u8..=3)
             };
+            let local_reason = if g.bool_with(0.2) {
+                LINKS_KILL
+            } else {
+                g.int(0u8..=3)
+            };
             ops.push(match g.index(if has_remote { 58 } else { 23 }) {
                 0..=2 => LinksOp::Link(slot, linked),
                 3..=5 => LinksOp::Unlink(slot, linked),
@@ -15053,6 +15070,17 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 },
                 14 => LinksOp::Exit(slot, g.int(0u8..=3)),
                 15..=16 => LinksOp::Receive(slot),
+                17..=18 => {
+                    let target = if g.bool_with(0.2) {
+                        g.int(0u8..LINKS_SLOTS)
+                    } else if g.bool_with(0.4) {
+                        slot
+                    } else {
+                        other
+                    };
+                    LinksOp::Exit2(slot, target, local_reason)
+                }
+                19 => LinksOp::Exit2Invalid(slot),
                 20..=22 => {
                     let mut item = || {
                         *g.pick(&[

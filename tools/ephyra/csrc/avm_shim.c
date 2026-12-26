@@ -9123,6 +9123,22 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             ctx->x[1] = s->reason[op[3]];
             ret = avm_shim_links_call(ctx, "erlang:exit/2", 2);
             break;
+        case 20:
+            if (op[2] >= AVM_SHIM_LINKS_SLOTS || op[3] >= AVM_SHIM_LINKS_REASONS) {
+                return false;
+            }
+            ctx->x[0] = avm_shim_links_pid(s, op[2], &ctx->heap);
+            ctx->x[1] = s->reason[op[3]];
+            ret = avm_shim_links_call(ctx, "erlang:exit/2", 2);
+            break;
+        case 21:
+            if (op[3] >= AVM_SHIM_LINKS_REASONS) {
+                return false;
+            }
+            ctx->x[0] = term_from_int(1);
+            ctx->x[1] = s->reason[op[3]];
+            ret = avm_shim_links_call(ctx, "erlang:exit/2", 2);
+            break;
         case 8:
         case 9:
             ok = avm_shim_links_process(s, slot);
