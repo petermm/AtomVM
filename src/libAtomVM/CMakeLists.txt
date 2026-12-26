@@ -227,10 +227,9 @@ check_c_source_compiles("
         _Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, \"Expected ATOMIC_POINTER_LOCK_FREE to be equal to 2\");
     }
 " ATOMIC_POINTER_LOCK_FREE_IS_TWO)
-if (ATOMIC_POINTER_LOCK_FREE_IS_TWO)
+if (ATOMIC_POINTER_LOCK_FREE_IS_TWO OR (HAVE_PLATFORM_C11_ATOMICS AND STDATOMIC_INCLUDE))
     target_compile_definitions(libAtomVM PUBLIC HAVE_ATOMIC)
-endif()
-if (NOT ATOMIC_POINTER_LOCK_FREE_IS_TWO AND NOT (HAVE_PLATFORM_ATOMIC_H OR (AVM_DISABLE_SMP AND AVM_DISABLE_TASK_DRIVER)))
+elseif (NOT (HAVE_PLATFORM_ATOMIC_H OR (AVM_DISABLE_SMP AND AVM_DISABLE_TASK_DRIVER)))
     if (NOT STDATOMIC_INCLUDE)
         message(FATAL_ERROR "stdatomic.h cannot be found, you need to provide platform_atomic.h and define HAVE_PLATFORM_ATOMIC_H or alternatively pass AVM_DISABLE_SMP and AVM_DISABLE_TASK_DRIVER")
     else()

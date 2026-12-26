@@ -49,6 +49,10 @@ option(AVM_PEDANTIC_WARNINGS "Pedantic compiler warnings" OFF)
 include(SystemArchitecture)
 avm_get_system_architecture_string(AVM_SYSTEM_ARCHITECTURE_STRING PLATFORM_OS esp_idf)
 
+# ESP-IDF supplies C11 atomic operations for PSRAM even though
+# -mdisable-hardware-atomics makes pointer atomics only sometimes lock-free.
+set(HAVE_PLATFORM_C11_ATOMICS ${CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND})
+
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../../../../libAtomVM" "libAtomVM")
 
 # Add directory with platform_atomic.h if we mean to use it
