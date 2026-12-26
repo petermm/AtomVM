@@ -572,3 +572,35 @@ fn spawn_request_monitor_uses_dist_monitor() {
     calls.push(spawn_request_call(list(vec![atom("monitor")]), vec![atom("monitor")]));
     check(&BifCase { ref_ticks: 0, calls });
 }
+
+#[test]
+fn spawn_monitor_out_of_memory_when_heap_cannot_grow() {
+    let mut calls = probe_pack_calls();
+    let mut call = BifCall::new(
+        "erlang:spawn_opt/4",
+        vec![
+            BifArg::atom(b"ephyra_probe"),
+            BifArg::atom(b"probe"),
+            BifArg::Term(list(vec![CompareTerm::Int(1)])),
+            BifArg::Term(list(vec![atom("monitor")])),
+        ],
+    );
+    call.deny_growth = true;
+    calls.push(call);
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    let result = results.last().unwrap();
+    assert!(!result.leaked);
+    match &result.outcome {
+        Outcome::Raise { class, reason } => {
+            assert_eq!(
+                compare_term_values(class, &atom("error"), true),
+                Ordering::Equal
+            );
+            assert_eq!(
+                compare_term_values(reason, &atom("out_of_memory"), true),
+                Ordering::Equal
+            );
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+}
