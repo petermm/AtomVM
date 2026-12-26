@@ -6835,3 +6835,169 @@ fn ets_update_counter_list_form_reports_allocation_failure() {
     }
     assert!(results.iter().all(|result| !result.leaked));
 }
+
+#[test]
+fn ets_wrappers_cover_success_and_error_results() {
+    let named = list(vec![atom("named_table")], CompareTerm::Nil);
+    let improper = CompareTerm::List(vec![atom("named_table")], Box::new(atom("tail")));
+    let bad_write_concurrency = list(
+        vec![
+            atom("named_table"),
+            CompareTerm::Tuple(vec![atom("write_concurrency"), atom("bad")]),
+        ],
+        CompareTerm::Nil,
+    );
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(named.clone())],
+            ),
+            // A second table with the same name raises badarg.
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(named)],
+            ),
+            // Invalid write_concurrency value raises badarg.
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t2"), BifArg::Term(bad_write_concurrency)],
+            ),
+            // Improper option list raises badarg.
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t2"), BifArg::Term(improper)],
+            ),
+            BifCall::new(
+                "ets:insert/2",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::Term(CompareTerm::Tuple(vec![atom("a"), CompareTerm::Int(1)])),
+                ],
+            ),
+            // insert_new returns false when the key already exists.
+            BifCall::new(
+                "ets:insert_new/2",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::Term(CompareTerm::Tuple(vec![atom("a"), CompareTerm::Int(2)])),
+                ],
+            ),
+            BifCall::new(
+                "ets:insert_new/2",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::Term(CompareTerm::Tuple(vec![atom("b"), CompareTerm::Int(2)])),
+                ],
+            ),
+            BifCall::new(
+                "ets:member/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"a")],
+            ),
+            BifCall::new(
+                "ets:lookup_element/3",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::atom(b"a"),
+                    BifArg::Term(CompareTerm::Int(2)),
+                ],
+            ),
+            // Missing key returns the default value from lookup_element/4.
+            BifCall::new(
+                "ets:lookup_element/4",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::atom(b"c"),
+                    BifArg::Term(CompareTerm::Int(2)),
+                    BifArg::atom(b"missing"),
+                ],
+            ),
+            BifCall::new(
+                "ets:take/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"b")],
+            ),
+            BifCall::new(
+                "ets:lookup/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"b")],
+            ),
+        ],
+    });
+}
+
+#[test]
+fn ets_wrappers_report_allocation_failures() {
+    let mut lookup = BifCall::new(
+        "ets:lookup/2",
+        vec![BifArg::atom(b"t1"), BifArg::atom(b"a")],
+    );
+    lookup.deny_growth = true;
+    let mut take = BifCall::new(
+        "ets:take/2",
+        vec![BifArg::atom(b"t1"), BifArg::atom(b"a")],
+    );
+    take.deny_growth = true;
+    let mut lookup_element = BifCall::new(
+        "ets:lookup_element/3",
+        vec![
+            BifArg::atom(b"t1"),
+            BifArg::atom(b"a"),
+            BifArg::Term(CompareTerm::Int(2)),
+        ],
+    );
+    lookup_element.deny_growth = true;
+    let mut unnamed_new = BifCall::new(
+        "ets:new/2",
+        vec![BifArg::atom(b"t2"), BifArg::Term(CompareTerm::Nil)],
+    );
+    unnamed_new.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "ets:new/2",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil)),
+                ],
+            ),
+            BifCall::new(
+                "ets:insert/2",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::Term(CompareTerm::Tuple(vec![
+                        atom("a"),
+                        CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(2)]),
+                    ])),
+                ],
+            ),
+            lookup,
+            take,
+            lookup_element,
+            // The table survives the allocation failures above.
+            BifCall::new(
+                "ets:lookup/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"a")],
+            ),
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t2"), BifArg::Term(CompareTerm::Nil)],
+            ),
+            unnamed_new,
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    for index in [2, 3, 4, 7] {
+        match &results[index].outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("call {index}: expected out_of_memory, got {other:?}"),
+        }
+    }
+    assert!(matches!(results[5].outcome, Outcome::Value(_)));
+    assert!(matches!(results[6].outcome, Outcome::Value(_)));
+    assert!(results.iter().all(|result| !result.leaked));
+}
