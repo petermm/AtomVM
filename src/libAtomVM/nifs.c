@@ -7131,8 +7131,17 @@ static term nif_code_server_atom_resolver(Context *ctx, int argc, term argv[])
     if (IS_NULL_PTR(mod)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    int local_atom_id = term_to_int(argv[1]);
-    return module_get_atom_term_by_id(mod, local_atom_id);
+    avm_int_t local_atom_id = term_to_int(argv[1]);
+
+    // The atom table count is negative when atom lengths use the compact encoding
+    int atoms_count = READ_32_UNALIGNED((const uint8_t *) mod->atom_table + 8);
+    if (atoms_count < 0) {
+        atoms_count = -atoms_count;
+    }
+    if (local_atom_id < 1 || local_atom_id > atoms_count) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    return module_get_atom_term_by_id(mod, (int) local_atom_id);
 }
 
 static term nif_code_server_literal_resolver(Context *ctx, int argc, term argv[])

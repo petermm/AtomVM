@@ -60,6 +60,31 @@ test_atom_resolver() ->
     Atom2 = code_server:atom_resolver(?MODULE, 2),
     true = is_atom(Atom2),
     start = Atom2,
+    ok = test_atom_resolver_bounds(),
+    ok.
+
+test_atom_resolver_bounds() ->
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, 0) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, -1) end),
+    % An unboxed index on 64-bit must not wrap to a 32-bit int.
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, 1 bsl 32) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, (1 bsl 32) + 1) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, 1 bsl 100) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, an_atom) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(?MODULE, 1.0) end),
+    ok = test_atom_resolver_limits(),
+    ok.
+
+test_atom_resolver_limits() ->
+    Beam = resolver_atom_beam(),
+    {module, resolver_atom_mod} = code:load_binary(resolver_atom_mod, "", Beam),
+    resolver_atom_mod = code_server:atom_resolver(resolver_atom_mod, 1),
+    alpha = code_server:atom_resolver(resolver_atom_mod, 2),
+    beta = code_server:atom_resolver(resolver_atom_mod, 3),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, 0) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, 4) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, -1) end),
+    ok = expect_badarg(fun() -> code_server:atom_resolver(resolver_atom_mod, 1 bsl 32) end),
     ok.
 
 %% Test code_server:literal_resolver/2
@@ -131,14 +156,23 @@ test_import_arity() ->
 resolver_arity_beam() ->
     Atoms = <<3:32, 18:8, "resolver_arity_mod", 1:8, "f", 1:8, "m">>,
     Imports = <<1:32, 3:32, 2:32, 16#FFFFFFFF:32>>,
-    Exports = <<0:32>>,
-    Code = <<0:160, 3:8>>,
-    Chunks = [
+    beam_from_chunks([
         {<<"AtU8">>, Atoms},
-        {<<"Code">>, Code},
+        {<<"Code">>, <<0:160, 3:8>>},
         {<<"ImpT">>, Imports},
-        {<<"ExpT">>, Exports}
-    ],
+        {<<"ExpT">>, <<0:32>>}
+    ]).
+
+resolver_atom_beam() ->
+    Atoms = <<3:32, 17:8, "resolver_atom_mod", 5:8, "alpha", 4:8, "beta">>,
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>}
+    ]).
+
+beam_from_chunks(Chunks) ->
     Body = iolist_to_binary([<<"BEAM">>, [iff_chunk(Name, Data) || {Name, Data} <- Chunks]]),
     <<"FOR1", (byte_size(Body)):32, Body/binary>>.
 
