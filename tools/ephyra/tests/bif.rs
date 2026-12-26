@@ -20,12 +20,13 @@
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, code_load_binary_cases, code_server_atom_resolver_cases,
-    code_server_import_resolver_cases, code_server_literal_resolver_cases, compare_term_values,
-    default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc,
-    encode_literal_chunk_payload, encode_literal_table, encode_module_beam,
-    encode_module_beam_with_chunks, encode_module_table_case, ffi, flatten_iolist_bytes,
-    nif_cases, open_port_cases, parse_compare_desc, registered_bif_names, BeamCase, BifArg,
-    BifCall, BifCase, CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec, ModuleCorruption,
+    code_server_import_resolver_cases, code_server_literal_resolver_cases,
+    code_server_type_resolver_cases, compare_term_values, default_atom_names, encode_bif_big,
+    encode_bif_calls, encode_compare_desc, encode_literal_chunk_payload, encode_literal_table,
+    encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_type,
+    encode_module_table_case, ffi, flatten_iolist_bytes, module_type_expected, nif_cases,
+    open_port_cases, parse_compare_desc, registered_bif_names, BeamCase, BifArg, BifCall,
+    BifCase, CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec, ModuleCorruption,
     ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
@@ -951,6 +952,8 @@ struct LoadedModule {
     imports: Vec<(Vec<u8>, Vec<u8>, u32)>,
     /// Literal entries in table order, or `None` when an entry is not a valid term.
     literals: Vec<Option<LiteralSpec>>,
+    /// Raw Type chunk payload, when the module has one.
+    type_chunk: Option<Vec<u8>>,
 }
 
 /// Decodes the external term format subset that `LiteralSpec::encode_etf`
@@ -1059,6 +1062,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     let mut native_chunk = None;
     let mut litt_chunk = None;
     let mut litu_chunk = None;
+    let mut type_chunk = None;
     let mut pos = 12usize;
     while pos + 8 <= scan_limit {
         let name = beam.get(pos..pos + 4)?;
@@ -1074,6 +1078,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
             b"avmN" => native_chunk = Some(chunk),
             b"LitT" => litt_chunk = Some(chunk),
             b"LitU" => litu_chunk = Some(chunk),
+            b"Type" => type_chunk = Some(chunk),
             _ => {}
         }
         if size > scan_limit - pos - 8 {
@@ -1224,11 +1229,16 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     } else {
         Vec::new()
     };
+    let type_chunk = match type_chunk {
+        Some(chunk) => Some(chunk_data(chunk)?.to_vec()),
+        None => None,
+    };
     Some(LoadedModule {
         name: module_name,
         atoms,
         imports: import_entries,
         literals,
+        type_chunk,
     })
 }
 
@@ -2055,6 +2065,27 @@ fn model(
                 Some(spec) => value(spec.to_compare_term()),
                 None => error("out_of_memory"),
             }
+        }
+        "code_server:type_resolver/2" => {
+            let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = index.as_int().and_then(|n| n.to_i64()) else {
+                return error("badarg");
+            };
+            let Some(module) = process
+                .loaded_modules
+                .iter()
+                .find(|loaded| loaded.name == *module_name)
+            else {
+                return error("badarg");
+            };
+            let expected = if index < i32::MIN as i64 || index > i32::MAX as i64 {
+                CompareTerm::Atom(b"any".to_vec())
+            } else {
+                module_type_expected(module.type_chunk.as_deref(), index as i32)
+            };
+            value(expected)
         }
         "code_server:import_resolver/2" => {
             let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
@@ -3585,6 +3616,11 @@ fn code_server_literal_resolver_cases_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = code_server_type_resolver_cases())]
+fn code_server_type_resolver_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
 #[test]
 fn code_load_binary_validates_generated_module_tables() {
     let module = ModuleTableCase {
@@ -4106,6 +4142,98 @@ fn code_server_literal_resolver_reports_invalid_literals() {
             query(1),
             query(2),
             query(3),
+        ],
+    });
+}
+
+#[test]
+fn code_server_type_resolver_matches_type_chunk() {
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&4u32.to_be_bytes());
+    chunk.extend_from_slice(&3u32.to_be_bytes());
+    chunk.extend_from_slice(&0u16.to_be_bytes());
+    chunk.extend_from_slice(&1u16.to_be_bytes());
+    chunk.extend_from_slice(&0x8002u16.to_be_bytes());
+    chunk.push(7);
+    let beam = encode_module_beam_with_type(Some(&chunk));
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"m"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(beam)),
+        ],
+    );
+    let query = |module: BifArg, index: BifArg| {
+        BifCall::new("code_server:type_resolver/2", vec![module, index])
+    };
+    let index = |value: i64| BifArg::Term(CompareTerm::Int(value));
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load,
+            query(BifArg::atom(b"m"), index(0)),
+            query(BifArg::atom(b"m"), index(1)),
+            query(BifArg::atom(b"m"), index(2)),
+            query(BifArg::atom(b"m"), index(3)),
+            query(BifArg::atom(b"m"), index(-1)),
+            query(BifArg::atom(b"m"), index(1 << 32)),
+            query(BifArg::atom(b"m"), index((1 << 32) + 1)),
+            query(BifArg::atom(b"m"), index(-(1 << 32) + 1)),
+            query(BifArg::atom(b"m"), index(1 << 59)),
+            query(BifArg::atom(b"m"), BifArg::Big(Big::power_of_two(64, 0))),
+            query(
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Float(1.0f64.to_bits())),
+            ),
+            query(BifArg::atom(b"m"), BifArg::atom(b"one")),
+            query(BifArg::atom(b"missing_module"), index(0)),
+            query(BifArg::Term(CompareTerm::Int(1)), index(0)),
+        ],
+    });
+}
+
+#[test]
+fn code_server_type_resolver_without_and_reloaded_type_chunks() {
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&3u32.to_be_bytes());
+    chunk.extend_from_slice(&2u32.to_be_bytes());
+    chunk.extend_from_slice(&1u16.to_be_bytes());
+    chunk.extend_from_slice(&(1u16 << 1).to_be_bytes());
+    let load = |beam: Vec<u8>| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam)),
+            ],
+        )
+    };
+    let query = |index: i64| {
+        BifCall::new(
+            "code_server:type_resolver/2",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Int(index)),
+            ],
+        )
+    };
+    let mut malformed = chunk.clone();
+    malformed.truncate(9);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(encode_module_beam_with_type(None)),
+            query(1),
+            query((1 << 32) + 1),
+            load(encode_module_beam_with_type(Some(&chunk))),
+            query(0),
+            query(1),
+            query(2),
+            load(encode_module_beam_with_type(Some(&malformed))),
+            query(0),
+            query(1),
         ],
     });
 }

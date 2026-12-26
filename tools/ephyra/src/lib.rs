@@ -12660,7 +12660,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 195] = [
+pub const NIF_NAMES: [&str; 196] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12698,6 +12698,7 @@ pub const NIF_NAMES: [&str; 195] = [
     "code_server:atom_resolver/2",
     "code_server:import_resolver/2",
     "code_server:literal_resolver/2",
+    "code_server:type_resolver/2",
     "console:print/1",
     "console:print_err/1",
     "erlang:display_string/1",
@@ -13757,7 +13758,8 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         | "erlang:universaltime/0" => vec![],
         "code_server:atom_resolver/2"
         | "code_server:import_resolver/2"
-        | "code_server:literal_resolver/2" => {
+        | "code_server:literal_resolver/2"
+        | "code_server:type_resolver/2" => {
             let module = match g.index(8) {
                 0..=4 => BifArg::atom(*g.pick(&[&b"loaded"[..], b"ephyra_loaded", b"missing"])),
                 5 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
@@ -14943,6 +14945,127 @@ pub fn code_server_literal_resolver_cases() -> impl Gen<Value = BifCase> {
                 };
                 calls.push(BifCall::new(
                     "code_server:literal_resolver/2",
+                    vec![module_arg, index_arg],
+                ));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+/// Modules loaded through `code:load_binary/3` with generated Type chunks
+/// and queried through `code_server:type_resolver/2`, covering valid,
+/// out-of-range, negative and beyond-32-bit indices.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn code_server_type_resolver_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let mut calls = Vec::new();
+        for _ in 0..g.int(1usize..=2) {
+            let chunk = if g.bool_with(0.2) {
+                None
+            } else {
+                let version = match g.index(5) {
+                    0 | 1 => 4u32,
+                    2 | 3 => 3u32,
+                    _ => g.int(0u32..=6),
+                };
+                let is_v4 = version == 4;
+                let (lower_flag, upper_flag, unit_flag) = if is_v4 {
+                    (1u16 << 13, 1u16 << 14, 1u16 << 15)
+                } else {
+                    (1u16 << 12, 1u16 << 13, 1u16 << 14)
+                };
+                let entry_count = g.int(0usize..=5);
+                let mut entries = Vec::new();
+                for _ in 0..entry_count {
+                    let mut bits = gen_type_pattern(g, is_v4);
+                    if g.bool_with(0.35) {
+                        bits |= lower_flag;
+                    }
+                    if g.bool_with(0.35) {
+                        bits |= upper_flag;
+                    }
+                    if g.bool_with(0.35) {
+                        bits |= unit_flag;
+                    }
+                    entries.extend_from_slice(&bits.to_be_bytes());
+                    if bits & lower_flag != 0 {
+                        entries.extend_from_slice(&gen_type_bound(g).to_be_bytes());
+                    }
+                    if bits & upper_flag != 0 {
+                        entries.extend_from_slice(&gen_type_bound(g).to_be_bytes());
+                    }
+                    if bits & unit_flag != 0 {
+                        entries.push(g.int(0u8..=255));
+                    }
+                }
+                let count = if g.bool_with(0.75) {
+                    entry_count as u32
+                } else {
+                    g.int(0u32..=8)
+                };
+                let mut chunk = Vec::new();
+                chunk.extend_from_slice(&version.to_be_bytes());
+                chunk.extend_from_slice(&count.to_be_bytes());
+                chunk.extend_from_slice(&entries);
+                if g.bool_with(0.2) && !chunk.is_empty() {
+                    match g.index(3) {
+                        0 => {
+                            let cut = g.int(0usize..=chunk.len());
+                            chunk.truncate(cut);
+                        }
+                        1 => {
+                            let pos = g.int(0usize..chunk.len());
+                            chunk[pos] ^= g.int(1u8..=255);
+                        }
+                        _ => {}
+                    }
+                }
+                Some(chunk)
+            };
+            let beam = encode_module_beam_with_type(chunk.as_deref());
+            calls.push(BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"m"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ));
+            for _ in 0..g.int(1usize..=4) {
+                let module_arg = match g.index(10) {
+                    0..=5 => BifArg::atom(b"m"),
+                    6 => BifArg::atom(*g.pick(&[
+                        &b"missing_module"[..],
+                        b"other_module",
+                        b"requested",
+                    ])),
+                    7 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+                    8 => BifArg::Term(CompareTerm::Nil),
+                    _ => BifArg::Term(CompareTerm::Binary(b"m".to_vec())),
+                };
+                let index_arg = match g.index(16) {
+                    0..=5 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=6))),
+                    6 => BifArg::Term(CompareTerm::Int(0)),
+                    7 => BifArg::Term(CompareTerm::Int(-1)),
+                    8 => BifArg::Term(CompareTerm::Int(1i64 << 32)),
+                    9 => BifArg::Term(CompareTerm::Int((1i64 << 32) + g.int(0i64..=3))),
+                    10 => BifArg::Term(CompareTerm::Int(-(1i64 << 32) + g.int(0i64..=3))),
+                    11 => BifArg::Term(CompareTerm::Int(*g.pick(&[
+                        i64::MAX,
+                        i64::MIN,
+                        (1i64 << 59) - 1,
+                        -(1i64 << 59),
+                        1i64 << 59,
+                    ]))),
+                    12 => BifArg::Big(Big::power_of_two(64, 0)),
+                    13 => BifArg::Term(CompareTerm::Float(1.0f64.to_bits())),
+                    14 => BifArg::Term(CompareTerm::Atom(b"index_atom".to_vec())),
+                    _ => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+                };
+                calls.push(BifCall::new(
+                    "code_server:type_resolver/2",
                     vec![module_arg, index_arg],
                 ));
             }
