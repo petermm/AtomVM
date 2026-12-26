@@ -6668,3 +6668,170 @@ fn ets_update_validates_default_tuple_before_lookup() {
         });
     }
 }
+
+#[test]
+fn ets_update_counter_covers_success_forms_and_overflow() {
+    let options = list(
+        vec![
+            atom("named_table"),
+            CompareTerm::Tuple(vec![atom("keypos"), CompareTerm::Int(2)]),
+        ],
+        CompareTerm::Nil,
+    );
+    let entry = CompareTerm::Tuple(vec![
+        CompareTerm::Int(10),
+        atom("a"),
+        CompareTerm::Int(20),
+    ]);
+    let counter = |key: &[u8], op: CompareTerm| {
+        vec![
+            BifArg::atom(b"t1"),
+            BifArg::atom(key),
+            BifArg::Term(op),
+        ]
+    };
+    let delta_max = (1i64 << 59) - 45;
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(options)],
+            ),
+            BifCall::new(
+                "ets:insert/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(entry)],
+            ),
+            // Integer increment targets the element after the key position.
+            BifCall::new("ets:update_counter/3", counter(b"a", CompareTerm::Int(5))),
+            BifCall::new(
+                "ets:update_counter/3",
+                counter(b"a", CompareTerm::Tuple(vec![CompareTerm::Int(3), CompareTerm::Int(-4)])),
+            ),
+            // Above threshold: resets to the set value.
+            BifCall::new(
+                "ets:update_counter/3",
+                counter(
+                    b"a",
+                    CompareTerm::Tuple(vec![
+                        CompareTerm::Int(3),
+                        CompareTerm::Int(10),
+                        CompareTerm::Int(30),
+                        CompareTerm::Int(0),
+                    ]),
+                ),
+            ),
+            // Below threshold with a negative increment: resets to the set value.
+            BifCall::new(
+                "ets:update_counter/3",
+                counter(
+                    b"a",
+                    CompareTerm::Tuple(vec![
+                        CompareTerm::Int(3),
+                        CompareTerm::Int(-20),
+                        CompareTerm::Int(0),
+                        CompareTerm::Int(7),
+                    ]),
+                ),
+            ),
+            // List form returns one result per operation.
+            BifCall::new(
+                "ets:update_counter/3",
+                counter(
+                    b"a",
+                    list(
+                        vec![
+                            CompareTerm::Tuple(vec![CompareTerm::Int(3), CompareTerm::Int(2)]),
+                            CompareTerm::Tuple(vec![CompareTerm::Int(3), CompareTerm::Int(3)]),
+                        ],
+                        CompareTerm::Nil,
+                    ),
+                ),
+            ),
+            BifCall::new(
+                "ets:lookup/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"a")],
+            ),
+            // Missing key with a default tuple inserts the tuple and updates it.
+            BifCall::new(
+                "ets:update_counter/4",
+                vec![
+                    BifArg::atom(b"t1"),
+                    BifArg::atom(b"b"),
+                    BifArg::Term(CompareTerm::Int(5)),
+                    BifArg::Term(CompareTerm::Tuple(vec![
+                        CompareTerm::Int(0),
+                        atom("b"),
+                        CompareTerm::Int(40),
+                    ])),
+                ],
+            ),
+            BifCall::new(
+                "ets:lookup/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"b")],
+            ),
+            // Integer increment above the small-integer range overflows.
+            BifCall::new(
+                "ets:update_counter/3",
+                counter(b"b", CompareTerm::Int(delta_max)),
+            ),
+            // Tuple increment above the small-integer range overflows too.
+            BifCall::new(
+                "ets:update_counter/3",
+                counter(
+                    b"b",
+                    CompareTerm::Tuple(vec![CompareTerm::Int(3), CompareTerm::Int(delta_max)]),
+                ),
+            ),
+            BifCall::new(
+                "ets:lookup/2",
+                vec![BifArg::atom(b"t1"), BifArg::atom(b"b")],
+            ),
+        ],
+    });
+}
+
+#[test]
+fn ets_update_counter_list_form_reports_allocation_failure() {
+    let options = list(vec![atom("named_table")], CompareTerm::Nil);
+    let entry = CompareTerm::Tuple(vec![atom("a"), CompareTerm::Int(1)]);
+    let mut counter = BifCall::new(
+        "ets:update_counter/3",
+        vec![
+            BifArg::atom(b"t1"),
+            BifArg::atom(b"a"),
+            BifArg::Term(list(
+                vec![
+                    CompareTerm::Tuple(vec![CompareTerm::Int(2), CompareTerm::Int(1)]),
+                    CompareTerm::Tuple(vec![CompareTerm::Int(2), CompareTerm::Int(1)]),
+                ],
+                CompareTerm::Nil,
+            )),
+        ],
+    );
+    counter.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "ets:new/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(options)],
+            ),
+            BifCall::new(
+                "ets:insert/2",
+                vec![BifArg::atom(b"t1"), BifArg::Term(entry)],
+            ),
+            counter,
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
