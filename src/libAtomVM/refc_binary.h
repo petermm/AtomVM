@@ -80,7 +80,8 @@ struct RefcBinary
 static inline size_t refc_binary_sub_refcount(struct RefcBinary *refc, size_t delta)
 {
 #if defined(AVM_NO_SMP)
-    return (refc->ref_count -= delta);
+    refc->ref_count -= delta;
+    return refc->ref_count;
 #elif defined(HAVE_ATOMIC)
     return atomic_fetch_sub(&refc->ref_count, delta) - delta;
 #else // HAVE_PLATFORM_ATOMIC_H guaranteed by #error above
