@@ -498,6 +498,34 @@ fn model(
         _ => error("badarith"),
     };
     match name.strip_prefix("erlang:").unwrap_or(name) {
+        "os:getenv/1" => {
+            let Some((items, Nil)) = as_list(&args[0]) else {
+                return error("badarg");
+            };
+            let mut key = String::new();
+            for item in items {
+                let CompareTerm::Int(n) = item else {
+                    return error("badarg");
+                };
+                match u32::try_from(n).ok().and_then(char::from_u32) {
+                    None | Some('\0' | '=') => return error("badarg"),
+                    Some(c) => key.push(c),
+                }
+            }
+            match std::env::var_os(key) {
+                Some(s) => value(byte_list(s.as_encoded_bytes())),
+                None => boolean(false),
+            }
+        }
+        "erts_debug:flat_size/1" => {
+            let BifArg::Term(term) = &args[0] else {
+                unreachable!()
+            };
+            small(
+                atomvm_ephyra::compare_term_heap_words(term, std::mem::size_of::<usize>()) as usize,
+            )
+        }
+        "erts_internal:cmp_term/2" => value(CompareTerm::Int(ordering(true) as i64)),
         name if name.starts_with("unicode:") => {
             use CompareTerm::Int;
             for encoding in &args[1..] {
@@ -1484,11 +1512,38 @@ fn model(
             Some(bytes) => small(bytes.len()),
             None => error("badarg"),
         },
-        "iolist_to_binary/1" | "list_to_binary/1" => match (iodata(&args[0]), &args[0]) {
-            (Some(_), BifArg::Term(Binary(_))) if name.contains(":list") => error("badarg"),
-            (Some(bytes), _) => value(Binary(bytes)),
-            (None, _) => error("badarg"),
-        },
+        "list_to_bitstring/1" => {
+            let BifArg::Term(term @ (List(..) | Nil)) = &args[0] else {
+                return error("badarg");
+            };
+            let mut bytes = Vec::new();
+            let mut bits = 0;
+            let ok = fold_iodata(term, &mut |data, len| {
+                for i in 0..len {
+                    if bits % 8 == 0 {
+                        bytes.push(0);
+                    }
+                    let bit = (data[i / 8] >> (7 - i % 8)) & 1;
+                    bytes[bits / 8] |= bit << (7 - bits % 8);
+                    bits += 1;
+                }
+                Some(())
+            });
+            if ok.is_none() {
+                error("badarg")
+            } else if bits % 8 == 0 {
+                value(Binary(bytes))
+            } else {
+                value(CompareTerm::Bitstring { bytes, bits })
+            }
+        }
+        "binary:list_to_bin/1" | "iolist_to_binary/1" | "list_to_binary/1" => {
+            match (iodata(&args[0]), &args[0]) {
+                (Some(_), BifArg::Term(Binary(_))) if name.contains(":list") => error("badarg"),
+                (Some(bytes), _) => value(Binary(bytes)),
+                (None, _) => error("badarg"),
+            }
+        }
         "crc32/1" | "crc32/2" => {
             let crc = match &args[..args.len() - 1] {
                 [] => Some(0),
@@ -1603,31 +1658,37 @@ fn flatten(term: &CompareTerm, items: &mut Vec<CompareTerm>) -> bool {
     }
 }
 
+fn fold_iodata(
+    term: &CompareTerm,
+    append: &mut impl FnMut(&[u8], usize) -> Option<()>,
+) -> Option<()> {
+    match term {
+        CompareTerm::Nil => Some(()),
+        CompareTerm::Binary(bytes) => append(bytes, bytes.len() * 8),
+        CompareTerm::Bitstring { bytes, bits } => append(bytes, *bits),
+        CompareTerm::List(heads, tail) => {
+            for head in heads {
+                match head {
+                    // Only an element can be a byte, the tail can not.
+                    CompareTerm::Int(byte) => append(&[u8::try_from(*byte).ok()?], 8)?,
+                    _ => fold_iodata(head, append)?,
+                }
+            }
+            fold_iodata(tail, append)
+        }
+        _ => None,
+    }
+}
+
 /// Bytes of a binary or an iolist.
 fn iodata(arg: &BifArg) -> Option<Vec<u8>> {
-    fn append(term: &CompareTerm, out: &mut Vec<u8>) -> Option<()> {
-        match term {
-            CompareTerm::Nil => {}
-            CompareTerm::Binary(bytes) => out.extend(bytes),
-            CompareTerm::List(heads, tail) => {
-                for head in heads {
-                    match head {
-                        // Only an element can be a byte, the tail can not
-                        CompareTerm::Int(byte) => out.push(u8::try_from(*byte).ok()?),
-                        _ => append(head, out)?,
-                    }
-                }
-                append(tail, out)?;
-            }
-            _ => return None,
-        }
-        Some(())
-    }
     let BifArg::Term(term) = arg else {
         return None;
     };
     let mut out = Vec::new();
-    append(term, &mut out)?;
+    fold_iodata(term, &mut |bytes, bits| {
+        (bits % 8 == 0).then(|| out.extend_from_slice(bytes))
+    })?;
     Some(out)
 }
 

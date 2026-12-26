@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 127] = [
+pub const NIF_NAMES: [&str; 132] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12568,6 +12568,7 @@ pub const NIF_NAMES: [&str; 127] = [
     "binary:copy/2",
     "binary:first/1",
     "binary:last/1",
+    "binary:list_to_bin/1",
     "binary:longest_common_prefix/1",
     "binary:match/2",
     "binary:match/3",
@@ -12622,6 +12623,7 @@ pub const NIF_NAMES: [&str; 127] = [
     "erlang:is_builtin/3",
     "erlang:is_process_alive/1",
     "erlang:list_to_binary/1",
+    "erlang:list_to_bitstring/1",
     "erlang:list_to_float/1",
     "erlang:list_to_integer/1",
     "erlang:list_to_integer/2",
@@ -12647,6 +12649,8 @@ pub const NIF_NAMES: [&str; 127] = [
     "erlang:tuple_to_list/1",
     "erlang:unregister/1",
     "erlang:whereis/1",
+    "erts_debug:flat_size/1",
+    "erts_internal:cmp_term/2",
     "lists:flatten/1",
     "lists:keyfind/3",
     "lists:keymember/3",
@@ -12677,6 +12681,7 @@ pub const NIF_NAMES: [&str; 127] = [
     "math:sqrt/1",
     "math:tan/1",
     "math:tanh/1",
+    "os:getenv/1",
     "unicode:characters_to_binary/1",
     "unicode:characters_to_binary/2",
     "unicode:characters_to_binary/3",
@@ -12746,16 +12751,23 @@ fn gen_nif_options(g: &mut Source, names: &[&str]) -> CompareTerm {
     nif_list(options, gen_nif_tail(g))
 }
 
-fn gen_nif_iolist(g: &mut Source, depth: usize) -> CompareTerm {
+fn gen_nif_iolist(g: &mut Source, depth: usize, allow_bits: bool) -> CompareTerm {
     let count = g.int(0usize..=4);
     let piece = |g: &mut Source| {
         let len = if g.bool_with(0.1) { 64 } else { g.int(0usize..=5) };
-        CompareTerm::Binary(draw_bytes(g, len))
+        if allow_bits && g.bool_with(0.6) {
+            CompareTerm::Bitstring {
+                bytes: draw_bytes(g, len + 1),
+                bits: len * 8 + g.int(1usize..=7),
+            }
+        } else {
+            CompareTerm::Binary(draw_bytes(g, len))
+        }
     };
     let items = (0..count)
         .map(|_| match g.index(16) {
             0 => CompareTerm::Int(*g.pick(&[-1i64, 256, 1 << 32])),
-            1..=3 if depth < 3 => gen_nif_iolist(g, depth + 1),
+            1..=3 if depth < 3 => gen_nif_iolist(g, depth + 1, allow_bits),
             4..=8 => piece(g),
             _ => CompareTerm::Int(g.int(0i64..=255)),
         })
@@ -12773,7 +12785,7 @@ fn gen_nif_iodata(g: &mut Source) -> CompareTerm {
         let len = g.int(0usize..=100);
         CompareTerm::Binary(draw_bytes(g, len))
     } else {
-        gen_nif_iolist(g, 0)
+        gen_nif_iolist(g, 0, false)
     }
 }
 
@@ -12915,6 +12927,34 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        "erts_debug:flat_size/1" => vec![BifArg::Term(gen_compare_term(g, 0))],
+        "erts_internal:cmp_term/2" => {
+            let a = gen_bif_any(g);
+            let b = if g.bool_with(0.2) {
+                a.clone()
+            } else {
+                gen_bif_any(g)
+            };
+            vec![a, b]
+        }
+        "os:getenv/1" => {
+            let mut key: Vec<_> = "EPHYRA_ENV_CHECK"
+                .bytes()
+                .map(|b| CompareTerm::Int(b.into()))
+                .collect();
+            match g.index(8) {
+                0 => key.clear(),
+                1 => key.push(type_atom(b"bad")),
+                2 => key.push(CompareTerm::Int(0xd800)),
+                3 => key.push(CompareTerm::Int(0x100)),
+                4 | 5 => {
+                    key.push(CompareTerm::Int(*g.pick(&[0, 61])));
+                    key.push(CompareTerm::Int(88));
+                }
+                _ => (),
+            }
+            vec![BifArg::Term(nif_list(key, gen_nif_tail(g)))]
+        }
         name if name.starts_with("unicode:") => {
             use CompareTerm::{Binary, Int, Nil};
             let prefix = Int(g.int(0i64..=127));
@@ -13393,7 +13433,11 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
             BifArg::Term(gen_nif_options(g, &["global", "global", "global", "trim"])),
         ],
-        "erlang:iolist_size/1" | "erlang:iolist_to_binary/1" | "erlang:list_to_binary/1"
+        "erlang:list_to_bitstring/1" => vec![BifArg::Term(gen_nif_iolist(g, 0, true))],
+        "binary:list_to_bin/1"
+        | "erlang:iolist_size/1"
+        | "erlang:iolist_to_binary/1"
+        | "erlang:list_to_binary/1"
         | "erlang:crc32/1" => vec![BifArg::Term(gen_nif_iodata(g))],
         "erlang:crc32/2" => vec![int(gen_nif_crc(g)), BifArg::Term(gen_nif_iodata(g))],
         "erlang:crc32_combine/3" => {
