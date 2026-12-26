@@ -21,7 +21,8 @@ use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, code_load_binary_cases, code_server_atom_resolver_cases,
     code_server_code_chunk_cases, code_server_import_resolver_cases,
-    code_server_literal_resolver_cases, code_server_set_native_code_cases,
+    code_server_is_loaded_cases, code_server_literal_resolver_cases,
+    code_server_set_native_code_cases,
     code_server_type_resolver_cases, compare_term_values,
     default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc,
     encode_literal_chunk_payload, encode_literal_table, encode_module_beam,
@@ -2092,6 +2093,18 @@ fn model(
             module.native_code = true;
             value(atom("ok"))
         }
+        "code_server:is_loaded/1" => {
+            let BifArg::Term(Atom(module_name)) = &args[0] else {
+                return error("badarg");
+            };
+            boolean(
+                process
+                    .loaded_modules
+                    .iter()
+                    .find(|loaded| loaded.name == *module_name)
+                    .is_some_and(|loaded| loaded.native_code),
+            )
+        }
         "code_server:atom_resolver/2" => {
             let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
                 return error("badarg");
@@ -3699,6 +3712,11 @@ fn code_server_set_native_code_cases_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = code_server_is_loaded_cases())]
+fn code_server_is_loaded_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
 #[test]
 fn code_load_binary_validates_generated_module_tables() {
     let module = ModuleTableCase {
@@ -4575,6 +4593,89 @@ fn code_server_set_native_code_skips_stream_for_loaded_native_module() {
             load(normal),
             set(1, BifArg::JitStream(64)),
         ],
+    });
+}
+
+#[test]
+fn code_server_is_loaded_reports_native_modules() {
+    let normal = encode_module_beam(&BeamCase {
+        atoms: vec![b"is_loaded_mod".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let load = |name: &[u8], beam: Vec<u8>| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(name),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam)),
+            ],
+        )
+    };
+    let query = |module: BifArg| BifCall::new("code_server:is_loaded/1", vec![module]);
+    let set = || {
+        BifCall::new(
+            "code_server:set_native_code/3",
+            vec![
+                BifArg::atom(b"is_loaded_mod"),
+                int(1),
+                BifArg::JitStream(64),
+            ],
+        )
+    };
+    let mut calls = vec![
+        query(BifArg::atom(b"is_loaded_mod")),
+        query(BifArg::Term(CompareTerm::Int(1))),
+        query(BifArg::Term(CompareTerm::Nil)),
+        query(BifArg::Term(CompareTerm::Binary(b"is_loaded_mod".to_vec()))),
+        load(b"is_loaded_mod", normal.clone()),
+        query(BifArg::atom(b"is_loaded_mod")),
+        set(),
+        query(BifArg::atom(b"is_loaded_mod")),
+        load(b"is_loaded_mod", normal),
+        query(BifArg::atom(b"is_loaded_mod")),
+    ];
+    if let Some(native) = encode_native_only_module_beam() {
+        let normal_m = encode_module_beam(&BeamCase {
+            atoms: vec![b"m".to_vec()],
+            long_format: false,
+            imports: Vec::new(),
+            exports: Vec::new(),
+        });
+        calls.push(load(b"m", native));
+        calls.push(query(BifArg::atom(b"m")));
+        calls.push(load(b"m", normal_m));
+        calls.push(query(BifArg::atom(b"m")));
+    }
+    check(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+}
+
+#[test]
+fn code_server_is_loaded_does_not_load_from_avm_pack() {
+    let opts = CompareTerm::List(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        Box::new(CompareTerm::Nil),
+    );
+    let add = BifCall::new(
+        "atomvm:add_avm_pack_binary/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+            BifArg::Term(opts),
+        ],
+    );
+    let query = || BifCall::new("code_server:is_loaded/1", vec![BifArg::atom(b"ephyra_probe")]);
+    let module_loaded = BifCall::new(
+        "erlang:module_loaded/1",
+        vec![BifArg::atom(b"ephyra_probe")],
+    );
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![add, query(), module_loaded, query()],
     });
 }
 

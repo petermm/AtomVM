@@ -12710,7 +12710,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 198] = [
+pub const NIF_NAMES: [&str; 199] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12748,6 +12748,7 @@ pub const NIF_NAMES: [&str; 198] = [
     "code_server:atom_resolver/2",
     "code_server:code_chunk/1",
     "code_server:import_resolver/2",
+    "code_server:is_loaded/1",
     "code_server:literal_resolver/2",
     "code_server:set_native_code/3",
     "code_server:type_resolver/2",
@@ -13814,6 +13815,18 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             6 => BifArg::Term(CompareTerm::Nil),
             _ => BifArg::Term(CompareTerm::Binary(b"loaded".to_vec())),
         }],
+        "code_server:is_loaded/1" => vec![match g.index(8) {
+            0..=4 => BifArg::atom(*g.pick(&[
+                &b"loaded"[..],
+                b"ephyra_loaded",
+                b"ephyra_probe",
+                b"is_loaded_mod",
+                b"missing",
+            ])),
+            5 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+            6 => BifArg::Term(CompareTerm::Nil),
+            _ => BifArg::Term(CompareTerm::Binary(b"loaded".to_vec())),
+        }],
         "code_server:atom_resolver/2"
         | "code_server:import_resolver/2"
         | "code_server:literal_resolver/2"
@@ -14615,6 +14628,7 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "code:get_object_code/1",
             "code:all_available/0",
             "code:all_loaded/0",
+            "code_server:is_loaded/1",
             "erlang:loaded/0",
         ];
         // open_port creates a live process id, which the stateful calls do not
@@ -15303,6 +15317,104 @@ pub fn code_server_set_native_code_cases() -> impl Gen<Value = BifCase> {
                 calls.push(BifCall::new(
                     "code_server:set_native_code/3",
                     vec![module_arg, labels_arg, stream_arg],
+                ));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+/// Modules loaded through `code:load_binary/3` and available from an added AVM
+/// pack, queried through `code_server:is_loaded/1`, including invalid
+/// arguments, modules with and without native code and reloads.
+#[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
+pub fn code_server_is_loaded_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let module_names: [&[u8]; 3] = [
+            b"is_loaded_mod",
+            b"is_loaded_other",
+            b"is_loaded_third",
+        ];
+        let native_beam = encode_native_only_module_beam();
+        let mut calls = Vec::new();
+        if g.bool_with(0.4) {
+            let opts = nif_list(
+                vec![CompareTerm::Tuple(vec![
+                    type_atom(b"name"),
+                    type_atom(b"pack"),
+                ])],
+                CompareTerm::Nil,
+            );
+            calls.push(BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(nif_probe_pack(false))),
+                    BifArg::Term(opts),
+                ],
+            ));
+        }
+        for _ in 0..g.int(1usize..=2) {
+            let native = native_beam.is_some() && g.bool_with(0.25);
+            let beam_name = if native {
+                b"m".to_vec()
+            } else {
+                g.pick(&module_names).to_vec()
+            };
+            let requested_name = *g.pick(&module_names);
+            let beam = if native {
+                native_beam.clone().unwrap()
+            } else {
+                encode_module_beam(&BeamCase {
+                    atoms: vec![beam_name.clone()],
+                    long_format: g.bool_with(0.3),
+                    imports: Vec::new(),
+                    exports: Vec::new(),
+                })
+            };
+            calls.push(BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(requested_name),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ));
+            for _ in 0..g.int(1usize..=2) {
+                let module_arg = match g.index(12) {
+                    0..=5 => BifArg::atom(&beam_name),
+                    6 => BifArg::atom(requested_name),
+                    7 => BifArg::atom(b"missing_module"),
+                    8 => BifArg::atom(b"ephyra_probe"),
+                    9 => BifArg::Term(CompareTerm::Int(g.int(-2i64..=2))),
+                    10 => BifArg::Term(CompareTerm::Nil),
+                    _ => BifArg::Term(CompareTerm::Binary(beam_name.clone())),
+                };
+                calls.push(BifCall::new("code_server:is_loaded/1", vec![module_arg]));
+                if g.bool_with(0.3) {
+                    let query = if g.bool_with(0.5) {
+                        &b"ephyra_probe"[..]
+                    } else {
+                        &beam_name[..]
+                    };
+                    calls.push(BifCall::new(
+                        "erlang:module_loaded/1",
+                        vec![BifArg::atom(query)],
+                    ));
+                }
+            }
+            if g.bool_with(0.35) {
+                calls.push(BifCall::new(
+                    "code_server:set_native_code/3",
+                    vec![
+                        BifArg::atom(&beam_name),
+                        BifArg::Term(CompareTerm::Int(g.int(0i64..=4))),
+                        BifArg::JitStream(g.int(1u16..=64)),
+                    ],
+                ));
+                calls.push(BifCall::new(
+                    "code_server:is_loaded/1",
+                    vec![BifArg::atom(&beam_name)],
                 ));
             }
         }
