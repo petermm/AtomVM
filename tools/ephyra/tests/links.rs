@@ -996,6 +996,7 @@ impl Model {
         }
         let mut messages = Vec::new();
         let result = match op {
+            LinksOp::Link(_, target) if target == slot => OpResult::True,
             LinksOp::Link(_, target) => {
                 let links = &self.get(slot).unwrap().links;
                 let is_active = links.get(&target) == Some(&Link::Active);

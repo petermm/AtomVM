@@ -158,9 +158,9 @@ existing C test suite.
   connected starts an attempt, that can succeed, fail, or end with
   `net_kernel`. The other node can also send packets for a process from
   before this node was restarted, monitor processes by pid or by name,
-  registered or not, and call `exit/2`. Links to self, `exit/2` between
-  processes of this node, the memory and stacktrace items, and the code of
-  `net_kernel.erl` are not covered.
+  registered or not, and call `exit/2`. `exit/2` between processes of this
+  node, the memory and stacktrace items, and the code of `net_kernel.erl`
+  are not covered.
 - `tests/timer_list.rs` replays generated insert/remove/next sequences
   against `TimerList` and an insertion-ordered model, checking fired sets
   in list order, counts and emptiness, plus reentrant insertion from the
@@ -243,8 +243,12 @@ existing C test suite.
   packs. The model tracks which packs supply loaded code or private data
   and must stay open.
   Process calls check reference allocation, monitor target types, alias
-  options and inactive references. The links suite checks active monitors
-  and the messages left after `demonitor/2` with `flush`.
+  options and inactive references. A link to self is a no-op, and a link
+  to a dead process or port raises `noproc` unless `trap_exit` is set, when
+  it delivers an exit signal. Sends target processes, ports, references,
+  registered names and `{Name, node()}`. The links suite checks active
+  monitors, link exits with `noproc`, and the messages left after
+  `demonitor/2` with `flush`.
   Math calls check float results and distinguish overflow and domain errors
   (`badarith`) from non-numeric arguments (`badarg`). Functions of
   `lists`, and any call that raises, must free the memory they allocate. The

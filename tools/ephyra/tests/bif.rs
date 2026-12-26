@@ -682,6 +682,27 @@ fn model(
             _ => error("badarg"),
         },
         "processes/0" => value(list(vec![Pid(1)], Nil)),
+        "link/1" | "unlink/1" => match args[0] {
+            BifArg::Term(Pid(1)) => boolean(true),
+            BifArg::Term(Pid(_) | Port(_)) => {
+                if name == "erlang:unlink/1" || process.trap_exit {
+                    boolean(true)
+                } else {
+                    error("noproc")
+                }
+            }
+            _ => error("badarg"),
+        },
+        "send/2" | "!/2" => match &args[0] {
+            BifArg::Term(Pid(_) | Port(_) | Ref(_)) => Ok(args[1].clone()),
+            BifArg::Term(key @ Atom(_)) if process.registered_name.as_ref() == Some(key) => {
+                Ok(args[1].clone())
+            }
+            BifArg::Term(Tuple(pair)) if matches!(pair.as_slice(), [Atom(_), node] if *node == atom("nonode@nohost")) => {
+                Ok(args[1].clone())
+            }
+            _ => error("badarg"),
+        },
         "make_ref/0" | "alias/0" | "alias/1" | "monitor/2" | "monitor/3" => {
             if name == "erlang:alias/1" {
                 let Some((opts, Nil)) = as_list(&args[0]) else {

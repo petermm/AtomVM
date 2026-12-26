@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 150] = [
+pub const NIF_NAMES: [&str; 154] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12587,6 +12587,7 @@ pub const NIF_NAMES: [&str; 150] = [
     "code:all_loaded/0",
     "code:ensure_loaded/1",
     "code:get_object_code/1",
+    "erlang:!/2",
     "erlang:++/2",
     "erlang:--/2",
     "erlang:alias/0",
@@ -12635,6 +12636,7 @@ pub const NIF_NAMES: [&str; 150] = [
     "erlang:iolist_to_binary/1",
     "erlang:is_builtin/3",
     "erlang:is_process_alive/1",
+    "erlang:link/1",
     "erlang:list_to_binary/1",
     "erlang:list_to_bitstring/1",
     "erlang:list_to_float/1",
@@ -12657,6 +12659,7 @@ pub const NIF_NAMES: [&str; 150] = [
     "erlang:raise/3",
     "erlang:ref_to_list/1",
     "erlang:register/2",
+    "erlang:send/2",
     "erlang:setelement/3",
     "erlang:split_binary/2",
     "erlang:system_info/1",
@@ -12665,6 +12668,7 @@ pub const NIF_NAMES: [&str; 150] = [
     "erlang:throw/1",
     "erlang:tuple_to_list/1",
     "erlang:unalias/1",
+    "erlang:unlink/1",
     "erlang:unregister/1",
     "erlang:whereis/1",
     "erts_debug:flat_size/1",
@@ -13248,6 +13252,18 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             }
         }
         "erlang:demonitor/1" | "erlang:unalias/1" => vec![BifArg::Term(CompareTerm::Ref(100))],
+        "erlang:link/1" | "erlang:unlink/1" | "erlang:send/2" | "erlang:!/2" => {
+            let target = match g.index(7) {
+                0 => CompareTerm::Pid(1),
+                1 => CompareTerm::Pid(2),
+                2 => CompareTerm::Port(2),
+                3 => CompareTerm::Ref(100),
+                4 => type_atom(b"first"),
+                5 => CompareTerm::Tuple(vec![type_atom(b"first"), type_atom(b"nonode@nohost")]),
+                _ => CompareTerm::Tuple(vec![CompareTerm::Pid(1), type_atom(b"nonode@nohost")]),
+            };
+            vec![BifArg::Term(target), int(g.int(-100i64..=100))]
+        }
         "erlang:register/2" | "erlang:unregister/1" | "erlang:whereis/1" => {
             let key = match g.index(8) {
                 0 => gen_compare_atom(g),
@@ -13649,6 +13665,10 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
         let count = g.int(0usize..=16);
         // Draw related calls together so later queries observe earlier changes.
         let process_calls = [
+            "erlang:link/1",
+            "erlang:unlink/1",
+            "erlang:send/2",
+            "erlang:!/2",
             "erlang:alias/0",
             "erlang:alias/1",
             "erlang:unalias/1",
@@ -14002,9 +14022,8 @@ pub fn links_case_support(case: &LinksCase) -> bool {
     let is_known = |target| target < LINKS_SLOTS || target == LINKS_OLD_LOCAL_SLOT;
     case.ops.len() <= 64
         && case.ops.iter().all(|op| match *op {
-            // OTP ignores links to self, AtomVM lists them
             LinksOp::Link(slot, target) | LinksOp::Unlink(slot, target) => {
-                slot != target && slot < LINKS_SLOTS && target <= LINKS_OLD_SLOT
+                slot < LINKS_SLOTS && target <= LINKS_OLD_SLOT
             }
             LinksOp::Monitor { slot, target, .. } | LinksOp::Info(slot, target, _) => {
                 slot < LINKS_SLOTS && target < LINKS_SLOTS
@@ -14112,6 +14131,8 @@ pub fn links_cases() -> impl Gen<Value = LinksCase> {
                 } else {
                     remote
                 }
+            } else if g.bool_with(0.1) {
+                slot
             } else {
                 other
             };
