@@ -7177,7 +7177,7 @@ static term nif_code_server_import_resolver(Context *ctx, int argc, term argv[])
     if (IS_NULL_PTR(mod)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    int import_index = term_to_int(argv[1]);
+    avm_int_t import_index = term_to_int(argv[1]);
 
     // Get the imported function entry at the given index
     if (IS_NULL_PTR(mod->imported_funcs) || import_index < 0) {
@@ -7196,17 +7196,19 @@ static term nif_code_server_import_resolver(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    int local_module_atom_index = READ_32_UNALIGNED(import_table + import_index * 12 + 12);
-    int local_function_atom_index = READ_32_UNALIGNED(import_table + import_index * 12 + 4 + 12);
-    uint32_t arity = READ_32_UNALIGNED(import_table + import_index * 12 + 8 + 12);
+    const uint8_t *entry = import_table + 12 + (size_t) import_index * 12;
+    int local_module_atom_index = READ_32_UNALIGNED(entry);
+    int local_function_atom_index = READ_32_UNALIGNED(entry + 4);
+    uint32_t arity = READ_32_UNALIGNED(entry + 8);
 
     term module_atom = module_get_atom_term_by_id(mod, local_module_atom_index);
     term function_atom = module_get_atom_term_by_id(mod, local_function_atom_index);
-    term arity_term = term_from_int(arity);
 
-    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(3)) != MEMORY_GC_OK)) {
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(3) + term_boxed_integer_size((avm_int64_t) arity))
+            != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
+    term arity_term = term_make_maybe_boxed_int64((avm_int64_t) arity, &ctx->heap);
 
     term result = term_alloc_tuple(3, &ctx->heap);
     term_put_tuple_element(result, 0, module_atom);

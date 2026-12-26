@@ -33,6 +33,7 @@ start() ->
                     ok = test_atom_resolver(),
                     ok = test_literal_resolver(),
                     ok = test_type_resolver(),
+                    ok = test_import_resolver(),
                     ok = test_error_cases();
                 emu ->
                     ok
@@ -87,6 +88,77 @@ test_type_resolver0(N) ->
         % We know N >= 2
         {t_integer, {2, '+inf'}} -> true;
         _Other -> test_type_resolver0(N + 1)
+    end.
+
+%% Test code_server:import_resolver/2
+test_import_resolver() ->
+    Imports = collect_imports(0, []),
+    true = Imports =/= [],
+    true = lists:member({code_server, import_resolver, 2}, Imports),
+    % This test runs without estdlib, so lists:foreach/2 is not available
+    [
+        begin
+            {Module, Function, Arity} = Import,
+            true = is_atom(Module),
+            true = is_atom(Function),
+            true = is_integer(Arity),
+            true = Arity >= 0
+        end
+     || Import <- Imports
+    ],
+    Count = length(Imports),
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, Count) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, -1) end),
+    % An unboxed index on 64-bit must not wrap to a 32-bit int.
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, 1 bsl 32) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, (1 bsl 32) + 1) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, 1 bsl 100) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, an_atom) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(?MODULE, 1.0) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(non_existent_module, 0) end),
+    ok = expect_badarg(fun() -> code_server:import_resolver(123, 0) end),
+    ok = test_import_arity(),
+    ok.
+
+test_import_arity() ->
+    Beam = resolver_arity_beam(),
+    {module, resolver_arity_mod} = code:load_binary(resolver_arity_mod, "", Beam),
+    {m, f, 16#FFFFFFFF} = code_server:import_resolver(resolver_arity_mod, 0),
+    ok.
+
+%% A minimal BEAM module with one import whose arity does not fit in a
+%% 28-bit unboxed integer on 32-bit targets.
+resolver_arity_beam() ->
+    Atoms = <<3:32, 18:8, "resolver_arity_mod", 1:8, "f", 1:8, "m">>,
+    Imports = <<1:32, 3:32, 2:32, 16#FFFFFFFF:32>>,
+    Exports = <<0:32>>,
+    Code = <<0:160, 3:8>>,
+    Chunks = [
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, Code},
+        {<<"ImpT">>, Imports},
+        {<<"ExpT">>, Exports}
+    ],
+    Body = iolist_to_binary([<<"BEAM">>, [iff_chunk(Name, Data) || {Name, Data} <- Chunks]]),
+    <<"FOR1", (byte_size(Body)):32, Body/binary>>.
+
+iff_chunk(Name, Data) ->
+    Pad = (4 - (byte_size(Data) rem 4)) rem 4,
+    [Name, <<(byte_size(Data)):32>>, Data, <<0:(Pad * 8)>>].
+
+collect_imports(Index, Acc) ->
+    try code_server:import_resolver(?MODULE, Index) of
+        Import -> collect_imports(Index + 1, [Import | Acc])
+    catch
+        error:badarg -> lists:reverse(Acc)
+    end.
+
+expect_badarg(Fun) ->
+    try
+        Fun(),
+        error(should_have_failed)
+    catch
+        error:badarg -> ok
     end.
 
 %% Test error cases
