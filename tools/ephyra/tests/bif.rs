@@ -19,11 +19,11 @@
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
-    bif_cases, code_load_binary_cases, compare_term_values, default_atom_names, encode_bif_big,
-    encode_bif_calls, encode_compare_desc, encode_module_beam, encode_module_table_case, ffi,
-    flatten_iolist_bytes, nif_cases, open_port_cases, parse_compare_desc, registered_bif_names,
-    BeamCase, BifArg, BifCall, BifCase, CompareTerm, LiteralSpec, ModuleCorruption,
-    ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
+    bif_cases, code_load_binary_cases, code_server_import_resolver_cases, compare_term_values,
+    default_atom_names, encode_bif_big, encode_bif_calls, encode_compare_desc, encode_module_beam,
+    encode_module_table_case, ffi, flatten_iolist_bytes, nif_cases, open_port_cases,
+    parse_compare_desc, registered_bif_names, BeamCase, BifArg, BifCall, BifCase, CompareTerm,
+    LiteralSpec, ModuleCorruption, ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -938,9 +938,15 @@ fn decode_compact_literal(bytes: &[u8]) -> Option<(u32, usize)> {
     }
 }
 
-/// The module name of a loadable generated BEAM binary, as
+/// The module name and import table of a loadable generated BEAM binary, as
 /// `scan_beam_module` and the module loader validate it.
-fn code_load_beam_module_name(beam: &[u8]) -> Option<Vec<u8>> {
+struct LoadedModule {
+    name: Vec<u8>,
+    /// Imported module atom, function atom and arity, in table order.
+    imports: Vec<(Vec<u8>, Vec<u8>, u32)>,
+}
+
+fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     if beam.len() < 12 || &beam[..4] != b"FOR1" {
         return None;
     }
@@ -1011,8 +1017,8 @@ fn code_load_beam_module_name(beam: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut atoms_pos = 4usize;
-    let mut module_name = None;
-    for index in 0..atoms_count {
+    let mut atoms: Vec<Vec<u8>> = Vec::with_capacity(atoms_count as usize);
+    for _ in 0..atoms_count {
         if atoms_pos >= atoms_table.len() {
             return None;
         }
@@ -1031,17 +1037,17 @@ fn code_load_beam_module_name(beam: &[u8]) -> Option<Vec<u8>> {
         if atom_len > atoms_table.len() - atoms_pos {
             return None;
         }
-        if index == 0 {
-            module_name = Some(atoms_table[atoms_pos..atoms_pos + atom_len].to_vec());
-        }
+        atoms.push(atoms_table[atoms_pos..atoms_pos + atom_len].to_vec());
         atoms_pos += atom_len;
     }
+    let module_name = atoms.first()?.clone();
 
     let imports = chunk_data(imports_chunk)?;
     let import_count = read_be_u32(imports, 0)? as usize;
     if import_count > (imports.len() - 4) / 12 {
         return None;
     }
+    let mut import_entries = Vec::with_capacity(import_count);
     for i in 0..import_count {
         let entry = 4 + i * 12;
         let module_atom = read_be_u32(imports, entry)?;
@@ -1052,6 +1058,12 @@ fn code_load_beam_module_name(beam: &[u8]) -> Option<Vec<u8>> {
         if function_atom == 0 || function_atom > atoms_count {
             return None;
         }
+        let arity = read_be_u32(imports, entry + 8)?;
+        import_entries.push((
+            atoms[(module_atom - 1) as usize].clone(),
+            atoms[(function_atom - 1) as usize].clone(),
+            arity,
+        ));
     }
 
     let labels_count = match code_chunk {
@@ -1104,7 +1116,10 @@ fn code_load_beam_module_name(beam: &[u8]) -> Option<Vec<u8>> {
             }
         }
     }
-    module_name
+    Some(LoadedModule {
+        name: module_name,
+        imports: import_entries,
+    })
 }
 
 struct Process {
@@ -1113,7 +1128,7 @@ struct Process {
     group_leader: u32,
     probe_packs: Vec<ProbePack>,
     probe_loaded: bool,
-    loaded_modules: Vec<Vec<u8>>,
+    loaded_modules: Vec<LoadedModule>,
     tables: Vec<EtsTable>,
     dictionary: Vec<(CompareTerm, CompareTerm)>,
     online_schedulers: usize,
@@ -1874,15 +1889,44 @@ fn model(
             else {
                 return error("badarg");
             };
-            let Some(loaded_name) = code_load_beam_module_name(beam) else {
+            let Some(loaded) = code_load_beam_module(beam) else {
                 return value(Tuple(vec![atom("error"), atom("badfile")]));
             };
-            if !process.loaded_modules.contains(&loaded_name) {
-                process.loaded_modules.push(loaded_name);
+            match process
+                .loaded_modules
+                .iter_mut()
+                .find(|entry| entry.name == loaded.name)
+            {
+                Some(entry) => *entry = loaded,
+                None => process.loaded_modules.push(loaded),
             }
             value(Tuple(vec![
                 atom("module"),
                 CompareTerm::Atom(module_name.clone()),
+            ]))
+        }
+        "code_server:import_resolver/2" => {
+            let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
+                return error("badarg");
+            };
+            let Some(index) = small_int(index) else {
+                return error("badarg");
+            };
+            let Some(module) = process
+                .loaded_modules
+                .iter()
+                .find(|loaded| loaded.name == *module_name)
+            else {
+                return error("badarg");
+            };
+            if index < 0 || index as usize >= module.imports.len() {
+                return error("badarg");
+            }
+            let (module_atom, function_atom, arity) = &module.imports[index as usize];
+            value(Tuple(vec![
+                Atom(module_atom.clone()),
+                Atom(function_atom.clone()),
+                CompareTerm::Int(*arity as i64),
             ]))
         }
         "code:all_available/0" => {
@@ -1953,7 +1997,7 @@ fn model(
                         || process
                             .loaded_modules
                             .iter()
-                            .any(|loaded| loaded.as_slice() == module_name.as_slice()),
+                            .any(|loaded| loaded.name.as_slice() == module_name.as_slice()),
                 );
             }
             if !probe || !process.probe_loaded {
@@ -3375,6 +3419,11 @@ fn code_load_binary_cases_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = code_server_import_resolver_cases())]
+fn code_server_import_resolver_cases_match_model(case: BifCase) {
+    check(&case);
+}
+
 #[test]
 fn code_load_binary_validates_generated_module_tables() {
     let module = ModuleTableCase {
@@ -3522,6 +3571,139 @@ fn code_load_binary_tracks_loaded_modules() {
             ),
         ],
     });
+}
+
+#[test]
+fn code_server_import_resolver_matches_import_table() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![
+            b"resolver_mod".to_vec(),
+            b"call".to_vec(),
+            b"lists".to_vec(),
+            b"long_atom_name_for_import".to_vec(),
+        ],
+        long_format: true,
+        imports: vec![(3, 2, 1), (3, 4, 0xFFFF_FFFF)],
+        exports: Vec::new(),
+    });
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"requested"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(beam)),
+        ],
+    );
+    let query = |module: BifArg, index: BifArg| {
+        BifCall::new("code_server:import_resolver/2", vec![module, index])
+    };
+    let index = |value: i64| BifArg::Term(CompareTerm::Int(value));
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load,
+            query(BifArg::atom(b"resolver_mod"), index(0)),
+            query(BifArg::atom(b"resolver_mod"), index(1)),
+            query(BifArg::atom(b"resolver_mod"), index(2)),
+            query(BifArg::atom(b"resolver_mod"), index(-1)),
+            // An unboxed index on 64-bit must not wrap to a 32-bit int.
+            query(BifArg::atom(b"resolver_mod"), index(1 << 32)),
+            query(BifArg::atom(b"resolver_mod"), index((1 << 32) + 1)),
+            query(BifArg::atom(b"resolver_mod"), index(1 << 59)),
+            query(BifArg::atom(b"resolver_mod"), BifArg::Big(Big::power_of_two(64, 0))),
+            // The requested name is not the name in the module's atom table.
+            query(BifArg::atom(b"requested"), index(0)),
+            query(BifArg::atom(b"resolver_mod"), BifArg::Term(CompareTerm::Float(1.0f64.to_bits()))),
+            query(BifArg::atom(b"resolver_mod"), BifArg::atom(b"zero")),
+            query(BifArg::Term(CompareTerm::Int(1)), index(0)),
+            query(BifArg::Term(CompareTerm::Nil), index(0)),
+        ],
+    });
+}
+
+#[test]
+fn code_server_import_resolver_reloads_module_imports() {
+    let beam = |imports: Vec<(u32, u32, u32)>| {
+        encode_module_beam(&BeamCase {
+            atoms: vec![b"reload_mod".to_vec(), b"f".to_vec(), b"g".to_vec()],
+            long_format: false,
+            imports,
+            exports: Vec::new(),
+        })
+    };
+    let load = |imports| {
+        BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"reload_mod"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::Term(CompareTerm::Binary(beam(imports))),
+            ],
+        )
+    };
+    let query = |index: i64| {
+        BifCall::new(
+            "code_server:import_resolver/2",
+            vec![
+                BifArg::atom(b"reload_mod"),
+                BifArg::Term(CompareTerm::Int(index)),
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            load(vec![(1, 2, 3)]),
+            query(0),
+            load(vec![(1, 3, 4), (1, 2, 0)]),
+            query(0),
+            query(1),
+            query(2),
+        ],
+    });
+}
+
+#[test]
+fn code_server_import_resolver_out_of_memory_when_heap_cannot_grow() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"resolver_mod".to_vec(), b"f".to_vec()],
+        long_format: false,
+        imports: vec![(1, 2, 3)],
+        exports: Vec::new(),
+    });
+    let mut query = BifCall::new(
+        "code_server:import_resolver/2",
+        vec![
+            BifArg::atom(b"resolver_mod"),
+            BifArg::Term(CompareTerm::Int(0)),
+        ],
+    );
+    query.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"resolver_mod"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            query,
+        ],
+    });
+    match &results[0].outcome {
+        Outcome::Value(_) => {}
+        other => panic!("expected module load, got {other:?}"),
+    }
+    match &results[1].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
 }
 
 #[ephyra::test(gen = nif_cases())]
