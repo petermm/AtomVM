@@ -1295,6 +1295,8 @@ const EXT_DESC_ATOM: u8 = 9;
 const EXT_DESC_REF: u8 = 10;
 const EXT_DESC_PID: u8 = 11;
 const EXT_DESC_PORT: u8 = 12;
+/// A nested `fun erlang:self/Arity`, matching the shim's function reference.
+const EXT_DESC_FUN: u8 = 18;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternalTermCase {
@@ -2735,6 +2737,8 @@ pub enum CompareTerm {
     Float(u64),
     Atom(Vec<u8>),
     Ref(u64),
+    /// `fun erlang:self/Arity`, for stack frames and other nested contexts.
+    Fun(u8),
     Pid(u32),
     Port(u32),
     /// A resource handle of the shim's generated dist connection.
@@ -2757,6 +2761,7 @@ impl CompareTerm {
             CompareTerm::Float(_) => 2,
             CompareTerm::Atom(_) => 3,
             CompareTerm::Ref(_) | CompareTerm::ExternalRef => 4,
+            CompareTerm::Fun(_) => 5,
             CompareTerm::Port(_) => 6,
             CompareTerm::Pid(_) | CompareTerm::ExternalPid => 7,
             CompareTerm::Tuple(_) => 8,
@@ -2901,6 +2906,7 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
             a_low.cmp(&b_low).then_with(|| (*a >> 32).cmp(&(*b >> 32)))
         }
         (CompareTerm::Pid(a), CompareTerm::Pid(b)) => a.cmp(b),
+        (CompareTerm::Fun(a), CompareTerm::Fun(b)) => a.cmp(b),
         (CompareTerm::Pid(_), CompareTerm::ExternalPid)
         | (CompareTerm::Ref(_), CompareTerm::ExternalRef) => Ordering::Less,
         (CompareTerm::ExternalPid, CompareTerm::Pid(_))
@@ -3072,6 +3078,11 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
         COMPARE_DESC_DIST_HANDLE => Some(CompareTerm::DistHandle),
         COMPARE_DESC_EXTERNAL_PID => Some(CompareTerm::ExternalPid),
         COMPARE_DESC_EXTERNAL_REF => Some(CompareTerm::ExternalRef),
+        EXT_DESC_FUN => {
+            let arity = *bytes.get(*pos)?;
+            *pos += 1;
+            Some(CompareTerm::Fun(arity))
+        }
         _ => None,
     }
 }
@@ -3176,6 +3187,10 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
         CompareTerm::DistHandle => out.push(COMPARE_DESC_DIST_HANDLE),
         CompareTerm::ExternalPid => out.push(COMPARE_DESC_EXTERNAL_PID),
         CompareTerm::ExternalRef => out.push(COMPARE_DESC_EXTERNAL_REF),
+        CompareTerm::Fun(arity) => {
+            out.push(EXT_DESC_FUN);
+            out.push(*arity);
+        }
     }
 }
 
@@ -3723,6 +3738,7 @@ pub fn compare_term_heap_words(term: &CompareTerm, term_bytes: usize) -> u64 {
                 3
             }
         }
+        CompareTerm::Fun(_) => 4,
         CompareTerm::Binary(bytes) => binary_words(bytes.len(), term_bytes),
         CompareTerm::Bitstring { bytes, .. } => 4 + binary_words(bytes.len(), term_bytes),
         CompareTerm::Tuple(items) => {
@@ -3873,6 +3889,7 @@ fn compare_term_platform_independent(term: &CompareTerm) -> bool {
     match term {
         CompareTerm::Nil
         | CompareTerm::Atom(_)
+        | CompareTerm::Fun(_)
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_)
         | CompareTerm::DistHandle => true,
@@ -14474,11 +14491,20 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             let mut frames = Vec::new();
             for _ in 0..g.int(0usize..=4) {
                 let mut frame = vec![type_atom(b"m"), type_atom(b"f"), gen_compare_leaf(g)];
-                match g.index(8) {
+                match g.index(12) {
                     0 => frame.truncate(2),
                     1 => frame[1] = CompareTerm::Int(1),
                     2 => frame.push(type_atom(b"invalid")),
                     3 | 4 => frame.push(CompareTerm::Nil),
+                    5 => {
+                        frame.truncate(2);
+                        frame[0] = CompareTerm::Fun(g.int(0u8..=4));
+                    }
+                    6 => frame[0] = CompareTerm::Fun(g.int(0u8..=4)),
+                    7 => {
+                        frame.push(CompareTerm::Nil);
+                        frame[0] = CompareTerm::Fun(g.int(0u8..=4));
+                    }
                     _ => (),
                 }
                 frames.push(CompareTerm::Tuple(frame));

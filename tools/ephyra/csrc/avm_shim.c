@@ -1452,6 +1452,7 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_PID 11
 #define AVM_SHIM_DESC_PORT 12
 #define AVM_SHIM_DESC_DIST_HANDLE 13
+#define AVM_SHIM_DESC_NESTED_FUN 18
 #define AVM_SHIM_DESC_EXTERNAL_PID 14
 #define AVM_SHIM_DESC_EXTERNAL_REF 15
 #define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
@@ -1634,6 +1635,13 @@ static bool avm_shim_external_desc_heap_bound(
                 return false;
             }
             return avm_shim_add_heap_bound(bound, 8);
+        }
+        case AVM_SHIM_DESC_NESTED_FUN: {
+            if (*p > end || (size_t) (end - *p) < 1) {
+                return false;
+            }
+            *p += 1;
+            return avm_shim_add_heap_bound(bound, FUNCTION_REFERENCE_SIZE);
         }
         case AVM_SHIM_DESC_PID:
         case AVM_SHIM_DESC_PORT: {
@@ -1849,6 +1857,15 @@ static term avm_shim_build_external_desc(
                 return term_invalid_term();
             }
             return term_from_resource(avm_shim_bif_dist_connection, heap);
+        case AVM_SHIM_DESC_NESTED_FUN: {
+            uint8_t arity;
+            if (IS_NULL_PTR(glb) || !avm_shim_take_u8(p, end, &arity)) {
+                return term_invalid_term();
+            }
+            term erlang = globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+            term self = globalcontext_make_atom(glb, ATOM_STR("\x4", "self"));
+            return term_make_function_reference(erlang, self, term_from_int(arity), heap);
+        }
         case AVM_SHIM_DESC_EXTERNAL_PID: {
             if (IS_NULL_PTR(glb)) {
                 return term_invalid_term();

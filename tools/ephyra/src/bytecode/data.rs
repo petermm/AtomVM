@@ -180,6 +180,7 @@ pub fn encode_etf(term: &CompareTerm, out: &mut Vec<u8>) {
             }
         }
         CompareTerm::Ref(_)
+        | CompareTerm::Fun(_)
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_)
         | CompareTerm::DistHandle

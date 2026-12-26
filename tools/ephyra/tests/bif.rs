@@ -1298,7 +1298,7 @@ fn model(
     ref_ticks: &mut u64,
     process: &mut Process,
 ) -> Modeled {
-    use CompareTerm::{Atom, Binary, Float, List, Map, Nil, Pid, Port, Ref, Tuple};
+    use CompareTerm::{Atom, Binary, Float, Fun, List, Map, Nil, Pid, Port, Ref, Tuple};
     let is = |matches: fn(&CompareTerm) -> bool| {
         boolean(matches!(&args[0], BifArg::Term(term) if matches(term)))
     };
@@ -2602,15 +2602,23 @@ fn model(
                     return value(atom("badarg"));
                 };
                 match fields.as_slice() {
+                    [Fun(_), _] => fields.push(Nil),
+                    [Fun(_), _, location] if matches!(location, Nil | List(..)) => (),
                     [Atom(_), Atom(_), _] => fields.push(Nil),
-                    [Atom(_), Atom(_), _, Nil | List(_, _)] => (),
+                    [Atom(_), Atom(_), _, Nil | List(..)] => (),
                     _ => return value(atom("badarg")),
                 }
             }
             Err(Outcome::Raise {
                 class: encode(&args[0]),
-                stack: encode_compare_desc(&list(frames, Nil)),
-                reason: encode(&args[1]),
+                stack: encode_compare_desc(&list(
+                    frames.iter().map(serialize_funs).collect(),
+                    Nil,
+                )),
+                reason: match &args[1] {
+                    BifArg::Term(term) => encode_compare_desc(&serialize_funs(term)),
+                    other => encode(other),
+                },
             })
         }
         "get/1" => value(atom("undefined")),
@@ -3446,6 +3454,32 @@ fn as_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
 
 /// Appends the elements that are not lists, or returns false if one of the
 /// lists is improper.
+/// Expands a function term to the tuple the shim serializes for it.
+fn serialize_funs(term: &CompareTerm) -> CompareTerm {
+    match term {
+        CompareTerm::Fun(arity) => CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_fun".to_vec()),
+            CompareTerm::Atom(b"erlang".to_vec()),
+            CompareTerm::Atom(b"self".to_vec()),
+            CompareTerm::Int(*arity as i64),
+        ]),
+        CompareTerm::Tuple(items) => {
+            CompareTerm::Tuple(items.iter().map(serialize_funs).collect())
+        }
+        CompareTerm::List(heads, tail) => CompareTerm::List(
+            heads.iter().map(serialize_funs).collect(),
+            Box::new(serialize_funs(tail)),
+        ),
+        CompareTerm::Map(entries) => CompareTerm::Map(
+            entries
+                .iter()
+                .map(|(key, value)| (serialize_funs(key), serialize_funs(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn flatten(term: &CompareTerm, items: &mut Vec<CompareTerm>) -> bool {
     match term {
         CompareTerm::Nil => true,
@@ -3644,6 +3678,10 @@ fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
             insert_atoms(key, atoms);
             insert_atoms(value, atoms);
         }),
+        CompareTerm::Fun(_) => {
+            atoms.insert(b"erlang".to_vec());
+            atoms.insert(b"self".to_vec());
+        }
         _ => {}
     }
 }
@@ -6278,6 +6316,108 @@ fn flatten_deep_lists() {
             check_nif("lists:flatten/1", vec![BifArg::Term(term)]);
         }
     }
+}
+
+#[test]
+fn raise_validates_stack_frames_and_normalizes_legacy_frames() {
+    let frame = |items: Vec<CompareTerm>| CompareTerm::Tuple(items);
+    let list1 = |item: CompareTerm| CompareTerm::List(vec![item], Box::new(CompareTerm::Nil));
+    let raise = |stack: CompareTerm| {
+        BifCall::new(
+            "erlang:raise/3",
+            vec![
+                BifArg::atom(b"error"),
+                BifArg::atom(b"reason"),
+                BifArg::Term(stack),
+            ],
+        )
+    };
+    let atom = |name: &str| CompareTerm::Atom(name.as_bytes().to_vec());
+    let empty_list = || CompareTerm::Nil;
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            // Arity 2 function frames normalize to arity 3.
+            raise(list1(frame(vec![CompareTerm::Fun(0), CompareTerm::Nil]))),
+            // Arity 3 function frames keep their location and are not normalized.
+            raise(list1(frame(vec![
+                CompareTerm::Fun(1),
+                atom("ignored"),
+                list1(CompareTerm::Int(1)),
+            ]))),
+            // Legacy atom frames normalize to arity 4.
+            raise(list1(frame(vec![
+                atom("m"),
+                atom("f"),
+                list1(CompareTerm::Int(1)),
+            ]))),
+            // Modern atom frames are unchanged.
+            raise(list1(frame(vec![
+                atom("m"),
+                atom("f"),
+                CompareTerm::Int(1),
+                empty_list(),
+            ]))),
+        ],
+    });
+    let invalid_frames = vec![
+        CompareTerm::Int(1),
+        frame(vec![]),
+        frame(vec![CompareTerm::Int(1)]),
+        frame(vec![atom("m"), atom("f")]),
+        frame(vec![CompareTerm::Fun(0), atom("not_list"), CompareTerm::Int(1)]),
+        frame(vec![CompareTerm::Int(1), atom("f"), CompareTerm::Nil, CompareTerm::Nil]),
+        frame(vec![atom("m"), atom("f"), CompareTerm::Nil, CompareTerm::Int(1)]),
+        frame(vec![
+            atom("a"),
+            atom("b"),
+            atom("c"),
+            atom("d"),
+            CompareTerm::Nil,
+        ]),
+    ];
+    let mut calls: Vec<BifCall> = invalid_frames.into_iter().map(|f| raise(list1(f))).collect();
+    calls.push(raise(CompareTerm::List(
+        vec![frame(vec![atom("m"), atom("f"), empty_list()])],
+        Box::new(CompareTerm::Int(1)),
+    )));
+    check(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+}
+
+#[test]
+fn raise_normalizes_legacy_frames_and_handles_denied_growth() {
+    let legacy_frame = CompareTerm::Tuple(vec![
+        CompareTerm::Atom(b"m".to_vec()),
+        CompareTerm::Atom(b"f".to_vec()),
+        CompareTerm::Nil,
+    ]);
+    let mut call = BifCall::new(
+        "erlang:raise/3",
+        vec![
+            BifArg::atom(b"error"),
+            BifArg::atom(b"reason"),
+            BifArg::Term(CompareTerm::List(
+                vec![legacy_frame],
+                Box::new(CompareTerm::Nil),
+            )),
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
 }
 
 #[test]
