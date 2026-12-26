@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 112] = [
+pub const NIF_NAMES: [&str; 118] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12597,6 +12597,10 @@ pub const NIF_NAMES: [&str; 112] = [
     "erlang:crc32/2",
     "erlang:crc32_combine/3",
     "erlang:delete_element/2",
+    "erlang:error/1",
+    "erlang:error/2",
+    "erlang:error/3",
+    "erlang:exit/1",
     "erlang:float_to_binary/1",
     "erlang:float_to_binary/2",
     "erlang:float_to_list/1",
@@ -12629,12 +12633,14 @@ pub const NIF_NAMES: [&str; 112] = [
     "erlang:port_to_list/1",
     "erlang:process_info/2",
     "erlang:processes/0",
+    "erlang:raise/3",
     "erlang:ref_to_list/1",
     "erlang:setelement/3",
     "erlang:split_binary/2",
     "erlang:system_info/1",
     "erlang:term_to_binary/1",
     "erlang:term_to_binary/2",
+    "erlang:throw/1",
     "erlang:tuple_to_list/1",
     "erlang:whereis/1",
     "lists:flatten/1",
@@ -13083,6 +13089,28 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 b"invalid",
             ]);
             vec![BifArg::Fun(g.int(0u8..=255)), BifArg::atom(key)]
+        }
+        "erlang:error/1" | "erlang:error/2" | "erlang:error/3" | "erlang:exit/1"
+        | "erlang:throw/1" => (0..bif_arity(name)).map(|_| gen_bif_any(g)).collect(),
+        "erlang:raise/3" => {
+            let class = g.pick(&["error", "exit", "throw", "invalid"]);
+            let mut frames = Vec::new();
+            for _ in 0..g.int(0usize..=4) {
+                let mut frame = vec![type_atom(b"m"), type_atom(b"f"), gen_compare_leaf(g)];
+                match g.index(8) {
+                    0 => frame.truncate(2),
+                    1 => frame[1] = CompareTerm::Int(1),
+                    2 => frame.push(type_atom(b"invalid")),
+                    3 | 4 => frame.push(CompareTerm::Nil),
+                    _ => (),
+                }
+                frames.push(CompareTerm::Tuple(frame));
+            }
+            vec![
+                BifArg::atom(class.as_bytes()),
+                gen_bif_any(g),
+                BifArg::Term(nif_list(frames, gen_nif_tail(g))),
+            ]
         }
         "erlang:nif_error/1" => vec![if g.bool_with(0.2) {
             BifArg::atom(b"undefined")

@@ -7464,8 +7464,7 @@ static bool avm_shim_bif_step(
         return false;
     }
 
-    ctx->exception_class = 0;
-    ctx->exception_reason = term_nil();
+    context_clear_exception(ctx);
     int block_count = 0;
     avm_shim_count_blocks(&block_count);
     term result = avm_shim_bif_call(ctx, func, fail_label, argc, live);
@@ -7475,14 +7474,12 @@ static bool avm_shim_bif_step(
     if (raised != (failed && !fail_label) && kind != 3) {
         return false;
     }
-    if (kind == 1 && context_exception_class(ctx) != ERROR_ATOM) {
-        return false;
-    }
     // Registers are no longer live after an error or a call of a NIF
     ctx->x[0] = kind == 1 || func->type == NIFFunctionType ? term_nil() : ctx->x[argc];
     ctx->x[1] = failed ? ctx->exception_reason : result;
+    ctx->x[2] = term_is_invalid_term(ctx->exception_stacktrace) ? term_nil() : ctx->exception_stacktrace;
     // A garbage collection also checks that these terms are well formed
-    bool gc_ok = memory_ensure_free_with_roots(ctx, 0, 2, ctx->x, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK;
+    bool gc_ok = memory_ensure_free_with_roots(ctx, 0, 3, ctx->x, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK;
     avm_shim_count_blocks(NULL);
     if (!gc_ok) {
         return false;
@@ -7491,6 +7488,8 @@ static bool avm_shim_bif_step(
     bool leaked = block_count > 0
         && (kind == 1 || strstr(name, "_existing_atom") || strncmp(name, "lists:", 6) == 0);
     return avm_shim_desc_write_u8(writer, kind)
+        && (kind != 1 || (avm_shim_bif_write_term(writer, context_exception_class(ctx), glb)
+                             && avm_shim_bif_write_term(writer, ctx->x[2], glb)))
         && (kind > 1 || avm_shim_bif_write_term(writer, ctx->x[1], glb))
         && avm_shim_desc_write_u8(writer, leaked ? 1 : 0)
         && avm_shim_bif_write_term(writer, ctx->x[0], glb);

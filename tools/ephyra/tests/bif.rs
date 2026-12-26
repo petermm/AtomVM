@@ -27,7 +27,11 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Value(Vec<u8>),
-    Raise(Vec<u8>),
+    Raise {
+        class: Vec<u8>,
+        stack: Vec<u8>,
+        reason: Vec<u8>,
+    },
     /// Failed with a fail label
     Fail,
     FailAndRaise,
@@ -70,7 +74,11 @@ fn run(case: &BifCase) -> Vec<CallResult> {
         };
         let outcome = match take(1)[0] {
             0 => Outcome::Value(take_term(&mut take)),
-            1 => Outcome::Raise(take_term(&mut take)),
+            1 => Outcome::Raise {
+                class: take_term(&mut take),
+                stack: take_term(&mut take),
+                reason: take_term(&mut take),
+            },
             2 => Outcome::Fail,
             _ => Outcome::FailAndRaise,
         };
@@ -139,17 +147,25 @@ fn encode_tuple(items: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-type Modeled = Result<BifArg, Vec<u8>>;
+type Modeled = Result<BifArg, Outcome>;
+
+fn raise(class: &str, reason: Vec<u8>) -> Modeled {
+    Err(Outcome::Raise {
+        class: encode_compare_desc(&atom(class)),
+        stack: encode_compare_desc(&CompareTerm::Nil),
+        reason,
+    })
+}
 
 fn error(reason: &str) -> Modeled {
-    Err(encode_compare_desc(&atom(reason)))
+    raise("error", encode_compare_desc(&atom(reason)))
 }
 
 fn error_with(reason: &str, term: &BifArg) -> Modeled {
-    Err(encode_tuple(&[
-        encode_compare_desc(&atom(reason)),
-        encode(term),
-    ]))
+    raise(
+        "error",
+        encode_tuple(&[encode_compare_desc(&atom(reason)), encode(term)]),
+    )
 }
 
 fn value(term: CompareTerm) -> Modeled {
@@ -666,7 +682,34 @@ fn model(
         }
         // The estdlib stubs use undefined for an unimplemented function.
         "nif_error/1" if args[0] == BifArg::atom(b"undefined") => error("undef"),
-        "nif_error/1" => Err(encode(&args[0])),
+        "nif_error/1" | "error/1" | "error/2" | "error/3" => raise("error", encode(&args[0])),
+        "exit/1" => raise("exit", encode(&args[0])),
+        "throw/1" => raise("throw", encode(&args[0])),
+        "raise/3" => {
+            let (BifArg::Term(Atom(class)), Some((mut frames, Nil))) =
+                (&args[0], as_list(&args[2]))
+            else {
+                return value(atom("badarg"));
+            };
+            if !matches!(class.as_slice(), b"error" | b"exit" | b"throw") {
+                return value(atom("badarg"));
+            }
+            for frame in &mut frames {
+                let Tuple(fields) = frame else {
+                    return value(atom("badarg"));
+                };
+                match fields.as_slice() {
+                    [Atom(_), Atom(_), _] => fields.push(Nil),
+                    [Atom(_), Atom(_), _, Nil | List(_, _)] => (),
+                    _ => return value(atom("badarg")),
+                }
+            }
+            Err(Outcome::Raise {
+                class: encode(&args[0]),
+                stack: encode_compare_desc(&list(frames, Nil)),
+                reason: encode(&args[1]),
+            })
+        }
         "get/1" => value(atom("undefined")),
         "unique_integer/0" => {
             *ref_ticks += 1;
@@ -1650,7 +1693,7 @@ fn check(case: &BifCase) {
         outcomes.push(match model(&call.name, &call.args, &mut atoms, &mut ref_ticks) {
             Ok(value) => Outcome::Value(encode(&value)),
             Err(_) if call.fail_label => Outcome::Fail,
-            Err(reason) => Outcome::Raise(reason),
+            Err(exception) => exception,
         });
     }
     for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(run(case)) {
@@ -1669,7 +1712,7 @@ fn check(case: &BifCase) {
         assert!(!actual.leaked, "memory not freed, call={call:?}");
         let args: Vec<Vec<u8>> = call.args.iter().map(encode).collect();
         let args = match actual.outcome {
-            Outcome::Raise(_) => encode_compare_desc(&CompareTerm::Nil),
+            Outcome::Raise { .. } => encode_compare_desc(&CompareTerm::Nil),
             // Registers are not live after a NIF
             _ if NIF_NAMES.contains(&call.name.as_str()) => encode_compare_desc(&CompareTerm::Nil),
             _ => encode_tuple(&args),
