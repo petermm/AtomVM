@@ -7284,9 +7284,12 @@ static term nif_code_server_set_native_code(Context *ctx, int argc, term argv[])
     UNUSED(argc);
 
     VALIDATE_VALUE(argv[0], term_is_atom);
-    VALIDATE_VALUE(argv[1], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_int64);
 
-    avm_int_t labels_count = term_to_int(argv[1]);
+    avm_int64_t labels_count = term_maybe_unbox_int64(argv[1]);
+    if (UNLIKELY(labels_count < 0 || (uint64_t) labels_count > UINT32_MAX)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
 
     term module_name = argv[0];
     Module *mod = globalcontext_get_module(ctx->global, term_to_atom_index(module_name));
@@ -7294,18 +7297,25 @@ static term nif_code_server_set_native_code(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    ModuleNativeEntryPoint entry_point = jit_stream_entry_point(ctx, argv[2]);
-    if (IS_NULL_PTR(entry_point)) {
-        RAISE_ERROR(BADARG_ATOM);
-    }
-
+    bool published = false;
     SMP_MODULE_LOCK(mod);
     if (mod->native_code == NULL) {
-        module_set_native_code(mod, labels_count, entry_point);
+        // Take ownership of the stream only when publishing it, so a stream
+        // for a module that already has native code stays owned by its resource.
+        ModuleNativeEntryPoint entry_point = jit_stream_entry_point(ctx, argv[2]);
+        if (IS_NULL_PTR(entry_point)) {
+            SMP_MODULE_UNLOCK(mod);
+            RAISE_ERROR(BADARG_ATOM);
+        }
+        module_set_native_code(mod, (uint32_t) labels_count, entry_point);
+        published = true;
     }
     SMP_MODULE_UNLOCK(mod);
 
-    sys_set_cache_native_code(ctx->global, mod, JIT_FORMAT_VERSION, entry_point, labels_count);
+    if (published) {
+        sys_set_cache_native_code(
+            ctx->global, mod, JIT_FORMAT_VERSION, mod->native_code, (uint32_t) labels_count);
+    }
 
     return OK_ATOM;
 }

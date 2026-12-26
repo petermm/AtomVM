@@ -35,6 +35,7 @@ start() ->
                     ok = test_type_resolver(),
                     ok = test_import_resolver(),
                     ok = test_code_chunk(),
+                    ok = test_set_native_code(),
                     ok = test_error_cases();
                 emu ->
                     ok
@@ -98,6 +99,82 @@ test_code_chunk() ->
     % This module is precompiled with native code and has no Code chunk.
     ok = expect_badarg(fun() -> code_server:code_chunk(?MODULE) end),
     ok.
+
+%% Test code_server:set_native_code/3
+test_set_native_code() ->
+    {module, set_native_mod} = code:load_binary(
+        set_native_mod, "", set_native_beam(<<"set_native_mod">>)
+    ),
+    {module, set_native_two} = code:load_binary(
+        set_native_two, "", set_native_beam(<<"set_native_two">>)
+    ),
+    {module, set_native_three} = code:load_binary(
+        set_native_three, "", set_native_beam(<<"set_native_three">>)
+    ),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(non_existent_set_native_mod, 1, jit_stream_mmap:new(64))
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(123, 1, jit_stream_mmap:new(64))
+    end),
+    Stream0 = jit_stream_mmap:new(64),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, an_atom, Stream0)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, 1.0, Stream0)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, -1, Stream0)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, 1 bsl 32, Stream0)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, (1 bsl 32) + 1, Stream0)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, 1 bsl 100, Stream0)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, 1, not_a_stream)
+    end),
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_mod, 1, 123)
+    end),
+    % Rejected calls do not consume the stream.
+    Stream0 = jit_stream_mmap:flush(Stream0),
+    % Publishing takes ownership of the stream.
+    ok = code_server:set_native_code(set_native_mod, 1, Stream0),
+    ok = expect_badarg(fun() -> jit_stream_mmap:flush(Stream0) end),
+    % A consumed stream is rejected for a module without native code.
+    ok = expect_badarg(fun() ->
+        code_server:set_native_code(set_native_two, 1, Stream0)
+    end),
+    % Calling again for a module that already has native code returns ok
+    % without taking ownership of the stream or checking the stream argument.
+    Stream1 = jit_stream_mmap:new(64),
+    ok = code_server:set_native_code(set_native_mod, 2, Stream1),
+    Stream1 = jit_stream_mmap:flush(Stream1),
+    ok = code_server:set_native_code(set_native_mod, 1, not_a_stream),
+    % Labels counts 0 and 2^32-1 fit the 32-bit field.
+    Stream2 = jit_stream_mmap:new(64),
+    ok = code_server:set_native_code(set_native_two, 0, Stream2),
+    ok = expect_badarg(fun() -> jit_stream_mmap:flush(Stream2) end),
+    Stream3 = jit_stream_mmap:new(64),
+    ok = code_server:set_native_code(set_native_three, 16#FFFFFFFF, Stream3),
+    ok = expect_badarg(fun() -> jit_stream_mmap:flush(Stream3) end),
+    ok.
+
+set_native_beam(Name) ->
+    NameLen = byte_size(Name),
+    Atoms = <<2:32, NameLen:8, Name/binary, 1:8, "f">>,
+    beam_from_chunks([
+        {<<"AtU8">>, Atoms},
+        {<<"Code">>, <<0:160, 3:8>>},
+        {<<"ImpT">>, <<0:32>>},
+        {<<"ExpT">>, <<0:32>>}
+    ]).
 
 %% Test code_server:literal_resolver/2
 test_literal_resolver() ->
