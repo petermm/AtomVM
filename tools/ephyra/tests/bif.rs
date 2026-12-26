@@ -6153,6 +6153,58 @@ fn base64_encode_empty_lists_and_out_of_memory() {
 }
 
 #[test]
+fn list_to_bitstring_folds_nested_lists_and_rejects_invalid_elements() {
+    let call = |term: CompareTerm| {
+        BifCall::new("erlang:list_to_bitstring/1", vec![BifArg::Term(term)])
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(CompareTerm::List(
+                vec![CompareTerm::Atom(b"bad".to_vec())],
+                Box::new(CompareTerm::Nil),
+            )),
+            call(CompareTerm::List(
+                vec![CompareTerm::Float(1.5f64.to_bits())],
+                Box::new(CompareTerm::Nil),
+            )),
+            call(CompareTerm::List(
+                vec![CompareTerm::Tuple(vec![])],
+                Box::new(CompareTerm::Nil),
+            )),
+            call(CompareTerm::List(
+                vec![CompareTerm::Int(1)],
+                Box::new(CompareTerm::Int(2)),
+            )),
+            call(CompareTerm::List(
+                vec![CompareTerm::Int(1)],
+                Box::new(CompareTerm::Atom(b"tail".to_vec())),
+            )),
+            call(CompareTerm::List(
+                vec![CompareTerm::List(
+                    vec![CompareTerm::Int(65)],
+                    Box::new(CompareTerm::Bitstring {
+                        bytes: vec![0b1010_0000],
+                        bits: 3,
+                    }),
+                )],
+                Box::new(CompareTerm::Bitstring {
+                    bytes: vec![0b1100_0000],
+                    bits: 2,
+                }),
+            )),
+            call(CompareTerm::List(
+                vec![CompareTerm::Int(1)],
+                Box::new(CompareTerm::Bitstring {
+                    bytes: vec![0x40],
+                    bits: 2,
+                }),
+            )),
+        ],
+    });
+}
+
+#[test]
 fn flatten_deep_lists() {
     for levels in 0..=20 {
         for innermost in [CompareTerm::Nil, atom("improper")] {

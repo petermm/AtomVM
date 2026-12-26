@@ -14719,7 +14719,33 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         "console:print/1" | "console:print_err/1" => {
             vec![BifArg::Term(gen_console_print_data(g))]
         }
-        "erlang:list_to_bitstring/1" => vec![BifArg::Term(gen_nif_iolist(g, 0, true))],
+        "erlang:list_to_bitstring/1" => {
+            let term = match g.index(8) {
+                0..=5 => gen_nif_iolist(g, 0, true),
+                6 => CompareTerm::List(
+                    vec![CompareTerm::Atom(b"bad".to_vec())],
+                    Box::new(CompareTerm::Nil),
+                ),
+                7 => CompareTerm::List(
+                    vec![CompareTerm::Int(1)],
+                    Box::new(CompareTerm::Int(2)),
+                ),
+                _ => CompareTerm::List(
+                    vec![CompareTerm::List(
+                        vec![CompareTerm::Int(1)],
+                        Box::new(CompareTerm::Bitstring {
+                            bytes: vec![0xaa],
+                            bits: 3,
+                        }),
+                    )],
+                    Box::new(CompareTerm::Bitstring {
+                        bytes: vec![0x55],
+                        bits: 5,
+                    }),
+                ),
+            };
+            vec![BifArg::Term(term)]
+        }
         "binary:list_to_bin/1"
         | "erlang:iolist_size/1"
         | "erlang:iolist_to_binary/1"
