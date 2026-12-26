@@ -491,6 +491,67 @@ fn model(
         _ => error("badarith"),
     };
     match name.strip_prefix("erlang:").unwrap_or(name) {
+        name if name.starts_with("unicode:") => {
+            use CompareTerm::Int;
+            for encoding in &args[1..] {
+                if !matches!(encoding, BifArg::Term(Atom(a)) if matches!(a.as_slice(), b"utf8" | b"unicode" | b"latin1"))
+                {
+                    return error("badarg");
+                }
+            }
+            let latin_in = args.get(1) == Some(&BifArg::atom(b"latin1"));
+            let latin_out = args.get(2) == Some(&BifArg::atom(b"latin1"));
+            let items = match &args[0] {
+                BifArg::Term(Binary(bytes)) => vec![Binary(bytes.clone())],
+                data => match as_list(data) {
+                    Some((items, Nil)) => items,
+                    _ => return error("badarg"),
+                },
+            };
+            let mut text = String::new();
+            let mut failure = None;
+            for (i, item) in items.iter().enumerate() {
+                match item {
+                    Int(n) => {
+                        let c = u32::try_from(*n).ok().and_then(char::from_u32);
+                        if let Some(c) = c.filter(|_| !(latin_in || latin_out) || *n <= 255) {
+                            text.push(c);
+                        } else {
+                            failure = Some(("error", i));
+                            break;
+                        }
+                    }
+                    Binary(bytes) if latin_in => text.extend(bytes.iter().copied().map(char::from)),
+                    Binary(bytes) => match std::str::from_utf8(bytes) {
+                        Ok(s) => text.push_str(s),
+                        Err(e) => {
+                            // Generated suffixes contain only empty chardata or an integer.
+                            let more = items[i + 1..].iter().any(|t| matches!(t, Int(_)));
+                            let incomplete = e.error_len().is_none() && !more;
+                            failure = Some((if incomplete { "incomplete" } else { "error" }, i));
+                            break;
+                        }
+                    },
+                    Nil | List(_, _) => (), // Only empty nested lists are generated.
+                    _ => return error("badarg"),
+                }
+            }
+            let result = if name.starts_with("unicode:characters_to_list") {
+                list(text.chars().map(|c| Int(c as i64)).collect(), Nil)
+            } else if latin_out {
+                Binary(text.chars().map(|c| c as u8).collect())
+            } else {
+                Binary(text.into_bytes())
+            };
+            match failure {
+                Some((tag, i)) => value(Tuple(vec![
+                    atom(tag),
+                    result,
+                    list(items[i..].to_vec(), Nil),
+                ])),
+                None => value(result),
+            }
+        }
         "binary_to_term/1" | "binary_to_term/2" => {
             let mut used = false;
             if let Some(options) = args.get(1) {

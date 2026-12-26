@@ -12554,7 +12554,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 118] = [
+pub const NIF_NAMES: [&str; 123] = [
     "base64:decode/1",
     "base64:decode/2",
     "base64:decode_to_string/1",
@@ -12673,6 +12673,11 @@ pub const NIF_NAMES: [&str; 118] = [
     "math:sqrt/1",
     "math:tan/1",
     "math:tanh/1",
+    "unicode:characters_to_binary/1",
+    "unicode:characters_to_binary/2",
+    "unicode:characters_to_binary/3",
+    "unicode:characters_to_list/1",
+    "unicode:characters_to_list/2",
 ];
 
 fn nif_list(items: Vec<CompareTerm>, tail: CompareTerm) -> CompareTerm {
@@ -12906,6 +12911,45 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
+        name if name.starts_with("unicode:") => {
+            use CompareTerm::{Binary, Int, Nil};
+            let prefix = Int(g.int(0i64..=127));
+            let data = match g.index(8) {
+                0 => Nil,
+                1 => Binary("café".as_bytes().to_vec()),
+                2 | 3 => {
+                    let tail = match g.index(4) {
+                        0 => Nil,
+                        1 => Binary(vec![]),
+                        2 => nif_list(vec![Nil, Binary(vec![])], Nil),
+                        _ => Int(65),
+                    };
+                    nif_list(vec![prefix, Binary(vec![0xc3]), tail], Nil)
+                }
+                _ => {
+                    let c = *g.pick(&[
+                        -1,
+                        255,
+                        256,
+                        0xd7ff,
+                        0xd800,
+                        0xdfff,
+                        0xe000,
+                        0x10ffff,
+                        0x110000,
+                        i64::MAX,
+                        i64::MIN,
+                    ]);
+                    nif_list(vec![prefix, Int(c), Int(66)], Nil)
+                }
+            };
+            let encodings: [&[u8]; 4] = [b"latin1", b"utf8", b"unicode", b"invalid"];
+            vec![
+                BifArg::Term(data),
+                BifArg::atom(g.pick(&encodings)),
+                BifArg::atom(g.pick(&encodings)),
+            ]
+        }
         "erlang:binary_to_term/1" | "erlang:binary_to_term/2" => {
             let mut bytes = match g.index(4) {
                 0 => vec![131, 97, g.int(0u8..=255)],
