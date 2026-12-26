@@ -12182,6 +12182,10 @@ const BIF_DESC_FUN: u8 = 13;
 const BIF_DESC_JIT_STREAM: u8 = 16;
 /// `BIF_DESC_CONST_BINARY` in the shim.
 const BIF_DESC_CONST_BINARY: u8 = 17;
+/// `BIF_DESC_LOCAL_FUN` in the shim.
+const BIF_DESC_LOCAL_FUN: u8 = 18;
+/// `BIF_DESC_UNRESOLVED_FUN` in the shim.
+const BIF_DESC_UNRESOLVED_FUN: u8 = 19;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArg {
@@ -12190,6 +12194,18 @@ pub enum BifArg {
     Big(Big),
     /// `fun erlang:self/Arity`
     Fun(u8),
+    /// A local fun of a loaded module, with its freeze variables.
+    LocalFun {
+        module: Vec<u8>,
+        index: u8,
+        free: Vec<CompareTerm>,
+    },
+    /// A local fun decoded before its module was loaded.
+    UnresolvedFun {
+        module: Vec<u8>,
+        index: u8,
+        arity: u8,
+    },
     /// A fresh `jit_stream_mmap` resource of this size, in bytes.
     JitStream(u16),
     /// A const refc binary whose data points into the encoded call.
@@ -12221,6 +12237,28 @@ impl BifArg {
             BifArg::Term(term) => encode_compare_term(term, out),
             BifArg::Big(value) => encode_bif_big(value, out),
             BifArg::Fun(arity) => out.extend_from_slice(&[BIF_DESC_FUN, *arity]),
+            BifArg::LocalFun {
+                module,
+                index,
+                free,
+            } => {
+                out.extend_from_slice(&[BIF_DESC_LOCAL_FUN, module.len() as u8]);
+                out.extend_from_slice(module);
+                out.push(*index);
+                out.push(free.len() as u8);
+                for term in free {
+                    encode_compare_term(term, out);
+                }
+            }
+            BifArg::UnresolvedFun {
+                module,
+                index,
+                arity,
+            } => {
+                out.extend_from_slice(&[BIF_DESC_UNRESOLVED_FUN, module.len() as u8]);
+                out.extend_from_slice(module);
+                out.extend_from_slice(&[*index, *arity]);
+            }
             BifArg::JitStream(size) => {
                 out.push(BIF_DESC_JIT_STREAM);
                 out.extend_from_slice(&size.to_le_bytes());
@@ -12313,7 +12351,10 @@ pub fn bif_case_support(case: &BifCase) -> bool {
                             && value.mag.len() <= BIF_MAX_INT_LIMBS
                             && value.mag.last() != Some(&0)
                     }
-                    BifArg::Fun(_) | BifArg::JitStream(_) => true,
+                    BifArg::Fun(_)
+                    | BifArg::LocalFun { .. }
+                    | BifArg::UnresolvedFun { .. }
+                    | BifArg::JitStream(_) => true,
                     BifArg::ConstBinary(bytes) => bytes.len() <= u16::MAX as usize,
                 })
         })
@@ -13405,6 +13446,41 @@ pub fn nif_erlang_pack(apply_export: bool) -> Vec<u8> {
     encode_avmpack(&AvmPackCase {
         sections: vec![AvmPackSection {
             name: b"erlang.beam".to_vec(),
+            flags: 2,
+            data: beam,
+        }],
+        end_name: b"end".to_vec(),
+        include_end: true,
+        trailing_len: 0,
+        flag_mask: 0,
+        flag_value: 0,
+        name_query: vec![],
+    })
+}
+
+/// An `ephyra_fun` module with local fun table entries for `spawn_fun_opt`:
+/// fun 0 is a 0-arity closure with one freeze variable, fun 1 has arity 1
+/// and one freeze variable (spawned through `erlang:apply/2`), and fun 2 is
+/// a 0-arity function without freeze variables.
+pub fn nif_local_fun_pack() -> Vec<u8> {
+    let beam = encode_module_table_case(&ModuleTableCase {
+        atoms: vec![b"ephyra_fun".to_vec(), b"f".to_vec()],
+        long_format: false,
+        imports: vec![],
+        exports: vec![],
+        locals: None,
+        funs: Some(vec![
+            [2, 1, 0, 0, 1, 0],
+            [2, 2, 0, 1, 1, 0],
+            [2, 0, 0, 2, 0, 0],
+        ]),
+        labels_count: 1,
+        code_labels: vec![0],
+        corruption: None,
+    });
+    encode_avmpack(&AvmPackCase {
+        sections: vec![AvmPackSection {
+            name: b"ephyra_fun.beam".to_vec(),
             flags: 2,
             data: beam,
         }],
@@ -15943,6 +16019,8 @@ pub fn open_port_case_support(case: &BifCase) -> bool {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
                     BifArg::Big(_)
                     | BifArg::Fun(_)
+                    | BifArg::LocalFun { .. }
+                    | BifArg::UnresolvedFun { .. }
                     | BifArg::JitStream(_)
                     | BifArg::ConstBinary(_) => false,
                 })
@@ -16301,7 +16379,11 @@ pub fn spawn_case_support(case: &BifCase) -> bool {
             ) && call.args.len() == bif_arity(&call.name)
                 && call.args.iter().enumerate().all(|(index, arg)| match arg {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
-                    BifArg::Fun(_) => call.name == "erlang:spawn_opt/2" && index == 0,
+                    BifArg::Fun(_)
+                    | BifArg::LocalFun { .. }
+                    | BifArg::UnresolvedFun { .. } => {
+                        call.name == "erlang:spawn_opt/2" && index == 0
+                    }
                     _ => false,
                 })
         })

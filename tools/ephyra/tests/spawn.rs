@@ -14,8 +14,8 @@
 //!   provides one generated connection handle for valid requests.
 
 use atomvm_ephyra::{
-    compare_term_values, encode_bif_calls, ffi, nif_erlang_pack, nif_probe_pack,
-    parse_compare_desc_prefix, spawn_cases, BifArg, BifCall, BifCase, CompareTerm,
+    compare_term_values, encode_bif_calls, ffi, nif_erlang_pack, nif_local_fun_pack,
+    nif_probe_pack, parse_compare_desc_prefix, spawn_cases, BifArg, BifCall, BifCase, CompareTerm,
 };
 use std::cmp::Ordering;
 
@@ -299,6 +299,7 @@ struct State {
     probe_loaded: bool,
     erlang_pack: bool,
     erlang_apply_export: bool,
+    fun_pack: bool,
     dist_handle_created: bool,
     next_pid: u32,
     ref_ticks: u64,
@@ -311,6 +312,7 @@ impl State {
             probe_loaded: false,
             erlang_pack: false,
             erlang_apply_export: false,
+            fun_pack: false,
             dist_handle_created: false,
             next_pid: 2,
             ref_ticks,
@@ -361,6 +363,8 @@ impl State {
                     self.erlang_apply_export = true;
                 } else if *bytes == nif_erlang_pack(false) {
                     self.erlang_pack = true;
+                } else if *bytes == nif_local_fun_pack() {
+                    self.fun_pack = true;
                 } else {
                     panic!("unexpected AVM pack");
                 }
@@ -377,6 +381,9 @@ impl State {
                     }
                     b"erlang" if self.erlang_pack => {
                         Ok(tuple(vec![atom("module"), atom("erlang")]))
+                    }
+                    b"ephyra_fun" if self.fun_pack => {
+                        Ok(tuple(vec![atom("module"), atom("ephyra_fun")]))
                     }
                     _ => Ok(tuple(vec![atom("error"), atom("embedded")])),
                 }
@@ -430,14 +437,25 @@ impl State {
                 let [fun, BifArg::Term(options)] = call.args.as_slice() else {
                     return Err("badarg");
                 };
-                if !matches!(fun, BifArg::Fun(_)) {
-                    return Err("badarg");
-                }
                 if !matches!(options, CompareTerm::Nil | CompareTerm::List(..)) {
                     return Err("badarg");
                 }
                 let options = spawn_options(options)?;
-                if !self.erlang_pack || !self.erlang_apply_export {
+                let uses_apply = match fun {
+                    BifArg::Fun(_) => true,
+                    BifArg::LocalFun {
+                        module,
+                        index,
+                        free,
+                    } if module.as_slice() == b"ephyra_fun" => match (*index, free.len()) {
+                        (0, 1) | (2, 0) => false,
+                        (1, 1) => true,
+                        _ => return Err("badarg"),
+                    },
+                    BifArg::UnresolvedFun { .. } => return Err("badarg"),
+                    _ => return Err("badarg"),
+                };
+                if uses_apply && (!self.erlang_pack || !self.erlang_apply_export) {
                     return Err("undef");
                 }
                 let id = self.next_pid;
@@ -603,4 +621,97 @@ fn spawn_monitor_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected out_of_memory, got {other:?}"),
     }
+}
+
+fn local_fun_pack_calls() -> Vec<BifCall> {
+    let options = list(vec![CompareTerm::Tuple(vec![
+        atom("name"),
+        atom("funpack"),
+    ])]);
+    vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(nif_local_fun_pack())),
+                BifArg::Term(options),
+            ],
+        ),
+        BifCall::new("code:ensure_loaded/1", vec![BifArg::atom(b"ephyra_fun")]),
+    ]
+}
+
+#[test]
+fn spawn_opt_local_fun_paths() {
+    let mut calls = local_fun_pack_calls();
+    // Fun 0 is a 0-arity closure with one freeze variable.
+    calls.push(BifCall::new(
+        "erlang:spawn_opt/2",
+        vec![
+            BifArg::LocalFun {
+                module: b"ephyra_fun".to_vec(),
+                index: 0,
+                free: vec![CompareTerm::Int(42)],
+            },
+            BifArg::Term(CompareTerm::Nil),
+        ],
+    ));
+    // Fun 2 has no freeze variables.
+    calls.push(BifCall::new(
+        "erlang:spawn_opt/2",
+        vec![
+            BifArg::LocalFun {
+                module: b"ephyra_fun".to_vec(),
+                index: 2,
+                free: vec![],
+            },
+            BifArg::Term(list(vec![atom("monitor")])),
+        ],
+    ));
+    // Fun 1 has arity 1 and one freeze variable, so it goes through
+    // erlang:apply/2 and needs the erlang module with apply/2.
+    let erlang_options = list(vec![CompareTerm::Tuple(vec![
+        atom("name"),
+        atom("erlang"),
+    ])]);
+    calls.push(BifCall::new(
+        "atomvm:add_avm_pack_binary/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(nif_erlang_pack(true))),
+            BifArg::Term(erlang_options),
+        ],
+    ));
+    calls.push(BifCall::new(
+        "code:ensure_loaded/1",
+        vec![BifArg::atom(b"erlang")],
+    ));
+    calls.push(BifCall::new(
+        "erlang:spawn_opt/2",
+        vec![
+            BifArg::LocalFun {
+                module: b"ephyra_fun".to_vec(),
+                index: 1,
+                free: vec![CompareTerm::Int(7)],
+            },
+            BifArg::Term(CompareTerm::Nil),
+        ],
+    ));
+    check(&BifCase { ref_ticks: 0, calls });
+}
+
+#[test]
+fn spawn_opt_unresolved_local_fun_raises_badarg() {
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "erlang:spawn_opt/2",
+            vec![
+                BifArg::UnresolvedFun {
+                    module: b"ephyra_fun".to_vec(),
+                    index: 0,
+                    arity: 0,
+                },
+                BifArg::Term(CompareTerm::Nil),
+            ],
+        )],
+    });
 }

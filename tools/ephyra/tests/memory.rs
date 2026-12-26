@@ -63,6 +63,7 @@ fn estimate_model(term: &CompareTerm) -> u64 {
         }
         CompareTerm::Float(_) => 2,
         CompareTerm::Ref(_) => 2,
+        CompareTerm::Fun(_) => 4,
         CompareTerm::DistHandle => 4,
         CompareTerm::ExternalPid => {
             if std::mem::size_of::<usize>() == 8 {
@@ -114,6 +115,24 @@ fn memory_copy_and_estimate_match_model(term: CompareTerm) {
     assert!(exact_equal(&original, &term), "original term={term:?}");
     assert!(exact_equal(&copied, &term), "copied term={term:?}");
     assert_eq!(estimate, estimate_model(&term), "term={term:?}");
+}
+
+#[test]
+fn function_reference_estimate_and_copy() {
+    let arity = 3;
+    let term = CompareTerm::Fun(arity);
+    let (original, estimate, copied) = run_memory(&term);
+    assert_eq!(estimate, 4);
+    assert_eq!(original, copied);
+    assert_eq!(
+        original,
+        CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_fun".to_vec()),
+            CompareTerm::Atom(b"erlang".to_vec()),
+            CompareTerm::Atom(b"self".to_vec()),
+            CompareTerm::Int(i64::from(arity)),
+        ])
+    );
 }
 
 #[test]

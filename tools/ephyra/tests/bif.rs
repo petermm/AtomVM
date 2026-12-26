@@ -149,6 +149,9 @@ fn encode(arg: &BifArg) -> Vec<u8> {
             atom("self"),
             CompareTerm::Int(*arity as i64),
         ])),
+        BifArg::LocalFun { .. } | BifArg::UnresolvedFun { .. } => {
+            unreachable!("local fun arguments are only used by the spawn tests")
+        }
         BifArg::JitStream(size) => {
             let mut out = vec![16];
             out.extend_from_slice(&size.to_le_bytes());
@@ -305,7 +308,10 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         BifArg::Term(term) => term.clone(),
         BifArg::Big(value) if value.neg => CompareTerm::Int(i64::MIN),
         BifArg::Big(_) => CompareTerm::Int(i64::MAX),
-        BifArg::Fun(_) | BifArg::JitStream(_) => unreachable!("compared before"),
+        BifArg::Fun(_)
+        | BifArg::LocalFun { .. }
+        | BifArg::UnresolvedFun { .. }
+        | BifArg::JitStream(_) => unreachable!("compared before"),
         BifArg::ConstBinary(bytes) => CompareTerm::Binary(bytes.clone()),
     };
     let before_fun = |arg: &BifArg| {
@@ -3716,6 +3722,15 @@ fn check(case: &BifCase) {
                 BifArg::Term(term) => insert_atoms(term, &mut atoms),
                 BifArg::Fun(_) => {
                     atoms.insert(b"self".to_vec());
+                }
+                BifArg::LocalFun { module, free, .. } => {
+                    atoms.insert(module.clone());
+                    for term in free {
+                        insert_atoms(term, &mut atoms);
+                    }
+                }
+                BifArg::UnresolvedFun { module, .. } => {
+                    atoms.insert(module.clone());
                 }
                 BifArg::Big(_) | BifArg::JitStream(_) | BifArg::ConstBinary(_) => {}
             }

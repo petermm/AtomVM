@@ -5,17 +5,18 @@
 //! The subtle cases are the integer predicates: immediates are the i64
 //! range shifted right by 4, so sign/uint8 predicates only see immediate
 //! integers, boxed integers are the complement, and int32/int64 range
-//! predicates span both representations. Descriptors cannot build functions
-//! or refc binaries, so those predicates are constant.
+//! predicates span both representations. Descriptors can also build
+//! function references and refc binaries, so those predicates are modeled
+//! explicitly.
 
 use atomvm_ephyra::{
     encode_term_query_ops, ffi, term_query_cases, CompareTerm, TermQueryCase, TermQueryOp,
     TQ_IS_ANY_INTEGER, TQ_IS_ATOM, TQ_IS_BINARY, TQ_IS_BITSTRING, TQ_IS_BOXED, TQ_IS_BOXED_INTEGER,
-    TQ_IS_FLOAT, TQ_IS_HEAP_BINARY, TQ_IS_INT, TQ_IS_INT32, TQ_IS_INT64, TQ_IS_INTEGER, TQ_IS_LIST,
-    TQ_IS_LOCAL_PID, TQ_IS_LOCAL_PID_OR_PORT, TQ_IS_LOCAL_PORT, TQ_IS_LOCAL_REFERENCE, TQ_IS_MAP,
-    TQ_IS_NEG_BOXED_INTEGER, TQ_IS_NEG_INT, TQ_IS_NIL, TQ_IS_NONEMPTY_LIST, TQ_IS_NON_NEG_INT,
-    TQ_IS_PID, TQ_IS_PORT, TQ_IS_POS_BOXED_INTEGER, TQ_IS_POS_INT, TQ_IS_REFERENCE,
-    TQ_IS_REFC_BINARY, TQ_IS_SUB_BINARY, TQ_IS_TUPLE, TQ_IS_UINT8,
+    TQ_IS_FLOAT, TQ_IS_FUNCTION, TQ_IS_HEAP_BINARY, TQ_IS_INT, TQ_IS_INT32, TQ_IS_INT64,
+    TQ_IS_INTEGER, TQ_IS_LIST, TQ_IS_LOCAL_PID, TQ_IS_LOCAL_PID_OR_PORT, TQ_IS_LOCAL_PORT,
+    TQ_IS_LOCAL_REFERENCE, TQ_IS_MAP, TQ_IS_NEG_BOXED_INTEGER, TQ_IS_NEG_INT, TQ_IS_NIL,
+    TQ_IS_NONEMPTY_LIST, TQ_IS_NON_NEG_INT, TQ_IS_PID, TQ_IS_PORT, TQ_IS_POS_BOXED_INTEGER,
+    TQ_IS_POS_INT, TQ_IS_REFERENCE, TQ_IS_REFC_BINARY, TQ_IS_SUB_BINARY, TQ_IS_TUPLE, TQ_IS_UINT8,
 };
 
 const IMMEDIATE_MIN: i64 = -(1i64 << 59);
@@ -129,6 +130,7 @@ fn predicate(kind: u8, term: &CompareTerm) -> bool {
         CompareTerm::Tuple(_) => matches!(kind, TQ_IS_TUPLE | TQ_IS_BOXED),
         CompareTerm::List(_, _) => matches!(kind, TQ_IS_NONEMPTY_LIST | TQ_IS_LIST),
         CompareTerm::Map(_) => matches!(kind, TQ_IS_MAP | TQ_IS_BOXED),
+        CompareTerm::Fun(_) => matches!(kind, TQ_IS_FUNCTION | TQ_IS_BOXED),
         CompareTerm::DistHandle => matches!(kind, TQ_IS_BOXED),
         CompareTerm::ExternalPid => matches!(kind, TQ_IS_PID | TQ_IS_BOXED),
         CompareTerm::ExternalRef => matches!(kind, TQ_IS_REFERENCE | TQ_IS_BOXED),
@@ -176,6 +178,23 @@ fn term_queries_match_model(case: TermQueryCase) {
 
 fn int(value: i64) -> CompareTerm {
     CompareTerm::Int(value)
+}
+
+#[test]
+fn function_predicates_match_model() {
+    for term in [CompareTerm::Fun(0), CompareTerm::Fun(4)] {
+        let ops = (0..=TQ_IS_MAP)
+            .map(|kind| TermQueryOp::Predicate {
+                kind,
+                term: term.clone(),
+            })
+            .collect::<Vec<_>>();
+        let case = TermQueryCase { ops };
+        let results = run_ops(&case);
+        for (op, actual) in case.ops.iter().zip(results.iter()) {
+            assert_eq!(actual, &expected(op), "op={op:?}");
+        }
+    }
 }
 
 #[test]

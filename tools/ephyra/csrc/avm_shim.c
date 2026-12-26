@@ -7628,10 +7628,13 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 //   name length u8, name, flags u8, argument count u8, arguments
 // Bit 0 of flags is the fail label; bit 1 denies heap growth during the call.
 // Arguments are term descriptors, AVM_SHIM_BIF_DESC_FUN and an arity, for
-// fun erlang:self/Arity, or AVM_SHIM_BIF_DESC_JIT_STREAM and a u16le size, for
-// a fresh jit_stream_mmap stream. The heap of the process has no free term when
-// the BIF is called, so that one that needs more memory than it asked for
-// writes past the end of the heap. Each call appends:
+// fun erlang:self/Arity, AVM_SHIM_BIF_DESC_LOCAL_FUN and a module name, fun
+// index and freeze variables for a local fun of a loaded module,
+// AVM_SHIM_BIF_DESC_UNRESOLVED_FUN and a module name, fun index and arity for
+// a local fun of a module that was not loaded, or AVM_SHIM_BIF_DESC_JIT_STREAM
+// and a u16le size, for a fresh jit_stream_mmap stream. The heap of the process
+// has no free term when the BIF is called, so that one that needs more memory
+// than it asked for writes past the end of the heap. Each call appends:
 //   0 and the result, 1 and the reason of the error, 2 when the BIF failed
 //   with a fail label, or 3 when it also raised with a fail label
 //   1 if a call that should not keep memory did not free it, 0 otherwise
@@ -7641,6 +7644,8 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 #define AVM_SHIM_BIF_DESC_FUN 13
 #define AVM_SHIM_BIF_DESC_JIT_STREAM 16
 #define AVM_SHIM_BIF_DESC_CONST_BINARY 17
+#define AVM_SHIM_BIF_DESC_LOCAL_FUN 18
+#define AVM_SHIM_BIF_DESC_UNRESOLVED_FUN 19
 #define AVM_SHIM_BIF_MAX_ARGS 4
 
 // Number of blocks allocated and not freed by the current thread during a call.
@@ -7815,6 +7820,32 @@ static bool avm_shim_bif_step(
                 return false;
             }
             scan += bin_size;
+        } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_LOCAL_FUN) {
+            scan++;
+            uint8_t module_len, index, n_free;
+            if (!avm_shim_take_u8(&scan, end, &module_len)
+                || (size_t) (end - scan) < (size_t) module_len + 2) {
+                return false;
+            }
+            scan += module_len;
+            if (!avm_shim_take_u8(&scan, end, &index) || !avm_shim_take_u8(&scan, end, &n_free)
+                || n_free > 8 || !avm_shim_add_heap_bound(&heap_words, BOXED_FUN_SIZE + n_free)) {
+                return false;
+            }
+            for (uint8_t j = 0; j < n_free; j++) {
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
+                    return false;
+                }
+            }
+        } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_UNRESOLVED_FUN) {
+            scan++;
+            uint8_t module_len;
+            if (!avm_shim_take_u8(&scan, end, &module_len)
+                || (size_t) (end - scan) < (size_t) module_len + 2
+                || !avm_shim_add_heap_bound(&heap_words, BOXED_FUN_SIZE + 3)) {
+                return false;
+            }
+            scan += module_len + 2;
         } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
             return false;
         }
@@ -7856,6 +7887,67 @@ static bool avm_shim_bif_step(
                 return false;
             }
             *p += bin_size;
+        } else if (**p == AVM_SHIM_BIF_DESC_LOCAL_FUN) {
+            *p += 1;
+            uint8_t module_len, index, n_free;
+            if (!avm_shim_take_u8(p, end, &module_len)
+                || (size_t) (end - *p) < (size_t) module_len + 2) {
+                return false;
+            }
+            const uint8_t *module_name = *p;
+            *p += module_len;
+            if (!avm_shim_take_u8(p, end, &index) || !avm_shim_take_u8(p, end, &n_free) || n_free > 8) {
+                return false;
+            }
+            term module_atom = globalcontext_insert_atom_maybe_copy(glb, module_name, module_len, true);
+            if (term_is_invalid_term(module_atom)) {
+                return false;
+            }
+            Module *mod = globalcontext_get_loaded_module(glb, term_to_atom_index(module_atom));
+            if (IS_NULL_PTR(mod) || index >= module_get_funs_count(mod)) {
+                return false;
+            }
+            term free_terms[8];
+            for (uint8_t j = 0; j < n_free; j++) {
+                free_terms[j] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
+                if (term_is_invalid_term(free_terms[j])) {
+                    return false;
+                }
+            }
+            size_t size = BOXED_FUN_SIZE + n_free;
+            term *boxed_value = memory_heap_alloc(&ctx->heap, size);
+            boxed_value[0] = ((size - 1) << 6) | TERM_BOXED_FUN;
+            boxed_value[1] = (term) mod;
+            boxed_value[2] = term_from_int(index);
+            for (uint8_t j = 0; j < n_free; j++) {
+                boxed_value[3 + j] = free_terms[j];
+            }
+            ctx->x[i] = ((term) boxed_value) | TERM_PRIMARY_BOXED;
+        } else if (**p == AVM_SHIM_BIF_DESC_UNRESOLVED_FUN) {
+            *p += 1;
+            uint8_t module_len, index, arity;
+            if (!avm_shim_take_u8(p, end, &module_len)
+                || (size_t) (end - *p) < (size_t) module_len + 2) {
+                return false;
+            }
+            const uint8_t *module_name = *p;
+            *p += module_len;
+            if (!avm_shim_take_u8(p, end, &index) || !avm_shim_take_u8(p, end, &arity)) {
+                return false;
+            }
+            term module_atom = globalcontext_insert_atom_maybe_copy(glb, module_name, module_len, true);
+            if (term_is_invalid_term(module_atom)) {
+                return false;
+            }
+            size_t size = BOXED_FUN_SIZE + 3;
+            term *boxed_value = memory_heap_alloc(&ctx->heap, size);
+            boxed_value[0] = ((size - 1) << 6) | TERM_BOXED_FUN;
+            boxed_value[1] = module_atom;
+            boxed_value[2] = term_from_int(index);
+            boxed_value[3] = term_from_int(arity);
+            boxed_value[4] = term_from_int(0);
+            boxed_value[5] = term_from_int(0);
+            ctx->x[i] = ((term) boxed_value) | TERM_PRIMARY_BOXED;
         } else {
             ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
             if (term_is_invalid_term(ctx->x[i])) {
