@@ -12620,7 +12620,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 189] = [
+pub const NIF_NAMES: [&str; 190] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -12729,6 +12729,7 @@ pub const NIF_NAMES: [&str; 189] = [
     "erlang:monotonic_time/0",
     "erlang:monotonic_time/1",
     "erlang:nif_error/1",
+    "erlang:open_port/2",
     "erlang:pid_to_list/1",
     "erlang:port_to_list/1",
     "erlang:process_flag/2",
@@ -13989,6 +13990,51 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             gen_bif_any(g)
         }],
         "erlang:pid_to_list/1" => vec![BifArg::Term(CompareTerm::Pid(g.int(0u32..=0x0FFF_FFFF)))],
+        "erlang:open_port/2" => {
+            let name = match g.index(12) {
+                0..=4 => {
+                    let drivers: [&[u8]; 6] = [b"echo", b"console", b"socket", b"unknown", b"", b"ec\0ho"];
+                    let driver = (*g.pick(&drivers)).to_vec();
+                    CompareTerm::Tuple(vec![type_atom(b"spawn"), CompareTerm::Binary(driver)])
+                }
+                5..=6 => {
+                    let drivers: [&[u8]; 3] = [b"echo", b"console", b"socket"];
+                    let driver = *g.pick(&drivers);
+                    let bytes = driver.iter().map(|&b| CompareTerm::Int(b as i64)).collect();
+                    CompareTerm::Tuple(vec![
+                        type_atom(b"spawn"),
+                        nif_list(bytes, gen_nif_tail(g)),
+                    ])
+                }
+                7 => CompareTerm::Tuple(vec![
+                    CompareTerm::Int(1),
+                    CompareTerm::Binary(b"echo".to_vec()),
+                ]),
+                8 => CompareTerm::Tuple(vec![type_atom(b"spawn")]),
+                9 => CompareTerm::Tuple(vec![type_atom(b"spawn"), type_atom(b"echo")]),
+                10 => {
+                    let bad = if g.bool_with(0.5) {
+                        vec![CompareTerm::Int(256)]
+                    } else {
+                        vec![CompareTerm::Int(101), CompareTerm::Int(-1)]
+                    };
+                    CompareTerm::Tuple(vec![type_atom(b"spawn"), nif_list(bad, CompareTerm::Nil)])
+                }
+                _ => CompareTerm::Int(1),
+            };
+            let opts = match g.index(10) {
+                0..=4 => CompareTerm::Nil,
+                5 => nif_list(vec![type_atom(b"binary")], CompareTerm::Nil),
+                6 => CompareTerm::Map(vec![]),
+                7 => CompareTerm::Map(vec![(type_atom(b"foo"), CompareTerm::Int(1))]),
+                8 => CompareTerm::Bitstring {
+                    bytes: vec![0xaa],
+                    bits: 3,
+                },
+                _ => type_atom(b"bad"),
+            };
+            vec![BifArg::Term(name), BifArg::Term(opts)]
+        }
         "erlang:port_to_list/1" => vec![BifArg::Term(CompareTerm::Port(g.int(0u32..=0x0FFF_FFFF)))],
         "erlang:ref_to_list/1" => vec![BifArg::Term(CompareTerm::Ref(draw_u64(g)))],
         "erlang:binary_to_atom/1" | "erlang:binary_to_existing_atom/1" => gen_bif_args(g, name),
@@ -14326,6 +14372,12 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             "code:all_loaded/0",
             "erlang:loaded/0",
         ];
+        // open_port creates a live process id, which the stateful calls do not model.
+        let nif_names: Vec<&str> = NIF_NAMES
+            .iter()
+            .copied()
+            .filter(|name| *name != "erlang:open_port/2")
+            .collect();
         let names = if g.bool_with(0.2) {
             &process_calls[..]
         } else if g.bool_with(0.2) {
@@ -14333,7 +14385,7 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
         } else if g.bool_with(0.35) {
             &ets_calls[..]
         } else {
-            &NIF_NAMES[..]
+            &nif_names[..]
         };
         let calls = (0..count)
             .map(|_| {
@@ -14350,6 +14402,36 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
             ref_ticks: 0,
             calls,
         }
+    })
+    .with_shrink(shrink_bif_case)
+}
+
+pub fn open_port_case_support(case: &BifCase) -> bool {
+    case.calls.len() <= 6
+        && case.calls.iter().all(|call| {
+            call.name == "erlang:open_port/2"
+                && call.args.len() == 2
+                && call.args.iter().all(|arg| match arg {
+                    BifArg::Term(term) => bif_list_len(term) <= 256,
+                    BifArg::Big(_) | BifArg::Fun(_) => false,
+                })
+        })
+}
+
+#[ephyra::generator(open_port_case_support)]
+pub fn open_port_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let count = g.int(1usize..=6);
+        let calls = (0..count)
+            .map(|_| {
+                let mut args = gen_nif_args(g, "erlang:open_port/2");
+                if g.bool_with(0.1) {
+                    args[0] = BifArg::Term(CompareTerm::Float(1.5f64.to_bits()));
+                }
+                BifCall::new("erlang:open_port/2", args)
+            })
+            .collect();
+        BifCase { ref_ticks: 0, calls }
     })
     .with_shrink(shrink_bif_case)
 }

@@ -25,6 +25,7 @@
  * pointers and scalar values.
  */
 
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -7558,6 +7559,9 @@ static bool avm_shim_bif_step(
 bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, uint8_t *out,
     size_t out_cap, size_t *out_len)
 {
+    // A failed dlopen keeps an allocation the first time (macOS dyld), as when
+    // open_port is called with an unknown driver.
+    dlopen("./avm_ephyra_missing_port_driver.so", RTLD_NOW);
     GlobalContext *glb = globalcontext_new();
     if (IS_NULL_PTR(glb)) {
         return false;

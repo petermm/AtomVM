@@ -18,8 +18,8 @@
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
 use atomvm_ephyra::{
     bif_cases, compare_term_values, default_atom_names, encode_bif_big, encode_bif_calls,
-    encode_compare_desc, ffi, nif_cases, registered_bif_names, BifArg, BifCall, BifCase, CompareTerm,
-    LiteralSpec, BIF_MAX_INT_LIMBS, NIF_NAMES,
+    encode_compare_desc, ffi, nif_cases, open_port_cases, registered_bif_names, BifArg, BifCall,
+    BifCase, CompareTerm, LiteralSpec, BIF_MAX_INT_LIMBS, NIF_NAMES,
 };
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -883,6 +883,8 @@ struct Process {
     tables: Vec<EtsTable>,
     dictionary: Vec<(CompareTerm, CompareTerm)>,
     online_schedulers: usize,
+    /// The id of the last context created.
+    last_process_id: u32,
 }
 
 fn model(
@@ -1438,6 +1440,30 @@ fn model(
             }
             _ => error("badarg"),
         },
+        "open_port/2" => {
+            let BifArg::Term(Tuple(name)) = &args[0] else {
+                return error("badarg");
+            };
+            let opts_ok = matches!(&args[1], BifArg::Term(List(..) | Map(..) | Nil));
+            if name.len() != 2 || !opts_ok {
+                return error("badarg");
+            }
+            let bytes = match &name[1] {
+                Binary(bytes) => bytes.clone(),
+                term @ (List(..) | Nil) => match term_iodata(term) {
+                    Some(bytes) => bytes,
+                    None => return error("badarg"),
+                },
+                _ => return error("badarg"),
+            };
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if matches!(&bytes[..end], b"echo" | b"console" | b"socket") {
+                process.last_process_id += 1;
+                value(Port(process.last_process_id))
+            } else {
+                error("badarg")
+            }
+        }
         "process_flag/2" => match bool_of(&args[1]) {
             Some(flag) if args[0] == BifArg::atom(b"trap_exit") => {
                 boolean(std::mem::replace(&mut process.trap_exit, flag))
@@ -2728,16 +2754,21 @@ fn fold_iodata(
     }
 }
 
-/// Bytes of a binary or an iolist.
-fn iodata(arg: &BifArg) -> Option<Vec<u8>> {
-    let BifArg::Term(term) = arg else {
-        return None;
-    };
+/// Bytes of a term that is a binary or an iolist.
+fn term_iodata(term: &CompareTerm) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     fold_iodata(term, &mut |bytes, bits| {
         (bits % 8 == 0).then(|| out.extend_from_slice(bytes))
     })?;
     Some(out)
+}
+
+/// Bytes of a binary or an iolist.
+fn iodata(arg: &BifArg) -> Option<Vec<u8>> {
+    let BifArg::Term(term) = arg else {
+        return None;
+    };
+    term_iodata(term)
 }
 
 /// One pattern or a list of them, that must not be empty.
@@ -2901,6 +2932,7 @@ fn check(case: &BifCase) {
         tables: Vec::new(),
         dictionary: Vec::new(),
         online_schedulers: atomvm_ephyra::online_processors(),
+        last_process_id: 1,
     };
     // Run the reference formatter first. Darwin's printf caches allocations
     // depending on both value and precision, even when the output is too long.
@@ -2989,6 +3021,11 @@ impl Drop for PackFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[ephyra::test(gen = open_port_cases())]
+fn open_ports_match_model(case: BifCase) {
+    check(&case);
 }
 
 #[ephyra::test(gen = nif_cases())]
@@ -3214,6 +3251,65 @@ fn assert_process_info_size(result: &CompareTerm, key: &str) {
     };
     let minimum = if key == "stack_size" { 0 } else { 1 };
     assert!(value >= minimum, "process_info({key}) = {value}");
+}
+
+#[test]
+fn open_port_names_and_options() {
+    let name = |driver: CompareTerm| {
+        BifArg::Term(CompareTerm::Tuple(vec![atom("spawn"), driver]))
+    };
+    let nil = || BifArg::Term(CompareTerm::Nil);
+    let call = |port_name: BifArg, opts: BifArg| {
+        BifCall::new("erlang:open_port/2", vec![port_name, opts])
+    };
+    let char_list = |bytes: &[u8]| {
+        CompareTerm::List(
+            bytes.iter().map(|&b| CompareTerm::Int(b as i64)).collect(),
+            Box::new(CompareTerm::Nil),
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(name(CompareTerm::Binary(b"echo".to_vec())), nil()),
+            call(
+                name(CompareTerm::Binary(b"console".to_vec())),
+                BifArg::Term(CompareTerm::Map(vec![])),
+            ),
+            call(
+                name(CompareTerm::Binary(b"socket".to_vec())),
+                BifArg::Term(CompareTerm::List(
+                    vec![atom("binary")],
+                    Box::new(CompareTerm::Nil),
+                )),
+            ),
+            call(name(CompareTerm::Binary(b"echo\0ho".to_vec())), nil()),
+            call(name(char_list(b"echo")), nil()),
+            call(
+                BifArg::Term(CompareTerm::Tuple(vec![
+                    CompareTerm::Int(1),
+                    CompareTerm::Binary(b"echo".to_vec()),
+                ])),
+                nil(),
+            ),
+            call(name(CompareTerm::Binary(b"unknown".to_vec())), nil()),
+            call(name(CompareTerm::Binary(b"".to_vec())), nil()),
+            call(name(atom("echo")), nil()),
+            call(
+                name(CompareTerm::List(
+                    vec![CompareTerm::Int(101), CompareTerm::Int(256)],
+                    Box::new(CompareTerm::Nil),
+                )),
+                nil(),
+            ),
+            call(name(CompareTerm::Binary(b"echo".to_vec())), BifArg::atom(b"bad")),
+            call(
+                BifArg::Term(CompareTerm::Tuple(vec![atom("spawn")])),
+                nil(),
+            ),
+            call(BifArg::Term(CompareTerm::Int(1)), nil()),
+        ],
+    });
 }
 
 #[test]

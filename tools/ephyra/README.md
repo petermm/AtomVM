@@ -265,7 +265,10 @@ existing C test suite.
   Scheduler flag calls update the online scheduler count used by later calls.
   Display strings check devices and
   character data. Console print calls check binaries, iodata, nested lists,
-  improper tails and invalid terms. Process info calls cover every key,
+  improper tails and invalid terms. Open port calls check the port name
+  tuple, binary and iolist driver names including embedded NULs, list and
+  map options, the echo, console and socket drivers, unknown drivers and
+  the port ids they allocate. Process info calls cover every key,
   including the heap, stack and memory sizes and an empty stacktrace, return
   `[]` for an empty request and `undefined` for dead processes, and return
   `out_of_memory` when the heap cannot grow.
