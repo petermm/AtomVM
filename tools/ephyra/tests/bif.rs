@@ -5453,6 +5453,64 @@ fn open_port_names_and_options() {
 }
 
 #[test]
+fn monitor_out_of_memory_when_heap_cannot_grow() {
+    let monitor = |object_type: &[u8], target: CompareTerm, options: Vec<CompareTerm>| {
+        let mut call = BifCall::new(
+            "erlang:monitor/3",
+            vec![
+                BifArg::atom(object_type),
+                BifArg::Term(target),
+                BifArg::Term(list(options, CompareTerm::Nil)),
+            ],
+        );
+        call.deny_growth = true;
+        call
+    };
+    let alias = |mode: &str| CompareTerm::Tuple(vec![atom("alias"), atom(mode)]);
+    let open_echo = BifCall::new(
+        "erlang:open_port/2",
+        vec![
+            BifArg::Term(CompareTerm::Tuple(vec![
+                atom("spawn"),
+                CompareTerm::Binary(b"echo".to_vec()),
+            ])),
+            BifArg::Term(CompareTerm::Nil),
+        ],
+    );
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            monitor(b"process", CompareTerm::Pid(1), vec![]),
+            monitor(
+                b"process",
+                CompareTerm::Pid(2),
+                vec![alias("explicit_unalias")],
+            ),
+            open_echo,
+            monitor(
+                b"port",
+                CompareTerm::Port(2),
+                vec![alias("reply_demonitor")],
+            ),
+        ],
+    });
+    let error = |result: &CallResult| match &result.outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    };
+    error(&results[0]);
+    assert!(!results[0].leaked);
+    error(&results[1]);
+    assert!(!results[1].leaked);
+    assert!(matches!(results[2].outcome, Outcome::Value(_)));
+    error(&results[3]);
+    assert!(!results[3].leaked);
+}
+
+#[test]
 fn process_info_all_keys() {
     let pid = BifArg::Term(CompareTerm::Pid(1));
     for key in ["heap_size", "total_heap_size", "stack_size", "memory"] {
