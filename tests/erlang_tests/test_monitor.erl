@@ -408,6 +408,12 @@ test_monitor_demonitor_flush_info_false() ->
 test_monitor_self() ->
     Ref = monitor(process, self()),
     false = demonitor(Ref, [info]),
+    {links, Links} = process_info(self(), links),
+    true = link(self()),
+    true = link(self()),
+    {links, Links} = process_info(self(), links),
+    true = unlink(self()),
+    {links, Links} = process_info(self(), links),
     ok.
 
 test_monitor_demonitor_from_other() ->
