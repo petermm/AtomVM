@@ -6407,6 +6407,52 @@ fn system_info_keys() {
 }
 
 #[test]
+fn float_format_options_accept_short_and_reject_unknown_or_non_integer() {
+    let call = |opts: CompareTerm| {
+        BifCall::new(
+            "erlang:float_to_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Float(1.5f64.to_bits())),
+                BifArg::Term(opts),
+            ],
+        )
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(list(vec![atom("short")], CompareTerm::Nil)),
+            call(list(
+                vec![CompareTerm::Tuple(vec![
+                    atom("decimals"),
+                    atom("bad"),
+                ])],
+                CompareTerm::Nil,
+            )),
+            call(list(
+                vec![CompareTerm::Tuple(vec![atom("bogus"), CompareTerm::Int(1)])],
+                CompareTerm::Nil,
+            )),
+        ],
+    });
+    match &results[0].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(CompareTerm::Binary(b"1.5".to_vec())));
+        }
+        other => panic!("expected a binary, got {other:?}"),
+    }
+    for result in &results[1..] {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
