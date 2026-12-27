@@ -206,6 +206,7 @@ term external_term_to_binary(Context *ctx, term t)
     int size_in_terms = term_binary_heap_size(len);
     if (UNLIKELY(memory_ensure_free(ctx, size_in_terms) != MEMORY_GC_OK)) {
         fprintf(stderr, "Unable to ensure %i free words in heap\n", size_in_terms);
+        free(buf);
         return term_invalid_term();
     }
     //

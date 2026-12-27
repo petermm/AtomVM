@@ -595,6 +595,32 @@ static void test_unique_integer_boxed_heap_growth(void)
     globalcontext_destroy(glb);
 }
 
+static void test_external_term_to_binary_oom(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    assert(memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    ctx->has_max_heap_size = 1;
+    ctx->max_heap_size = 0;
+
+    // Under LeakSanitizer/leaks this catches the temporary buffer leaked on OOM.
+    term res = external_term_to_binary(ctx, term_from_int(42));
+    assert(term_is_invalid_term(res));
+
+    ctx->has_max_heap_size = 0;
+    res = external_term_to_binary(ctx, term_from_int(42));
+    assert(!term_is_invalid_term(res));
+    assert(term_is_binary(res));
+    assert(term_binary_size(res) == 3);
+    static const uint8_t expected[3] = { 131, 97, 42 };
+    assert(memcmp(term_binary_data(res), expected, sizeof(expected)) == 0);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -608,6 +634,7 @@ int main(int argc, char **argv)
     test_intn_is_uint64();
     test_int64_parse_ascii_buf_trailing_invalid();
     test_unique_integer_boxed_heap_growth();
+    test_external_term_to_binary_oom();
 
     return EXIT_SUCCESS;
 }
