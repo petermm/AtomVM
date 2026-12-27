@@ -6546,6 +6546,30 @@ fn display_prints_term_and_returns_true() {
 }
 
 #[test]
+fn jit_backend_module_reports_host_architecture() {
+    let expected = match std::env::consts::ARCH {
+        "x86_64" => "jit_x86_64",
+        "aarch64" => "jit_aarch64",
+        "arm" => "jit_arm32",
+        "riscv32" => "jit_riscv32",
+        "riscv64" => "jit_riscv64",
+        "wasm32" => "jit_wasm32",
+        arch => panic!("unexpected architecture {arch}"),
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new("jit:backend_module/0", vec![])],
+    });
+    match &results[0].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom(expected)));
+        }
+        other => panic!("expected {expected}, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
