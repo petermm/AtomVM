@@ -46,9 +46,14 @@ static EventListener *otp_socket_event_handler(GlobalContext *glb, EventListener
 static void otp_socket_nif_init(GlobalContext *global)
 {
     OTPSocketGlobalData.global = global;
-    queue_init(&OTPSocketGlobalData.queue, sizeof(struct LWIPEvent), EVENT_QUEUE_LEN);
+    if (UNLIKELY(!queue_init(&OTPSocketGlobalData.queue, sizeof(struct LWIPEvent), EVENT_QUEUE_LEN))) {
+        AVM_ABORT();
+    }
 
     EventListener *network_listener = malloc(sizeof(EventListener));
+    if (IS_NULL_PTR(network_listener)) {
+        AVM_ABORT();
+    }
 
     network_listener->handler = otp_socket_event_handler;
     network_listener->queue = &OTPSocketGlobalData.queue;

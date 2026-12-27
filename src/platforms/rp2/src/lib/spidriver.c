@@ -39,10 +39,8 @@
 // #define ENABLE_TRACE
 #include "trace.h"
 
-#define NUM_SPI_INSTANCES 2
-
 static ErlNifResourceType *spi_resource_type;
-static bool spi_in_use[NUM_SPI_INSTANCES];
+static bool spi_in_use[NUM_SPIS];
 
 struct SPIResource
 {
@@ -76,7 +74,7 @@ static term nif_spi_init(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(argv[1], term_is_integer);
 
     int peripheral = term_to_int(argv[0]);
-    if (UNLIKELY(peripheral < 0 || peripheral >= NUM_SPI_INSTANCES)) {
+    if (UNLIKELY(peripheral < 0 || peripheral >= (int) NUM_SPIS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
     if (UNLIKELY(spi_in_use[peripheral])) {
@@ -87,7 +85,7 @@ static term nif_spi_init(Context *ctx, int argc, term argv[])
     }
 
     uint baudrate = (uint) term_to_int(argv[1]);
-    spi_inst_t *inst = (peripheral == 0) ? spi0 : spi1;
+    spi_inst_t *inst = spi_get_instance((uint) peripheral);
 
     uint actual_baudrate = spi_init(inst, baudrate);
     spi_in_use[peripheral] = true;

@@ -190,7 +190,8 @@ static Context *usb_cdc_driver_create_port(GlobalContext *global, term opts)
     }
 
     struct USBCDCData *cdc_data = malloc(sizeof(struct USBCDCData));
-    if (IS_NULL_PTR(cdc_data)) {
+    if (IS_NULL_PTR(cdc_data) || UNLIKELY(!queue_init(&cdc_data->rxqueue, sizeof(uint32_t), EVENT_QUEUE_LEN))) {
+        free(cdc_data);
         SMP_MUTEX_UNLOCK(s_open_lock);
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         return NULL;
@@ -199,6 +200,7 @@ static Context *usb_cdc_driver_create_port(GlobalContext *global, term opts)
 #ifndef AVM_NO_SMP
     cdc_data->reader_lock = smp_mutex_create();
     if (IS_NULL_PTR(cdc_data->reader_lock)) {
+        queue_free(&cdc_data->rxqueue);
         free(cdc_data);
         SMP_MUTEX_UNLOCK(s_open_lock);
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
@@ -211,13 +213,13 @@ static Context *usb_cdc_driver_create_port(GlobalContext *global, term opts)
 #ifndef AVM_NO_SMP
         smp_mutex_destroy(cdc_data->reader_lock);
 #endif
+        queue_free(&cdc_data->rxqueue);
         free(cdc_data);
         SMP_MUTEX_UNLOCK(s_open_lock);
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         return NULL;
     }
 
-    queue_init(&cdc_data->rxqueue, sizeof(uint32_t), EVENT_QUEUE_LEN);
     cdc_data->listener.handler = usb_cdc_listener_handler;
     cdc_data->listener.queue = &cdc_data->rxqueue;
     cdc_data->global = global;

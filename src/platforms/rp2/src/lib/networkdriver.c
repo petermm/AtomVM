@@ -644,15 +644,19 @@ static EventListener *network_events_handler(GlobalContext *glb, EventListener *
     return listener;
 }
 
-static void init_driver_data(GlobalContext *glb)
+static bool init_driver_data(GlobalContext *glb)
 {
-    driver_data = calloc(1, sizeof(struct NetworkDriverData));
-    driver_data->global = glb;
-    queue_init(&driver_data->queue, sizeof(struct NetworkDriverEvent), EVENT_QUEUE_LEN);
-
-    driver_data->listener.handler = network_events_handler;
-    driver_data->listener.queue = &driver_data->queue;
-    sys_register_listener(glb, &driver_data->listener);
+    struct NetworkDriverData *data = calloc(1, sizeof(struct NetworkDriverData));
+    if (IS_NULL_PTR(data) || UNLIKELY(!queue_init(&data->queue, sizeof(struct NetworkDriverEvent), EVENT_QUEUE_LEN))) {
+        free(data);
+        return false;
+    }
+    data->global = glb;
+    data->listener.handler = network_events_handler;
+    data->listener.queue = &data->queue;
+    driver_data = data;
+    sys_register_listener(glb, &data->listener);
+    return true;
 }
 
 static void start_network(Context *ctx, term pid, term ref, term config)
@@ -663,8 +667,9 @@ static void start_network(Context *ctx, term pid, term ref, term config)
         return;
     }
 
-    if (driver_data == NULL) {
-        init_driver_data(ctx->global);
+    if (driver_data == NULL && !init_driver_data(ctx->global)) {
+        port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM));
+        return;
     }
     driver_data->owner_process_id = term_to_local_process_id(pid);
     driver_data->ref_ticks = term_to_ref_ticks(ref);

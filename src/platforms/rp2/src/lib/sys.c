@@ -195,12 +195,14 @@ static void usb_init(void)
 void sys_init_platform(GlobalContext *glb)
 {
     struct RP2PlatformData *platform = malloc(sizeof(struct RP2PlatformData));
+    if (IS_NULL_PTR(platform) || UNLIKELY(!queue_init(&platform->event_queue, sizeof(queue_t *), EVENT_QUEUE_LEN))) {
+        AVM_ABORT();
+    }
     glb->platform_data = platform;
 #ifndef AVM_NO_SMP
     mutex_init(&platform->event_poll_mutex);
     cond_init(&platform->event_poll_cond);
 #endif
-    queue_init(&platform->event_queue, sizeof(queue_t *), EVENT_QUEUE_LEN);
 
 #ifdef HAVE_PLATFORM_ATOMIC_H
     atomic_init();

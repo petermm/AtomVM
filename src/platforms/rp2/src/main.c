@@ -184,8 +184,7 @@ static void __attribute__((noreturn)) reset_to_bootsel(void)
         ;
     }
 #else
-    // Let the UART console drain
-    sleep_ms(100);
+    stdio_flush();
 #endif
     reset_usb_boot(0, 0);
 }
