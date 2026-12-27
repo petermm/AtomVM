@@ -47,7 +47,7 @@
 
 -behaviour(uart_hal).
 
--export([enable_rx/1, read_buffer/2]).
+-export([enable_rx/1, read_buffer/2, write_available/3]).
 
 %% High-level API (uart_hal behaviour)
 -export([
@@ -226,6 +226,8 @@ read(Pid, Timeout) ->
 %% @param   Data iodata to write
 %% @returns `ok'
 %% @doc     Write data to the UART.
+%%          Waits until all bytes enter the transmit FIFO without blocking
+%%          the scheduler while the FIFO is full.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec write(UART :: uart(), Data :: iodata()) -> ok | {error, Reason :: term()}.
@@ -475,9 +477,28 @@ handle_request(Resource, read) ->
 handle_request(Resource, {read, Timeout}) ->
     {reply, read_until(Resource, erlang:monotonic_time(millisecond) + Timeout)};
 handle_request(Resource, {write, Data}) ->
-    Bin = erlang:iolist_to_binary(Data),
-    ?MODULE:write_blocking(Resource, Bin),
+    write_pending(Resource, erlang:iolist_to_binary(Data), 0),
     {reply, ok}.
+
+%% @private
+write_available(_Resource, _Data, _Offset) ->
+    erlang:nif_error(undefined).
+
+%% @private
+write_pending(_Resource, Data, Offset) when Offset =:= byte_size(Data) ->
+    ok;
+write_pending(Resource, Data, Offset) ->
+    case ?MODULE:write_available(Resource, Data, Offset) of
+        0 ->
+            % Retry if the platform event queue dropped the interrupt.
+            receive
+                uart_ready -> ok
+            after 10 -> ok
+            end,
+            write_pending(Resource, Data, Offset);
+        Sent ->
+            write_pending(Resource, Data, Offset + Sent)
+    end.
 
 %% @private
 enable_rx(_Resource) ->

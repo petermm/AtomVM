@@ -48,6 +48,7 @@ static ErlNifResourceType *uart_resource_type;
 struct UARTReceiver
 {
     int32_t waiter;
+    int32_t writer;
     size_t count;
     uint8_t bytes[RX_BUFFER_SIZE];
 };
@@ -75,7 +76,7 @@ static void drain_fifo(uart_inst_t *inst, struct UARTReceiver *rx)
     }
 }
 
-static void uart_rx_irq(uint index)
+static void uart_irq(uint index)
 {
     int32_t waiter = INVALID_PROCESS_ID;
     critical_section_enter_blocking(&serial.lock);
@@ -83,14 +84,16 @@ static void uart_rx_irq(uint index)
     if (owner && owner->rx) {
         struct UARTReceiver *rx = owner->rx;
         drain_fifo(owner->uart_inst, rx);
-        if (rx->count == RX_BUFFER_SIZE) {
-            // Leave further bytes in the FIFO so hardware RTS can apply backpressure.
-            uart_set_irqs_enabled(owner->uart_inst, false, false);
+        if (rx->writer != INVALID_PROCESS_ID && uart_is_writable(owner->uart_inst)) {
+            waiter = rx->writer;
+            rx->writer = INVALID_PROCESS_ID;
         }
-        if (rx->count) {
+        // Both directions notify the same high-level UART server.
+        if (rx->count && rx->waiter != INVALID_PROCESS_ID) {
             waiter = rx->waiter;
             rx->waiter = INVALID_PROCESS_ID;
         }
+        uart_set_irqs_enabled(owner->uart_inst, rx->count < RX_BUFFER_SIZE, rx->writer != INVALID_PROCESS_ID);
     }
     critical_section_exit(&serial.lock);
     if (waiter != INVALID_PROCESS_ID) {
@@ -98,17 +101,17 @@ static void uart_rx_irq(uint index)
     }
 }
 
-static void uart0_rx_irq(void)
+static void uart0_irq(void)
 {
-    uart_rx_irq(0);
+    uart_irq(0);
 }
 
-static void uart1_rx_irq(void)
+static void uart1_irq(void)
 {
-    uart_rx_irq(1);
+    uart_irq(1);
 }
 
-static const irq_handler_t handlers[NUM_UARTS] = { uart0_rx_irq, uart1_rx_irq };
+static const irq_handler_t handlers[NUM_UARTS] = { uart0_irq, uart1_irq };
 
 static EventListener *uart_events(GlobalContext *global, EventListener *listener)
 {
@@ -265,7 +268,7 @@ static term nif_uart_read_buffer(Context *ctx, int argc, term argv[])
     memcpy(bytes, rx->bytes, count);
     rx->count = 0;
     if (count == RX_BUFFER_SIZE) {
-        uart_set_irqs_enabled(resource->uart_inst, true, false);
+        uart_set_irqs_enabled(resource->uart_inst, true, rx->writer != INVALID_PROCESS_ID);
     }
     critical_section_exit(&serial.lock);
     if (!count && wait) {
@@ -367,6 +370,35 @@ static term nif_uart_set_hw_flow(Context *ctx, int argc, term argv[])
     uart_set_hw_flow(rsrc_obj->uart_inst, cts, rts);
 
     return OK_ATOM;
+}
+
+static term nif_uart_write_available(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct UARTResource *resource;
+    VALIDATE_VALUE(argv[1], term_is_binary);
+    VALIDATE_VALUE(argv[2], term_is_integer);
+    size_t offset = term_to_int(argv[2]);
+    size_t len = term_binary_size(argv[1]);
+    if (!get_uart_resource(ctx, argv[0], &resource) || offset >= len) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    const uint8_t *data = (const uint8_t *) term_binary_data(argv[1]);
+    critical_section_enter_blocking(&serial.lock);
+    struct UARTReceiver *rx = resource->rx;
+    if (!rx) {
+        critical_section_exit(&serial.lock);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    // Limit time under the IRQ lock to one FIFO. Never wait for CTS here.
+    size_t sent = 0;
+    while (sent < 32 && offset + sent < len && uart_is_writable(resource->uart_inst)) {
+        uart_get_hw(resource->uart_inst)->dr = data[offset + sent++];
+    }
+    rx->writer = sent ? INVALID_PROCESS_ID : ctx->process_id;
+    uart_set_irqs_enabled(resource->uart_inst, rx->count < RX_BUFFER_SIZE, !sent);
+    critical_section_exit(&serial.lock);
+    return term_from_int(sent);
 }
 
 static term nif_uart_write_blocking(Context *ctx, int argc, term argv[])
@@ -661,6 +693,10 @@ static const struct Nif uart_set_hw_flow_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_uart_set_hw_flow
 };
+static const struct Nif uart_write_available_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_uart_write_available
+};
 static const struct Nif uart_write_blocking_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_uart_write_blocking
@@ -783,6 +819,9 @@ static const struct Nif *uart_nif_get_nif(const char *nifname)
     if (strcmp("set_hw_flow/3", rest) == 0) {
         TRACE("Resolved uart nif %s ...\n", nifname);
         return &uart_set_hw_flow_nif;
+    }
+    if (strcmp("write_available/3", rest) == 0) {
+        return &uart_write_available_nif;
     }
     if (strcmp("write_blocking/2", rest) == 0) {
         TRACE("Resolved uart nif %s ...\n", nifname);

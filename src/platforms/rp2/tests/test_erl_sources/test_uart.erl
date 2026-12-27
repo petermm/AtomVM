@@ -18,6 +18,8 @@ start() ->
     Start = erlang:monotonic_time(millisecond),
     {error, timeout} = uart:read(UART, 20),
     true = erlang:monotonic_time(millisecond) - Start >= 19,
+    ok = uart:write(UART, <<>>),
+    ok = uart:write(UART, [<<0>>, lists:seq(1, 64), <<255>>]),
     ok = uart:close(UART),
     ok = gpio:deinit(4),
     ok = gpio:deinit(5).
