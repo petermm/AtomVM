@@ -25,14 +25,15 @@
 %% (General Purpose Input and Output) pins on the RP2 platform.
 %%
 %% The port-based API (start/0, open/0, read/2, set_direction/3, set_level/3)
-%% is implemented as a wrapper around NIFs. Interrupt functions (set_int/3,4
-%% and remove_int/2) are not supported on this platform and return
-%% `{error, not_supported}'.
+%% is implemented as a wrapper around NIFs. Interrupt messages require
+%% firmware built with AVM_RP2_GPIO_IRQ=ON.
 %% @end
 %%-----------------------------------------------------------------------------
 -module(gpio).
 
 -behaviour(gpio_hal).
+
+-export([configure_interrupt/3]).
 
 -export([
     start/0,
@@ -105,7 +106,7 @@ start() ->
 %%-----------------------------------------------------------------------------
 -spec open() -> gpio().
 open() ->
-    Pid = spawn(fun gpio_loop/0),
+    Pid = spawn(fun() -> gpio_loop([]) end),
     register(gpio, Pid),
     Pid.
 
@@ -117,8 +118,11 @@ open() ->
 %%-----------------------------------------------------------------------------
 -spec close(GPIO :: gpio()) -> ok | {error, Reason :: atom()} | error.
 close(GPIO) ->
+    call(GPIO, {close}).
+
+call(GPIO, Request) ->
     Ref = make_ref(),
-    GPIO ! {'$call', {self(), Ref}, {close}},
+    GPIO ! {'$call', {self(), Ref}, Request},
     receive
         {Ref, Result} -> Result
     after 5000 ->
@@ -189,38 +193,45 @@ set_level(_GPIO, Pin, Level) ->
 %% @param   GPIO pid that was returned from `gpio:start/0'
 %% @param   Pin number of the pin to set the interrupt on
 %% @param   Trigger is the state that will trigger an interrupt
-%% @returns {error, not_supported}
-%% @doc     Not supported on RP2.
+%% @doc     Send `{gpio_interrupt, Pin}' to the caller on the selected trigger.
+%%          `high' and `low' report an already active level once, then each
+%%          transition into that level. `none' disables the interrupt.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec set_int(GPIO :: gpio(), Pin :: pin(), Trigger :: trigger()) ->
-    {error, not_supported}.
-set_int(_GPIO, _Pin, _Trigger) ->
-    {error, not_supported}.
+    ok | {error, atom()}.
+set_int(GPIO, Pin, Trigger) ->
+    set_int(GPIO, Pin, Trigger, self()).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO pid that was returned from `gpio:start/0'
 %% @param   Pin number of the pin to set the interrupt on
 %% @param   Trigger is the state that will trigger an interrupt
 %% @param   Pid is the process that will receive the interrupt message
-%% @returns {error, not_supported}
-%% @doc     Not supported on RP2.
+%% @doc     Send interrupts to Pid instead of the caller. A new subscription
+%%          replaces the previous one for the same pin. The driver removes
+%%          the subscription when Pid exits or the driver closes.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec set_int(GPIO :: gpio(), Pin :: pin(), Trigger :: trigger(), Pid :: pid()) ->
-    {error, not_supported}.
-set_int(_GPIO, _Pin, _Trigger, _Pid) ->
-    {error, not_supported}.
+    ok | {error, atom()}.
+set_int(GPIO, Pin, Trigger, Pid) when is_pid(Pid) ->
+    call(GPIO, {interrupt, Pin, Trigger, Pid});
+set_int(_, _, _, _) ->
+    {error, badarg}.
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO pid that was returned from `gpio:start/0'
 %% @param   Pin number of the pin to remove the interrupt
-%% @returns {error, not_supported}
-%% @doc     Not supported on RP2.
+%% @doc     Disable interrupts for a pin.
 %% @end
 %%-----------------------------------------------------------------------------
--spec remove_int(GPIO :: gpio(), Pin :: pin()) -> {error, not_supported}.
-remove_int(_GPIO, _Pin) ->
+-spec remove_int(GPIO :: gpio(), Pin :: pin()) -> ok | {error, atom()}.
+remove_int(GPIO, Pin) ->
+    set_int(GPIO, Pin, none).
+
+%% @private
+configure_interrupt(_Pin, _Trigger, _Ref) ->
     {error, not_supported}.
 
 %%-----------------------------------------------------------------------------
@@ -320,9 +331,53 @@ digital_read(_Pin) ->
     erlang:nif_error(undefined).
 
 %% @private
-gpio_loop() ->
+gpio_loop(Subscriptions) ->
     receive
+        {'$call', {From, Ref}, {interrupt, Pin, Trigger, Target}} when is_pid(Target) ->
+            Monitor = monitor(process, Target),
+            Result =
+                try
+                    gpio:configure_interrupt(Pin, Trigger, Monitor)
+                catch
+                    error:badarg -> {error, badarg}
+                end,
+            Next =
+                case Result of
+                    ok ->
+                        case lists:keyfind(Pin, 1, Subscriptions) of
+                            {_, Old, _} -> demonitor(Old, [flush]);
+                            false -> ok
+                        end,
+                        Rest = lists:keydelete(Pin, 1, Subscriptions),
+                        case Trigger of
+                            none ->
+                                demonitor(Monitor, [flush]),
+                                Rest;
+                            _ ->
+                                [{Pin, Monitor, Target} | Rest]
+                        end;
+                    _ ->
+                        demonitor(Monitor, [flush]),
+                        Subscriptions
+                end,
+            From ! {Ref, Result},
+            gpio_loop(Next);
+        {Monitor, Pin} when is_reference(Monitor) ->
+            case lists:keyfind(Pin, 1, Subscriptions) of
+                {Pin, Monitor, Target} -> Target ! {gpio_interrupt, Pin};
+                _ -> ok
+            end,
+            gpio_loop(Subscriptions);
+        {'DOWN', Monitor, process, _, _} ->
+            case lists:keyfind(Monitor, 2, Subscriptions) of
+                {Pin, _, _} -> gpio:configure_interrupt(Pin, none, Monitor);
+                false -> ok
+            end,
+            gpio_loop(lists:keydelete(Monitor, 2, Subscriptions));
         {'$call', {Pid, Ref}, {close}} ->
+            lists:foreach(
+                fun({Pin, M, _}) -> gpio:configure_interrupt(Pin, none, M) end, Subscriptions
+            ),
             unregister(gpio),
             Pid ! {Ref, ok}
     end.

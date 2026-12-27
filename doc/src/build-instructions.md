@@ -1144,6 +1144,21 @@ The default build configuration allows the device to be re-flashed with the `ato
 
 The 20 second default timeout for a USB serial connection can be changed using option `AVM_USB_WAIT_SECONDS`.  The device can also be configured to wait indefinitely for a serial connection using the option `AVM_WAIT_FOR_USB_CONNECT=on`.
 
+### Optional GPIO interrupts on RP2
+
+Build with `-DAVM_RP2_GPIO_IRQ=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Configure the input and pulls first. Use a bank 0 GPIO number, not a wireless chip pin or the radio wake pin.
+
+```erlang
+GPIO = gpio:start(),
+ok = gpio:init(2),
+ok = gpio:set_pin_pull(2, up),
+ok = gpio:set_int(GPIO, 2, falling),
+receive {gpio_interrupt, 2} -> ok end,
+ok = gpio:remove_int(GPIO, 2).
+```
+
+Use `rising`, `falling` or `both` for edges. `high` and `low` also report an already active level once. `gpio:set_int/4` takes a recipient PID as the last argument. Each pin has one recipient. Closing the driver or exiting the recipient removes the subscription. Events can be lost if the queue fills, so use this for notifications rather than pulse counting.
+
 ### Optional analog inputs on RP2
 
 Build the firmware with `-DAVM_RP2_ADC=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Each call takes one sample. Use GPIO numbers 26–29 on RP2040 and RP2350A, or 40–47 on RP2350B. Check which pins your board exposes. On Pico boards GPIO29 monitors VSYS, leaving GPIO26–28 for external inputs.

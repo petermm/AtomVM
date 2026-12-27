@@ -24,6 +24,12 @@
 #include <string.h>
 
 #include <hardware/gpio.h>
+#ifdef AVM_RP2_GPIO_IRQ
+#include "globalcontext.h"
+#include "memory.h"
+#include <hardware/irq.h>
+#include <pico/critical_section.h>
+#endif
 #ifdef LIB_PICO_CYW43_ARCH
 #include <pico/cyw43_arch.h>
 #endif
@@ -82,6 +88,124 @@ static const AtomStringIntPair pin_level_table[] = {
     SELECT_INT_DEFAULT(AtomVMRP2GPIOInvalid)
 };
 
+#ifdef AVM_RP2_GPIO_IRQ
+static const AtomStringIntPair triggers[] = {
+    { ATOM_STR("\x4", "none"), 0 },
+    { ATOM_STR("\x6", "rising"), GPIO_IRQ_EDGE_RISE },
+    { ATOM_STR("\x7", "falling"), GPIO_IRQ_EDGE_FALL },
+    { ATOM_STR("\x4", "both"), GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL },
+    { ATOM_STR("\x4", "high"), GPIO_IRQ_LEVEL_HIGH | GPIO_IRQ_EDGE_RISE },
+    { ATOM_STR("\x3", "low"), GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_EDGE_FALL },
+    SELECT_INT_DEFAULT(-1)
+};
+
+struct GPIOEvent
+{
+    uint64_t monitor;
+    int32_t driver;
+    uint pin;
+};
+
+static struct
+{
+    GlobalContext *global;
+    critical_section_t lock;
+    queue_t queue;
+    EventListener listener;
+    struct GPIOEvent subscriptions[NUM_BANK0_GPIOS];
+} interrupts;
+
+static void gpio_irq(uint pin, uint32_t events)
+{
+    critical_section_enter_blocking(&interrupts.lock);
+    struct GPIOEvent event = interrupts.subscriptions[pin];
+    // A held level would continuously retrigger. Leave its edge armed.
+    uint32_t levels = events & (GPIO_IRQ_LEVEL_LOW | GPIO_IRQ_LEVEL_HIGH);
+    if (levels) {
+        gpio_set_irq_enabled(pin, levels, false);
+    }
+    critical_section_exit(&interrupts.lock);
+    if (event.monitor) {
+        sys_try_post_listener_event_from_isr(interrupts.global, &interrupts.queue, &event);
+    }
+}
+
+static EventListener *gpio_events(GlobalContext *global, EventListener *listener)
+{
+    struct GPIOEvent event;
+    while (queue_try_remove(listener->queue, &event)) {
+        // The GPIO process drops queued events from obsolete subscriptions.
+        BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(2) + TERM_BOXED_REFERENCE_SHORT_SIZE, heap);
+        term msg = term_alloc_tuple(2, &heap);
+        term_put_tuple_element(msg, 0, term_from_ref_ticks(event.monitor, &heap));
+        term_put_tuple_element(msg, 1, term_from_int(event.pin));
+        globalcontext_send_message(global, event.driver, msg);
+        END_WITH_STACK_HEAP(heap, global);
+    }
+    return listener;
+}
+
+static void gpio_irq_init(GlobalContext *global)
+{
+    interrupts.global = global;
+    critical_section_init(&interrupts.lock);
+    if (!queue_init(&interrupts.queue, sizeof(struct GPIOEvent), EVENT_QUEUE_LEN)) {
+        AVM_ABORT();
+    }
+    interrupts.listener.handler = gpio_events;
+    interrupts.listener.queue = &interrupts.queue;
+    sys_register_listener(global, &interrupts.listener);
+    gpio_set_irq_callback(gpio_irq);
+    irq_set_enabled(IO_IRQ_BANK0, true);
+}
+
+static void configure_irq(uint pin, uint32_t mask, int32_t driver, uint64_t monitor)
+{
+    // NIFs may run on either scheduler. Only core 0 has the SDK callback.
+    io_rw_32 *enable = &get_core_irq_ctrl(0)->inte[pin / 8];
+    uint shift = 4 * (pin % 8);
+    critical_section_enter_blocking(&interrupts.lock);
+    if (interrupts.subscriptions[pin].monitor || mask) {
+        hw_clear_bits(enable, 0xfu << shift);
+        gpio_acknowledge_irq(pin, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL);
+        interrupts.subscriptions[pin] = (struct GPIOEvent){ mask ? monitor : 0, driver, pin };
+        hw_set_bits(enable, mask << shift);
+    }
+    critical_section_exit(&interrupts.lock);
+}
+
+static void gpio_irq_destroy(GlobalContext *global)
+{
+    for (uint pin = 0; pin < NUM_BANK0_GPIOS; pin++) {
+        configure_irq(pin, 0, 0, 0);
+    }
+    gpio_set_irq_callback(NULL);
+    sys_unregister_listener(global, &interrupts.listener);
+    queue_free(&interrupts.queue);
+    critical_section_deinit(&interrupts.lock);
+}
+
+static term nif_configure_interrupt(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_atom);
+    VALIDATE_VALUE(argv[2], term_is_local_reference);
+    uint pin = term_to_int(argv[0]);
+    int mask = interop_atom_term_select_int(triggers, argv[1], ctx->global);
+    if (pin >= NUM_BANK0_GPIOS || mask < 0) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+#ifdef LIB_PICO_CYW43_ARCH
+    if (pin == CYW43_PIN_WL_HOST_WAKE) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+#endif
+    configure_irq(pin, mask, ctx->process_id, term_to_ref_ticks(argv[2]));
+    return OK_ATOM;
+}
+#endif
+
 static term nif_gpio_init(Context *ctx, int argc, term argv[])
 {
     UNUSED(ctx);
@@ -106,6 +230,9 @@ static term nif_gpio_deinit(Context *ctx, int argc, term argv[])
     if (UNLIKELY(gpio_num >= NUM_BANK0_GPIOS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+#ifdef AVM_RP2_GPIO_IRQ
+    configure_irq(gpio_num, 0, 0, 0);
+#endif
     gpio_deinit(gpio_num);
     return OK_ATOM;
 }
@@ -283,6 +410,12 @@ static const struct Nif gpio_digital_read_nif = {
 
 const struct Nif *gpio_nif_get_nif(const char *nifname)
 {
+#ifdef AVM_RP2_GPIO_IRQ
+    if (strcmp("gpio:configure_interrupt/3", nifname) == 0) {
+        static const struct Nif configure = { .base.type = NIFFunctionType, .nif_ptr = nif_configure_interrupt };
+        return &configure;
+    }
+#endif
     if (strcmp("gpio:init/1", nifname) == 0 || strcmp("Elixir.GPIO:init/1", nifname) == 0) {
         TRACE("Resolved platform nif %s ...\n", nifname);
         return &gpio_init_nif;
@@ -314,4 +447,8 @@ const struct Nif *gpio_nif_get_nif(const char *nifname)
     return NULL;
 }
 
+#ifdef AVM_RP2_GPIO_IRQ
+REGISTER_NIF_COLLECTION(gpio, gpio_irq_init, gpio_irq_destroy, gpio_nif_get_nif)
+#else
 REGISTER_NIF_COLLECTION(gpio, NULL, NULL, gpio_nif_get_nif)
+#endif
