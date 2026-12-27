@@ -13,6 +13,8 @@ start() ->
     {ok, _} = network:start([
         {sta, [
             managed,
+            {ssid, "previous"},
+            {psk, "test-only"},
             {got_ip, fun(IpInfo) -> Self ! {got_ip, IpInfo} end}
         ]},
         {sntp, [
@@ -30,7 +32,7 @@ start() ->
          || #{ssid := Name, bssid := <<_:48>>, authmode := open, hidden := false} <- Networks,
             Name =:= <<"Wokwi-GUEST">>
         ],
-        ok = network:sta_connect([{ssid, SSID}]),
+        ok = network:sta_connect([{ssid, SSID}, {psk, ""}]),
         receive
             {got_ip, {IP, _, _}} when IP =/= {0, 0, 0, 0} ->
                 io:format("PICO_SIMTEST got_ip ~p~n", [IP])
@@ -49,6 +51,25 @@ start() ->
     after
         ok = network:stop()
     end,
+    ok = test_saved_station(),
     ok = network:wait_for_ap([{ssid, "AtomVM-test"}], 15000),
     io:format("PICO_SIMTEST ap_started~n"),
     ok = network:stop().
+
+test_saved_station() ->
+    {error, badarg} = pico:wifi_save_credentials(<<"Wokwi-GUEST">>, <<>>),
+    {error, badarg} = pico:wifi_save_credentials(<<"bad", 0>>, open),
+    case pico:wifi_connect_saved() of
+        {error, not_supported} ->
+            ok;
+        {error, not_found} ->
+            ok = pico:wifi_save_credentials(<<"Wokwi-GUEST">>, open),
+            try
+                {ok, _} = pico:wifi_connect_saved(),
+                ok = network:stop()
+            after
+                ok = pico:wifi_forget_credentials()
+            end,
+            {error, not_found} = pico:wifi_connect_saved(),
+            ok
+    end.

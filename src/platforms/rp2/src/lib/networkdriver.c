@@ -322,7 +322,9 @@ static term start_sta(term sta_config, GlobalContext *global)
         return BADARG_ATOM;
     }
     char *psk = NULL;
-    if (!term_is_invalid_term(pass_term)) {
+    // An explicit empty PSK clears the previous password on sta_connect/1.
+    if (!term_is_invalid_term(pass_term) && !term_is_nil(pass_term)
+        && !(term_is_binary(pass_term) && term_binary_size(pass_term) == 0)) {
         psk = interop_term_to_string(pass_term, &ok);
         if (UNLIKELY(!ok)) {
             free(ssid);

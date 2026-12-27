@@ -22,7 +22,11 @@ In STA mode, the ESP32 or the Pico W/Pico 2 W connect to an existing WiFi networ
 
 On Pico W and Pico 2 W, call `pico:wifi_set_power_management(performance)` after starting the station to select the SDK default, which saves power when idle. Use `aggressive` to trade throughput for power savings or `none` to disable power saving. The setting applies to the radio, not the CPU, and is not saved across restarts. `pico:wifi_get_power_management()` reads the mode from the radio and returns `error` if the station is inactive or the read fails.
 
-In this case, the input configuration should be a properties list containing a tuple of the form
+Pico W and Pico 2 W can save one station profile in NVS. Call `pico:wifi_save_credentials(SSID, Password)` once, then `pico:wifi_connect_saved()` on boot instead of `network:wait_for_sta/0`. Use a binary SSID (1–32 bytes) and a binary passphrase (8–63 bytes), both without NUL bytes, or the atom `open` instead of a passphrase. Normal connections never save credentials. `pico:wifi_forget_credentials()` removes the profile without stopping the network server. Stop the server with `network:stop()` to discard its current configuration.
+
+The profile occupies `network` / `wifi` in NVS. A missing profile returns `{error, not_found}`. With NVS disabled these calls return `{error, not_supported}`. `AVM_RP2_NVS=PLAINTEXT` leaves passwords readable in flash, including older snapshots after deletion. Use `AVM_RP2_NVS=OTP` with a provisioned key on RP2350 for encryption at rest. Avoid embedding passwords in application code.
+
+For explicit station settings, the input configuration should be a properties list containing a tuple of the form
 `{sta, <sta-properties>}`, where `<sta-properties>` is a property list containing configuration
 properties for the device in station mode.
 
@@ -315,10 +319,10 @@ Using the function [`network:sta_connect/0`](./apidocs/erlang/eavmlib/network.md
 start a connection to the last configured access point. To connect to a new access point use
 [`network:sta_connect/1`](./apidocs/erlang/eavmlib/network.md#sta_connect1) with either a proplist
 consisting of `[{ssid, NetworkName}, {psk, Password}, {dhcp_hostname, Hostname}]` (setting the
-hostname is optional, and `psk` is not required for unsecure networks), or a complete
+hostname is optional), or a complete
 `network_config()` consisting of `[sta_config(), sntp_config(), mdns_config()]`.
 
-This function is currently only supported on the ESP32 platform.
+On ESP32, Pico W and Pico 2 W, omitting `psk` keeps the previous password even when the SSID changes. To switch to an open network, explicitly clear it with `network:sta_connect([{ssid, NetworkName}, {psk, ""}])`. This changes the running configuration without modifying credentials saved in NVS.
 
 ## AP mode
 

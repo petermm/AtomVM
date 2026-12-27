@@ -49,6 +49,9 @@
     nvs_erase_key/2,
     nvs_erase_all/1,
     rtc_set_datetime/1,
+    wifi_save_credentials/2,
+    wifi_connect_saved/0,
+    wifi_forget_credentials/0,
     wifi_set_power_management/1,
     wifi_get_power_management/0,
     cyw43_arch_gpio_get/1,
@@ -201,6 +204,60 @@ nvs_erase_all(_Namespace) ->
 -spec rtc_set_datetime(Datetime :: calendar:datetime()) -> ok.
 rtc_set_datetime(_Datetime) ->
     erlang:nif_error(undefined).
+
+%% @doc Save one station profile in NVS. Use open only for an open network.
+%% PLAINTEXT builds store the password unencrypted. Saving does not connect.
+-spec wifi_save_credentials(binary(), binary() | open) -> ok | {error, atom()}.
+wifi_save_credentials(SSID, open) ->
+    save_profile(SSID, <<>>);
+wifi_save_credentials(SSID, Psk) when is_binary(Psk), byte_size(Psk) >= 8 ->
+    save_profile(SSID, Psk);
+wifi_save_credentials(_, _) ->
+    {error, badarg}.
+
+save_profile(SSID, Psk) ->
+    case valid_profile(SSID, Psk) of
+        true ->
+            try
+                pico:nvs_put_binary(network, wifi, <<(byte_size(SSID)), SSID/binary, Psk/binary>>)
+            catch
+                error:undef -> {error, not_supported}
+            end;
+        false ->
+            {error, badarg}
+    end.
+
+valid_profile(SSID, Psk) ->
+    is_binary(SSID) andalso byte_size(SSID) >= 1 andalso byte_size(SSID) =< 32 andalso
+        (Psk =:= <<>> orelse (byte_size(Psk) >= 8 andalso byte_size(Psk) =< 63)) andalso
+        binary:match(SSID, <<0>>) =:= nomatch andalso binary:match(Psk, <<0>>) =:= nomatch.
+
+%% @doc Start the network server with the saved station profile and wait for DHCP.
+-spec wifi_connect_saved() -> {ok, tuple()} | {error, term()}.
+wifi_connect_saved() ->
+    try pico:nvs_fetch_binary(network, wifi) of
+        {ok, <<Len, SSID:Len/binary, Psk/binary>>} ->
+            case valid_profile(SSID, Psk) of
+                false -> {error, corrupt};
+                true when Psk =:= <<>> -> network:wait_for_sta([{ssid, SSID}]);
+                true -> network:wait_for_sta([{ssid, SSID}, {psk, fun() -> Psk end}])
+            end;
+        {ok, _} ->
+            {error, corrupt};
+        {error, _} = Error ->
+            Error
+    catch
+        error:undef -> {error, not_supported}
+    end.
+
+%% @doc Remove the saved profile. Does not disconnect or securely erase flash.
+-spec wifi_forget_credentials() -> ok | {error, atom()}.
+wifi_forget_credentials() ->
+    try
+        pico:nvs_erase_key(network, wifi)
+    catch
+        error:undef -> {error, not_supported}
+    end.
 
 -type wifi_power_mode() :: none | aggressive | performance.
 
