@@ -7932,6 +7932,28 @@ fn binary_to_term_rejects_duplicate_map_keys() {
 }
 
 #[test]
+fn binary_copy_rejects_size_above_term_max_binary_size() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "binary:copy/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(vec![0; 8])),
+                BifArg::Term(CompareTerm::Int((1i64 << 59) - 1)),
+            ],
+        )],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
