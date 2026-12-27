@@ -6235,6 +6235,40 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn alias_rejects_priority_and_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut limited = BifCall::new("erlang:alias/0", vec![]);
+    limited.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:alias/1",
+                vec![BifArg::Term(list(
+                    vec![atom("priority")],
+                    CompareTerm::Nil,
+                ))],
+            ),
+            limited,
+        ],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("unsupported")));
+        }
+        other => panic!("expected unsupported, got {other:?}"),
+    }
+    match &results[1].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn monitor_rejects_tag_option_and_improper_option_tail() {
     let monitor = |options: CompareTerm| {
         BifCall::new(
