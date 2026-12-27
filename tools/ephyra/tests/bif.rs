@@ -6570,6 +6570,24 @@ fn jit_backend_module_reports_host_architecture() {
 }
 
 #[test]
+fn jit_variant_reports_pic_variant() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new("jit:variant/0", vec![])],
+    });
+    match &results[0].outcome {
+        Outcome::Value(value) => match parse_compare_desc(value) {
+            Some(CompareTerm::Int(variant)) => {
+                assert!(variant > 0 && variant % 2 == 1, "unexpected variant {variant}");
+            }
+            other => panic!("expected an integer variant, got {other:?}"),
+        },
+        other => panic!("expected an integer, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
