@@ -6528,6 +6528,24 @@ fn lists_subtract_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn display_prints_term_and_returns_true() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "erlang:display/1",
+            vec![BifArg::atom(b"ok")],
+        )],
+    });
+    match &results[0].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("true")));
+        }
+        other => panic!("expected true, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
