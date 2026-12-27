@@ -6407,6 +6407,53 @@ fn system_info_keys() {
 }
 
 #[test]
+fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"sysinfo_loaded".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let limited = |key: &[u8]| {
+        let mut call = BifCall::new("erlang:system_info/1", vec![BifArg::atom(key)]);
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"sysinfo_loaded"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            limited(b"machine"),
+            limited(b"system_architecture"),
+            limited(b"atomvm_version"),
+            limited(b"system_version"),
+            limited(b"refc_binary_info"),
+            limited(b"otp_release"),
+            BifCall::new("erlang:system_info/1", vec![BifArg::atom(b"machine")]),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    for result in &results[1..=6] {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+    }
+    assert!(matches!(results[7].outcome, Outcome::Value(_)));
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_flag_schedulers_online() {
     let key = BifArg::atom(b"schedulers_online");
     let processors = atomvm_ephyra::online_processors() as i64;
