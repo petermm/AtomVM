@@ -37,6 +37,24 @@ fn reference_format(value: f64, format: u32, precision: i32) -> String {
     String::from_utf8(buf[..len as usize].to_vec()).unwrap()
 }
 
+#[test]
+fn reference_format_handles_output_longer_than_float_buffer() {
+    let reference = reference_format(f64::MAX, FLOAT_FORMAT_DECIMALS, 30);
+    assert!(reference.len() >= DOUBLE_WRITE_BUF_LEN);
+    assert!(reference.starts_with("17976931348623157"));
+    let mut out = [0u8; FORMAT_BUF_LEN];
+    let len = unsafe {
+        ffi::avm_shim_double_write_to_ascii_buf(
+            f64::MAX,
+            FLOAT_FORMAT_DECIMALS as i32,
+            30,
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    assert_eq!(len, -1);
+}
+
 #[ephyra::test(gen = float_format_cases())]
 fn double_write_to_ascii_buf_matches_reference(case: FloatFormatCase) {
     let value = f64::from_bits(case.bits);

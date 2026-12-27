@@ -465,15 +465,21 @@ fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
         }
     }
     let mut buf = [0; 256];
-    let len = unsafe {
-        ffi::avm_shim_reference_format_double(
-            f64::from_bits(bits),
-            scientific.into(),
-            precision as i32,
-            buf.as_mut_ptr(),
-            buf.len(),
-        )
-    };
+    // Darwin's printf allocates one cache for a new precision and another for
+    // a new value and precision; both happen during the model run, before the
+    // checked call.
+    let mut len = 0;
+    for _ in 0..2 {
+        len = unsafe {
+            ffi::avm_shim_reference_format_double(
+                f64::from_bits(bits),
+                scientific.into(),
+                precision as i32,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+    }
     let mut text = String::from_utf8(buf[..usize::try_from(len).ok()?].to_vec()).unwrap();
     if compact && !scientific && precision > 0 {
         let end = text.trim_end_matches('0').len();
@@ -3505,8 +3511,9 @@ fn check(case: &BifCase) {
         online_schedulers: atomvm_ephyra::online_processors(),
         last_process_id: 1,
     };
-    // Run the reference formatter first. Darwin's printf caches allocations
-    // depending on both value and precision, even when the output is too long.
+    // Run the reference formatter first, with the same routine as float_utils.
+    // Its C locale and Darwin's printf caches allocate during the model run,
+    // even when the output is too long.
     let mut outcomes = Vec::with_capacity(case.calls.len());
     for call in &case.calls {
         for arg in &call.args {

@@ -810,15 +810,26 @@ int avm_shim_double_write_to_ascii_buf(
 int avm_shim_reference_format_double(
     double value, int32_t scientific, int32_t precision, char *out, size_t out_len)
 {
-    char buf[512];
+    // Same routine and buffer size as float_utils, so its C locale and
+    // Darwin's printf caches are created during the model run, not the call.
+    char buf[DOUBLE_WRITE_TO_ASCII_BUF_LEN];
     int len;
     if (scientific) {
-        len = snprintf(buf, sizeof(buf), "%.*e", (int) precision, value);
+        len = unlocalized_snprintf(buf, sizeof(buf), "%.*e", (int) precision, value);
     } else {
-        len = snprintf(buf, sizeof(buf), "%.*f", (int) precision, value);
+        len = unlocalized_snprintf(buf, sizeof(buf), "%.*f", (int) precision, value);
     }
-    if (len < 0 || (size_t) len >= sizeof(buf)) {
+    if (len < 0) {
         return -1;
+    }
+    if ((size_t) len >= sizeof(buf)) {
+        len = scientific
+            ? unlocalized_snprintf(out, out_len, "%.*e", (int) precision, value)
+            : unlocalized_snprintf(out, out_len, "%.*f", (int) precision, value);
+        if (len < 0 || (size_t) len >= out_len) {
+            return -1;
+        }
+        return len;
     }
     if ((size_t) len + 1 > out_len) {
         return -1;
