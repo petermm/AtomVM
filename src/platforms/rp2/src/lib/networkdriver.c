@@ -104,6 +104,7 @@ struct NetworkDriverData
     int32_t owner_process_id;
     uint64_t ref_ticks;
     int link_status;
+    bool sntp_configured;
     char *sntp_hostname;
     int stas_count;
     uint8_t *stas_mac;
@@ -626,22 +627,25 @@ void sntp_set_system_time_us(unsigned long sec, unsigned long usec)
 
 static void setup_sntp(term sntp_config, GlobalContext *global)
 {
-    if (!term_is_invalid_term(interop_kv_get_value(sntp_config, host_atom, global))) {
+    term host = interop_kv_get_value(sntp_config, host_atom, global);
+    if (!term_is_invalid_term(host)) {
         int ok;
-        driver_data->sntp_hostname = interop_term_to_string(interop_kv_get_value(sntp_config, host_atom, global), &ok);
-        if (LIKELY(ok)) {
-            sntp_setoperatingmode(SNTP_OPMODE_POLL);
-            sntp_setservername(0, driver_data->sntp_hostname);
-            sntp_init();
-        } else {
+        driver_data->sntp_hostname = interop_term_to_string(host, &ok);
+        if (UNLIKELY(!ok)) {
             free(driver_data->sntp_hostname);
             driver_data->sntp_hostname = NULL;
+            return;
         }
-    } else {
-        sntp_setoperatingmode(SNTP_OPMODE_POLL);
-        sntp_servermode_dhcp(1);
-        sntp_init();
     }
+    cyw43_arch_lwip_begin();
+    sntp_setoperatingmode(SNTP_OPMODE_POLL);
+    if (driver_data->sntp_hostname) {
+        sntp_setservername(0, driver_data->sntp_hostname);
+    } else {
+        sntp_servermode_dhcp(1);
+    }
+    driver_data->sntp_configured = true;
+    cyw43_arch_lwip_end();
 }
 
 static void network_driver_netif_status_cb(struct netif *netif)
@@ -656,6 +660,11 @@ static void network_driver_netif_status_cb(struct netif *netif)
             event.type = NetworkDriverEventTypeSTAConnected;
             sys_try_post_listener_event_from_isr(driver_data->global, &driver_data->queue, &event);
         } else if (link_status == CYW43_LINK_UP) {
+            // Start after DHCP and reset the retry timer on reconnect.
+            if (driver_data->sntp_configured) {
+                sntp_stop();
+                sntp_init();
+            }
             struct NetworkDriverEvent event;
             event.type = NetworkDriverEventTypeGotIP;
             event.netif = netif;
@@ -854,6 +863,10 @@ static void start_network(Context *ctx, term pid, term ref, term config)
     // (i.e. atomvm-0123456789ab)
     bool managed = !term_is_invalid_term(sta_config) && interop_kv_get_value(sta_config, ATOM_STR("\x7", "managed"), ctx->global) == TRUE_ATOM;
     cyw43_arch_enable_sta_mode();
+    term sntp_config = interop_kv_get_value_default(config, sntp_atom, term_invalid_term(), ctx->global);
+    if (!term_is_invalid_term(sntp_config)) {
+        setup_sntp(sntp_config, ctx->global);
+    }
     if (!term_is_invalid_term(sta_config) && !managed) {
         term result_atom = start_sta(sta_config, ctx->global);
         if (result_atom != OK_ATOM) {
@@ -874,11 +887,6 @@ static void start_network(Context *ctx, term pid, term ref, term config)
             // We can disable sta mode now.
             cyw43_arch_disable_sta_mode();
         }
-    }
-
-    term sntp_config = interop_kv_get_value_default(config, sntp_atom, term_invalid_term(), ctx->global);
-    if (!term_is_invalid_term(sntp_config)) {
-        setup_sntp(sntp_config, ctx->global);
     }
 
     //
