@@ -6235,6 +6235,46 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn monitor_rejects_tag_option_and_improper_option_tail() {
+    let monitor = |options: CompareTerm| {
+        BifCall::new(
+            "erlang:monitor/3",
+            vec![
+                BifArg::atom(b"process"),
+                BifArg::Term(CompareTerm::Pid(2)),
+                BifArg::Term(options),
+            ],
+        )
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            monitor(list(
+                vec![CompareTerm::Tuple(vec![atom("tag"), atom("tagged")])],
+                CompareTerm::Nil,
+            )),
+            monitor(list(
+                vec![CompareTerm::Tuple(vec![
+                    atom("alias"),
+                    atom("explicit_unalias"),
+                ])],
+                atom("bad_tail"),
+            )),
+        ],
+    });
+    for (result, reason_atom) in results.iter().zip(["unsupported", "badarg"]) {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom(reason_atom)));
+            }
+            other => panic!("expected {reason_atom}, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
 fn process_flag_3_validates_pid_and_raises_badarg() {
     let call = |pid: CompareTerm, flag: CompareTerm, value: CompareTerm| {
         BifCall::new(
