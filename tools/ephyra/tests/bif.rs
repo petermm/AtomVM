@@ -4348,6 +4348,60 @@ fn maps_next_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn atom_to_binary_rejects_unencodable_latin1() {
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "erlang:atom_to_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Atom("λ".as_bytes().to_vec())),
+                BifArg::atom(b"latin1"),
+            ],
+        )],
+    });
+}
+
+#[test]
+fn atom_to_binary_reports_out_of_memory_when_heap_cannot_grow() {
+    let limited = |atom: CompareTerm, encoding: Option<&[u8]>| {
+        let mut args = vec![BifArg::Term(atom)];
+        if let Some(encoding) = encoding {
+            args.push(BifArg::atom(encoding));
+        }
+        let mut call = BifCall::new(
+            if encoding.is_some() {
+                "erlang:atom_to_binary/2"
+            } else {
+                "erlang:atom_to_binary/1"
+            },
+            args,
+        );
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            limited(atom("a"), None),
+            limited(
+                CompareTerm::Atom("λ".as_bytes().to_vec()),
+                Some(b"latin1"),
+            ),
+        ],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn garbage_collect_signals_another_process() {
     let pack_options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
