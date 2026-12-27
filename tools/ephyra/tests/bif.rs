@@ -6453,6 +6453,29 @@ fn float_format_options_accept_short_and_reject_unknown_or_non_integer() {
 }
 
 #[test]
+fn float_to_binary_reports_out_of_memory_when_heap_cannot_grow() {
+    let float = || BifArg::Term(CompareTerm::Float(1.5f64.to_bits()));
+    let mut call = BifCall::new("erlang:float_to_binary/1", vec![float()]);
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:float_to_binary/1", vec![float()]),
+            call,
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    match &results[1].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
