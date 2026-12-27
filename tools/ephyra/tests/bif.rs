@@ -4471,6 +4471,49 @@ fn os_getenv_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn atomvm_get_start_beam_reports_out_of_memory_when_heap_cannot_grow() {
+    let pack_call = |bytes: Vec<u8>, name: &str| {
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(bytes)),
+                BifArg::Term(list(
+                    vec![CompareTerm::Tuple(vec![atom("name"), atom(name)])],
+                    CompareTerm::Nil,
+                )),
+            ],
+        )
+    };
+    let limited = |name: &[u8]| {
+        let mut call = BifCall::new("atomvm:get_start_beam/1", vec![BifArg::atom(name)]);
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            pack_call(atomvm_ephyra::nif_minimal_avm_pack(), "empty"),
+            pack_call(atomvm_ephyra::nif_probe_pack(true), "startpack"),
+            limited(b"empty"),
+            limited(b"startpack"),
+            limited(b"missingpack"),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    for result in &results[2..] {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn garbage_collect_signals_another_process() {
     let pack_options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
