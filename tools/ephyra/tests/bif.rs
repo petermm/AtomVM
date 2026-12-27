@@ -7911,6 +7911,27 @@ fn monotonic_time_integer_unit_overflow_raises_badarg() {
 }
 
 #[test]
+fn binary_to_term_rejects_duplicate_map_keys() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "erlang:binary_to_term/1",
+            vec![BifArg::Term(CompareTerm::Binary(vec![
+                131, 116, 0, 0, 0, 2, 97, 1, 97, 10, 97, 1, 97, 20,
+            ]))],
+        )],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+        }
+        other => panic!("expected badarg, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
