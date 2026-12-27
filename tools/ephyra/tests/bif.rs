@@ -1286,7 +1286,7 @@ struct Process {
     node_name: Vec<u8>,
     creation: i64,
     trap_exit: bool,
-    group_leader: u32,
+    group_leader: CompareTerm,
     probe_packs: Vec<ProbePack>,
     probe_loaded: bool,
     loaded_modules: Vec<LoadedModule>,
@@ -1840,10 +1840,20 @@ fn model(
         }
         // The only process of the node
         "self/0" => value(Pid(1)),
-        "group_leader/0" => value(Pid(process.group_leader)),
+        "group_leader/0" => value(process.group_leader.clone()),
         "group_leader/2" => match args {
-            [BifArg::Term(Pid(leader)), BifArg::Term(Pid(1))] => {
-                process.group_leader = *leader;
+            [BifArg::Term(leader), BifArg::Term(Pid(1))] if matches!(leader, Pid(_)) => {
+                process.group_leader = leader.clone();
+                boolean(true)
+            }
+            [BifArg::Term(CompareTerm::ExternalPid), BifArg::Term(Pid(1))] => {
+                process.group_leader = Tuple(vec![
+                    Atom(b"ext_pid".to_vec()),
+                    Atom(b"ephyra@nohost".to_vec()),
+                    CompareTerm::Int(77),
+                    CompareTerm::Int(1),
+                    CompareTerm::Int(7),
+                ]);
                 boolean(true)
             }
             _ => error("badarg"),
@@ -3703,7 +3713,7 @@ fn check(case: &BifCase) {
         node_name: b"nonode@nohost".to_vec(),
         creation: 0,
         trap_exit: false,
-        group_leader: 1,
+        group_leader: CompareTerm::Pid(1),
         probe_packs: Vec::new(),
         probe_loaded: false,
         loaded_modules: Vec::new(),
@@ -7014,5 +7024,107 @@ fn ets_wrappers_report_allocation_failures() {
     }
     assert!(matches!(results[5].outcome, Outcome::Value(_)));
     assert!(matches!(results[6].outcome, Outcome::Value(_)));
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
+fn group_leader_copies_external_leader_and_reports_itself() {
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:group_leader/2",
+                vec![
+                    BifArg::Term(CompareTerm::ExternalPid),
+                    BifArg::Term(CompareTerm::Pid(1)),
+                ],
+            ),
+            BifCall::new("erlang:group_leader/0", vec![]),
+            BifCall::new(
+                "erlang:group_leader/2",
+                vec![
+                    BifArg::Term(CompareTerm::Pid(1)),
+                    BifArg::Term(CompareTerm::Pid(1)),
+                ],
+            ),
+            BifCall::new("erlang:group_leader/0", vec![]),
+        ],
+    });
+}
+
+#[test]
+fn group_leader_external_leader_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "erlang:group_leader/2",
+        vec![
+            BifArg::Term(CompareTerm::ExternalPid),
+            BifArg::Term(CompareTerm::Pid(1)),
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
+fn group_leader_updates_another_process_by_signal() {
+    let pack_options = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    );
+    let calls = vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+                BifArg::Term(pack_options),
+            ],
+        ),
+        BifCall::new(
+            "code:ensure_loaded/1",
+            vec![BifArg::atom(b"ephyra_probe")],
+        ),
+        BifCall::new(
+            "erlang:spawn_opt/4",
+            vec![
+                BifArg::atom(b"ephyra_probe"),
+                BifArg::atom(b"probe"),
+                BifArg::Term(list(vec![CompareTerm::Int(1)], CompareTerm::Nil)),
+                BifArg::Term(CompareTerm::Nil),
+            ],
+        ),
+        BifCall::new(
+            "erlang:group_leader/2",
+            vec![
+                BifArg::Term(CompareTerm::Pid(1)),
+                BifArg::Term(CompareTerm::Pid(2)),
+            ],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(CompareTerm::Pid(2)));
+        }
+        other => panic!("expected Pid(2), got {other:?}"),
+    }
+    match &results[3].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("true")));
+        }
+        other => panic!("expected true, got {other:?}"),
+    }
     assert!(results.iter().all(|result| !result.leaked));
 }
