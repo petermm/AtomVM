@@ -1165,7 +1165,7 @@ Use `rising`, `falling` or `both` for edges. `high` and `low` also report an alr
 
 ### Optional programmable I/O on RP2
 
-Configure the RP2 firmware with `-DAVM_RP2_PIO=ON` (default `OFF`). Building `AtomVM` then compiles the native driver and produces `libs/avm_pio/src/avm_pio.avm` in the RP2 build directory. This requires Erlang and rebar3. The archive contains the driver interface (`pio`), assembler (`pio_asm`), program builder (`pio_program`) and LED driver (`ws2812`).
+Configure the RP2 firmware with `-DAVM_RP2_PIO=ON` (default `OFF`). Building `AtomVM` then compiles the native driver and produces `libs/avm_pio/src/avm_pio.avm` in the RP2 build directory. This requires Erlang and rebar3. The archive contains the driver interface (`pio`), assembler (`pio_asm`), program builder (`pio_program`), LED driver (`ws2812`) and 1-Wire driver (`onewire`).
 
 The shared `atomvmlib-rp2.avm` contains no PIO modules. Pack `avm_pio.avm` with your application. The PIO examples do this automatically with `pack_uf2(pio_changes pio_changes avm_pio)`. For a standalone application, run these commands with `build` pointing to the PIO-enabled RP2 build and `main.beam` in the current directory:
 
@@ -1346,6 +1346,14 @@ Use 1–32 PIO v0 instructions. Write `nop`, `pull`, `push` or tuples such as `{
 `pio:open/2` requires `clock_hz`. Map `set_pins` and `out_pins` as `{Base, Count}`, and `in_base`, `jmp_pin` and `side_set_base` as GPIO numbers. Pins start as inputs unless listed in `outputs`. Reserve additional pins used by relative waits or multi-pin reads with `inputs => [{Base, Count}]`. Choose `{left | right, manual | {auto, 1..32}}` for `in_shift` and `out_shift` (default right, manual). Set `fifo_join` to `none`, `tx` or `rx`. Use only trusted programs and unused pins. PIO instructions can access pins beyond the declared mappings. Do not reconfigure these pins through other drivers.
 
 The machine starts disabled unless `enabled => true`. `pio:disable/1` pauses it. `pio:restart/1` clears FIFOs and shift counters and leaves it disabled at entry. `pio:info/1` reports the actual clock, allocation and FIFO levels. `pio:put/2` and `pio:get/1` transfer unsigned 32-bit words without waiting; they report `full`, `empty` or `disabled` in error tuples. Close promptly to release the pins, machine and program rather than waiting for garbage collection.
+
+#### 1-Wire and DS18B20 temperature
+
+Connect one DS18B20 with VDD to 3.3 V, GND to ground and DQ to GPIO6. Add a 4.7 kΩ resistor from DQ to 3.3 V. The driver only pulls low or releases the wire; it does not provide the strong pull-up needed for parasite power.
+
+Build and flash `pio_ds18b20.uf2` from `examples/erlang/rp2`. It uses Skip ROM (one sensor only), starts a conversion, waits 800 ms and checks completion. It reads all nine scratchpad bytes, checks the Dallas CRC-8 and prints the signed temperature in degrees Celsius once.
+
+Use `onewire:init(Pin)` to obtain `{ok, Bus}`. Keep transactions in one process. `onewire:reset(Bus)` returns `ok` for presence, `{error, no_presence}` for an idle bus or `{error, stuck_low}` if it stays low. Use `write_byte(Bus, Byte)` and `read_byte(Bus)` for least-significant-bit-first transfers, or `write_bit/2` and `read_bit/1` for individual slots. Writes return `ok` and reads return `{ok, Value}` on success. `onewire:crc8(Frame)` returns zero for a valid binary including its CRC. Call `onewire:deinit(Bus)` when finished. A FIFO timeout closes the bus; initialize it again before retrying.
 
 #### DMA frames and WS2812 LEDs
 

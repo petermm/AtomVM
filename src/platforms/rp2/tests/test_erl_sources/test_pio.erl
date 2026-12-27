@@ -63,7 +63,33 @@ start() ->
     ok = test_parallel(),
     ok = test_changes(),
     ok = test_uart_tx(),
+    ok = test_onewire(),
     test_frames(Echo, Opts#{enabled => true}).
+
+test_onewire() ->
+    16#A1 = onewire:crc8(<<"123456789">>),
+    0 = onewire:crc8(<<16#50, 5, 16#4B, 16#46, 16#7F, 16#FF, 12, 16#10, 16#1C>>),
+    {error, badarg} = onewire:init(-1),
+    %% No sensor needed: a released bus follows either pull.
+    ok = gpio:set_pin_pull(6, up),
+    {ok, Bus} = onewire:init(6),
+    {error, busy} = onewire:init(6),
+    {error, no_presence} = onewire:reset(Bus),
+    ok = onewire:write_bit(Bus, 0),
+    high = gpio:digital_read(6),
+    {ok, 1} = onewire:read_bit(Bus),
+    ok = onewire:write_byte(Bus, 16#5A),
+    {ok, 255} = onewire:read_byte(Bus),
+    ok = onewire:deinit(Bus),
+    {error, closed} = onewire:reset(Bus),
+    ok = gpio:set_pin_pull(6, down),
+    {ok, Low} = onewire:init(6),
+    {error, stuck_low} = onewire:reset(Low),
+    {ok, 0} = onewire:read_byte(Low),
+    ok = pio:disable(Low),
+    {error, timeout} = onewire:read_bit(Low),
+    {error, closed} = onewire:write_bit(Low, 1),
+    ok.
 
 test_active(Echo, Opts) ->
     {ok, SM} = pio:open(Echo, Opts),

@@ -29,6 +29,7 @@ pack_uf2(pio_square_wave pio_square_wave avm_pio)
 pack_uf2(pio_manchester pio_manchester avm_pio)
 pack_uf2(pio_changes pio_changes avm_pio)
 pack_uf2(pio_uart_tx pio_uart_tx avm_pio)
+pack_uf2(pio_ds18b20 pio_ds18b20 avm_pio)
 
 set(I2C_SCANNER_AVM ${CMAKE_BINARY_DIR}/examples/erlang/i2c_scanner.avm)
 add_custom_command(
