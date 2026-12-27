@@ -93,6 +93,38 @@ for (const pin of mcu.gpio) {
   });
 }
 
+// rp2040js normally executes 1000 PIO instructions per host timer tick.
+// Step enabled machines on the same simulated clock as DMA and the CPU.
+for (const pio of mcu.pio) {
+  const alarms = pio.machines.map((sm) => {
+    // The SDK flushes both FIFOs by toggling FJOIN. rp2040js 1.3.3
+    // stores SHIFTCTRL but otherwise leaves stale data and DREQ behind.
+    const write = sm.writeUint32.bind(sm);
+    sm.writeUint32 = (offset, value) => {
+      const old = sm.shiftCtrl;
+      write(offset, value);
+      if ((old ^ sm.shiftCtrl) & 0xc0000000) {
+        sm.txFIFO.reset();
+        sm.rxFIFO.reset();
+        mcu.dma.setDREQ(sm.dreqTx);
+        mcu.dma.clearDREQ(sm.dreqRx);
+      }
+    };
+    const tick = simulator.clock.createAlarm(() => {
+      if (pio.stopped) return;
+      const before = sm.cycles;
+      if (sm.enabled) {
+        sm.step();
+        pio.checkChangedPins();
+      }
+      const divider = (sm.clockDivInt || 65536) + sm.clockDivFrac / 256;
+      tick.schedule((Math.max(1, sm.cycles - before) * divider * 1e9) / mcu.clkSys);
+    });
+    return tick;
+  });
+  pio.run = () => alarms.forEach((alarm) => alarm.schedule(0));
+}
+
 // Instantaneous SPI shifts let TX DMA fill and overrun the RX FIFO before
 // RX DMA gets a turn. Clock each frame at the configured wire speed.
 for (const spi of mcu.spi) {

@@ -11,10 +11,13 @@
 #include "rp2_sys.h"
 
 #include <hardware/clocks.h>
+#include <hardware/dma.h>
 #include <hardware/pio.h>
 #include <pico/mutex.h>
+#include <pico/time.h>
 
 static ErlNifResourceType *sm_type;
+static ErlNifResourceType *transfer_type;
 auto_init_mutex(pio_lock);
 static uint64_t claimed_pins;
 
@@ -25,6 +28,18 @@ struct Machine
     uint64_t pins;
     enum pio_fifo_join join;
     bool enabled;
+    struct Transfer *writer;
+};
+
+struct Transfer
+{
+    struct Machine *machine;
+    int tx, snapshot;
+    volatile uint32_t debug;
+    absolute_time_t deadline, idle_until;
+    uint32_t idle_us;
+    bool prefill, stall, latching;
+    uint32_t words[];
 };
 
 static term pair(Context *ctx, term tag, term value)
@@ -38,10 +53,56 @@ static term pair(Context *ctx, term tag, term value)
 #define PIO_ATOM(len, name) globalcontext_make_atom(ctx->global, ATOM_STR(len, name))
 #define PIO_ERROR(len, name) pair(ctx, ERROR_ATOM, PIO_ATOM(len, name))
 
+static void restart_machine(struct Machine *m)
+{
+    m->enabled = false;
+    pio_sm_set_enabled(m->pio, m->sm, false);
+    pio_sm_clear_fifos(m->pio, m->sm);
+    pio_sm_restart(m->pio, m->sm);
+    pio_sm_clkdiv_restart(m->pio, m->sm);
+    pio_sm_exec(m->pio, m->sm, pio_encode_jmp(m->offset));
+}
+
+static void end_transfer(struct Machine *m, bool abort)
+{
+    struct Transfer *t = m->writer;
+    dma_channel_cleanup(t->tx);
+    dma_channel_unclaim(t->tx);
+    if (t->snapshot >= 0) {
+        dma_channel_cleanup(t->snapshot);
+        dma_channel_unclaim(t->snapshot);
+    }
+    if (abort) {
+        restart_machine(m);
+    }
+    m->writer = NULL;
+}
+
+// The waiting process owns the transfer resource. If it dies, DMA must
+// stop before the staging buffer can be collected, even for a shared SM.
+static void destroy_transfer(ErlNifEnv *env, void *obj)
+{
+    UNUSED(env);
+    struct Transfer *t = obj;
+    struct Machine *m = t->machine;
+    if (!m) {
+        return;
+    }
+    mutex_enter_blocking(&pio_lock);
+    if (m->writer == t) {
+        end_transfer(m, true);
+    }
+    mutex_exit(&pio_lock);
+    enif_release_resource(m);
+}
+
 static void close_machine(struct Machine *m)
 {
     if (!m->pio) {
         return;
+    }
+    if (m->writer) {
+        end_transfer(m, true);
     }
     pio_sm_set_enabled(m->pio, m->sm, false);
     for (uint i = 0; i < NUM_BANK0_GPIOS; i++) {
@@ -218,6 +279,8 @@ static term command(Context *ctx, int argc, term argv[])
     uint sm = m->sm;
     if (!p) {
         result = PIO_ERROR("\x6", "closed");
+    } else if (m->writer && op != PIO_ATOM("\x5", "close") && op != PIO_ATOM("\x4", "info") && op != PIO_ATOM("\x3", "get")) {
+        result = PIO_ERROR("\x4", "busy");
     } else if (term_is_uint32(op)) {
         if (m->join == PIO_FIFO_JOIN_RX) {
             result = PIO_ERROR("\x8", "disabled");
@@ -246,12 +309,7 @@ static term command(Context *ctx, int argc, term argv[])
     } else if (op == PIO_ATOM("\x5", "close")) {
         close_machine(m);
     } else if (op == PIO_ATOM("\x7", "restart")) {
-        m->enabled = false;
-        pio_sm_set_enabled(p, sm, false);
-        pio_sm_clear_fifos(p, sm);
-        pio_sm_restart(p, sm);
-        pio_sm_clkdiv_restart(p, sm);
-        pio_sm_exec(p, sm, pio_encode_jmp(m->offset));
+        restart_machine(m);
     } else if (op == PIO_ATOM("\x6", "enable") || op == PIO_ATOM("\x7", "disable")) {
         m->enabled = op == PIO_ATOM("\x6", "enable");
         pio_sm_set_enabled(p, sm, m->enabled);
@@ -262,18 +320,157 @@ static term command(Context *ctx, int argc, term argv[])
     return result;
 }
 
+static term start_write(Context *ctx, int argc, term argv[])
+{
+    if (memory_ensure_free_with_roots(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE + TUPLE_SIZE(2), argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    void *obj;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], sm_type, &obj) || !term_is_binary(argv[1])
+        || !term_is_uint32(argv[2]) || term_to_uint32(argv[2]) > 3 || !term_is_uint32(argv[3]) || !term_is_uint32(argv[4])) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct Machine *m = obj;
+    size_t bytes = term_binary_size(argv[1]);
+    uint mode = term_to_uint32(argv[2]);
+    // Bit 0 requests continuity and bit 1 requests a fresh terminal stall.
+    // Both require detecting intermediate stalls, even with a late poll.
+    if (bytes % 4 || bytes > UINT32_MAX / 4 || (!(mode & 2) && term_to_uint32(argv[3]))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct Transfer *t = enif_alloc_resource(transfer_type, sizeof(*t) + bytes);
+    if (!t) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    *t = (struct Transfer){ .snapshot = -1, .stall = mode & 2, .prefill = mode != 0, .idle_us = term_to_uint32(argv[3]), .deadline = make_timeout_time_ms(term_to_uint32(argv[4])) };
+    if (bytes) {
+        memcpy(t->words, term_binary_data(argv[1]), bytes);
+    }
+    mutex_enter_blocking(&pio_lock);
+    term result;
+    if (!m->pio) {
+        result = PIO_ERROR("\x6", "closed");
+    } else if (m->writer || (t->prefill && !pio_sm_is_tx_fifo_empty(m->pio, m->sm))) {
+        result = PIO_ERROR("\x4", "busy");
+    } else if (m->join == PIO_FIFO_JOIN_RX || !m->enabled) {
+        result = PIO_ERROR("\x8", "disabled");
+    } else if (!bytes) {
+        result = OK_ATOM;
+    } else if (time_reached(t->deadline)) {
+        result = PIO_ERROR("\x7", "timeout");
+    } else if ((t->tx = dma_claim_unused_channel(false)) < 0) {
+        result = PIO_ERROR("\x6", "no_dma");
+    } else if (t->prefill && bytes > 4 * sizeof(uint32_t) && (t->snapshot = dma_claim_unused_channel(false)) < 0) {
+        dma_channel_unclaim(t->tx);
+        result = PIO_ERROR("\x6", "no_dma");
+    } else {
+        enif_keep_resource(m);
+        t->machine = m;
+        m->writer = t;
+        if (t->prefill) {
+            pio_sm_set_enabled(m->pio, m->sm, false);
+        }
+        dma_channel_config_t config = dma_channel_get_default_config(t->tx);
+        channel_config_set_dreq(&config, pio_get_dreq(m->pio, m->sm, true));
+        // For frames larger than a FIFO, sample sticky TXSTALL immediately
+        // at DMA completion, before the tail drains. A later scheduler poll
+        // alone cannot distinguish an underrun from the final idle stall.
+        if (t->snapshot >= 0) {
+            dma_channel_config_t sample = dma_channel_get_default_config(t->snapshot);
+            dma_channel_configure(t->snapshot, &sample, &t->debug, &m->pio->fdebug, 1, false);
+            channel_config_set_chain_to(&config, t->snapshot);
+        }
+        dma_channel_configure(t->tx, &config, &m->pio->txf[m->sm], t->words, bytes / 4, true);
+        result = pair(ctx, OK_ATOM, term_from_resource(t, &ctx->heap));
+    }
+    mutex_exit(&pio_lock);
+    enif_release_resource(t);
+    return result;
+}
+
+static term poll_write(Context *ctx, int argc, term argv[])
+{
+    if (memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2), argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    void *obj;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], transfer_type, &obj)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct Transfer *t = obj;
+    struct Machine *m = t->machine;
+    mutex_enter_blocking(&pio_lock);
+    if (m->writer != t) {
+        mutex_exit(&pio_lock);
+        return PIO_ERROR("\x6", "closed");
+    }
+    uint32_t mask = 1u << (PIO_FDEBUG_TXSTALL_LSB + m->sm);
+    term wait = PIO_ATOM("\x4", "wait");
+    term result = wait;
+    bool busy = dma_channel_is_busy(t->tx) || (t->snapshot >= 0 && dma_channel_is_busy(t->snapshot));
+    uint32_t errors = dma_channel_hw_addr(t->tx)->ctrl_trig;
+    if (t->snapshot >= 0) {
+        errors |= dma_channel_hw_addr(t->snapshot)->ctrl_trig;
+    }
+    if (errors & DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS) {
+        result = PIO_ERROR("\x3", "dma");
+    } else if (time_reached(t->deadline)) {
+        result = PIO_ERROR("\x7", "timeout");
+    } else if (t->prefill) {
+        if (!busy || pio_sm_is_tx_fifo_full(m->pio, m->sm)) {
+            // Clear the previous frame's stall only once data is present.
+            m->pio->fdebug = mask;
+            if (!busy) {
+                t->debug = 0;
+            }
+            t->prefill = false;
+            pio_sm_set_enabled(m->pio, m->sm, true);
+        }
+    } else if (!busy) {
+        if (t->debug & mask) {
+            result = PIO_ERROR("\x8", "underrun");
+        } else if (t->latching) {
+            if (time_reached(t->idle_until)) {
+                result = OK_ATOM;
+            }
+        } else if (!t->stall || (pio_sm_is_tx_fifo_empty(m->pio, m->sm) && (m->pio->fdebug & mask))) {
+            if (!t->idle_us) {
+                result = OK_ATOM;
+            } else {
+                t->idle_until = make_timeout_time_us(t->idle_us);
+                t->latching = true;
+            }
+        }
+    }
+    if (result != wait) {
+        end_transfer(m, result != OK_ATOM);
+    }
+    mutex_exit(&pio_lock);
+    return result;
+}
+
 static void init_pio(GlobalContext *global)
 {
     static const ErlNifResourceTypeInit type = { .members = 1, .dtor = destroy_machine };
+    static const ErlNifResourceTypeInit transfer = { .members = 1, .dtor = destroy_transfer };
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, global);
     sm_type = enif_init_resource_type(&env, "pio_sm", &type, ERL_NIF_RT_CREATE, NULL);
+    transfer_type = enif_init_resource_type(&env, "pio_transfer", &transfer, ERL_NIF_RT_CREATE, NULL);
 }
 
 static const struct Nif *get_pio_nif(const char *name)
 {
     static const struct Nif open = { .base.type = NIFFunctionType, .nif_ptr = open_machine };
     static const struct Nif cmd = { .base.type = NIFFunctionType, .nif_ptr = command };
+    static const struct Nif start = { .base.type = NIFFunctionType, .nif_ptr = start_write };
+    static const struct Nif poll = { .base.type = NIFFunctionType, .nif_ptr = poll_write };
+    if (!strcmp(name, "pio:start_write/5")) {
+        return &start;
+    }
+    if (!strcmp(name, "pio:poll_write/1")) {
+        return &poll;
+    }
     if (!strcmp(name, "pio:open_nif/3")) {
         return &open;
     }

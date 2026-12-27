@@ -1190,6 +1190,14 @@ Use 1–32 PIO v0 instructions. Write `nop`, `pull`, `push` or tuples such as `{
 
 The machine starts disabled unless `enabled => true`. `pio:disable/1` pauses it. `pio:restart/1` clears FIFOs and shift counters and leaves it disabled at entry. `pio:info/1` reports the actual clock, allocation and FIFO levels. `pio:put/2` and `pio:get/1` transfer unsigned 32-bit words without waiting; they report `full`, `empty` or `disabled` in error tuples. Close promptly to release the pins, machine and program rather than waiting for garbage collection.
 
+#### DMA frames
+
+`pio:write(SM, Words, Options)` stages a binary of little-endian 32-bit FIFO words in RAM and uses DMA. The caller sleeps between checks. The default `completion => queued` means the FIFO accepted the last word. `completion => tx_stall` waits for an empty blocking pull or autopull after the last word, then holds the writer lock for `idle_us` (default 0). Use this only with a program that stalls at the desired idle level. FIFO empty alone does not mean the last bit has left the pin.
+
+For `continuous => true` or `tx_stall`, start with an enabled, idle machine and an empty TX FIFO. The driver pauses it to prefill the FIFO. Frames over four words use a second DMA channel to check for underruns. `no_dma` and `busy` errors send nothing. A timeout (`timeout_ms`, default 1000), DMA fault or underrun can leave a partial frame on the wire. The driver resets the machine and leaves it disabled. Re-enable it before retrying.
+
+For eight-bit transfers, `pio:pack_bytes/2` places each byte in its own 32-bit DMA word. Match the order to the transmitter. For example, use `pio:write(SM, pio:pack_bytes(<<"Hello">>, lsb_first), #{})` for 8N1 UART. The default completion means queued, so keep the machine open until transmission finishes.
+
 ### Optional PWM outputs on RP2
 
 Build with `-DAVM_RP2_PWM=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Choose an unused bank 0 GPIO. Do not change its function or use it with another driver until you stop PWM.

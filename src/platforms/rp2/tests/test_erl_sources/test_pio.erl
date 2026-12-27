@@ -48,7 +48,31 @@ start() ->
     lists:foreach(fun(M) -> ok = pio:close(M) end, Machines),
     {ok, C} = pio:open(Echo, Opts#{fifo_join => rx}),
     {error, disabled} = pio:put(C, 1),
-    ok = pio:close(C).
+    ok = pio:close(C),
+    test_frames(Echo, Opts#{enabled => true}).
+
+test_frames(Echo, Opts) ->
+    {ok, SM} = pio:open(Echo, Opts),
+    ok = pio:write(SM, <<16#12345678:32/little>>, #{}),
+    timer:sleep(2),
+    {ok, 16#12345678} = pio:get(SM),
+    Bytes = <<16#96, 16#3D>>,
+    ok = pio:write(SM, pio:pack_bytes(Bytes, msb_first), #{}),
+    ok = pio:write(SM, pio:pack_bytes(Bytes, lsb_first), #{}),
+    timer:sleep(2),
+    {ok, 16#96000000} = pio:get(SM),
+    {ok, 16#3D000000} = pio:get(SM),
+    {ok, 16#96} = pio:get(SM),
+    {ok, 16#3D} = pio:get(SM),
+    ok = pio:close(SM),
+    %% The first PULL stalls before the frame. Once the word is consumed
+    %% there is no second PULL: neither the old stall nor empty TX suffices.
+    {ok, Stuck} = pio_asm:assemble([pull, {wait, 1, irq, 0}]),
+    {ok, Blocked} = pio:open(Stuck, Opts),
+    {error, timeout} = pio:write(Blocked, <<0:32>>, #{completion => tx_stall, timeout_ms => 10}),
+    #{enabled := false, tx_level := 0} = pio:info(Blocked),
+    ok = pio:close(Blocked),
+    ok.
 
 exhaust(P, O, Acc) when length(Acc) =< 12 ->
     case pio:open(P, O) of

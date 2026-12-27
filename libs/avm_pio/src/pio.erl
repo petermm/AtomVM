@@ -5,7 +5,8 @@
 %% @doc Runtime PIO v0 state machines. Requires AVM_RP2_PIO. Use trusted programs only.
 -module(pio).
 -export([open/2, enable/1, disable/1, restart/1, close/1, info/1, put/2, get/1]).
--export([open_nif/3, command/2]).
+-export([write/3, pack_bytes/2]).
+-export([open_nif/3, command/2, start_write/5, poll_write/1]).
 -export_type([sm/0]).
 -opaque sm() :: reference().
 -type result() :: ok | {error, atom()}.
@@ -108,5 +109,44 @@ info(SM) ->
             Error
     end.
 
+%% @doc Pack one byte per little-endian FIFO word for an eight-bit transmitter.
+-spec pack_bytes(binary(), msb_first | lsb_first) -> binary().
+pack_bytes(Bytes, msb_first) when is_binary(Bytes) -> <<<<0:24, B>> || <<B>> <= Bytes>>;
+pack_bytes(Bytes, lsb_first) when is_binary(Bytes) -> <<<<B, 0:24>> || <<B>> <= Bytes>>;
+pack_bytes(_, _) -> error(badarg).
+
+-spec write(sm(), binary(), map()) -> result().
+write(SM, Words, Options) when is_binary(Words), byte_size(Words) rem 4 =:= 0, is_map(Options) ->
+    Completion = maps:get(completion, Options, queued),
+    Continuous = maps:get(continuous, Options, false),
+    Idle = maps:get(idle_us, Options, 0),
+    Timeout = maps:get(timeout_ms, Options, 1000),
+    case {Completion, Continuous} of
+        {queued, false} when Idle =:= 0 -> send_words(SM, Words, 0, Idle, Timeout);
+        {queued, true} when Idle =:= 0 -> send_words(SM, Words, 1, Idle, Timeout);
+        {tx_stall, false} -> send_words(SM, Words, 2, Idle, Timeout);
+        {tx_stall, true} -> send_words(SM, Words, 3, Idle, Timeout);
+        _ -> error(badarg)
+    end;
+write(_, _, _) ->
+    error(badarg).
+
+send_words(SM, Words, Mode, Idle, Timeout) ->
+    case ?MODULE:start_write(SM, Words, Mode, Idle, Timeout) of
+        {ok, Transfer} -> wait(Transfer);
+        Result -> Result
+    end.
+
+wait(Transfer) ->
+    case ?MODULE:poll_write(Transfer) of
+        wait ->
+            timer:sleep(1),
+            wait(Transfer);
+        Result ->
+            Result
+    end.
+
+start_write(_, _, _, _, _) -> erlang:nif_error(undefined).
+poll_write(_) -> erlang:nif_error(undefined).
 open_nif(_, _, _) -> erlang:nif_error(undefined).
 command(_, _) -> erlang:nif_error(undefined).
