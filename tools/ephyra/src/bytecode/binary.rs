@@ -506,6 +506,7 @@ pub fn binary_expected(case: &BinaryCase) -> Vec<u8> {
             BifArg::Fun(_)
             | BifArg::LocalFun { .. }
             | BifArg::UnresolvedFun { .. }
+            | BifArg::SubBinary { .. }
             | BifArg::JitStream(_)
             | BifArg::ConstBinary(_) => unreachable!(),
         }
@@ -523,6 +524,7 @@ pub fn encode_arg_etf(value: &BifArg, out: &mut Vec<u8>) {
         BifArg::Fun(_)
         | BifArg::LocalFun { .. }
         | BifArg::UnresolvedFun { .. }
+        | BifArg::SubBinary { .. }
         | BifArg::JitStream(_) => unreachable!(),
         BifArg::ConstBinary(bytes) => encode_etf(&CompareTerm::Binary(bytes.clone()), out),
     }

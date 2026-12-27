@@ -7631,10 +7631,12 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 // fun erlang:self/Arity, AVM_SHIM_BIF_DESC_LOCAL_FUN and a module name, fun
 // index and freeze variables for a local fun of a loaded module,
 // AVM_SHIM_BIF_DESC_UNRESOLVED_FUN and a module name, fun index and arity for
-// a local fun of a module that was not loaded, or AVM_SHIM_BIF_DESC_JIT_STREAM
-// and a u16le size, for a fresh jit_stream_mmap stream. The heap of the process
-// has no free term when the BIF is called, so that one that needs more memory
-// than it asked for writes past the end of the heap. Each call appends:
+// a local fun of a module that was not loaded, AVM_SHIM_BIF_DESC_SUB_BINARY
+// and u16le lengths for a byte-aligned sub-binary, or
+// AVM_SHIM_BIF_DESC_JIT_STREAM and a u16le size, for a fresh jit_stream_mmap
+// stream. The heap of the process has no free term when the BIF is called, so
+// that one that needs more memory than it asked for writes past the end of the
+// heap. Each call appends:
 //   0 and the result, 1 and the reason of the error, 2 when the BIF failed
 //   with a fail label, or 3 when it also raised with a fail label
 //   1 if a call that should not keep memory did not free it, 0 otherwise
@@ -7646,6 +7648,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 #define AVM_SHIM_BIF_DESC_CONST_BINARY 17
 #define AVM_SHIM_BIF_DESC_LOCAL_FUN 18
 #define AVM_SHIM_BIF_DESC_UNRESOLVED_FUN 19
+#define AVM_SHIM_BIF_DESC_SUB_BINARY 20
 #define AVM_SHIM_BIF_MAX_ARGS 4
 
 // Number of blocks allocated and not freed by the current thread during a call.
@@ -7846,6 +7849,20 @@ static bool avm_shim_bif_step(
                 return false;
             }
             scan += module_len + 2;
+        } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_SUB_BINARY) {
+            scan++;
+            uint16_t base_len, offset, len;
+            if (!avm_shim_take_u16le(&scan, end, &base_len)
+                || (size_t) (end - scan) < (size_t) base_len + 4
+                || !avm_shim_add_heap_bound(
+                    &heap_words, 16 + (size_t) (base_len + 7) / 8 + TERM_BOXED_SUB_BINARY_SIZE)) {
+                return false;
+            }
+            scan += base_len;
+            if (!avm_shim_take_u16le(&scan, end, &offset) || !avm_shim_take_u16le(&scan, end, &len)
+                || offset > base_len || len > base_len - offset) {
+                return false;
+            }
         } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
             return false;
         }
@@ -7948,6 +7965,24 @@ static bool avm_shim_bif_step(
             boxed_value[4] = term_from_int(0);
             boxed_value[5] = term_from_int(0);
             ctx->x[i] = ((term) boxed_value) | TERM_PRIMARY_BOXED;
+        } else if (**p == AVM_SHIM_BIF_DESC_SUB_BINARY) {
+            *p += 1;
+            uint16_t base_len, offset, len;
+            if (!avm_shim_take_u16le(p, end, &base_len)
+                || (size_t) (end - *p) < (size_t) base_len + 4) {
+                return false;
+            }
+            const uint8_t *base_data = *p;
+            *p += base_len;
+            if (!avm_shim_take_u16le(p, end, &offset) || !avm_shim_take_u16le(p, end, &len)
+                || offset > base_len || len > base_len - offset) {
+                return false;
+            }
+            term base = term_from_literal_binary(base_data, base_len, &ctx->heap, glb);
+            if (term_is_invalid_term(base)) {
+                return false;
+            }
+            ctx->x[i] = term_alloc_sub_binary(base, offset, len, &ctx->heap);
         } else {
             ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
             if (term_is_invalid_term(ctx->x[i])) {

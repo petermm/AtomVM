@@ -152,6 +152,12 @@ fn encode(arg: &BifArg) -> Vec<u8> {
         BifArg::LocalFun { .. } | BifArg::UnresolvedFun { .. } => {
             unreachable!("local fun arguments are only used by the spawn tests")
         }
+        BifArg::SubBinary { bytes, offset, len } => {
+            let start = usize::from(*offset);
+            encode_compare_desc(&CompareTerm::Binary(
+                bytes[start..start + usize::from(*len)].to_vec(),
+            ))
+        }
         BifArg::JitStream(size) => {
             let mut out = vec![16];
             out.extend_from_slice(&size.to_le_bytes());
@@ -312,6 +318,10 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         | BifArg::LocalFun { .. }
         | BifArg::UnresolvedFun { .. }
         | BifArg::JitStream(_) => unreachable!("compared before"),
+        BifArg::SubBinary { bytes, offset, len } => {
+            let start = usize::from(*offset);
+            CompareTerm::Binary(bytes[start..start + usize::from(*len)].to_vec())
+        }
         BifArg::ConstBinary(bytes) => CompareTerm::Binary(bytes.clone()),
     };
     let before_fun = |arg: &BifArg| {
@@ -2125,13 +2135,16 @@ fn model(
             }
         }
         "code:load_binary/3" => {
-            let (
-                BifArg::Term(Atom(module_name)),
-                _file_name,
-                BifArg::Term(Binary(beam)),
-            ) = (&args[0], &args[1], &args[2])
-            else {
+            let (BifArg::Term(Atom(module_name)), _file_name) = (&args[0], &args[1]) else {
                 return error("badarg");
+            };
+            let beam = match &args[2] {
+                BifArg::Term(Binary(beam)) => beam.as_slice(),
+                BifArg::SubBinary { bytes, offset, len } => {
+                    let start = usize::from(*offset);
+                    &bytes[start..start + usize::from(*len)]
+                }
+                _ => return error("badarg"),
             };
             let Some(loaded) = code_load_beam_module(beam) else {
                 return value(Tuple(vec![atom("error"), atom("badfile")]));
@@ -3742,7 +3755,10 @@ fn check(case: &BifCase) {
                 BifArg::UnresolvedFun { module, .. } => {
                     atoms.insert(module.clone());
                 }
-                BifArg::Big(_) | BifArg::JitStream(_) | BifArg::ConstBinary(_) => {}
+                BifArg::Big(_)
+                | BifArg::SubBinary { .. }
+                | BifArg::JitStream(_)
+                | BifArg::ConstBinary(_) => {}
             }
         }
         outcomes.push(
@@ -4187,6 +4203,72 @@ fn code_load_binary_tracks_loaded_modules() {
             ),
         ],
     });
+}
+
+#[test]
+fn code_load_binary_copies_a_sub_binary_beam() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"sub_loaded".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let mut base = vec![0xAA, 0xBB, 0xCC];
+    let offset = base.len() as u16;
+    base.extend_from_slice(&beam);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"sub_loaded"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::SubBinary {
+                    bytes: base,
+                    offset,
+                    len: beam.len() as u16,
+                },
+            ],
+        )],
+    });
+}
+
+#[test]
+fn code_load_binary_sub_binary_out_of_memory_when_heap_cannot_grow() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"sub_loaded".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let mut base = vec![0xAA, 0xBB, 0xCC];
+    let offset = base.len() as u16;
+    base.extend_from_slice(&beam);
+    let mut call = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"sub_loaded"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::SubBinary {
+                bytes: base,
+                offset,
+                len: beam.len() as u16,
+            },
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
 }
 
 #[test]

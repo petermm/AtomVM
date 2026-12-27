@@ -12186,6 +12186,8 @@ const BIF_DESC_CONST_BINARY: u8 = 17;
 const BIF_DESC_LOCAL_FUN: u8 = 18;
 /// `BIF_DESC_UNRESOLVED_FUN` in the shim.
 const BIF_DESC_UNRESOLVED_FUN: u8 = 19;
+/// `BIF_DESC_SUB_BINARY` in the shim.
+const BIF_DESC_SUB_BINARY: u8 = 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArg {
@@ -12205,6 +12207,12 @@ pub enum BifArg {
         module: Vec<u8>,
         index: u8,
         arity: u8,
+    },
+    /// A byte-aligned sub-binary of `bytes`, starting at `offset`.
+    SubBinary {
+        bytes: Vec<u8>,
+        offset: u16,
+        len: u16,
     },
     /// A fresh `jit_stream_mmap` resource of this size, in bytes.
     JitStream(u16),
@@ -12258,6 +12266,13 @@ impl BifArg {
                 out.extend_from_slice(&[BIF_DESC_UNRESOLVED_FUN, module.len() as u8]);
                 out.extend_from_slice(module);
                 out.extend_from_slice(&[*index, *arity]);
+            }
+            BifArg::SubBinary { bytes, offset, len } => {
+                out.push(BIF_DESC_SUB_BINARY);
+                out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+                out.extend_from_slice(bytes);
+                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
             }
             BifArg::JitStream(size) => {
                 out.push(BIF_DESC_JIT_STREAM);
@@ -12355,6 +12370,10 @@ pub fn bif_case_support(case: &BifCase) -> bool {
                     | BifArg::LocalFun { .. }
                     | BifArg::UnresolvedFun { .. }
                     | BifArg::JitStream(_) => true,
+                    BifArg::SubBinary { bytes, offset, len } => {
+                        bytes.len() <= u16::MAX as usize
+                            && (usize::from(*offset) + usize::from(*len)) <= bytes.len()
+                    }
                     BifArg::ConstBinary(bytes) => bytes.len() <= u16::MAX as usize,
                 })
         })
@@ -16021,6 +16040,7 @@ pub fn open_port_case_support(case: &BifCase) -> bool {
                     | BifArg::Fun(_)
                     | BifArg::LocalFun { .. }
                     | BifArg::UnresolvedFun { .. }
+                    | BifArg::SubBinary { .. }
                     | BifArg::JitStream(_)
                     | BifArg::ConstBinary(_) => false,
                 })
