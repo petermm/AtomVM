@@ -19,7 +19,7 @@
  */
 
 import * as fs from "fs";
-import { Simulator, ConsoleLogger, LogLevel } from "rp2040js";
+import { Simulator, ConsoleLogger, GPIOPinState, LogLevel } from "rp2040js";
 
 import { decodeBlock } from "uf2";
 import fetch from "sync-fetch";
@@ -80,6 +80,18 @@ for (let arg of process.argv.slice(2)) {
 }
 
 mcu.logger = new ConsoleLogger(LogLevel.Error);
+
+// rp2040js leaves input levels to the board model. With no external devices,
+// a pad follows its output driver or, when released, its internal pull.
+for (const pin of mcu.gpio) {
+  pin.addListener((state) => {
+    if (state === GPIOPinState.High || state === GPIOPinState.InputPullUp) {
+      pin.setInputValue(true);
+    } else if (state === GPIOPinState.Low || state === GPIOPinState.InputPullDown) {
+      pin.setInputValue(false);
+    }
+  });
+}
 
 let currentLine = "";
 mcu.uart[0].onByte = (value) => {
