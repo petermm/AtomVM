@@ -77,6 +77,7 @@ target_link_libraries(
         pico_platform
         pico_runtime
         pico_sync
+        pico_unique_id
         pico_time)
 
 if (PICO_RP2040)

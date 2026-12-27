@@ -187,6 +187,12 @@ TEST_CASE(test_gpio)
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
 
+TEST_CASE(test_rp2_info)
+{
+    term ret_value = avm_test_case("test_rp2_info.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+
 TEST_CASE(test_power)
 {
     term ret_value = avm_test_case("test_power.beam");

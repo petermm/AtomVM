@@ -471,6 +471,10 @@ process_info(_Pid, _Key) ->
 %%      <li><b>esp32_minimum_free_size</b> the smallest number of free bytes in the ESP32 heap since boot (integer)</li>
 %%      <li><b>esp32_chip_info</b> Details about the model and capabilities of the ESP32 device (map)</li>
 %% </ul>
+%% The following keys are supported on the RP2 platform:
+%% <ul>
+%%      <li><b>rp2_chip_info</b> Board name and ID, model, revision, system clock in Hz, configured flash size in bytes and Pico SDK version (map)</li>
+%% </ul>
 %% The following keys are supported on the STM32 platform:
 %% <ul>
 %%      <li><b>stm32_chip_info</b> Details about the model and capabilities of the STM32 device (map)</li>

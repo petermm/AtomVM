@@ -28,9 +28,12 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 
+#include <hardware/clocks.h>
 #include <pico/multicore.h>
 #include <pico/time.h>
+#include <pico/unique_id.h>
 #include <pico/util/queue.h>
+#include <pico/version.h>
 #include <sys/time.h>
 
 #ifdef LIB_PICO_CYW43_ARCH
@@ -58,6 +61,7 @@
 // libAtomVM
 #include <avmpack.h>
 #include <defaultatoms.h>
+#include <memory.h>
 #include <utils.h>
 
 #ifdef HAVE_PLATFORM_ATOMIC_H
@@ -447,9 +451,34 @@ Context *sys_create_port(GlobalContext *glb, const char *port_name, term opts)
 
 term sys_get_info(Context *ctx, term key)
 {
-    UNUSED(ctx);
-    UNUSED(key);
-    return UNDEFINED_ATOM;
+    GlobalContext *glb = ctx->global;
+    if (!globalcontext_is_term_equal_to_atom_string(glb, key, ATOM_STR("\xD", "rp2_chip_info"))) {
+        return UNDEFINED_ATOM;
+    }
+    pico_unique_board_id_t id;
+    pico_get_unique_board_id(&id);
+    size_t needed = term_map_size_in_terms(7) + BOXED_INT_SIZE + term_binary_heap_size(sizeof(id.id))
+        + term_binary_heap_size(sizeof(PICO_BOARD) - 1) + term_binary_heap_size(sizeof(PICO_SDK_VERSION_STRING) - 1);
+    if (memory_ensure_free(ctx, needed) != MEMORY_GC_OK) {
+        return OUT_OF_MEMORY_ATOM;
+    }
+#if PICO_RP2040
+    term model = globalcontext_make_atom(glb, ATOM_STR("\x6", "rp2040"));
+    uint revision = rp2040_chip_version();
+#else
+    term model = globalcontext_make_atom(glb, ATOM_STR("\x6", "rp2350"));
+    uint revision = rp2350_chip_version();
+#endif
+    Heap *heap = &ctx->heap;
+    term info = term_alloc_map(7, heap);
+    term_set_map_assoc(info, 0, globalcontext_make_atom(glb, ATOM_STR("\x5", "board")), term_from_literal_binary(PICO_BOARD, sizeof(PICO_BOARD) - 1, heap, glb));
+    term_set_map_assoc(info, 1, globalcontext_make_atom(glb, ATOM_STR("\x8", "board_id")), term_from_literal_binary(id.id, sizeof(id.id), heap, glb));
+    term_set_map_assoc(info, 2, globalcontext_make_atom(glb, ATOM_STR("\x8", "clock_hz")), term_make_maybe_boxed_int64(clock_get_hz(clk_sys), heap));
+    term_set_map_assoc(info, 3, globalcontext_make_atom(glb, ATOM_STR("\xA", "flash_size")), term_from_int(PICO_FLASH_SIZE_BYTES));
+    term_set_map_assoc(info, 4, globalcontext_make_atom(glb, ATOM_STR("\x5", "model")), model);
+    term_set_map_assoc(info, 5, globalcontext_make_atom(glb, ATOM_STR("\x8", "revision")), term_from_int(revision));
+    term_set_map_assoc(info, 6, globalcontext_make_atom(glb, ATOM_STR("\xB", "sdk_version")), term_from_literal_binary(PICO_SDK_VERSION_STRING, sizeof(PICO_SDK_VERSION_STRING) - 1, heap, glb));
+    return info;
 }
 
 void port_driver_init_all(GlobalContext *global)

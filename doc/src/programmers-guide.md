@@ -1252,6 +1252,15 @@ For example,
 FreeHeapSize = erlang:system_info(esp32_free_heap_size).
 ```
 
+On RP2, `erlang:system_info(rp2_chip_info)` returns a map:
+
+```erlang
+#{board := Board, board_id := Id, model := Model, revision := Revision,
+  clock_hz := Hz, flash_size := Bytes, sdk_version := Version} = erlang:system_info(rp2_chip_info).
+```
+
+`Board` and `Version` are binaries naming the build target and Pico SDK version. `Model` is `rp2040` or `rp2350`, and `Revision` is the silicon revision number. `Hz` is the current system clock frequency. `Bytes` is the flash capacity configured for the board, not a measurement. The eight-byte `Id` comes from the flash on RP2040 and the chip on RP2350. It is a public identifier, not a secret.
+
 ### Non-volatile Storage
 
 AtomVM provides functions for setting, retrieving, and deleting key-value data in binary form in non-volatile storage (NVS) on an ESP device.  Entries in NVS survive reboots of the ESP device, and can be used a limited "persistent store" for key-value data.
