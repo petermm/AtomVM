@@ -120,15 +120,21 @@ watchdog_disable() ->
 restart() ->
     erlang:nif_error(undefined).
 
+-type wake_source() :: 1..4294967295 | {gpio, non_neg_integer(), rising | falling | high | low}.
+
 %% @doc Shut down the whole VM and boot the application again on wake.
-%% Pass milliseconds (minimum 2000 on RP2040, 10 on RP2350) or a bank 0 GPIO
-%% and trigger. RP2040 timer wake has one-second resolution. Provide a stable
-%% input level on the wake pin. All other processes and connections are lost.
+%% Pass milliseconds, a GPIO trigger, or a nonempty list of either in any order.
+%% For example, `pico:deep_sleep([5000, {gpio, 15, falling}, {gpio, 16, rising}])'
+%% wakes on either edge or after five seconds, whichever happens first.
+%% Use at most one timer (minimum 2000 ms on RP2040, 10 ms on RP2350) and
+%% distinct bank 0 pins (up to 30 on RP2040, 4 on RP2350). Provide a stable
+%% input level on each wake pin. All processes and connections are lost.
 %% RP2040 uses dormant mode and reboots on wake; RP2350 uses Pstate.
+%% RP2040 rounds the timer up to whole seconds and reports timer wake if
+%% the deadline has passed by the time the clocks are restored.
 %% Invalid arguments raise badarg before shutdown. If sleep entry fails after
 %% shutdown, the board reboots without reporting a deep-sleep wake.
--spec deep_sleep(1..4294967295 | {gpio, non_neg_integer(), rising | falling | high | low}) ->
-    no_return().
+-spec deep_sleep(wake_source() | nonempty_list(wake_source())) -> no_return().
 deep_sleep(_Wake) ->
     erlang:nif_error(undefined).
 

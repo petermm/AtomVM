@@ -34,13 +34,23 @@ enum WakeSource
     Restart
 };
 
+struct WakePin
+{
+    uint8_t pin;
+    bool edge;
+    bool high;
+};
+
 struct SleepRequest
 {
     enum WakeSource source;
     uint32_t delay_ms;
-    uint pin;
-    bool edge;
-    bool high;
+    uint pin_count;
+#if PICO_RP2040
+    struct WakePin pins[NUM_BANK0_GPIOS];
+#else
+    struct WakePin pins[count_of(powman_hw->pwrup)];
+#endif
 };
 
 static struct SleepRequest request;
@@ -102,10 +112,10 @@ void rp2_power_init(void)
     }
 #else
     if (powman_hw->chip_reset & POWMAN_CHIP_RESET_HAD_SWCORE_PD_BITS) {
-        // LAST_SWCORE_PWRUP is a bit mask. The SDK arms GPIO wake slot 0 (bit 1).
+        // LAST_SWCORE_PWRUP bits 1-4 are PWRUP0-3, bit 6 is the alarm.
         if (powman_hw->last_swcore_pwrup & (1u << 6)) {
             wake_source = TimerWake;
-        } else if (powman_hw->last_swcore_pwrup & (1u << 1)) {
+        } else if (powman_hw->last_swcore_pwrup & 0x1Eu) {
             wake_source = GpioWake;
         }
     }
@@ -259,11 +269,8 @@ static term nif_restart(Context *ctx, int argc, term argv[])
     return request_shutdown(ctx, (struct SleepRequest){ .source = Restart });
 }
 
-static term nif_deep_sleep(Context *ctx, int argc, term argv[])
+static bool add_wake_source(GlobalContext *global, struct SleepRequest *sleep, term arg)
 {
-    UNUSED(argc);
-    struct SleepRequest sleep = { 0 };
-    term arg = argv[0];
     if (term_is_int64(arg)) {
         int64_t ms = term_to_int64(arg);
 #if PICO_RP2040
@@ -271,32 +278,55 @@ static term nif_deep_sleep(Context *ctx, int argc, term argv[])
 #else
         const int minimum = PICO_LOW_POWER_MIN_PSTATE_TIME_MS;
 #endif
-        if (ms < minimum || ms > UINT32_MAX) {
+        if (sleep->delay_ms || ms < minimum || ms > UINT32_MAX) {
+            return false;
+        }
+        sleep->delay_ms = ms;
+        return true;
+    }
+    if (!term_is_tuple(arg) || term_get_tuple_arity(arg) != 3 || sleep->pin_count == count_of(sleep->pins)
+        || !globalcontext_is_term_equal_to_atom_string(global, term_get_tuple_element(arg, 0), ATOM_STR("\x4", "gpio"))) {
+        return false;
+    }
+    term pin = term_get_tuple_element(arg, 1);
+    term trigger = term_get_tuple_element(arg, 2);
+    if (!term_is_integer(pin) || (uint) term_to_int(pin) >= NUM_BANK0_GPIOS) {
+        return false;
+    }
+    for (uint i = 0; i < sleep->pin_count; i++) {
+        if (sleep->pins[i].pin == term_to_int(pin)) {
+            return false;
+        }
+    }
+    bool rising = globalcontext_is_term_equal_to_atom_string(global, trigger, ATOM_STR("\x6", "rising"));
+    bool falling = globalcontext_is_term_equal_to_atom_string(global, trigger, ATOM_STR("\x7", "falling"));
+    bool high = globalcontext_is_term_equal_to_atom_string(global, trigger, ATOM_STR("\x4", "high"));
+    if (!rising && !falling && !high && !globalcontext_is_term_equal_to_atom_string(global, trigger, ATOM_STR("\x3", "low"))) {
+        return false;
+    }
+    sleep->pins[sleep->pin_count++] = (struct WakePin){ .pin = term_to_int(pin), .edge = rising || falling, .high = rising || high };
+    return true;
+}
+
+static term nif_deep_sleep(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct SleepRequest sleep = { 0 };
+    term arg = argv[0];
+    if (term_is_nonempty_list(arg)) {
+        while (term_is_nonempty_list(arg)) {
+            if (!add_wake_source(ctx->global, &sleep, term_get_list_head(arg))) {
+                RAISE_ERROR(BADARG_ATOM);
+            }
+            arg = term_get_list_tail(arg);
+        }
+        if (!term_is_nil(arg)) {
             RAISE_ERROR(BADARG_ATOM);
         }
-        sleep.source = TimerWake;
-        sleep.delay_ms = ms;
-    } else if (term_is_tuple(arg) && term_get_tuple_arity(arg) == 3
-        && globalcontext_is_term_equal_to_atom_string(ctx->global, term_get_tuple_element(arg, 0), ATOM_STR("\x4", "gpio"))) {
-        term pin = term_get_tuple_element(arg, 1);
-        term trigger = term_get_tuple_element(arg, 2);
-        if (!term_is_integer(pin) || (uint) term_to_int(pin) >= NUM_BANK0_GPIOS) {
-            RAISE_ERROR(BADARG_ATOM);
-        }
-        sleep.source = GpioWake;
-        sleep.pin = term_to_int(pin);
-        bool rising = globalcontext_is_term_equal_to_atom_string(ctx->global, trigger, ATOM_STR("\x6", "rising"));
-        bool falling = globalcontext_is_term_equal_to_atom_string(ctx->global, trigger, ATOM_STR("\x7", "falling"));
-        bool high = globalcontext_is_term_equal_to_atom_string(ctx->global, trigger, ATOM_STR("\x4", "high"));
-        if (!rising && !falling && !high && !globalcontext_is_term_equal_to_atom_string(ctx->global, trigger, ATOM_STR("\x3", "low"))) {
-            RAISE_ERROR(BADARG_ATOM);
-        }
-        sleep.edge = rising || falling;
-        sleep.high = rising || high;
-    } else {
+    } else if (!add_wake_source(ctx->global, &sleep, arg)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-
+    sleep.source = sleep.delay_ms ? TimerWake : GpioWake;
     return request_shutdown(ctx, sleep);
 }
 
@@ -322,13 +352,35 @@ void rp2_apply_power_request(void)
     if (request.source == Restart) {
         reboot_board();
     }
-    if (request.source == GpioWake) {
-        gpio_init(request.pin);
-    }
+    // The GPIO-only SDK entry points arm the first pin themselves (POWMAN slot 0).
+    for (uint i = 0; i < request.pin_count; i++) {
+        struct WakePin pin = request.pins[i];
+        gpio_init(pin.pin);
+        if (i == 0 && !request.delay_ms) {
+            continue;
+        }
 #if PICO_RP2040
-    int rc = request.source == TimerWake
-        ? low_power_dormant_for_ms(request.delay_ms, DORMANT_CLOCK_SOURCE_DEFAULT, NULL)
-        : low_power_dormant_until_gpio_pin_state(request.pin, request.edge, request.high, DORMANT_CLOCK_SOURCE_ROSC, NULL);
+        uint32_t event = pin.edge ? (pin.high ? GPIO_IRQ_EDGE_RISE : GPIO_IRQ_EDGE_FALL)
+                                  : (pin.high ? GPIO_IRQ_LEVEL_HIGH : GPIO_IRQ_LEVEL_LOW);
+        gpio_set_dormant_irq_enabled(pin.pin, event, true);
+#else
+        powman_enable_gpio_wakeup(i, pin.pin, pin.edge, pin.high);
+#endif
+    }
+    struct WakePin first = request.pins[0];
+#if PICO_RP2040
+    int rc;
+    if (request.delay_ms) {
+        low_power_start_aon_timer();
+        absolute_time_t deadline = aon_timer_make_timeout_time_ms(request.delay_ms);
+        rc = low_power_dormant_until_aon_timer(deadline, DORMANT_CLOCK_SOURCE_DEFAULT, NULL);
+        // The SDK disarms the RTC before returning. An early wake was a GPIO.
+        if (rc == PICO_OK && request.pin_count && absolute_time_diff_us(aon_timer_get_absolute_time(), deadline) > 0) {
+            request.source = GpioWake;
+        }
+    } else {
+        rc = low_power_dormant_until_gpio_pin_state(first.pin, first.edge, first.high, DORMANT_CLOCK_SOURCE_ROSC, NULL);
+    }
     if (rc == PICO_OK) {
         watchdog_hw->scratch[0] = WAKE_MAGIC | request.source;
     }
@@ -336,7 +388,7 @@ void rp2_apply_power_request(void)
     // NULL selects the power domains backing .persistent_data.
     int rc = request.source == TimerWake
         ? low_power_pstate_for_ms(request.delay_ms, NULL, NULL)
-        : low_power_pstate_until_gpio_pin_state(request.pin, request.edge, request.high, NULL, NULL);
+        : low_power_pstate_until_gpio_pin_state(first.pin, first.edge, first.high, NULL, NULL);
 #endif
     // Pstate never returns on success. A failed entry must not be reported as a wake.
     if (rc != PICO_OK) {

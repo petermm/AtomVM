@@ -48,9 +48,20 @@ start() ->
             {gpio, 48, high},
             {gpio, 2, both},
             {gpio, 1},
-            {pin, 1, rising}
+            {pin, 1, rising},
+            [],
+            [2000, 3000],
+            [{gpio, 1, high}, 2000, {gpio, 1, falling}],
+            [2000, {gpio, 1, both}],
+            [{gpio, 1, rising} | 2000]
         ]
-    ).
+    ),
+    case erlang:system_info(rp2_chip_info) of
+        #{model := rp2350} ->
+            badarg(fun() -> pico:deep_sleep([{gpio, N, high} || N <- lists:seq(0, 4)]) end);
+        #{model := rp2040} ->
+            badarg(fun() -> pico:deep_sleep([1999, {gpio, 1, rising}]) end)
+    end.
 
 badarg(Fun) ->
     try Fun() of
