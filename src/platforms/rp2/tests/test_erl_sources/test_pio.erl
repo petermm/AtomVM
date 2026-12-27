@@ -52,7 +52,32 @@ start() ->
     ok = test_program(),
     ok = test_outputs(),
     ok = test_inputs(),
+    ok = test_uart_tx(),
     test_frames(Echo, Opts#{enabled => true}).
+
+test_uart_tx() ->
+    Period = pio_program:wait_bit_periods(1),
+    {ok, Program} = pio_program:compile([
+        pio_program:repeat_forever([
+            pio_program:read_output_word(),
+            pio_program:set_output_pins(low),
+            Period,
+            pio_program:repeat(8, [pio_program:shift_output_bit(), Period]),
+            pio_program:set_output_pins(high),
+            Period
+        ])
+    ]),
+    Options = #{output => 6, baud_rate => 600},
+    {error, badarg} = pio_program:start(Program, Options#{bit_order => msb_first}),
+    {ok, SM} = pio_program:start(Program, Options),
+    high = gpio:digital_read(6),
+    %% A zero byte holds the line low for 15 ms. Restart during that frame.
+    ok = pio:put(SM, 0),
+    timer:sleep(5),
+    low = gpio:digital_read(6),
+    ok = pio:restart(SM),
+    high = gpio:digital_read(6),
+    pio:close(SM).
 
 test_inputs() ->
     Sample = pio_program:sample_input_pin(data),
@@ -178,6 +203,21 @@ test_frames(Echo, Opts) ->
     {ok, 16#3D000000} = pio:get(SM),
     {ok, 16#96} = pio:get(SM),
     {ok, 16#3D} = pio:get(SM),
+    %% Use the echo program to observe packing without an external LED.
+    lists:foreach(
+        fun(Invalid) ->
+            try ws2812:write(SM, [{1, 2, 3} | Invalid]) of
+                _ -> error(expected_badarg)
+            catch
+                error:badarg -> ok
+            end,
+            {error, empty} = pio:get(SM)
+        end,
+        [[{1, 2, 256}], [{0, -1, 0}], [bad], improper]
+    ),
+    ok = ws2812:write(SM, [{16#12, 16#AB, 16#34}, {5, 6, 7}]),
+    {ok, 16#AB123400} = pio:get(SM),
+    {ok, 16#06050700} = pio:get(SM),
     ok = pio:close(SM),
     %% The first PULL stalls before the frame. Once the word is consumed
     %% there is no second PULL: neither the old stall nor empty TX suffices.
@@ -186,6 +226,12 @@ test_frames(Echo, Opts) ->
     {error, timeout} = pio:write(Blocked, <<0:32>>, #{completion => tx_stall, timeout_ms => 10}),
     #{enabled := false, tx_level := 0} = pio:info(Blocked),
     ok = pio:close(Blocked),
+    {ok, Leds} = ws2812:init(6),
+    ok = ws2812:write(Leds, [{16#12, 16#AB, 16#34}, {5, 6, 7}]),
+    ok = ws2812:write(Leds, [{255, 0, 0}]),
+    ok = ws2812:write(Leds, lists:duplicate(20, {1, 2, 4})),
+    ok = ws2812:deinit(Leds),
+    {error, closed} = ws2812:write(Leds, [{1, 2, 3}]),
     ok.
 
 exhaust(P, O, Acc) when length(Acc) =< 12 ->

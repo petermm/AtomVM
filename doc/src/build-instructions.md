@@ -1260,6 +1260,45 @@ Use named waits to watch a clock on GPIO7 and sample GPIO6 once per rising edge.
 
 Each instruction runs at 1 MHz. The sample follows the observed high level by one instruction, so keep data stable through that interval and allow time to rearm before the next edge. This is a level wait followed by a sample, not an edge latch. Use distinct GPIOs for all input names. A program can wait on multiple names but sample only one data pin. Use named waits throughout a named program. Long delays that need the input shift register return `sampling_conflict` at compile time.
 
+#### Sending bits as timed pulses
+
+For a continuous stream like WS2812, describe both possible pulses. The loop must contain exactly `read_output_bit/0`, `if_bit_zero/1` and `if_bit_one/1`, in that order. Each branch drives the pin high and then low for positive whole nanoseconds:
+
+```erlang
+{ok, Program} = pio_program:compile([
+    pio_program:repeat_forever([
+        pio_program:read_output_bit(),
+        pio_program:if_bit_zero([
+            pio_program:set_output_pins(high),
+            pio_program:wait_nanoseconds(375),
+            pio_program:set_output_pins(low),
+            pio_program:wait_nanoseconds(875)
+        ]),
+        pio_program:if_bit_one([
+            pio_program:set_output_pins(high),
+            pio_program:wait_nanoseconds(750),
+            pio_program:set_output_pins(low),
+            pio_program:wait_nanoseconds(500)
+        ])
+    ])
+]),
+{ok, SM} = pio_program:start(Program, #{output => 6, bits_per_word => 24}).
+```
+
+Both bits must have the same period, with a shorter high pulse for zero. The compiler chooses a clock that fits the common high time, the difference in high times and the common low time into 1–16 cycles each. It returns a `timing` error if they do not fit. `start/2` returns `{error, inexact_clock}` if the chip cannot generate that average rate. A fractional divider can shift an individual pulse width by less than one system clock cycle.
+
+For Manchester encoding, use equal half-periods in both branches, high then low for zero and low then high for one. `pio_manchester.erl` sends two bytes at 100 kbit/s. The output holds its last level between bursts. The LED program above holds low instead.
+
+Send words with `pio:put/2` or `pio:write/3`. By default the machine shifts the top `bits_per_word` bits of each 32-bit word, most significant bit first (default 32 bits). Use `bit_order => lsb_first` to shift from the low end instead. For LED strips, `ws2812` handles packing and the reset interval for you.
+
+For eight-bit transfers, `pio:pack_bytes/2` places each byte in its own 32-bit DMA word. Match the order to the transmitter. For example, use `pio:write(SM, pio:pack_bytes(<<"Hello">>, lsb_first), #{})` for 8N1 UART. The default completion means queued, so keep the machine open until transmission finishes.
+
+#### Sending UART frames
+
+`pio_uart_tx.erl` sends `AV` on GPIO6 at 115200 baud. Use `pio_program:start(Program, #{output => 6, baud_rate => 115200})`. The line idles high. Each `pio:put(SM, Word)` sends one low start bit, the low 5–9 data bits of the word (least significant first), no parity and one or two high stop bits. For 7N2, change `repeat(8, ...)` to `repeat(7, ...)` and the final `wait_bit_periods(1)` to `wait_bit_periods(2)`. Start and data bits always take one period. UART framing is the only supported nested repeat. A TX stall starts the final stop period, so allow that period to finish before closing the machine.
+
+PIO uses the nearest available divider at eight times the baud rate. Divide the `clock_hz` value from `pio:info/1` by eight to check the actual baud rate.
+
 #### Low-level PIO assembly
 
 Use `pio_asm` for custom instructions, multiple pins or sub-microsecond timing. For example, toggle an unused GPIO at 100 Hz using two 25-cycle instructions:
@@ -1281,13 +1320,19 @@ Use 1–32 PIO v0 instructions. Write `nop`, `pull`, `push` or tuples such as `{
 
 The machine starts disabled unless `enabled => true`. `pio:disable/1` pauses it. `pio:restart/1` clears FIFOs and shift counters and leaves it disabled at entry. `pio:info/1` reports the actual clock, allocation and FIFO levels. `pio:put/2` and `pio:get/1` transfer unsigned 32-bit words without waiting; they report `full`, `empty` or `disabled` in error tuples. Close promptly to release the pins, machine and program rather than waiting for garbage collection.
 
-#### DMA frames
+#### DMA frames and WS2812 LEDs
 
 `pio:write(SM, Words, Options)` stages a binary of little-endian 32-bit FIFO words in RAM and uses DMA. The caller sleeps between checks. The default `completion => queued` means the FIFO accepted the last word. `completion => tx_stall` waits for an empty blocking pull or autopull after the last word, then holds the writer lock for `idle_us` (default 0). Use this only with a program that stalls at the desired idle level. FIFO empty alone does not mean the last bit has left the pin.
 
 For `continuous => true` or `tx_stall`, start with an enabled, idle machine and an empty TX FIFO. The driver pauses it to prefill the FIFO. Frames over four words use a second DMA channel to check for underruns. `no_dma` and `busy` errors send nothing. A timeout (`timeout_ms`, default 1000), DMA fault or underrun can leave a partial frame on the wire. The driver resets the machine and leaves it disabled. Re-enable it before retrying.
 
-For eight-bit transfers, `pio:pack_bytes/2` places each byte in its own 32-bit DMA word. Match the order to the transmitter. For example, use `pio:write(SM, pio:pack_bytes(<<"Hello">>, lsb_first), #{})` for 8N1 UART. The default completion means queued, so keep the machine open until transmission finishes.
+The `ws2812` library uses this driver directly. Supply RGB tuples in strip order. It checks every color before sending, shifts green first at 800 kbit/s and waits at least 300 µs after the last bit before returning.
+
+```erlang
+{ok, Strip} = ws2812:init(6),
+ok = ws2812:write(Strip, [{32, 0, 0}, {0, 16, 8}]),
+ok = ws2812:deinit(Strip).
+```
 
 ### Optional PWM outputs on RP2
 

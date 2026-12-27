@@ -7,6 +7,9 @@
 -module(pio_program).
 -export([
     read_output_bit/0,
+    read_output_word/0,
+    shift_output_bit/0,
+    wait_bit_periods/1,
     if_bit_zero/1,
     if_bit_one/1,
     set_output_pins/1,
@@ -27,13 +30,17 @@
 -type levels() :: level() | [level(), ...] | #{atom() => level()}.
 -type step() ::
     read_output_bit
+    | read_output_word
+    | shift_output_bit
+    | {wait_bit_periods, 1..2}
+    | {repeat, 1..32, [step()]}
     | {if_bit_zero | if_bit_one, [step()]}
     | {set_output_pins, levels()}
     | {wait_for_input_pin, level()}
     | {wait_for_input_pin, atom(), level()}
     | {sample_input_pin, atom()}
     | {wait, pos_integer(), nanoseconds | microseconds | milliseconds}.
--type script() :: [step()] | [{repeat, 1..32, [step()]}] | [{repeat_forever, [step()]}].
+-type script() :: [step()] | [{repeat_forever, [step()]}].
 -opaque program() ::
     #{
         input := boolean() | {[atom()], [] | atom()},
@@ -42,20 +49,32 @@
     }
     | #{
         code := binary(),
-        input := boolean(),
+        input := boolean() | map(),
         output := false | any | 1..5,
         bit_clock_hz => pos_integer()
     }.
 
-%% @doc Consume the next TX bit, holding the output low while waiting for data.
+%% @doc Consume the next TX bit. Manchester holds its last level between bursts.
 -spec read_output_bit() -> step().
 read_output_bit() -> read_output_bit.
 
-%% @doc Describe the short high pulse and following low interval for a zero.
+%% @doc Wait at idle high for the next UART frame's word.
+-spec read_output_word() -> step().
+read_output_word() -> read_output_word.
+
+%% @doc Drive the next bit from the current word onto the output.
+-spec shift_output_bit() -> step().
+shift_output_bit() -> shift_output_bit.
+
+%% @doc Hold for one bit period, or two for a double stop bit.
+-spec wait_bit_periods(1..2) -> step().
+wait_bit_periods(N) -> {wait_bit_periods, N}.
+
+%% @doc Describe the two output phases for a zero.
 -spec if_bit_zero([step()]) -> step().
 if_bit_zero(Steps) -> {if_bit_zero, Steps}.
 
-%% @doc Describe the long high pulse and following low interval for a one.
+%% @doc Describe the two output phases for a one.
 -spec if_bit_one([step()]) -> step().
 if_bit_one(Steps) -> {if_bit_one, Steps}.
 
@@ -97,14 +116,45 @@ repeat_forever(Steps) -> {repeat_forever, Steps}.
 
 %% @doc A plain sequence runs once. Errors use one-based positions within the body.
 -spec compile(script()) -> {ok, program()} | {error, {pos_integer(), atom()}}.
+compile([
+    {repeat_forever, [
+        read_output_word,
+        {set_output_pins, low},
+        {wait_bit_periods, 1},
+        {repeat, Bits, [shift_output_bit, {wait_bit_periods, 1}]},
+        {set_output_pins, high},
+        {wait_bit_periods, Stops}
+    ]}
+]) when is_integer(Bits), Bits >= 5, Bits =< 9, Stops =:= 1 orelse Stops =:= 2 ->
+    %% PULL supplies the final stop period even when stalled. Optional side-set
+    %% leaves only three delay bits, so a second period needs another instruction.
+    Extra =
+        case Stops of
+            1 -> [];
+            2 -> [{nop, 1, 7}]
+        end,
+    {ok, Program} = pio_asm:assemble([
+        {side_set, 1, optional, pins},
+        {pull, 1, 7},
+        {{set, x, Bits - 1}, 0, 7},
+        {label, data},
+        {{out, pins, 1}, none, 6},
+        {jmp, x_dec, data}
+        | Extra
+    ]),
+    {ok, Program#{input => false, output => 1, frame => {uart, Bits, Stops}}};
+compile([{repeat_forever, [read_output_word | _]}]) ->
+    {error, {1, bad_frame}};
 compile([{repeat_forever, [read_output_bit, {if_bit_zero, Zero}, {if_bit_one, One}]}]) ->
     case {pulse(Zero), pulse(One)} of
         {invalid, _} ->
             {error, {2, bad_pulse}};
         {_, invalid} ->
             {error, {3, bad_pulse}};
-        {{H0, L0}, {H1, L1}} when H0 < H1, H0 + L0 =:= H1 + L1 ->
+        {{high, H0, L0}, {high, H1, L1}} when H0 < H1, H0 + L0 =:= H1 + L1 ->
             bit_loop(H0, H1 - H0, L1);
+        {{high, Half, Half}, {low, Half, Half}} ->
+            manchester(Half);
         _ ->
             {error, {3, timing}}
     end;
@@ -117,16 +167,44 @@ compile(Body) ->
     build(Body, 1).
 
 pulse([
-    {set_output_pins, high},
-    {wait, H, nanoseconds},
-    {set_output_pins, low},
-    {wait, L, nanoseconds}
+    {set_output_pins, A},
+    {wait, N, U},
+    {set_output_pins, B},
+    {wait, M, V}
 ]) when
-    is_integer(H), H > 0, is_integer(L), L > 0
+    (A =:= high andalso B =:= low) orelse (A =:= low andalso B =:= high)
 ->
-    {H, L};
+    case {nanoseconds(N, U), nanoseconds(M, V)} of
+        {First, Second} when is_integer(First), is_integer(Second) -> {A, First, Second};
+        _ -> invalid
+    end;
 pulse(_) ->
     invalid.
+
+%% MOV writes only the low bit of X to the single OUT pin. Fetching the
+%% next bit consumes the final cycle of the second half without a pin write.
+manchester(Half) ->
+    Tick = gcd(1000000000, Half),
+    Cycles = Half div Tick,
+    Scale =
+        case Cycles of
+            1 -> 2;
+            _ -> 1
+        end,
+    N = Cycles * Scale,
+    case N =< 32 of
+        true ->
+            {ok, Program} = pio_asm:assemble([
+                {out, x, 1},
+                {{mov, pins, invert, x}, none, N - 1},
+                {{mov, pins, x}, none, N - 2}
+            ]),
+            {ok, Program#{
+                input => false, output => 1, bit_clock_hz => (1000000000 div Tick) * Scale
+            }};
+        false ->
+            {error, {1, timing}}
+    end.
 
 %% Both bits start high. The middle phase stays high only for a one.
 %% The next OUT supplies the shared low tail, even when the FIFO stalls.
@@ -347,7 +425,10 @@ emit(Op, N, Acc) ->
 -spec start(program(), #{
     input => non_neg_integer() | #{atom() => non_neg_integer()},
     output => non_neg_integer() | [non_neg_integer(), ...] | #{atom() => non_neg_integer()},
-    bits_per_word => 1..32
+    bits_per_word => 1..32,
+    bit_order => msb_first | lsb_first,
+    baud_rate => pos_integer(),
+    idle_level => high
 }) ->
     {ok, pio:sm()} | {error, atom()}.
 start(
@@ -366,13 +447,17 @@ start(
             {error, badarg};
         true ->
             Base = maps:get(Sample, Wiring, hd(GPIOs)),
-            Shift =
+            Input = #{in_base => Base, inputs => [{P, 1} || P <- GPIOs]},
+            Config =
                 case Sample of
-                    [] -> manual;
-                    _ -> {auto, maps:get(bits_per_word, Pins, 32)}
+                    [] ->
+                        Input;
+                    _ ->
+                        Input#{
+                            in_shift => {left, {auto, maps:get(bits_per_word, Pins, 32)}}
+                        }
                 end,
-            Input = #{in_base => Base, inputs => [{P, 1} || P <- GPIOs], in_shift => {left, Shift}},
-            case assemble([bind_input(Op, Wiring, Base) || Op <- Ops], Input, Out, Clock) of
+            case assemble([bind_input(Op, Wiring, Base) || Op <- Ops], Config, Out, Clock) of
                 {ok, Bound} -> start(Bound, Pins);
                 Error -> Error
             end
@@ -407,20 +492,55 @@ start(#{instructions := _}, _) ->
     {error, badarg};
 start(Program, #{output := [Pin]} = Pins) when is_integer(Pin) ->
     start(Program, Pins#{output => Pin});
+start(#{frame := {uart, Bits, _}} = Program, #{output := Pin, baud_rate := Rate} = Options) when
+    is_integer(Pin), is_integer(Rate), Rate > 0
+->
+    case
+        {
+            maps:get(bit_order, Options, lsb_first),
+            maps:get(idle_level, Options, high),
+            maps:get(bits_per_word, Options, Bits)
+        }
+    of
+        {lsb_first, high, Bits} ->
+            pio:open(Program, #{
+                clock_hz => Rate * 8,
+                out_pins => {Pin, 1},
+                side_set_base => Pin,
+                outputs => [{Pin, 1}],
+                idle_level => high,
+                fifo_join => tx,
+                enabled => true
+            });
+        _ ->
+            {error, badarg}
+    end;
+start(#{frame := {uart, _, _}}, _) ->
+    {error, badarg};
 start(#{bit_clock_hz := _}, #{output := [_ | _]}) ->
     {error, badarg};
 start(#{bit_clock_hz := Clock} = Program, Pins) when is_map(Pins) ->
     #{clock_hz := Hz} = erlang:system_info(rp2_chip_info),
     Pin = maps:get(output, Pins, undefined),
     Bits = maps:get(bits_per_word, Pins, 32),
+    Mapping =
+        case Program of
+            #{side_set := {0, _, _}} -> #{out_pins => {Pin, 1}};
+            _ -> #{side_set_base => Pin}
+        end,
+    Direction =
+        case maps:get(bit_order, Pins, msb_first) of
+            msb_first -> left;
+            lsb_first -> right;
+            _ -> invalid
+        end,
     %% Require an exact 16.8 divider rather than rounding the requested rate.
     case Hz >= Clock andalso Hz =< Clock * 65536 andalso (Hz * 256) rem Clock =:= 0 of
         true ->
-            pio:open(Program, #{
+            pio:open(Program, Mapping#{
                 clock_hz => Clock,
-                side_set_base => Pin,
                 outputs => [{Pin, 1}],
-                out_shift => {left, {auto, Bits}},
+                out_shift => {Direction, {auto, Bits}},
                 fifo_join => tx,
                 enabled => true
             });

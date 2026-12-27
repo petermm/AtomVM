@@ -43,7 +43,8 @@ open(
         Config =
             {Hz, Start, End, Bits, flag(Mode, optional, required), flag(Dest, pindirs, pins), Side,
                 Out, OutN, Set, SetN, pin(in_base, Opts), pin(jmp_pin, Opts), InRight, Push,
-                OutRight, Pull, Join, flag(maps:get(enabled, Opts, false), true, false)},
+                OutRight, Pull, Join, flag(maps:get(enabled, Opts, false), true, false),
+                flag(maps:get(idle_level, Opts, low), high, low)},
         ?MODULE:open_nif(Code, Config, Outputs, Inputs)
     catch
         error:out_of_memory -> error(out_of_memory);

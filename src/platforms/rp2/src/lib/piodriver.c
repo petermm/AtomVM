@@ -26,6 +26,7 @@ struct Machine
     PIO pio;
     uint sm, offset, length, hz;
     uint64_t pins;
+    uint64_t idle_high;
     enum pio_fifo_join join;
     bool enabled;
     struct Transfer *writer;
@@ -61,6 +62,9 @@ static void restart_machine(struct Machine *m)
     pio_sm_restart(m->pio, m->sm);
     pio_sm_clkdiv_restart(m->pio, m->sm);
     pio_sm_exec(m->pio, m->sm, pio_encode_jmp(m->offset));
+    if (m->idle_high) {
+        pio_sm_set_pins_with_mask64(m->pio, m->sm, m->idle_high, m->idle_high);
+    }
 }
 
 static void end_transfer(struct Machine *m, bool abort)
@@ -162,6 +166,7 @@ static term open_machine(Context *ctx, int argc, term argv[])
         Pull,
         Join,
         Enabled,
+        IdleHigh,
         Fields
     };
     uint v[Fields];
@@ -185,7 +190,7 @@ static term open_machine(Context *ctx, int argc, term argv[])
     if (!bytes || bytes > sizeof(words) || bytes % 2 || v[Start] > v[End] || v[End] >= bytes / 2
         || !v[Hz] || v[Hz] > sys || v[Bits] > 5 || v[Optional] > 1 || v[Bits] + v[Optional] > 5 || (!v[Bits] && v[Optional])
         || v[Dirs] > 1 || v[OutN] > 32 || v[SetN] > 5 || v[InRight] > 1 || v[OutRight] > 1
-        || v[Push] > 32 || v[Pull] > 32 || v[Join] > PIO_FIFO_JOIN_RX || v[Enabled] > 1
+        || v[Push] > 32 || v[Pull] > 32 || v[Join] > PIO_FIFO_JOIN_RX || v[Enabled] > 1 || v[IdleHigh] > 1
         || pins >> NUM_BANK0_GPIOS || !add_pins(&pins, v[Side], v[Bits]) || !add_pins(&pins, v[Out], v[OutN])
         || !add_pins(&pins, v[Set], v[SetN]) || (v[In] != 255 && !add_pins(&pins, v[In], 1))
         || (v[Jmp] != 255 && !add_pins(&pins, v[Jmp], 1))) {
@@ -248,7 +253,8 @@ static term open_machine(Context *ctx, int argc, term argv[])
         } else {
             claimed_pins |= pins;
             m->pins = pins;
-            pio_sm_set_pins_with_mask64(m->pio, m->sm, 0, pins);
+            m->idle_high = v[IdleHigh] ? outputs : 0;
+            pio_sm_set_pins_with_mask64(m->pio, m->sm, m->idle_high, pins);
             pio_sm_set_pindirs_with_mask64(m->pio, m->sm, outputs, pins);
             for (uint i = first; i <= last; i++) {
                 if (pins & (1ull << i)) {

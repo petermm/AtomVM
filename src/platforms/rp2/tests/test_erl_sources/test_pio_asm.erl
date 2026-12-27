@@ -6,6 +6,17 @@
 -export([start/0]).
 
 start() ->
+    {ok, #{code := <<16#9FA0:16/little, 16#F724:16/little, 16#6601:16/little, 16#0042:16/little>>}} = uart(
+        5, 1
+    ),
+    {ok, #{
+        code :=
+            <<16#9FA0:16/little, 16#F728:16/little, 16#6601:16/little, 16#0042:16/little,
+                16#BF42:16/little>>
+    }} = uart(9, 2),
+    {error, {1, bad_frame}} = uart(4, 1),
+    {error, {1, bad_frame}} = uart(10, 2),
+    {error, {1, bad_frame}} = uart(8, 3),
     %% Reference words from Pico SDK 2.3.1 pioasm -o hex.
     {ok, #{
         code := WS2812 =
@@ -34,6 +45,21 @@ start() ->
     {error, {2, bad_pulse}} = bit_program(0, 1250, 750, 500),
     {error, {3, timing}} = bit_program(375, 875, 750, 501),
     {error, {3, timing}} = bit_program(750, 500, 375, 875),
+    {ok, #{
+        bit_clock_hz := 400000, code := <<16#6021:16/little, 16#A109:16/little, 16#A001:16/little>>
+    }} =
+        pio_program:compile([
+            pio_program:repeat_forever([
+                pio_program:read_output_bit(),
+                pio_program:if_bit_zero(pulse(5000, 5000)),
+                pio_program:if_bit_one([
+                    pio_program:set_output_pins(low),
+                    pio_program:wait_microseconds(5),
+                    pio_program:set_output_pins(high),
+                    pio_program:wait_microseconds(5)
+                ])
+            ])
+        ]),
     %% A 40 ns high and 1 us low share a 25 MHz clock (1 and 25 cycles).
     {ok, #{clock_hz := 25000000, code := <<16#E01F:16/little, 16#F800:16/little>>}} =
         pio_program:compile([
@@ -104,6 +130,19 @@ start() ->
         lists:duplicate(32, pio_program:set_output_pins(high))
     ),
     ok.
+
+uart(Bits, Stops) ->
+    Period = pio_program:wait_bit_periods(1),
+    pio_program:compile([
+        pio_program:repeat_forever([
+            pio_program:read_output_word(),
+            pio_program:set_output_pins(low),
+            Period,
+            pio_program:repeat(Bits, [pio_program:shift_output_bit(), Period]),
+            pio_program:set_output_pins(high),
+            pio_program:wait_bit_periods(Stops)
+        ])
+    ]).
 
 bit_program(H0, L0, H1, L1) ->
     pio_program:compile([
