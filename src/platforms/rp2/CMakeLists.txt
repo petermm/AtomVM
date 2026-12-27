@@ -58,8 +58,9 @@ set(HAVE_EXECVE "" CACHE INTERNAL "Have symbol execve" FORCE)
 set(HAVE_KILL "" CACHE INTERNAL "Have symbol kill" FORCE)
 # getcwd is defined in newlib header but not implemented
 set(HAVE_GETCWD "" CACHE INTERNAL "Have symbol getcwd" FORCE)
-# pread, pwrite, fsync, ftruncate, mkdir and rmdir are
-# declared in newlib headers but not implemented
+# Newlib declares these filesystem calls, but the Pico SDK lacks the backing syscalls.
+set(HAVE_RENAME "" CACHE INTERNAL "Have symbol rename" FORCE)
+set(HAVE_STAT "" CACHE INTERNAL "Have symbol stat" FORCE)
 set(HAVE_PREAD "" CACHE INTERNAL "Have symbol pread" FORCE)
 set(HAVE_PWRITE "" CACHE INTERNAL "Have symbol pwrite" FORCE)
 set(HAVE_FSYNC "" CACHE INTERNAL "Have symbol fsync" FORCE)
@@ -114,6 +115,11 @@ set(
     PLATFORM_LIB_SUFFIX
     ${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}
 )
+
+if (PICO_CYW43_SUPPORTED)
+    # Keep wireless firmware below the library pack at 0x10100000.
+    add_compile_options($<$<CONFIG:Release>:-Os>)
+endif()
 
 add_subdirectory(src)
 add_subdirectory(tests)

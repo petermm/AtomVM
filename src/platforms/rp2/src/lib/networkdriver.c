@@ -122,7 +122,6 @@ enum DriverErrorCodeType
 static struct NetworkDriverData *driver_data;
 
 static void network_driver_netif_status_cb(struct netif *netif);
-static void network_driver_cyw43_assoc_cb(bool assoc);
 
 static void network_driver_do_cyw43_assoc(GlobalContext *glb);
 
@@ -384,13 +383,23 @@ static void network_driver_do_cyw43_assoc(GlobalContext *glb)
     driver_data->stas_count = nb_stas;
 }
 
-static void network_driver_cyw43_assoc_cb(bool assoc)
-{
-    UNUSED(assoc);
+// The SDK driver has no AP station callback and omits WLC_E_ASSOC_IND from cyw43_ll.h.
+#define CYW43_EV_ASSOC_IND 8
 
-    struct NetworkDriverEvent event;
-    event.type = NetworkDriverEventTypeCyw43Assoc;
-    sys_try_post_listener_event_from_isr(driver_data->global, &driver_data->queue, &event);
+void __real_cyw43_cb_process_async_event(void *cb_data, const cyw43_async_event_t *ev);
+
+void __wrap_cyw43_cb_process_async_event(void *cb_data, const cyw43_async_event_t *ev)
+{
+    if (ev->interface == CYW43_ITF_AP && (ev->event_type == CYW43_EV_ASSOC_IND || ev->event_type == CYW43_EV_DISASSOC_IND || ev->event_type == CYW43_EV_DEAUTH_IND)) {
+        // The driver's DEAUTH_IND handler assumes a station authentication failure.
+        // A client leaving our AP must not disconnect our own station.
+        if (driver_data) {
+            struct NetworkDriverEvent event = { .type = NetworkDriverEventTypeCyw43Assoc };
+            sys_try_post_listener_event_from_isr(driver_data->global, &driver_data->queue, &event);
+        }
+        return;
+    }
+    __real_cyw43_cb_process_async_event(cb_data, ev);
 }
 
 static term setup_dhcp_server()
@@ -518,7 +527,6 @@ static term start_ap(term ap_config, GlobalContext *global)
         return error_code_to_term(ret, global);
     }
 
-    cyw43_state.assoc_cb = network_driver_cyw43_assoc_cb;
     cyw43_arch_enable_ap_mode(ssid, psk, auth);
     // Set hostname after enabling AP mode otherwise hostname will revert to "PicoW"
     netif_set_hostname(&cyw43_state.netif[CYW43_ITF_AP], driver_data->ap_hostname);

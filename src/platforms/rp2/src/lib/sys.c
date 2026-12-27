@@ -47,11 +47,7 @@
 #include <otp_socket.h>
 #endif
 
-#if defined(MBEDTLS_VERSION_NUMBER) && (MBEDTLS_VERSION_NUMBER >= 0x03000000)
-#include <mbedtls/build_info.h>
-#else
-#include <mbedtls/config.h>
-#endif
+#include <mbedtls/platform_time.h>
 
 // libAtomVM
 #include <avmpack.h>
@@ -281,6 +277,11 @@ uint64_t sys_monotonic_time_ms_to_u64(uint64_t ms)
 uint64_t sys_monotonic_time_u64_to_ms(uint64_t t)
 {
     return t / 1000;
+}
+
+mbedtls_ms_time_t mbedtls_ms_time(void)
+{
+    return sys_monotonic_time_u64_to_ms(sys_monotonic_time_u64());
 }
 
 enum OpenAVMResult sys_open_avm_from_file(

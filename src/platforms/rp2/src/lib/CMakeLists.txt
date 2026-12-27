@@ -112,6 +112,7 @@ if (PICO_CYW43_SUPPORTED)
             otp_net_lwip_raw.c
             otp_net_lwip_raw.h)
     target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC pico_cyw43_arch_lwip_threadsafe_background pico_lwip_sntp INTERFACE pan_lwip_dhserver)
+    pico_wrap_function(libAtomVM${PLATFORM_LIB_SUFFIX} cyw43_cb_process_async_event)
     target_link_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC "SHELL:-Wl,-u -Wl,networkregister_port_driver -Wl,-u -Wl,otp_socket_nif -Wl,-u -Wl,otp_net_nif -Wl,-u -Wl,otp_ssl_nif")
 
     include(CheckSymbolExists)

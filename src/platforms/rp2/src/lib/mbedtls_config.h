@@ -45,7 +45,6 @@
 #define MBEDTLS_ECP_DP_BP384R1_ENABLED
 #define MBEDTLS_ECP_DP_BP512R1_ENABLED
 #define MBEDTLS_ECP_DP_CURVE25519_ENABLED
-// Following is unused until pico's mbedtls is upgraded
 #define MBEDTLS_ECP_DP_CURVE448_ENABLED
 
 #define MBEDTLS_KEY_EXCHANGE_RSA_ENABLED
@@ -86,6 +85,7 @@
 #define MBEDTLS_PLATFORM_C
 #define MBEDTLS_NO_PLATFORM_ENTROPY
 #define MBEDTLS_HAVE_TIME
+#define MBEDTLS_PLATFORM_MS_TIME_ALT
 #define MBEDTLS_ENTROPY_HARDWARE_ALT
 
 // Options that reduce ROM or RAM usage at the expense of performance

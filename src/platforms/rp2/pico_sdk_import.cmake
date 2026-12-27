@@ -56,19 +56,14 @@ if (NOT PICO_SDK_PATH)
         endif ()
         # GIT_SUBMODULES_RECURSE was added in 3.17
         if (${CMAKE_VERSION} VERSION_GREATER_EQUAL "3.17.0")
-            FetchContent_Declare(
-                    pico_sdk
-                    GIT_REPOSITORY https://github.com/pguyot/pico-sdk   # revert to raspberrypi once PR 1101 is merged
-                    GIT_TAG v2.1.1+conditional-variables+cyw43-assoc-callback # revert to master once pico-sdk PR 1101 is merged + cyw43-driver PR 91
-                    GIT_SUBMODULES_RECURSE FALSE
-            )
-        else ()
-            FetchContent_Declare(
-                    pico_sdk
-                    GIT_REPOSITORY https://github.com/pguyot/pico-sdk   # revert to raspberrypi once PR 1101 is merged
-                    GIT_TAG v2.1.1+conditional-variables+cyw43-assoc-callback # revert to master once pico-sdk PR 1101 is merged + cyw43-driver PR 91
-            )
+            set(PICO_SDK_SUBMODULE_OPTIONS GIT_SUBMODULES_RECURSE FALSE)
         endif ()
+        FetchContent_Declare(
+                pico_sdk
+                GIT_REPOSITORY https://github.com/petermm/pico-sdk
+                GIT_TAG b18b688274f266e84b250d4c7a48305260c53ddd # SDK 2.3.1 + condition variables (raspberrypi/pico-sdk#1101)
+                ${PICO_SDK_SUBMODULE_OPTIONS}
+        )
 
         if (NOT pico_sdk)
             message("Downloading Raspberry Pi Pico SDK")
