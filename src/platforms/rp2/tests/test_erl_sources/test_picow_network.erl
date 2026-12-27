@@ -11,7 +11,7 @@ start() ->
     Self = self(),
     {ok, _} = network:start([
         {sta, [
-            {ssid, <<"Wokwi-GUEST">>},
+            managed,
             {got_ip, fun(IpInfo) -> Self ! {got_ip, IpInfo} end}
         ]},
         {sntp, [
@@ -20,6 +20,16 @@ start() ->
         ]}
     ]),
     try
+        {error, badarg} = network:wifi_scan([{results, 17}]),
+        {error, badarg} = network:wifi_scan([{dwell, 0}]),
+        {ok, {Count, Networks}} = network:wifi_scan([{dwell, 100}]),
+        true = Count >= length(Networks),
+        [SSID | _] = [
+            Name
+         || #{ssid := Name, bssid := <<_:48>>, authmode := open, hidden := false} <- Networks,
+            Name =:= <<"Wokwi-GUEST">>
+        ],
+        ok = network:sta_connect([{ssid, SSID}]),
         receive
             {got_ip, {IP, _, _}} when IP =/= {0, 0, 0, 0} ->
                 io:format("PICO_SIMTEST got_ip ~p~n", [IP])

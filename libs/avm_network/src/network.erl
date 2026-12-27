@@ -687,6 +687,7 @@ eth_status() ->
 %%   <tr> <td>`ESP32-P4'</td> <td>`64'</td> </tr>
 %%   <tr> <td>`ESP32-S2'</td> <td>`14'</td> </tr>
 %%   <tr> <td>`ESP32-S3'</td> <td>`20'</td> </tr>
+%%   <tr> <td>`Pico W / Pico 2 W'</td> <td>`16'</td> </tr>
 %% </table>
 %%
 %% Optionally a callback may be configured for scan done events. In this case this function will
@@ -726,8 +727,10 @@ eth_status() ->
 %% The default scan options may be configured by adding `sta_scan_config()' options to the
 %% `sta_config()'.
 %%
-%% Warning: This feature is not yet supported on platforms other than ESP32, and will return
-%% `{error, unsupported_platform}'.
+%% Pico W and Pico 2 W validate `dwell' but use the radio's own dwell times.
+%% Authentication modes reflect the WPA and
+%% RSN flags reported by CYW43, which cannot distinguish WPA3 or enterprise.
+%% The discovery count covers up to 64 distinct BSSIDs.
 %%
 %% @end
 %%-----------------------------------------------------------------------------
@@ -739,6 +742,7 @@ wifi_scan(Options) ->
     Platform =
         case atomvm:platform() of
             esp32 -> ok;
+            pico -> ok;
             Platform0 -> Platform0
         end,
     Passive = proplists:get_bool(passive, Options),
@@ -771,7 +775,7 @@ wifi_scan(Options) ->
     | {error, Reason :: term()}.
 wifi_scan() ->
     case atomvm:platform() of
-        esp32 ->
+        Platform when Platform =:= esp32; Platform =:= pico ->
             Config =
                 try
                     NetConfig = gen_server:call(?SERVER, get_config),
@@ -918,6 +922,10 @@ handle_cast(_Msg, State) ->
     {noreply, State}.
 
 %% @hidden
+handle_info({Ref, scan_pending}, #state{ref = Ref} = State) ->
+    % CYW43 exposes scan completion by polling. Never block the scheduler.
+    erlang:send_after(50, network_port, {self(), Ref, scan_poll}),
+    {noreply, State};
 handle_info({Ref, sta_connected} = _Msg, #state{ref = Ref, config = Config} = State) ->
     maybe_sta_connected_callback(Config),
     {noreply, State#state{sta_state = associated}};

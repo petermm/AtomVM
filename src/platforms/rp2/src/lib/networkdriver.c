@@ -65,21 +65,38 @@ static const char *const sta_got_ip_atom = ATOM_STR("\xA", "sta_got_ip");
 enum network_cmd
 {
     NetworkInvalidCmd = 0,
-    // TODO add support for scan, ifconfig
     NetworkStartCmd,
+    NetworkConnectCmd,
+    NetworkScanCmd,
+    NetworkScanPollCmd,
+    NetworkCancelScanCmd,
     NetworkRssiCmd
 };
 
 static const AtomStringIntPair cmd_table[] = {
     { ATOM_STR("\x5", "start"), NetworkStartCmd },
+    { ATOM_STR("\x7", "connect"), NetworkConnectCmd },
+    { ATOM_STR("\x4", "scan"), NetworkScanCmd },
+    { ATOM_STR("\x9", "scan_poll"), NetworkScanPollCmd },
+    { ATOM_STR("\xB", "cancel_scan"), NetworkCancelScanCmd },
     { ATOM_STR("\x4", "rssi"), NetworkRssiCmd },
     SELECT_INT_DEFAULT(NetworkInvalidCmd)
+};
+
+struct WifiScan
+{
+    absolute_time_t deadline;
+    bool show_hidden;
+    unsigned limit;
+    unsigned count;
+    uint8_t seen[64][6];
+    cyw43_ev_scan_result_t results[];
 };
 
 struct NetworkDriverData
 {
     GlobalContext *global;
-    uint32_t owner_process_id;
+    int32_t owner_process_id;
     uint64_t ref_ticks;
     int link_status;
     char *sntp_hostname;
@@ -88,6 +105,7 @@ struct NetworkDriverData
     struct dhcp_config *dhcp_config;
     char *hostname;
     char *ap_hostname;
+    struct WifiScan *scan;
     queue_t queue;
     struct EventListener listener;
 };
@@ -259,7 +277,7 @@ static enum DriverErrorCodeType write_default_device_name(size_t size, char **ou
         return DriverMACError;
     }
     *out = malloc(size);
-    if (IS_NULL_PTR(out)) {
+    if (IS_NULL_PTR(*out)) {
         return DriverOOM;
     }
     snprintf(*out, size,
@@ -272,21 +290,15 @@ static enum DriverErrorCodeType set_interface_dhcp_name(term dhcp_name, char **o
     if (term_is_invalid_term(dhcp_name)) {
         enum DriverErrorCodeType ok_ret = write_default_device_name(DEFAULT_HOSTNAME_SIZE, out);
         if (UNLIKELY(ok_ret != DriverOK)) {
-            free(out);
             cyw43_arch_disable_sta_mode();
             return ok_ret;
         }
     } else {
         int ok = 0;
         *out = interop_term_to_string(dhcp_name, &ok);
-        if (!ok || IS_NULL_PTR(out)) {
-            if (out != NULL) {
-                free(out);
-                cyw43_arch_disable_sta_mode();
-                return DriverBADARG;
-            }
+        if (!ok || IS_NULL_PTR(*out)) {
             cyw43_arch_disable_sta_mode();
-            return DriverOOM;
+            return !ok ? DriverBADARG : DriverOOM;
         }
     }
     return DriverOK;
@@ -318,14 +330,19 @@ static term start_sta(term sta_config, GlobalContext *global)
         }
     }
 
-    enum DriverErrorCodeType ret = set_interface_dhcp_name(hostname_term, &driver_data->hostname);
+    char *hostname = NULL;
+    enum DriverErrorCodeType ret = set_interface_dhcp_name(hostname_term, &hostname);
     if (UNLIKELY(ret != DriverOK)) {
         free(ssid);
         free(psk);
         return error_code_to_term(ret, global);
     }
 
-    netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], driver_data->hostname);
+    cyw43_arch_lwip_begin();
+    netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], hostname);
+    free(driver_data->hostname);
+    driver_data->hostname = hostname;
+    cyw43_arch_lwip_end();
 
     uint32_t auth = (psk == NULL) ? CYW43_AUTH_OPEN : CYW43_AUTH_WPA2_MIXED_PSK;
     int result = cyw43_arch_wifi_connect_async(ssid, psk, auth);
@@ -337,8 +354,6 @@ static term start_sta(term sta_config, GlobalContext *global)
     free(ssid);
     free(psk);
     if (result != 0) {
-        free(driver_data->hostname);
-        driver_data->hostname = NULL;
         cyw43_arch_disable_sta_mode();
         return BADARG_ATOM;
     }
@@ -659,6 +674,124 @@ static bool init_driver_data(GlobalContext *glb)
     return true;
 }
 
+// The CYW43 callback runs under the driver lock, potentially in IRQ context.
+// Copy only; allocate Erlang terms later on the port scheduler.
+static int scan_result(void *env, const cyw43_ev_scan_result_t *ap)
+{
+    UNUSED(env);
+    struct WifiScan *scan = driver_data ? driver_data->scan : NULL;
+    if (!scan || !ap || ap->ssid_len > sizeof(ap->ssid) || (!scan->show_hidden && !ap->ssid_len)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < scan->count; i++) {
+        if (memcmp(scan->seen[i], ap->bssid, 6) == 0) {
+            if (i < scan->limit && ap->rssi > scan->results[i].rssi) {
+                scan->results[i] = *ap;
+            }
+            return 0;
+        }
+    }
+    if (scan->count < count_of(scan->seen)) {
+        memcpy(scan->seen[scan->count], ap->bssid, 6);
+        if (scan->count < scan->limit) {
+            scan->results[scan->count] = *ap;
+        }
+        scan->count++;
+    }
+    return 0;
+}
+
+static term start_scan(term opts, GlobalContext *global)
+{
+    term limit = interop_kv_get_value_default(opts, ATOM_STR("\x7", "results"), term_from_int(6), global);
+    term passive = interop_kv_get_value_default(opts, ATOM_STR("\x7", "passive"), FALSE_ATOM, global);
+    term hidden = interop_kv_get_value_default(opts, ATOM_STR("\xB", "show_hidden"), FALSE_ATOM, global);
+    // network.erl validates dwell. CYW43 always uses firmware dwell times.
+    if (!term_is_list(opts) || !term_is_integer(limit) || term_to_int(limit) < 1 || term_to_int(limit) > 16
+        || (passive != TRUE_ATOM && passive != FALSE_ATOM) || (hidden != TRUE_ATOM && hidden != FALSE_ATOM)) {
+        return BADARG_ATOM;
+    }
+    struct WifiScan *scan = calloc(1, sizeof(struct WifiScan) + term_to_int(limit) * sizeof(cyw43_ev_scan_result_t));
+    if (!scan) {
+        return OUT_OF_MEMORY_ATOM;
+    }
+    scan->limit = term_to_int(limit);
+    scan->show_hidden = hidden == TRUE_ATOM;
+    scan->deadline = make_timeout_time_ms(8000);
+    cyw43_wifi_scan_options_t options = { .scan_type = passive == TRUE_ATOM };
+    cyw43_arch_lwip_begin();
+    if (driver_data->scan || cyw43_wifi_scan_active(&cyw43_state)) {
+        cyw43_arch_lwip_end();
+        free(scan);
+        return globalcontext_make_atom(global, ATOM_STR("\x4", "busy"));
+    }
+    driver_data->scan = scan;
+    int rc = cyw43_wifi_scan(&cyw43_state, &options, NULL, scan_result);
+    if (rc != 0) {
+        driver_data->scan = NULL;
+        free(scan);
+    }
+    cyw43_arch_lwip_end();
+    return rc ? term_from_int(rc) : OK_ATOM;
+}
+
+static term scan_map(Context *ctx, const cyw43_ev_scan_result_t *ap)
+{
+    // CYW43 reports privacy, WPA and RSN as bits 0, 1 and 2 respectively.
+    static const char *const modes[] = { ATOM_STR("\x4", "open"), ATOM_STR("\x3", "wep"),
+        ATOM_STR("\x7", "wpa_psk"), ATOM_STR("\x8", "wpa2_psk"), ATOM_STR("\xC", "wpa_wpa2_psk") };
+    unsigned mode = ap->auth_mode & 6;
+    GlobalContext *global = ctx->global;
+    term map = term_alloc_map(6, &ctx->heap);
+    term_set_map_assoc(map, 0, globalcontext_make_atom(global, ATOM_STR("\x8", "authmode")), globalcontext_make_atom(global, modes[mode ? 1 + mode / 2 : ap->auth_mode & 1]));
+    term_set_map_assoc(map, 1, globalcontext_make_atom(global, ATOM_STR("\x5", "bssid")), term_from_literal_binary(ap->bssid, 6, &ctx->heap, global));
+    term_set_map_assoc(map, 2, globalcontext_make_atom(global, ATOM_STR("\x7", "channel")), term_from_int(ap->channel));
+    term_set_map_assoc(map, 3, globalcontext_make_atom(global, ATOM_STR("\x6", "hidden")), ap->ssid_len ? FALSE_ATOM : TRUE_ATOM);
+    term_set_map_assoc(map, 4, globalcontext_make_atom(global, ATOM_STR("\x4", "rssi")), term_from_int(ap->rssi));
+    term_set_map_assoc(map, 5, globalcontext_make_atom(global, ssid_atom), term_from_literal_binary(ap->ssid, ap->ssid_len, &ctx->heap, global));
+    return map;
+}
+
+static void poll_scan(Context *ctx, term pid, term ref)
+{
+    cyw43_arch_lwip_begin();
+    struct WifiScan *scan = driver_data->scan;
+    bool active = cyw43_wifi_scan_active(&cyw43_state);
+    if (active && !time_reached(scan->deadline)) {
+        cyw43_arch_lwip_end();
+        port_send_reply(ctx, pid, ref, globalcontext_make_atom(ctx->global, ATOM_STR("\xC", "scan_pending")));
+        return;
+    }
+    driver_data->scan = NULL;
+    cyw43_arch_lwip_end();
+    unsigned count = MIN(scan->count, scan->limit);
+    size_t size = PORT_REPLY_SIZE + 2 * TUPLE_SIZE(2) + count * (2 + term_map_size_in_terms(6) + term_binary_heap_size(6) + term_binary_heap_size(32));
+    term results;
+    if (active) {
+        results = port_create_error_tuple(ctx, globalcontext_make_atom(ctx->global, ATOM_STR("\x7", "timeout")));
+    } else if (memory_ensure_free_opt(ctx, size, MEMORY_NO_GC) != MEMORY_GC_OK) {
+        results = port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
+    } else {
+        term list = term_nil();
+        while (count) {
+            list = term_list_prepend(scan_map(ctx, &scan->results[--count]), list, &ctx->heap);
+        }
+        results = port_create_tuple2(ctx, term_from_int(scan->count), list);
+    }
+    free(scan);
+    port_send_reply(ctx, pid, ref, port_create_tuple2(ctx, globalcontext_make_atom(ctx->global, ATOM_STR("\xC", "scan_results")), results));
+}
+
+static void cancel_scan(void)
+{
+    // CYW43 has no abort API. Discard late callbacks until the radio finishes.
+    cyw43_arch_lwip_begin();
+    struct WifiScan *scan = driver_data->scan;
+    driver_data->scan = NULL;
+    cyw43_arch_lwip_end();
+    free(scan);
+}
+
 static void start_network(Context *ctx, term pid, term ref, term config)
 {
     // {Ref, ok | {error, atom() | integer()}}
@@ -671,6 +804,7 @@ static void start_network(Context *ctx, term pid, term ref, term config)
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM));
         return;
     }
+    cancel_scan();
     driver_data->owner_process_id = term_to_local_process_id(pid);
     driver_data->ref_ticks = term_to_ref_ticks(ref);
     driver_data->link_status = CYW43_LINK_DOWN;
@@ -702,8 +836,16 @@ static void start_network(Context *ctx, term pid, term ref, term config)
     // address. This is done before configuring the interface because the
     // MAC is added to the default hostname, and default ssid in ap mode.
     // (i.e. atomvm-0123456789ab)
+    bool managed = !term_is_invalid_term(sta_config) && interop_kv_get_value(sta_config, ATOM_STR("\x7", "managed"), ctx->global) == TRUE_ATOM;
+    if (managed) {
+        // A previous network server may have left an association on this port.
+        cyw43_arch_lwip_begin();
+        netif_set_status_callback(&cyw43_state.netif[CYW43_ITF_STA], NULL);
+        cyw43_arch_disable_sta_mode();
+        cyw43_arch_lwip_end();
+    }
     cyw43_arch_enable_sta_mode();
-    if (!term_is_invalid_term(sta_config)) {
+    if (!term_is_invalid_term(sta_config) && !managed) {
         term result_atom = start_sta(sta_config, ctx->global);
         if (result_atom != OK_ATOM) {
             term error = port_create_error_tuple(ctx, result_atom);
@@ -783,11 +925,44 @@ static NativeHandlerResult consume_mailbox(Context *ctx)
         }
 
         enum network_cmd command = interop_atom_term_select_int(cmd_table, cmd_term, ctx->global);
+        if (command != NetworkStartCmd && command != NetworkRssiCmd && command != NetworkInvalidCmd
+            && (!driver_data || !term_is_local_pid(pid) || term_to_local_process_id(pid) != driver_data->owner_process_id
+                || !term_is_local_reference(ref) || term_to_ref_ticks(ref) != driver_data->ref_ticks)) {
+            mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+            return NativeContinue;
+        }
+        port_ensure_available(ctx, 2 * PORT_REPLY_SIZE + TUPLE_SIZE(3) + TUPLE_SIZE(2));
         switch (command) {
             case NetworkStartCmd: {
                 start_network(ctx, pid, ref, config);
                 break;
             }
+            case NetworkConnectCmd: {
+                term result = start_sta(interop_kv_get_value(config, sta_atom, ctx->global), ctx->global);
+                port_send_reply(ctx, pid, ref, result == OK_ATOM ? OK_ATOM : port_create_error_tuple(ctx, result));
+                break;
+            }
+            case NetworkScanCmd: {
+                term result = start_scan(config, ctx->global);
+                if (result != OK_ATOM) {
+                    port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, result));
+                    break;
+                }
+                if (interop_kv_get_value(config, ATOM_STR("\x5", "reply"), ctx->global) == TRUE_ATOM) {
+                    port_send_reply(ctx, pid, ref, OK_ATOM);
+                }
+                port_send_reply(ctx, pid, ref, globalcontext_make_atom(ctx->global, ATOM_STR("\xC", "scan_pending")));
+                break;
+            }
+            case NetworkScanPollCmd:
+                if (driver_data->scan) {
+                    poll_scan(ctx, pid, ref);
+                }
+                break;
+            case NetworkCancelScanCmd:
+                cancel_scan();
+                port_send_reply(ctx, pid, ref, port_create_tuple3(ctx, globalcontext_make_atom(ctx->global, ATOM_STR("\xD", "scan_canceled")), config, OK_ATOM));
+                break;
             case NetworkRssiCmd: {
                 get_sta_rssi(ctx, pid, ref);
                 break;
@@ -850,6 +1025,7 @@ void network_driver_destroy(GlobalContext *global)
         free(data->sntp_hostname);
         free(data->stas_mac);
         free(data->dhcp_config);
+        free(data->scan);
         free(data);
     }
 }

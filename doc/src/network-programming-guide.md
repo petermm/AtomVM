@@ -35,9 +35,7 @@ In addition, the following optional parameters can be specified to configure the
 (default: `<<"atomvm-<hexmac>">>`, where `<hexmac>` is the hexadecimal representation of the
 factory-assigned MAC address of the device).
 
-The following options are only supported on ESP32 platform:
-
-* `{beacon_timeout, fun(() -> term())}` A callback function which will be called when the device
+* `{beacon_timeout, fun(() -> term())}` (ESP32 only) A callback function which will be called when the device
 does not receive a beacon frame from the connected access point during the "inactive time" (6
 second default, currently not configurable).
 * `managed` or `{managed, boolean()}` Used to activate application-managed mode,
@@ -77,7 +75,7 @@ Callback functions can be specified by the following configuration parameters:
 * `{disconnected, fun(() -> term())}` A callback function which will be called when the device disconnects from the target network. If no callback function is provided the default behavior is to attempt to reconnect immediately. By providing a callback function the application can decide whether to reconnect, or connect to a new access point.
 * `{got_ip, fun((ip_info()) -> term())}` A callback function which will be called when the device obtains an IP address.  In this case, the IPv4 IP address, net mask, and gateway are provided as a parameter to the callback function.
 * `{scan_done, fun((scan_results() | {error, Reason :: term()}) -> term()) | pid()}`
-**(ESP32 only)** A callback function (receives `scan_results() | {error, Reason}`) or pid (receives
+A callback function (receives `scan_results() | {error, Reason}`) or pid (receives
 `{scan_results, scan_results() | {error, Reason}}`) which will be invoked once a network scan is
 completed. This allows for event-driven connection management and prevents blocking the caller when
 requesting a scan of available wifi networks.
@@ -201,7 +199,7 @@ power.
 #### `wifi_scan`
 
 ```{notice}
-This function is currently only supported on the ESP32 platform.
+Pico W and Pico 2 W support active and passive scans. Start with `network:start([{sta, [managed]}])` to scan before connecting, then use `network:sta_connect/1`. The driver counts up to 64 distinct BSSIDs and returns details for the first 6 by default (maximum 16). Both `dwell` and `scan_dwell_ms` accept 1–1500 ms for compatibility with ESP32, but the radio chooses the actual dwell time. CYW43 reports WPA and RSN flags, so `authmode` cannot distinguish enterprise or WPA3 networks. After cancellation the radio may report `busy` until the previous scan finishes.
 ```
 
 After the network has been configured for STA or AP+STA mode and started, you may scan for
@@ -210,7 +208,7 @@ available access points using
 [`network:wifi_scan/1`](./apidocs/erlang/eavmlib/network.md#wifi_scan1).  Scanning for access
 points will temporarily inhibit other traffic on the access point network if it is in use, but
 should not cause any active connections to be dropped.  With no options, a default 'active'
-(`{passive, false}`) scan, with a per-channel dwell time of 120ms will be used and will return
+(`{passive, false}`) scan, with a per-channel dwell time of 120ms on ESP32, will return
 network details for up to 6 access points, the default may be changed using the `sta_scan_config()`
 option in the `sta_config()`.  The return value for the scan takes the form of a tuple consisting
 of `{ok, Results}`, where `Results = {FoundAPs, NetworkList}`. `FoundAPs` may be a number larger
@@ -257,7 +255,7 @@ and ESP32-P4 or PSRAM-enabled builds up to 64.
 
 The default scan is quite fast, and likely may not find all the available networks.  Scans are
 quite configurable with `active` (the default) and `passive` modes. Options should take the form of
-a proplist.  The per-channel scan time can be changed with the `dwell` key, the channel dwell time
+a proplist. On ESP32 the per-channel scan time can be changed with the `dwell` key, the channel dwell time
 can be set for up to 1500 ms.  Passive scans are slower, as they always linger on each channel for
 the full dwell time. Passive mode can be used by simply adding `passive` to the configuration
 proplist. Keep in mind when choosing a dwell time that between each progressively scanned channel
