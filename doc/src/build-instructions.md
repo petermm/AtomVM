@@ -1169,6 +1169,97 @@ The shared `atomvmlib-rp2.avm` contains no PIO modules. Pack `avm_pio.avm` with 
 build/tools/packbeam/packbeam create main.avm main.beam build/libs/avm_pio/src/avm_pio.avm
 ```
 
+To blink an external LED on GPIO6 once a second, describe what the pin should do:
+
+```erlang
+{ok, Blink} = pio_program:compile([
+    pio_program:repeat_forever([
+        pio_program:set_output_pins(high),
+        pio_program:wait_milliseconds(500),
+        pio_program:set_output_pins(low),
+        pio_program:wait_milliseconds(500)
+    ])
+]),
+{ok, SM} = pio_program:start(Blink, #{output => 6}).
+```
+
+The PIO hardware runs independently of Erlang. Keep `SM` and call `pio:close(SM)` to release it. A plain list runs once and holds the last level. Wrap the entire list with `repeat/2` for 1–32 repetitions or `repeat_forever/1` for continuous output. Loops cannot be nested.
+
+To blink three LEDs together, start the same program with `#{output => [6, 7, 8]}`. Use one to five consecutive GPIOs in ascending order. `high` and `low` drive the whole group. To set different levels simultaneously, supply one level per pin in the same order:
+
+```erlang
+{ok, Alternate} = pio_program:compile([
+    pio_program:repeat_forever([
+        pio_program:set_output_pins([high, high, low]),
+        pio_program:wait_milliseconds(500),
+        pio_program:set_output_pins([low, low, high]),
+        pio_program:wait_milliseconds(500)
+    ])
+]),
+{ok, Lights} = pio_program:start(Alternate, #{output => [6, 7, 8]}).
+```
+
+`compile/1` returns `{error, {Step, bad_width}}` for empty, oversized or inconsistent level lists. `start/2` returns `{error, badarg}` for invalid pin groups or a mismatch with the compiled width. Input waits and bit streams such as WS2812 still use one pin each.
+
+Alternatively, name the outputs and supply the wiring at startup. For example, this program flashes the red and yellow LEDs together:
+
+```erlang
+{ok, Warning} = pio_program:compile([
+    pio_program:repeat_forever([
+        pio_program:set_output_pins(#{red => high, yellow => high, green => low}),
+        pio_program:wait_milliseconds(500),
+        pio_program:set_output_pins(low),
+        pio_program:wait_milliseconds(500)
+    ])
+]),
+{ok, Signal} = pio_program:start(Warning, #{
+    output => #{red => 8, yellow => 6, green => 7}
+}).
+```
+
+Use the same atom names in every named step and in the wiring map. You can mix named steps with `high` and `low` broadcasts, but not positional lists. The pins must still form one consecutive group. To change which pin drives each LED, change only the wiring map.
+
+For a 100 µs pulse each time GPIO7 goes high, wait for the input to return low before rearming:
+
+```erlang
+{ok, Trigger} = pio_program:compile([
+    pio_program:repeat_forever([
+        pio_program:wait_for_input_pin(high),
+        pio_program:set_output_pins(high),
+        pio_program:wait_microseconds(100),
+        pio_program:set_output_pins(low),
+        pio_program:wait_for_input_pin(low)
+    ])
+]),
+{ok, Pulse} = pio_program:start(Trigger, #{input => 7, output => 6}).
+```
+
+`wait_for_input_pin/1` checks the level, so a matching input passes immediately. A wait after `set_output_pins/1` includes the time to change the pin and any loop jump. Use positive whole nanoseconds, microseconds or milliseconds. The compiler uses a 1 MHz clock unless a finer resolution is needed. For example, `pio_square_wave.erl` uses two 40 ns waits to produce 12.5 MHz. All ordinary steps share one clock. `start/2` returns `{error, inexact_clock}` if the system clock cannot supply it with an integer divider.
+
+`compile/1` runs on host Erlang or AtomVM and returns `{error, {Step, Reason}}` if a sequence exceeds 32 instructions, a wait exceeds 33,554,432 cycles or a counted loop cannot fit its jump into the final pulse. Steps count from 1 inside the loop.
+
+#### Reading clocked data
+
+Use named waits to watch a clock on GPIO7 and sample GPIO6 once per rising edge. Rebuild the PIO-enabled firmware and `atomvmlib-rp2.avm` together so the driver can reserve both inputs.
+
+```erlang
+{ok, Reader} = pio_program:compile([
+    pio_program:repeat_forever([
+        pio_program:wait_for_input_pin(clock, low),
+        pio_program:wait_for_input_pin(clock, high),
+        pio_program:sample_input_pin(data)
+    ])
+]),
+{ok, SM} = pio_program:start(Reader, #{
+    input => #{clock => 7, data => 6},
+    bits_per_word => 8
+}).
+```
+
+`pio:get(SM)` returns `{ok, Byte}` after eight samples or `{error, empty}` if no complete word is ready. The first bit becomes the most significant bit of the result. Choose 1–32 bits per word (default 32). Drain the receive FIFO promptly: a full FIFO stalls the machine and external edges can be missed. Call `pio:close(SM)` to release both pins.
+
+Each instruction runs at 1 MHz. The sample follows the observed high level by one instruction, so keep data stable through that interval and allow time to rearm before the next edge. This is a level wait followed by a sample, not an edge latch. Use distinct GPIOs for all input names. A program can wait on multiple names but sample only one data pin. Use named waits throughout a named program. Long delays that need the input shift register return `sampling_conflict` at compile time.
+
 #### Low-level PIO assembly
 
 Use `pio_asm` for custom instructions, multiple pins or sub-microsecond timing. For example, toggle an unused GPIO at 100 Hz using two 25-cycle instructions:

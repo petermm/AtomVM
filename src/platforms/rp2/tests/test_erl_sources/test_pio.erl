@@ -49,7 +49,121 @@ start() ->
     {ok, C} = pio:open(Echo, Opts#{fifo_join => rx}),
     {error, disabled} = pio:put(C, 1),
     ok = pio:close(C),
+    ok = test_program(),
+    ok = test_outputs(),
+    ok = test_inputs(),
     test_frames(Echo, Opts#{enabled => true}).
+
+test_inputs() ->
+    Sample = pio_program:sample_input_pin(data),
+    Clocked = [
+        pio_program:wait_for_input_pin(clock, low),
+        pio_program:wait_for_input_pin(clock, high),
+        Sample
+    ],
+    {ok, Reader} = pio_program:compile([pio_program:repeat_forever(Clocked)]),
+    {error, {2, multiple_data_pins}} = pio_program:compile([
+        Sample, pio_program:sample_input_pin(clock)
+    ]),
+    {error, {2, sampling_conflict}} = pio_program:compile([Sample, pio_program:wait_milliseconds(2)]),
+    Pins = #{data => 7, clock => 6},
+    Opts = #{input => Pins, bits_per_word => 8},
+    {error, badarg} = pio_program:start(Reader, Opts#{input => #{data => 7}}),
+    {error, badarg} = pio_program:start(Reader, Opts#{input => Pins#{clock => 7}}),
+    {ok, R} = pio_program:start(Reader, Opts),
+    {ok, Drive} = pio_program:compile([pio_program:set_output_pins(low)]),
+    {error, busy} = pio_program:start(Drive, #{output => 6}),
+    {error, busy} = pio_program:start(Drive, #{output => 7}),
+    ok = pio:close(R),
+    %% Drive both pins ourselves. The clock is below IN_BASE, so WAIT wraps.
+    Nibble = lists:append([
+        [
+            pio_program:set_output_pins(#{clock => low, data => Bit}),
+            pio_program:wait_for_input_pin(clock, low),
+            pio_program:set_output_pins(#{clock => high, data => Bit}),
+            pio_program:wait_for_input_pin(clock, high),
+            Sample
+        ]
+     || Bit <- [high, low, high, high]
+    ]),
+    {ok, Loopback} = pio_program:compile([pio_program:repeat(2, Nibble)]),
+    {ok, SM} = pio_program:start(Loopback, Opts#{output => Pins}),
+    timer:sleep(2),
+    {ok, 16#BB} = pio:get(SM),
+    {error, empty} = pio:get(SM),
+    pio:close(SM).
+
+test_program() ->
+    {ok, Pulses} = pio_program:compile([
+        pio_program:repeat(10, [
+            pio_program:set_output_pins(high),
+            pio_program:wait_microseconds(20),
+            pio_program:set_output_pins(low),
+            pio_program:wait_microseconds(80)
+        ])
+    ]),
+    {error, badarg} = pio_program:start(Pulses, #{}),
+    {ok, SM} = pio_program:start(Pulses, #{output => 6}),
+    timer:sleep(3),
+    low = gpio:digital_read(6),
+    ok = pio:close(SM),
+    %% Read back the driven pin, so this needs no external trigger.
+    {ok, Trigger} = pio_program:compile([
+        pio_program:set_output_pins(high),
+        pio_program:wait_for_input_pin(high),
+        pio_program:wait_milliseconds(5),
+        pio_program:set_output_pins(low)
+    ]),
+    {ok, T} = pio_program:start(Trigger, #{input => 6, output => 6}),
+    timer:sleep(1),
+    high = gpio:digital_read(6),
+    timer:sleep(6),
+    low = gpio:digital_read(6),
+    ok = pio:close(T).
+
+test_outputs() ->
+    High = pio_program:set_output_pins(high),
+    Pattern = pio_program:set_output_pins([high, low, low]),
+    {error, {3, bad_width}} = pio_program:compile([
+        Pattern, High, pio_program:set_output_pins([low, high])
+    ]),
+    {ok, All} = pio_program:compile([High]),
+    lists:foreach(
+        fun(Pins) -> {error, badarg} = pio_program:start(All, #{output => Pins}) end,
+        [[], [6, 8], [7, 6], [6, 6], [6, 7, 8, 9, 10, 11]]
+    ),
+    Group = [6, 7, 8, 9, 10],
+    {ok, A} = pio_program:start(All, #{output => Group}),
+    timer:sleep(1),
+    [high, high, high, high, high] = [gpio:digital_read(P) || P <- Group],
+    ok = pio:close(A),
+    {ok, Mixed} = pio_program:compile([High, Pattern, pio_program:wait_microseconds(10)]),
+    {error, badarg} = pio_program:start(Mixed, #{output => 6}),
+    {error, badarg} = pio_program:start(Mixed, #{output => Group}),
+    {ok, B} = pio_program:start(Mixed, #{output => [6, 7, 8]}),
+    timer:sleep(1),
+    [high, low, low] = [gpio:digital_read(P) || P <- [6, 7, 8]],
+    ok = pio:close(B),
+    Red = pio_program:set_output_pins(#{red => high, yellow => low, green => low}),
+    {error, {2, bad_names}} = pio_program:compile([
+        Red, pio_program:set_output_pins(#{red => low, amber => high, green => low})
+    ]),
+    {ok, Named} = pio_program:compile([High, Red, pio_program:wait_milliseconds(5)]),
+    Wiring = #{red => 8, yellow => 6, green => 7},
+    {error, badarg} = pio_program:start(Named, #{output => Wiring#{red => 6}}),
+    {error, badarg} = pio_program:start(Named, #{output => #{red => 8, yellow => 6}}),
+    lists:foreach(
+        fun(Pins) ->
+            {ok, SM} = pio_program:start(Named, #{output => Pins}),
+            timer:sleep(1),
+            [high, low, low] = [
+                gpio:digital_read(maps:get(Name, Pins))
+             || Name <- [red, yellow, green]
+            ],
+            ok = pio:close(SM)
+        end,
+        [Wiring, Wiring#{red => 6, yellow => 8}]
+    ).
 
 test_frames(Echo, Opts) ->
     {ok, SM} = pio:open(Echo, Opts),

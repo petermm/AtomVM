@@ -165,7 +165,8 @@ static term open_machine(Context *ctx, int argc, term argv[])
         Fields
     };
     uint v[Fields];
-    if (!term_is_binary(argv[0]) || !term_is_tuple(argv[1]) || term_get_tuple_arity(argv[1]) != Fields || !term_is_uint64(argv[2])) {
+    if (!term_is_binary(argv[0]) || !term_is_tuple(argv[1]) || term_get_tuple_arity(argv[1]) != Fields
+        || !term_is_uint64(argv[2]) || !term_is_uint64(argv[3])) {
         return pair(ctx, ERROR_ATOM, BADARG_ATOM);
     }
     for (uint i = 0; i < Fields; i++) {
@@ -176,7 +177,8 @@ static term open_machine(Context *ctx, int argc, term argv[])
         v[i] = term_to_uint32(field);
     }
     uint64_t outputs = term_to_uint64(argv[2]);
-    uint64_t pins = outputs;
+    // Relative WAIT instructions can use other pins besides IN_BASE.
+    uint64_t pins = outputs | term_to_uint64(argv[3]);
     uint16_t words[PIO_INSTRUCTION_COUNT];
     size_t bytes = term_binary_size(argv[0]);
     uint sys = clock_get_hz(clk_sys);
@@ -184,7 +186,7 @@ static term open_machine(Context *ctx, int argc, term argv[])
         || !v[Hz] || v[Hz] > sys || v[Bits] > 5 || v[Optional] > 1 || v[Bits] + v[Optional] > 5 || (!v[Bits] && v[Optional])
         || v[Dirs] > 1 || v[OutN] > 32 || v[SetN] > 5 || v[InRight] > 1 || v[OutRight] > 1
         || v[Push] > 32 || v[Pull] > 32 || v[Join] > PIO_FIFO_JOIN_RX || v[Enabled] > 1
-        || outputs >> NUM_BANK0_GPIOS || !add_pins(&pins, v[Side], v[Bits]) || !add_pins(&pins, v[Out], v[OutN])
+        || pins >> NUM_BANK0_GPIOS || !add_pins(&pins, v[Side], v[Bits]) || !add_pins(&pins, v[Out], v[OutN])
         || !add_pins(&pins, v[Set], v[SetN]) || (v[In] != 255 && !add_pins(&pins, v[In], 1))
         || (v[Jmp] != 255 && !add_pins(&pins, v[Jmp], 1))) {
         return pair(ctx, ERROR_ATOM, BADARG_ATOM);
@@ -471,7 +473,7 @@ static const struct Nif *get_pio_nif(const char *name)
     if (!strcmp(name, "pio:poll_write/1")) {
         return &poll;
     }
-    if (!strcmp(name, "pio:open_nif/3")) {
+    if (!strcmp(name, "pio:open_nif/4")) {
         return &open;
     }
     if (!strcmp(name, "pio:command/2")) {

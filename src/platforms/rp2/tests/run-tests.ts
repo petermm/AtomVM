@@ -103,6 +103,9 @@ for (const pio of mcu.pio) {
     sm.writeUint32 = (offset, value) => {
       const old = sm.shiftCtrl;
       write(offset, value);
+      // Forced SET instructions also drive pins while the machine is disabled.
+      // Publish them before the first clocked instruction can undo the change.
+      pio.checkChangedPins();
       if ((old ^ sm.shiftCtrl) & 0xc0000000) {
         sm.txFIFO.reset();
         sm.rxFIFO.reset();

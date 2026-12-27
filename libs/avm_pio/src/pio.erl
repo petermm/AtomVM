@@ -6,7 +6,7 @@
 -module(pio).
 -export([open/2, enable/1, disable/1, restart/1, close/1, info/1, put/2, get/1]).
 -export([write/3, pack_bytes/2]).
--export([open_nif/3, command/2, start_write/5, poll_write/1]).
+-export([open_nif/4, command/2, start_write/5, poll_write/1]).
 -export_type([sm/0]).
 -opaque sm() :: reference().
 -type result() :: ok | {error, atom()}.
@@ -38,12 +38,13 @@ open(
                 0 -> 0;
                 _ -> maps:get(side_set_base, Opts)
             end,
-        Outputs = outputs(maps:get(outputs, Opts, []), 0),
+        Outputs = pin_mask(maps:get(outputs, Opts, []), 0),
+        Inputs = pin_mask(maps:get(inputs, Opts, []), 0),
         Config =
             {Hz, Start, End, Bits, flag(Mode, optional, required), flag(Dest, pindirs, pins), Side,
                 Out, OutN, Set, SetN, pin(in_base, Opts), pin(jmp_pin, Opts), InRight, Push,
                 OutRight, Pull, Join, flag(maps:get(enabled, Opts, false), true, false)},
-        ?MODULE:open_nif(Code, Config, Outputs)
+        ?MODULE:open_nif(Code, Config, Outputs, Inputs)
     catch
         error:out_of_memory -> error(out_of_memory);
         error:undefined -> error(undefined);
@@ -72,12 +73,12 @@ shift({Direction, manual}) ->
 shift({Direction, {auto, N}}) when is_integer(N), N > 0, N =< 32 ->
     {flag(Direction, right, left), N}.
 
-outputs([], Mask) ->
+pin_mask([], Mask) ->
     Mask;
-outputs([{Base, N} | Rest], Mask) when
+pin_mask([{Base, N} | Rest], Mask) when
     is_integer(Base), Base >= 0, is_integer(N), N > 0, Base + N =< 48
 ->
-    outputs(Rest, Mask bor (((1 bsl N) - 1) bsl Base)).
+    pin_mask(Rest, Mask bor (((1 bsl N) - 1) bsl Base)).
 
 -spec enable(sm()) -> result().
 enable(SM) -> ?MODULE:command(SM, enable).
@@ -148,5 +149,5 @@ wait(Transfer) ->
 
 start_write(_, _, _, _, _) -> erlang:nif_error(undefined).
 poll_write(_) -> erlang:nif_error(undefined).
-open_nif(_, _, _) -> erlang:nif_error(undefined).
+open_nif(_, _, _, _) -> erlang:nif_error(undefined).
 command(_, _) -> erlang:nif_error(undefined).

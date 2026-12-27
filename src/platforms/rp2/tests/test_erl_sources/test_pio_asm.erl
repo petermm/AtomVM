@@ -8,7 +8,8 @@
 start() ->
     %% Reference words from Pico SDK 2.3.1 pioasm -o hex.
     {ok, #{
-        code := <<16#6321:16/little, 16#1223:16/little, 16#1200:16/little, 16#A242:16/little>>,
+        code := WS2812 =
+            <<16#6321:16/little, 16#1223:16/little, 16#1200:16/little, 16#A242:16/little>>,
         wrap := {0, 3},
         side_set := {1, required, pins}
     }} = pio_asm:assemble([
@@ -22,6 +23,27 @@ start() ->
         {nop, 0, 2},
         wrap
     ]),
+    {ok, #{
+        code := WS2812, wrap := {0, 3}, side_set := {1, required, pins}, bit_clock_hz := 8000000
+    }} =
+        bit_program(375, 875, 750, 500),
+    %% One cycle high, sixteen more for a one, two cycles low.
+    {ok, #{code := <<16#6121:16/little, 16#1023:16/little, 16#1F00:16/little, 16#AF42:16/little>>}} =
+        bit_program(100, 1800, 1700, 200),
+    {error, {1, timing}} = bit_program(100, 1900, 1800, 200),
+    {error, {2, bad_pulse}} = bit_program(0, 1250, 750, 500),
+    {error, {3, timing}} = bit_program(375, 875, 750, 501),
+    {error, {3, timing}} = bit_program(750, 500, 375, 875),
+    %% A 40 ns high and 1 us low share a 25 MHz clock (1 and 25 cycles).
+    {ok, #{clock_hz := 25000000, code := <<16#E01F:16/little, 16#F800:16/little>>}} =
+        pio_program:compile([
+            pio_program:repeat_forever([
+                pio_program:set_output_pins(high),
+                pio_program:wait_nanoseconds(40),
+                pio_program:set_output_pins(low),
+                pio_program:wait_microseconds(1)
+            ])
+        ]),
     {ok, #{code := Code, wrap := {1, 10}}} = pio_asm:assemble([
         {wait, 1, gpio, 13},
         wrap_target,
@@ -61,4 +83,41 @@ start() ->
     {error, {1, bad_instruction}} = pio_asm:assemble([{set, pins, 32}]),
     {ok, _} = pio_asm:assemble(lists:duplicate(32, nop)),
     {error, {33, too_long}} = pio_asm:assemble(lists:duplicate(33, nop)),
+    {ok, _} = pio_program:compile([
+        pio_program:repeat_forever([
+            pio_program:set_output_pins(high),
+            pio_program:wait_milliseconds(500),
+            pio_program:set_output_pins(low),
+            pio_program:wait_milliseconds(500)
+        ])
+    ]),
+    {error, {1, bad_repeat}} = pio_program:compile([
+        pio_program:repeat(33, [pio_program:set_output_pins(low)])
+    ]),
+    {error, {2, bad_duration}} = pio_program:compile([
+        pio_program:set_output_pins(high), pio_program:wait_microseconds(0)
+    ]),
+    {error, {2, timing}} = pio_program:compile([
+        pio_program:repeat(2, [pio_program:set_output_pins(low), pio_program:wait_microseconds(1)])
+    ]),
+    {error, {32, too_long}} = pio_program:compile(
+        lists:duplicate(32, pio_program:set_output_pins(high))
+    ),
     ok.
+
+bit_program(H0, L0, H1, L1) ->
+    pio_program:compile([
+        pio_program:repeat_forever([
+            pio_program:read_output_bit(),
+            pio_program:if_bit_zero(pulse(H0, L0)),
+            pio_program:if_bit_one(pulse(H1, L1))
+        ])
+    ]).
+
+pulse(High, Low) ->
+    [
+        pio_program:set_output_pins(high),
+        pio_program:wait_nanoseconds(High),
+        pio_program:set_output_pins(low),
+        pio_program:wait_nanoseconds(Low)
+    ].
