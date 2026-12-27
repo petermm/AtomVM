@@ -67,6 +67,7 @@ enum network_cmd
 {
     NetworkInvalidCmd = 0,
     NetworkStartCmd,
+    NetworkStopCmd,
     NetworkConnectCmd,
     NetworkHaltStaCmd,
     NetworkScanCmd,
@@ -77,6 +78,7 @@ enum network_cmd
 
 static const AtomStringIntPair cmd_table[] = {
     { ATOM_STR("\x5", "start"), NetworkStartCmd },
+    { ATOM_STR("\x4", "stop"), NetworkStopCmd },
     { ATOM_STR("\x7", "connect"), NetworkConnectCmd },
     { ATOM_STR("\x8", "halt_sta"), NetworkHaltStaCmd },
     { ATOM_STR("\x4", "scan"), NetworkScanCmd },
@@ -142,6 +144,8 @@ enum DriverErrorCodeType
 // Callbacks do not allow for user data
 // netif->state is actually pointing to &cyw43_state
 static struct NetworkDriverData *driver_data;
+
+void network_driver_destroy(GlobalContext *global);
 
 static void network_driver_netif_status_cb(struct netif *netif);
 
@@ -823,26 +827,15 @@ static void start_network(Context *ctx, term pid, term ref, term config)
         return;
     }
 
-    if (driver_data == NULL && !init_driver_data(ctx->global)) {
+    // A killed network server can leave its port behind without calling stop.
+    network_driver_destroy(ctx->global);
+    if (!init_driver_data(ctx->global)) {
         port_send_reply(ctx, pid, ref, port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM));
         return;
     }
-    cancel_scan();
     driver_data->owner_process_id = term_to_local_process_id(pid);
     driver_data->ref_ticks = term_to_ref_ticks(ref);
     driver_data->link_status = CYW43_LINK_DOWN;
-    free(driver_data->sntp_hostname);
-    driver_data->sntp_hostname = NULL;
-    free(driver_data->stas_mac);
-    if (driver_data->dhcp_config) {
-        cyw43_arch_lwip_begin();
-        dhserv_free();
-        cyw43_arch_lwip_end();
-        free(driver_data->dhcp_config);
-        driver_data->dhcp_config = NULL;
-    }
-    driver_data->stas_count = 0;
-    driver_data->stas_mac = NULL;
 
     //
     // Get the STA and AP config, if set
@@ -860,13 +853,6 @@ static void start_network(Context *ctx, term pid, term ref, term config)
     // MAC is added to the default hostname, and default ssid in ap mode.
     // (i.e. atomvm-0123456789ab)
     bool managed = !term_is_invalid_term(sta_config) && interop_kv_get_value(sta_config, ATOM_STR("\x7", "managed"), ctx->global) == TRUE_ATOM;
-    if (managed) {
-        // A previous network server may have left an association on this port.
-        cyw43_arch_lwip_begin();
-        netif_set_status_callback(&cyw43_state.netif[CYW43_ITF_STA], NULL);
-        cyw43_arch_disable_sta_mode();
-        cyw43_arch_lwip_end();
-    }
     cyw43_arch_enable_sta_mode();
     if (!term_is_invalid_term(sta_config) && !managed) {
         term result_atom = start_sta(sta_config, ctx->global);
@@ -888,8 +874,6 @@ static void start_network(Context *ctx, term pid, term ref, term config)
             // We can disable sta mode now.
             cyw43_arch_disable_sta_mode();
         }
-    } else {
-        cyw43_arch_disable_ap_mode();
     }
 
     term sntp_config = interop_kv_get_value_default(config, sntp_atom, term_invalid_term(), ctx->global);
@@ -948,6 +932,19 @@ static NativeHandlerResult consume_mailbox(Context *ctx)
         }
 
         enum network_cmd command = interop_atom_term_select_int(cmd_table, cmd_term, ctx->global);
+        if (command == NetworkStopCmd) {
+            // network:terminate/2 sends {network, FreshRef, stop} and waits
+            // for the port monitor's DOWN message, not a reply.
+            term network = globalcontext_make_atom(ctx->global, ATOM_STR("\x7", "network"));
+            bool stop = pid == network && term_is_local_reference(ref) && term_is_atom(cmd)
+                && (!driver_data || globalcontext_get_registered_process(ctx->global, term_to_atom_index(network)) == term_from_local_process_id(driver_data->owner_process_id));
+            mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+            if (!stop) {
+                return NativeContinue;
+            }
+            network_driver_destroy(ctx->global);
+            return NativeTerminate;
+        }
         if (command != NetworkStartCmd && command != NetworkRssiCmd && command != NetworkInvalidCmd
             && (!driver_data || !term_is_local_pid(pid) || term_to_local_process_id(pid) != driver_data->owner_process_id
                 || !term_is_local_reference(ref) || term_to_ref_ticks(ref) != driver_data->ref_ticks)) {
@@ -1033,20 +1030,27 @@ void network_driver_init(GlobalContext *global)
 void network_driver_destroy(GlobalContext *global)
 {
     if (driver_data) {
-        // Stop callbacks before freeing the queue and hostnames they reference.
+        // Wait for any running listener before clearing the callback data.
+        // The listener can take the CYW43 lock, so unregister outside it.
+        sys_unregister_listener(global, &driver_data->listener);
         cyw43_arch_lwip_begin();
         netif_set_status_callback(&cyw43_state.netif[CYW43_ITF_STA], NULL);
         netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], NULL);
         netif_set_hostname(&cyw43_state.netif[CYW43_ITF_AP], NULL);
         sntp_stop();
+        sntp_setserver(0, NULL);
+        sntp_servermode_dhcp(0);
         if (driver_data->dhcp_config) {
             dhserv_free();
         }
         struct NetworkDriverData *data = driver_data;
         driver_data = NULL;
+        if (cyw43_state.itf_state & (1 << CYW43_ITF_AP)) {
+            cyw43_arch_disable_ap_mode();
+        }
+        cyw43_arch_disable_sta_mode();
         cyw43_arch_lwip_end();
 
-        sys_unregister_listener(global, &data->listener);
         queue_free(&data->queue);
         free(data->hostname);
         free(data->ap_hostname);

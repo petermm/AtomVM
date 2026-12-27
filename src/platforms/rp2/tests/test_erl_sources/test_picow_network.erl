@@ -19,7 +19,7 @@ start() ->
             {got_ip, fun(IpInfo) -> Self ! {got_ip, IpInfo} end}
         ]},
         {sntp, [
-            {host, "pool.ntp.org"},
+            {host, "time.aws.com"},
             {synchronized, fun(Time) -> Self ! {sntp_sync, Time} end}
         ]}
     ]),
@@ -55,12 +55,26 @@ start() ->
         ok = network:sta_connect(),
         ok = wait_for_ip()
     after
-        ok = network:stop()
+        ok = stop_network()
     end,
     ok = test_saved_station(),
     ok = network:wait_for_ap([{ssid, "AtomVM-test"}], 15000),
     io:format("PICO_SIMTEST ap_started~n"),
-    ok = network:stop().
+    ok = stop_network(),
+    {ok, _} = network:start([{sta, [managed, {scan_done, Self}]}]),
+    ok = network:wifi_scan(),
+    ok = stop_network(),
+    receive
+        {scan_results, {error, scan_canceled}} -> ok;
+        {scan_results, {CountFound, _}} when is_integer(CountFound) -> ok
+    after 5000 -> error(scan_shutdown_timeout)
+    end.
+
+stop_network() ->
+    ok = network:stop(),
+    undefined = whereis(network_port),
+    error = pico:wifi_set_power_management(none),
+    ok.
 
 wait_for_ip() ->
     receive
@@ -81,7 +95,7 @@ test_saved_station() ->
             ok = pico:wifi_save_credentials(<<"Wokwi-GUEST">>, open),
             try
                 {ok, _} = pico:wifi_connect_saved(),
-                ok = network:stop()
+                ok = stop_network()
             after
                 ok = pico:wifi_forget_credentials()
             end,

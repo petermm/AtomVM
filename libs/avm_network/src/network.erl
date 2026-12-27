@@ -923,8 +923,11 @@ handle_cast(_Msg, State) ->
 
 %% @hidden
 handle_info({Ref, scan_pending}, #state{ref = Ref} = State) ->
-    % CYW43 exposes scan completion by polling. Never block the scheduler.
-    erlang:send_after(50, network_port, {self(), Ref, scan_poll}),
+    % The registered port may disappear or be replaced before the timer fires.
+    erlang:send_after(50, self(), {Ref, scan_poll}),
+    {noreply, State};
+handle_info({Ref, scan_poll}, #state{ref = Ref, port = Port} = State) ->
+    Port ! {self(), Ref, scan_poll},
     {noreply, State};
 handle_info({Ref, sta_connected} = _Msg, #state{ref = Ref, config = Config} = State) ->
     maybe_sta_connected_callback(Config),

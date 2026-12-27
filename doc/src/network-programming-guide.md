@@ -652,6 +652,8 @@ To stop the network and free any resources in use, issue the [`stop/0`](./apidoc
 network:stop().
 ```
 
+On Pico W and Pico 2 W, `network:stop()` closes the network port, disables station and access point mode, and stops DHCP and SNTP. It leaves saved credentials intact. Use `network:sta_disconnect()` instead to keep the station available for scans and reconnection.
+
 ```{note}
 If `network:stop/0` is called while a WiFi scan is in progress, the scan caller or callback may
 receive either the final scan result or `{error, scan_canceled}`.
