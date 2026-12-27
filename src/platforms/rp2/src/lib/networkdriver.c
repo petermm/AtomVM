@@ -89,6 +89,7 @@ struct NetworkDriverData
     char *hostname;
     char *ap_hostname;
     queue_t queue;
+    struct EventListener listener;
 };
 
 enum NetworkDriverEventType
@@ -337,6 +338,7 @@ static term start_sta(term sta_config, GlobalContext *global)
     free(psk);
     if (result != 0) {
         free(driver_data->hostname);
+        driver_data->hostname = NULL;
         cyw43_arch_disable_sta_mode();
         return BADARG_ATOM;
     }
@@ -346,10 +348,16 @@ static term start_sta(term sta_config, GlobalContext *global)
 
 static void network_driver_do_cyw43_assoc(GlobalContext *glb)
 {
-    int max_stas;
-    cyw43_wifi_ap_get_max_stas(&cyw43_state, &max_stas);
-    uint8_t *new_macs = malloc(6 * max_stas);
-    int nb_stas;
+    // The driver takes the buffer capacity and returns the actual station count.
+    int nb_stas = 0;
+    cyw43_wifi_ap_get_max_stas(&cyw43_state, &nb_stas);
+    if (nb_stas <= 0) {
+        return;
+    }
+    uint8_t *new_macs = malloc(6 * nb_stas);
+    if (IS_NULL_PTR(new_macs)) {
+        return;
+    }
     cyw43_wifi_ap_get_stas(&cyw43_state, &nb_stas, new_macs);
     // Determine new macs.
     for (int i = 0; i < nb_stas; i++) {
@@ -378,7 +386,6 @@ static void network_driver_do_cyw43_assoc(GlobalContext *glb)
         }
     }
     free(driver_data->stas_mac);
-    new_macs = realloc(new_macs, 6 * nb_stas);
     driver_data->stas_mac = new_macs;
     driver_data->stas_count = nb_stas;
 }
@@ -579,6 +586,7 @@ static void setup_sntp(term sntp_config, GlobalContext *global)
             sntp_init();
         } else {
             free(driver_data->sntp_hostname);
+            driver_data->sntp_hostname = NULL;
         }
     } else {
         sntp_setoperatingmode(SNTP_OPMODE_POLL);
@@ -638,18 +646,13 @@ static EventListener *network_events_handler(GlobalContext *glb, EventListener *
 
 static void init_driver_data(GlobalContext *glb)
 {
-    driver_data = malloc(sizeof(struct NetworkDriverData));
-    driver_data->sntp_hostname = NULL;
-    driver_data->stas_mac = NULL;
-    driver_data->dhcp_config = NULL;
+    driver_data = calloc(1, sizeof(struct NetworkDriverData));
     driver_data->global = glb;
     queue_init(&driver_data->queue, sizeof(struct NetworkDriverEvent), EVENT_QUEUE_LEN);
 
-    EventListener *network_listener = malloc(sizeof(EventListener));
-
-    network_listener->handler = network_events_handler;
-    network_listener->queue = &driver_data->queue;
-    sys_register_listener(glb, network_listener);
+    driver_data->listener.handler = network_events_handler;
+    driver_data->listener.queue = &driver_data->queue;
+    sys_register_listener(glb, &driver_data->listener);
 }
 
 static void start_network(Context *ctx, term pid, term ref, term config)
@@ -669,7 +672,13 @@ static void start_network(Context *ctx, term pid, term ref, term config)
     free(driver_data->sntp_hostname);
     driver_data->sntp_hostname = NULL;
     free(driver_data->stas_mac);
-    free(driver_data->dhcp_config);
+    if (driver_data->dhcp_config) {
+        cyw43_arch_lwip_begin();
+        dhserv_free();
+        cyw43_arch_lwip_end();
+        free(driver_data->dhcp_config);
+        driver_data->dhcp_config = NULL;
+    }
     driver_data->stas_count = 0;
     driver_data->stas_mac = NULL;
 
@@ -816,21 +825,28 @@ void network_driver_init(GlobalContext *global)
 void network_driver_destroy(GlobalContext *global)
 {
     if (driver_data) {
-        free(driver_data->hostname);
-        if (driver_data->ap_hostname) {
-            free(driver_data->ap_hostname);
-        }
-        free(driver_data->sntp_hostname);
-        free(driver_data->stas_mac);
+        // Stop callbacks before freeing the queue and hostnames they reference.
+        cyw43_arch_lwip_begin();
+        netif_set_status_callback(&cyw43_state.netif[CYW43_ITF_STA], NULL);
+        netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], NULL);
+        netif_set_hostname(&cyw43_state.netif[CYW43_ITF_AP], NULL);
+        sntp_stop();
         if (driver_data->dhcp_config) {
             dhserv_free();
         }
-        free(driver_data->dhcp_config);
-        sys_unregister_listener_from_event(global, &driver_data->queue);
-        queue_free(&driver_data->queue);
+        struct NetworkDriverData *data = driver_data;
+        driver_data = NULL;
+        cyw43_arch_lwip_end();
+
+        sys_unregister_listener(global, &data->listener);
+        queue_free(&data->queue);
+        free(data->hostname);
+        free(data->ap_hostname);
+        free(data->sntp_hostname);
+        free(data->stas_mac);
+        free(data->dhcp_config);
+        free(data);
     }
-    free(driver_data);
-    driver_data = NULL;
 }
 
 Context *network_driver_create_port(GlobalContext *global, term opts)
