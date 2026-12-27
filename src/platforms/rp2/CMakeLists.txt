@@ -110,6 +110,12 @@ else()
     endif()
 endif()
 
+# Flash erase/program unpins XIP cache lines. Keep the SDK's default SRAM0
+# placement when the flash-backed JIT can write flash.
+if (PICO_RP2350 AND AVM_DISABLE_JIT)
+    set(AVM_RP2_RETAIN_XIP ON)
+endif()
+
 set(AVM_DISABLE_TASK_DRIVER ON FORCE)
 
 set(

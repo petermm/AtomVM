@@ -60,11 +60,13 @@ function(compile_erlang module_name module_src_dir)
 endfunction()
 
 compile_erlang(test_clocks "")
+compile_erlang(test_power "")
 compile_erlang(test_smp "")
 compile_erlang(test_crypto ../../../esp32/test/main/test_erl_sources/)
 
 set(erlang_test_beams
     test_clocks.beam
+    test_power.beam
     test_smp.beam
     test_crypto.beam
 )

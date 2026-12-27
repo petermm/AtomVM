@@ -48,6 +48,10 @@
 // mirrors), unlike PICO_FLASH_SIZE_BYTES, which a board file can understate
 #define RP2_XIP_CS0_END (XIP_BASE + 16 * 1024 * 1024)
 
+// Called on core 0 before VM startup and after teardown, respectively.
+void rp2_power_init(void);
+void rp2_sleep_if_requested(void);
+
 typedef queue_t *listener_event_t;
 
 struct EventListener
@@ -118,6 +122,7 @@ struct RP2PlatformData
  */
 void sys_tinyusb_lock(GlobalContext *global);
 void sys_tinyusb_unlock(GlobalContext *global);
+void sys_tinyusb_deinit(void);
 #endif
 
 #endif

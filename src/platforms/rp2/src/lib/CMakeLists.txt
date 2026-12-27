@@ -38,6 +38,7 @@ set(SOURCE_FILES
     otp_crypto_platform.c
     platform_defaultatoms.c
     platform_nifs.c
+    power.c
     smp.c
     sys.c
     ../../../../libAtomVM/otp_crypto.c
@@ -70,6 +71,7 @@ target_link_libraries(
         hardware_uart
         hardware_sync
         pico_float
+        pico_low_power
         pico_mbedtls
         pico_multicore
         pico_platform

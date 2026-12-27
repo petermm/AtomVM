@@ -181,6 +181,12 @@ TEST_CASE(test_clocks)
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
 
+TEST_CASE(test_power)
+{
+    term ret_value = avm_test_case("test_power.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+
 TEST_CASE(test_crypto)
 {
     term ret_value = avm_test_case("test_crypto.beam");
@@ -214,6 +220,7 @@ int _kill(pid_t pid, int sig)
 
 int main()
 {
+    rp2_power_init();
     stdio_init_all();
     UNITY_BEGIN();
     unity_run_all_tests();

@@ -27,10 +27,51 @@
 -module(pico).
 
 -export([
+    deep_sleep/1,
+    sleep_get_wakeup_cause/0,
+    reset_reason/0,
+    persistent_set_binary/1,
+    persistent_get_binary/0,
     rtc_set_datetime/1,
     cyw43_arch_gpio_get/1,
     cyw43_arch_gpio_put/2
 ]).
+
+%% @doc Shut down the whole VM and boot the application again on wake.
+%% Pass milliseconds (minimum 2000 on RP2040, 10 on RP2350) or a bank 0 GPIO
+%% and trigger. RP2040 timer wake has one-second resolution. Provide a stable
+%% input level on the wake pin. All other processes and connections are lost.
+%% RP2040 uses dormant mode and reboots on wake; RP2350 uses Pstate.
+%% Invalid arguments raise badarg before shutdown. If sleep entry fails after
+%% shutdown, the board reboots without reporting a deep-sleep wake.
+-spec deep_sleep(1..4294967295 | {gpio, non_neg_integer(), rising | falling | high | low}) ->
+    no_return().
+deep_sleep(_Wake) ->
+    erlang:nif_error(undefined).
+
+%% @doc Return the wake source for this boot, or undefined on ordinary boots.
+-spec sleep_get_wakeup_cause() -> undefined | sleep_wakeup_timer | sleep_wakeup_gpio.
+sleep_get_wakeup_cause() ->
+    erlang:nif_error(undefined).
+
+%% @doc Return the last reset reason. RP2040 reports brownouts as power_on.
+-spec reset_reason() -> deep_sleep | power_on | external | watchdog | software | brownout | unknown.
+reset_reason() ->
+    erlang:nif_error(undefined).
+
+%% @doc Replace the binary retained across deep sleep. The maximum size is
+%% 4096 bytes. Larger binaries and non-binary values raise badarg.
+%% RP2350 retains SRAM0 when the flash-backed JIT is enabled.
+%% Other RP2350 builds retain only XIP SRAM.
+-spec persistent_set_binary(binary()) -> ok.
+persistent_set_binary(_Data) ->
+    erlang:nif_error(undefined).
+
+%% @doc Return a copy of the retained binary, or undefined if unset, corrupt,
+%% or lost on a reset other than a deep-sleep wake. No flash is written.
+-spec persistent_get_binary() -> binary() | undefined.
+persistent_get_binary() ->
+    erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------
 %% @param   Datetime `calendar:datetime()' to set rtc clock.

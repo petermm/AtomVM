@@ -72,6 +72,9 @@ set(
 
 add_subdirectory(lib)
 target_link_libraries(AtomVM PRIVATE libAtomVM${PLATFORM_LIB_SUFFIX})
+if (AVM_RP2_RETAIN_XIP)
+    pico_set_persistent_data_loc(AtomVM xip_ram)
+endif()
 
 # Console routing: when our USB CDC port driver owns the TinyUSB device,
 # the Pico SDK's stdio_usb cannot share it -- send stdio to UART instead.
@@ -81,6 +84,9 @@ if (AVM_USB_CDC_PORT_DRIVER_ENABLED)
 else()
     pico_enable_stdio_usb(AtomVM 1)
     pico_enable_stdio_uart(AtomVM 0)
+    if (PICO_RP2040)
+        target_link_options(AtomVM PRIVATE "LINKER:--wrap=stdio_usb_init")
+    endif()
 endif()
 
 # create map/bin/hex/uf2 file in addition to ELF.

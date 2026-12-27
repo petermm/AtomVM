@@ -107,6 +107,17 @@ static mutex_t s_tinyusb_mutex;
 static bool s_usb_inited;
 static uint s_usb_task_alarm;
 static volatile bool s_usb_task_needed;
+static irq_handler_t s_usb_shared_handler;
+
+static irq_handler_t *usb_irq_vector(void)
+{
+#ifdef __riscv
+    irq_handler_t *vectors = (irq_handler_t *) (riscv_read_csr(RVCSR_MTVEC_OFFSET) & ~0x3u);
+#else
+    irq_handler_t *vectors = (irq_handler_t *) scb_hw->vtor;
+#endif
+    return &vectors[VTABLE_FIRST_IRQ + USBCTRL_IRQ];
+}
 
 static void usb_task_trigger(void)
 {
@@ -182,13 +193,20 @@ static void usb_init(void)
     // function is not public: replace the whole vector table entry, in the
     // RAM vector table shared by both cores.
     irq_set_enabled(USBCTRL_IRQ, false);
-#ifdef __riscv
-    irq_handler_t *vectors = (irq_handler_t *) (riscv_read_csr(RVCSR_MTVEC_OFFSET) & ~0x3u);
-#else
-    irq_handler_t *vectors = (irq_handler_t *) scb_hw->vtor;
-#endif
-    vectors[VTABLE_FIRST_IRQ + USBCTRL_IRQ] = usbctrl_irq_handler;
+    s_usb_shared_handler = *usb_irq_vector();
+    *usb_irq_vector() = usbctrl_irq_handler;
     irq_set_enabled(USBCTRL_IRQ, true);
+}
+
+void sys_tinyusb_deinit(void)
+{
+    // After VM shutdown, restore the shared vector so TinyUSB can remove
+    // its own handler. Do not let pico_low_power restart USB before reboot.
+    irq_set_enabled(USBCTRL_IRQ, false);
+    irq_set_enabled(hardware_alarm_get_irq_num(s_usb_task_alarm), false);
+    s_usb_inited = false;
+    *usb_irq_vector() = s_usb_shared_handler;
+    tud_deinit(0);
 }
 #endif
 

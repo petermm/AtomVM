@@ -54,6 +54,9 @@ set(
 )
 
 target_link_libraries(rp2_tests PRIVATE libAtomVM${PLATFORM_LIB_SUFFIX})
+if (AVM_RP2_RETAIN_XIP)
+    pico_set_persistent_data_loc(rp2_tests xip_ram)
+endif()
 
 # could not get rp2040js to work with stdio USB
 pico_enable_stdio_usb(rp2_tests 0)

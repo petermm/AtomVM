@@ -871,6 +871,13 @@ run_result_t globalcontext_run(GlobalContext *glb, Module *startup_module, FILE 
         context_execute_loop(ctx, init_module, "boot", 1);
     }
 
+    // A platform can stop the schedulers (e.g. for deep sleep) before the
+    // leader terminates. Its live registers are not a return value.
+    if (glb->scheduler_stop_all && !context_get_flags(ctx, Killed)) {
+        context_destroy(ctx);
+        return RUN_SUCCESS;
+    }
+
     term ret_value = ctx->x[0];
     if (out_f) {
         fprintf(out_f, "Return value: ");
