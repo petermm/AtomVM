@@ -52,6 +52,8 @@
     set_function/2,
     set_pin_mode/2,
     set_pin_pull/2,
+    set_drive_strength/2,
+    set_slew_rate/2,
     digital_write/2,
     digital_read/1
 ]).
@@ -60,7 +62,7 @@
 %% The pin definition for RP2040 is a non-negative integer. A tuple is used for the extra "WL" pins on the Pico-W.
 -type pin_tuple() :: {wl, 0..2}.
 %% The extra "WL" pins on Pico-W use bank `wl'.
--type gpio_function() :: spi | uart | i2c | pwm | sio | pio0 | pio1.
+-type gpio_function() :: spi | uart | i2c | pwm | sio | pio0 | pio1 | pio2.
 %% GPIO function select values matching Pico SDK gpio_function_t.
 -type direction() :: input | output | output_od.
 %% The direction is used to set the mode of operation for a GPIO pin, either as an input, an output, or output with open drain.
@@ -261,7 +263,7 @@ deinit(_Pin) ->
 %% @returns ok
 %% @doc     Select the function for a GPIO pin.
 %%
-%%          Maps to `gpio_set_function()' in the Pico SDK.
+%%          Maps to `gpio_set_function()' in the Pico SDK. `pio2' requires RP2350.
 %%          Common functions: `sio' (default GPIO), `i2c', `spi', `uart', `pwm'.
 %% @end
 %%-----------------------------------------------------------------------------
@@ -281,6 +283,16 @@ set_function(_Pin, _Function) ->
 -spec set_pin_mode(Pin :: pin(), Direction :: direction()) ->
     ok | {error, Reason :: atom()} | error.
 set_pin_mode(_Pin, _Mode) ->
+    erlang:nif_error(undefined).
+
+%% @doc Set the nominal pad drive strength in milliamps.
+-spec set_drive_strength(non_neg_integer(), 2 | 4 | 8 | 12) -> ok.
+set_drive_strength(_Pin, _Milliamps) ->
+    erlang:nif_error(undefined).
+
+%% @doc Set the pad slew rate. `slow' limits the output transition rate.
+-spec set_slew_rate(non_neg_integer(), slow | fast) -> ok.
+set_slew_rate(_Pin, _Rate) ->
     erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------

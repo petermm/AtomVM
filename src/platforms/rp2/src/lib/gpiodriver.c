@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include <hardware/gpio.h>
+#include <pico/mutex.h>
 #ifdef AVM_RP2_GPIO_IRQ
 #include "globalcontext.h"
 #include "memory.h"
@@ -43,6 +44,10 @@
 
 static const struct Nif *gpio_nif_get_nif(const char *nifname);
 
+// Keep the SIO output latch low in open-drain mode. Only change output enable.
+auto_init_mutex(gpio_lock);
+static bool open_drain[NUM_BANK0_GPIOS];
+
 static const AtomStringIntPair gpio_function_table[] = {
     { ATOM_STR("\x3", "spi"), GPIO_FUNC_SPI },
     { ATOM_STR("\x4", "uart"), GPIO_FUNC_UART },
@@ -51,12 +56,21 @@ static const AtomStringIntPair gpio_function_table[] = {
     { ATOM_STR("\x3", "sio"), GPIO_FUNC_SIO },
     { ATOM_STR("\x4", "pio0"), GPIO_FUNC_PIO0 },
     { ATOM_STR("\x4", "pio1"), GPIO_FUNC_PIO1 },
+#if PICO_RP2350
+    { ATOM_STR("\x4", "pio2"), GPIO_FUNC_PIO2 },
+#endif
     SELECT_INT_DEFAULT(-1)
+};
+
+enum
+{
+    OpenDrain = 2
 };
 
 static const AtomStringIntPair pin_mode_table[] = {
     { ATOM_STR("\x5", "input"), GPIO_IN },
     { ATOM_STR("\x6", "output"), GPIO_OUT },
+    { ATOM_STR("\x9", "output_od"), OpenDrain },
     SELECT_INT_DEFAULT(-1)
 };
 
@@ -216,7 +230,10 @@ static term nif_gpio_init(Context *ctx, int argc, term argv[])
     if (UNLIKELY(pin >= NUM_BANK0_GPIOS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+    mutex_enter_blocking(&gpio_lock);
+    open_drain[pin] = false;
     gpio_init(pin);
+    mutex_exit(&gpio_lock);
     return OK_ATOM;
 }
 
@@ -233,7 +250,10 @@ static term nif_gpio_deinit(Context *ctx, int argc, term argv[])
 #ifdef AVM_RP2_GPIO_IRQ
     configure_irq(gpio_num, 0, 0, 0);
 #endif
+    mutex_enter_blocking(&gpio_lock);
+    open_drain[gpio_num] = false;
     gpio_deinit(gpio_num);
+    mutex_exit(&gpio_lock);
     return OK_ATOM;
 }
 
@@ -267,7 +287,62 @@ static term nif_gpio_set_pin_mode(Context *ctx, int argc, term argv[])
     if (UNLIKELY(mode < 0)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    gpio_set_dir(gpio_num, mode);
+    mutex_enter_blocking(&gpio_lock);
+    open_drain[gpio_num] = mode == OpenDrain;
+    gpio_set_dir(gpio_num, mode == GPIO_OUT);
+    if (mode == OpenDrain) {
+        gpio_put(gpio_num, false);
+    }
+    mutex_exit(&gpio_lock);
+    return OK_ATOM;
+}
+
+static term nif_gpio_set_drive_strength(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_integer);
+    uint pin = term_to_int(argv[0]);
+    if (pin >= NUM_BANK0_GPIOS) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    enum gpio_drive_strength drive;
+    switch (term_to_int(argv[1])) {
+        case 2:
+            drive = GPIO_DRIVE_STRENGTH_2MA;
+            break;
+        case 4:
+            drive = GPIO_DRIVE_STRENGTH_4MA;
+            break;
+        case 8:
+            drive = GPIO_DRIVE_STRENGTH_8MA;
+            break;
+        case 12:
+            drive = GPIO_DRIVE_STRENGTH_12MA;
+            break;
+        default:
+            RAISE_ERROR(BADARG_ATOM);
+    }
+    gpio_set_drive_strength(pin, drive);
+    return OK_ATOM;
+}
+
+static term nif_gpio_set_slew_rate(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    VALIDATE_VALUE(argv[0], term_is_integer);
+    VALIDATE_VALUE(argv[1], term_is_atom);
+    uint pin = term_to_int(argv[0]);
+    if (pin >= NUM_BANK0_GPIOS) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    if (globalcontext_is_term_equal_to_atom_string(ctx->global, argv[1], ATOM_STR("\x4", "fast"))) {
+        gpio_set_slew_rate(pin, GPIO_SLEW_RATE_FAST);
+    } else if (globalcontext_is_term_equal_to_atom_string(ctx->global, argv[1], ATOM_STR("\x4", "slow"))) {
+        gpio_set_slew_rate(pin, GPIO_SLEW_RATE_SLOW);
+    } else {
+        RAISE_ERROR(BADARG_ATOM);
+    }
     return OK_ATOM;
 }
 
@@ -314,7 +389,13 @@ static term nif_gpio_digital_write(Context *ctx, int argc, term argv[])
         if (UNLIKELY(gpio_num >= NUM_BANK0_GPIOS)) {
             RAISE_ERROR(BADARG_ATOM);
         }
-        gpio_put(gpio_num, level);
+        mutex_enter_blocking(&gpio_lock);
+        if (open_drain[gpio_num]) {
+            gpio_set_dir(gpio_num, !level);
+        } else {
+            gpio_put(gpio_num, level);
+        }
+        mutex_exit(&gpio_lock);
 #ifdef LIB_PICO_CYW43_ARCH
     } else if (term_is_tuple(gpio_pin)) {
         term gpio_bank_atom = term_get_tuple_element(gpio_pin, 0);
@@ -410,6 +491,14 @@ static const struct Nif gpio_digital_read_nif = {
 
 const struct Nif *gpio_nif_get_nif(const char *nifname)
 {
+    if (strcmp("gpio:set_drive_strength/2", nifname) == 0) {
+        static const struct Nif drive = { .base.type = NIFFunctionType, .nif_ptr = nif_gpio_set_drive_strength };
+        return &drive;
+    }
+    if (strcmp("gpio:set_slew_rate/2", nifname) == 0) {
+        static const struct Nif slew = { .base.type = NIFFunctionType, .nif_ptr = nif_gpio_set_slew_rate };
+        return &slew;
+    }
 #ifdef AVM_RP2_GPIO_IRQ
     if (strcmp("gpio:configure_interrupt/3", nifname) == 0) {
         static const struct Nif configure = { .base.type = NIFFunctionType, .nif_ptr = nif_configure_interrupt };

@@ -1628,6 +1628,8 @@ end.
 
 To set the value of a GPIO pin (`high` or `low`), use [`gpio:digital_write/2`](./apidocs/erlang/eavmlib/gpio.md#digital_write2).
 
+On RP2, `gpio:set_pin_mode(Pin, output_od)` starts with the pin released. Writing `low` drives the line low and writing `high` releases it. Use a pull-up resistor so the released line reads high. `gpio:set_drive_strength/2` selects a nominal 2, 4, 8 or 12 mA drive and `gpio:set_slew_rate/2` selects `slow` or `fast` transitions. On RP2350, `gpio:set_function(Pin, pio2)` routes a pin to the third PIO block.
+
 For ESP32 family:
 
 ```erlang
