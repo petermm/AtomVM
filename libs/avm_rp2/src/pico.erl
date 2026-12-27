@@ -31,6 +31,9 @@
     adc_read_mv/1,
     adc_temperature/0,
     adc_vsys/0,
+    adc_stream_start/2,
+    adc_stream_read/2,
+    adc_stream_stop/1,
     pwm_start/3,
     pwm_set_duty/2,
     pwm_set_frequency/2,
@@ -105,7 +108,8 @@ pwm_count_stop(_Pin) ->
     erlang:nif_error(undefined).
 
 %% @doc Sample an analog GPIO once. Requires AVM_RP2_ADC=ON. Use GPIO
-%% numbers, not ADC channels. Invalid pins raise badarg.
+%% numbers, not ADC channels. Invalid pins raise badarg. All one-shot ADC
+%% measurements raise busy while a stream owns the converter.
 -spec adc_read(26..29 | 40..47) -> 0..4095.
 adc_read(_Pin) ->
     erlang:nif_error(undefined).
@@ -124,6 +128,28 @@ adc_temperature() ->
 %% undefined if the board does not define a VSYS input.
 -spec adc_vsys() -> non_neg_integer() | undefined.
 adc_vsys() ->
+    erlang:nif_error(undefined).
+
+%% @doc Continuously sample one unused analog GPIO at RateHz using two DMA
+%% channels. Requires AVM_RP2_ADC=ON. Invalid rates, non-ADC GPIOs and the
+%% shared wireless VSYS pin raise badarg.
+-spec adc_stream_start(26..29 | 40..47, 1000..500000) ->
+    {ok, reference()} | {error, busy | no_dma}.
+adc_stream_start(_Pin, _RateHz) ->
+    erlang:nif_error(undefined).
+
+%% @doc Read Count unsigned 12-bit samples as little-endian 16-bit words.
+%% Returns wait without consuming samples if a full chunk isn't available.
+%% Overflow discards the backlog and resumes at the next sample.
+-spec adc_stream_read(reference(), 1..256) ->
+    {ok, binary()} | wait | {error, closed | overflow}.
+adc_stream_read(_Stream, _Count) ->
+    erlang:nif_error(undefined).
+
+%% @doc Stop sampling and release the GPIO and DMA channels. Idempotent.
+%% Collecting the last reference also stops the stream.
+-spec adc_stream_stop(reference()) -> ok.
+adc_stream_stop(_Stream) ->
     erlang:nif_error(undefined).
 
 %% @doc Arm the board-wide watchdog, or replace its timeout in milliseconds.

@@ -1402,6 +1402,26 @@ SupplyMillivolts = pico:adc_vsys().
 
 Keep external signals within the ADC input range (0–3.3 V on Pico). Do not drive an input from another peripheral while sampling it. Voltage and chip temperature estimates assume a 3.3 V reference. `adc_vsys/0` assumes the Pico's 3:1 divider and returns `undefined` without an ADC-capable `PICO_VSYS_PIN`. On wireless Pico boards, the driver locks the radio bus while sampling its shared clock pin and restores the pin before releasing the lock.
 
+#### Continuous ADC sampling with DMA
+
+The same build flag enables `pico:adc_stream_start(Pin, RateHz)`. Choose one unused analog GPIO and an integer rate of 1,000–500,000 samples per second at the standard 48 MHz ADC clock. The hardware rounds to the available clock divider. Invalid arguments and the shared wireless VSYS pin raise `badarg`. Starting returns `{error, busy}` if the pin or converter is taken, or `{error, no_dma}` if two DMA channels aren't available. While streaming, one-shot measurements raise `busy`.
+
+```erlang
+{ok, Stream} = pico:adc_stream_start(26, 8000),
+try
+    timer:sleep(20),
+    {ok, Chunk} = pico:adc_stream_read(Stream, 128),
+    <<First:16/little, _/binary>> = Chunk,
+    First
+after
+    pico:adc_stream_stop(Stream)
+end.
+```
+
+Read 1–256 samples at a time. Each sample is a raw value (0–4095) in a little-endian 16-bit word. Reads never wait for conversions: `wait` means the full chunk isn't ready, so sleep briefly and retry. Readers sharing a handle consume the same queue. DMA keeps the most recent 1,024 samples in a 2 KiB ring, about 128 ms at 8 kHz but only 2 ms at 500 kHz. If the reader falls behind or the ADC FIFO overflows, the next read returns `{error, overflow}` and discards the backlog. Sampling continues. Reduce the rate if this happens repeatedly.
+
+Stop explicitly to release the converter, GPIO and DMA channels promptly. Repeated stops return `ok`; subsequent reads return `{error, closed}`. Garbage collection of the last handle also stops the stream.
+
 ### Optional nonvolatile settings on RP2
 
 `AVM_RP2_NVS` defaults to `OFF`. To use the `pico:nvs_*` functions, rebuild the RP2 firmware with one of these CMake configurations and update `atomvmlib-rp2.avm`:

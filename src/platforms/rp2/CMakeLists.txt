@@ -77,7 +77,7 @@ option(AVM_WAIT_BOOTSEL_ON_EXIT "Wait in BOOTSEL rather than shutdown on exit" O
 option(AVM_REBOOT_ON_NOT_OK "Reboot Pico if result is not ok" OFF)
 option(AVM_CREATE_STACKTRACES "Create stacktraces" ON)
 option(AVM_DISABLE_JIT "Disable just in time compilation." ON)
-option(AVM_RP2_ADC "Enable single-shot ADC readings." OFF)
+option(AVM_RP2_ADC "Enable single-shot ADC readings and DMA streaming." OFF)
 option(AVM_RP2_GPIO_IRQ "Enable GPIO interrupt messages." OFF)
 option(AVM_RP2_PIO "Enable programmable I/O state machines." OFF)
 option(AVM_RP2_PWM "Enable hardware PWM outputs." OFF)

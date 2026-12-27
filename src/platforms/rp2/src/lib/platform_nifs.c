@@ -21,6 +21,7 @@
 #include "nifs.h"
 
 #ifdef AVM_RP2_ADC
+#include "erl_nif_priv.h"
 #include "memory.h"
 #endif
 #include "platform_defaultatoms.h"
@@ -33,6 +34,8 @@
 
 #ifdef AVM_RP2_ADC
 #include <hardware/adc.h>
+#include <hardware/clocks.h>
+#include <hardware/dma.h>
 #include <pico/mutex.h>
 #endif
 #if PICO_RP2040
@@ -70,14 +73,42 @@ static term nif_atomvm_platform(Context *ctx, int argc, term argv[])
 #ifdef AVM_RP2_ADC
 auto_init_mutex(adc_lock);
 
-static uint16_t adc_sample(uint channel)
+// DMA wraps the low address bits, so the ring must be naturally aligned.
+enum
+{
+    RingBits = 11,
+    RingSamples = (1 << RingBits) / sizeof(uint16_t),
+    Batch = 1 << 27
+};
+static _Alignas(1 << RingBits) uint16_t adc_ring[RingSamples];
+static ErlNifResourceType *adc_stream_type;
+static term adc_busy, adc_wait, adc_no_dma;
+
+struct ADCStream
+{
+    uint pin, data, reload;
+    uint32_t ctrl, pad, consumed;
+    uint64_t checked_us;
+};
+static struct ADCStream *active_stream;
+
+static void adc_ensure_initialized(void)
 {
     static bool initialized;
-    mutex_enter_blocking(&adc_lock);
     if (!initialized) {
         adc_init();
         initialized = true;
     }
+}
+
+static int adc_sample(uint channel)
+{
+    mutex_enter_blocking(&adc_lock);
+    if (active_stream) {
+        mutex_exit(&adc_lock);
+        return -1;
+    }
+    adc_ensure_initialized();
     uint16_t raw;
     if (channel == ADC_TEMPERATURE_CHANNEL_NUM) {
         adc_set_temp_sensor_enabled(true);
@@ -87,13 +118,18 @@ static uint16_t adc_sample(uint channel)
         adc_set_temp_sensor_enabled(false);
     } else {
         uint pin = ADC_BASE_PIN + channel;
+        bool shared = false;
 #if CYW43_USES_VSYS_PIN && defined(LIB_PICO_CYW43_ARCH)
         // The wireless SPI clock shares VSYS, including direct GPIO reads.
-        bool shared = pin == PICO_VSYS_PIN && cyw43_arch_async_context() != NULL;
+        shared = pin == PICO_VSYS_PIN && cyw43_arch_async_context() != NULL;
         if (shared) {
             cyw43_thread_enter();
         }
 #endif
+        if (!shared && !rp2_gpio_claim(1ull << pin)) {
+            mutex_exit(&adc_lock);
+            return -1;
+        }
         uint32_t ctrl = io_bank0_hw->io[pin].ctrl;
         uint32_t pad = pads_bank0_hw->io[pin];
         adc_gpio_init(pin);
@@ -107,6 +143,9 @@ static uint16_t adc_sample(uint channel)
         raw = adc_read();
         pads_bank0_hw->io[pin] = pad;
         io_bank0_hw->io[pin].ctrl = ctrl;
+        if (!shared) {
+            rp2_gpio_release(1ull << pin);
+        }
 #if CYW43_USES_VSYS_PIN && defined(LIB_PICO_CYW43_ARCH)
         if (shared) {
             cyw43_thread_exit();
@@ -123,7 +162,11 @@ static term nif_pico_adc_read(Context *ctx, int argc, term argv[])
     if (!term_is_integer(argv[0]) || (uint) term_to_int(argv[0]) - ADC_BASE_PIN >= ADC_TEMPERATURE_CHANNEL_NUM) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    return term_from_int(adc_sample(term_to_int(argv[0]) - ADC_BASE_PIN));
+    int raw = adc_sample(term_to_int(argv[0]) - ADC_BASE_PIN);
+    if (raw < 0) {
+        RAISE_ERROR(adc_busy);
+    }
+    return term_from_int(raw);
 }
 
 static term nif_pico_adc_temperature(Context *ctx, int argc, term argv[])
@@ -133,7 +176,11 @@ static term nif_pico_adc_temperature(Context *ctx, int argc, term argv[])
     if (memory_ensure_free_opt(ctx, FLOAT_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    avm_float_t volts = adc_sample(ADC_TEMPERATURE_CHANNEL_NUM) * (3.3f / 4096);
+    int raw = adc_sample(ADC_TEMPERATURE_CHANNEL_NUM);
+    if (raw < 0) {
+        RAISE_ERROR(adc_busy);
+    }
+    avm_float_t volts = raw * (3.3f / 4096);
     return term_from_float(27.0f - (volts - 0.706f) / 0.001721f, &ctx->heap);
 }
 
@@ -143,11 +190,230 @@ static term nif_pico_adc_vsys(Context *ctx, int argc, term argv[])
     UNUSED(argc);
     UNUSED(argv);
 #if defined(PICO_VSYS_PIN) && PICO_VSYS_PIN >= ADC_BASE_PIN && PICO_VSYS_PIN < ADC_BASE_PIN + ADC_TEMPERATURE_CHANNEL_NUM
-    return term_from_int((adc_sample(PICO_VSYS_PIN - ADC_BASE_PIN) * 9900 + 2048) / 4096);
+    int raw = adc_sample(PICO_VSYS_PIN - ADC_BASE_PIN);
+    if (raw < 0) {
+        RAISE_ERROR(adc_busy);
+    }
+    return term_from_int((raw * 9900 + 2048) / 4096);
 #else
     return UNDEFINED_ATOM;
 #endif
 }
+
+static void adc_close(struct ADCStream *s)
+{
+    mutex_enter_blocking(&adc_lock);
+    if (active_stream == s) {
+        adc_run(false);
+        dma_channel_cleanup(s->reload);
+        dma_channel_cleanup(s->data);
+        dma_channel_unclaim(s->reload);
+        dma_channel_unclaim(s->data);
+        adc_fifo_drain();
+        adc_fifo_setup(false, false, 0, false, false);
+        adc_set_clkdiv(0);
+        pads_bank0_hw->io[s->pin] = s->pad;
+        io_bank0_hw->io[s->pin].ctrl = s->ctrl;
+        rp2_gpio_release(1ull << s->pin);
+        active_stream = NULL;
+    }
+    mutex_exit(&adc_lock);
+}
+
+static void adc_stream_dtor(ErlNifEnv *env, void *obj)
+{
+    UNUSED(env);
+    adc_close(obj);
+}
+
+static void adc_stream_init(GlobalContext *global)
+{
+    static const ErlNifResourceTypeInit type = { .members = 1, .dtor = adc_stream_dtor };
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, global);
+    adc_stream_type = enif_init_resource_type(&env, "adc_stream", &type, ERL_NIF_RT_CREATE, NULL);
+    adc_busy = globalcontext_make_atom(global, ATOM_STR("\x4", "busy"));
+    adc_wait = globalcontext_make_atom(global, ATOM_STR("\x4", "wait"));
+    adc_no_dma = globalcontext_make_atom(global, ATOM_STR("\x6", "no_dma"));
+}
+
+static term adc_pair(Context *ctx, term tag, term value)
+{
+    term result = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(result, 0, tag);
+    term_put_tuple_element(result, 1, value);
+    return result;
+}
+
+static term adc_begin(struct ADCStream *s, uint pin, float divider)
+{
+    if (active_stream || !rp2_gpio_claim(1ull << pin)) {
+        return adc_busy;
+    }
+    int data = dma_claim_unused_channel(false);
+    int reload = data < 0 ? -1 : dma_claim_unused_channel(false);
+    if (reload < 0) {
+        if (data >= 0) {
+            dma_channel_unclaim(data);
+        }
+        rp2_gpio_release(1ull << pin);
+        return adc_no_dma;
+    }
+    *s = (struct ADCStream){ .pin = pin, .data = data, .reload = reload, .ctrl = io_bank0_hw->io[pin].ctrl, .pad = pads_bank0_hw->io[pin] };
+    adc_ensure_initialized();
+    adc_gpio_init(pin);
+    adc_select_input(pin - ADC_BASE_PIN);
+    adc_set_clkdiv(divider);
+    adc_fifo_setup(true, true, 1, false, false);
+    adc_hw->fcs |= ADC_FCS_OVER_BITS;
+
+    // RP2040 lacks endless DMA. On both chips a second channel retriggers
+    // the first every Batch samples, without a CPU interrupt or a reader.
+    static uint32_t batch_count = Batch;
+    dma_channel_config control = dma_channel_get_default_config(reload);
+    channel_config_set_read_increment(&control, false);
+    dma_channel_configure(reload, &control, &dma_channel_hw_addr(data)->al1_transfer_count_trig, &batch_count, 1, false);
+    dma_channel_config config = dma_channel_get_default_config(data);
+    channel_config_set_transfer_data_size(&config, DMA_SIZE_16);
+    channel_config_set_read_increment(&config, false);
+    channel_config_set_write_increment(&config, true);
+    channel_config_set_ring(&config, true, RingBits);
+    channel_config_set_dreq(&config, DREQ_ADC);
+    channel_config_set_chain_to(&config, reload);
+    dma_channel_configure(data, &config, adc_ring, &adc_hw->fifo, Batch, true);
+    active_stream = s;
+    s->checked_us = time_us_64();
+    adc_run(true);
+    return OK_ATOM;
+}
+
+static term nif_adc_stream_start(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    if (!term_is_integer(argv[0]) || !term_is_integer(argv[1])) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    uint pin = term_to_int(argv[0]);
+    uint rate = term_to_int(argv[1]);
+    uint clock = clock_get_hz(clk_adc);
+    if (pin - ADC_BASE_PIN >= ADC_TEMPERATURE_CHANNEL_NUM || rate < 1000 || rate > 500000
+        || rate > clock / 96 || clock > rate * 65536ull) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+#if CYW43_USES_VSYS_PIN && defined(PICO_VSYS_PIN)
+    if (pin == PICO_VSYS_PIN) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+#endif
+    if (memory_ensure_free_opt(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE + TUPLE_SIZE(2), MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    struct ADCStream *s = enif_alloc_resource(adc_stream_type, sizeof(*s));
+    if (!s) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    mutex_enter_blocking(&adc_lock);
+    term status = adc_begin(s, pin, (float) clock / rate - 1.0f);
+    mutex_exit(&adc_lock);
+    term result = status == OK_ATOM ? adc_pair(ctx, OK_ATOM, term_from_resource(s, &ctx->heap)) : adc_pair(ctx, ERROR_ATOM, status);
+    enif_release_resource(s);
+    return result;
+}
+
+// TRANS_COUNT decrements on completed writes. Check again after copying:
+// DMA may have lapped us while the CPU was interrupted. Even at 500 kHz
+// the counter takes over 268 seconds to wrap; reject ambiguous snapshots.
+static bool adc_available(struct ADCStream *s, uint32_t *available)
+{
+    uint32_t produced = (Batch - dma_channel_hw_addr(s->data)->transfer_count) & (Batch - 1);
+    uint64_t now = time_us_64();
+    *available = (produced - s->consumed) & (Batch - 1);
+    bool overflow = *available > RingSamples || now - s->checked_us > 240000000 || (adc_hw->fcs & ADC_FCS_OVER_BITS);
+    s->checked_us = now;
+    if (overflow) {
+        adc_hw->fcs |= ADC_FCS_OVER_BITS;
+        s->consumed = produced;
+    }
+    return !overflow;
+}
+
+static term nif_adc_stream_read(Context *ctx, int argc, term argv[])
+{
+    void *obj;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], adc_stream_type, &obj)
+        || !term_is_integer(argv[1]) || term_to_int(argv[1]) < 1 || term_to_int(argv[1]) > 256) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    uint count = term_to_int(argv[1]);
+    size_t bytes = count * sizeof(uint16_t);
+    if (memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2) + term_binary_heap_size(bytes), argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    struct ADCStream *s = obj;
+    uint32_t available;
+    mutex_enter_blocking(&adc_lock);
+    if (active_stream != s) {
+        mutex_exit(&adc_lock);
+        return adc_pair(ctx, ERROR_ATOM, CLOSED_ATOM);
+    }
+    if (!adc_available(s, &available)) {
+        mutex_exit(&adc_lock);
+        return adc_pair(ctx, ERROR_ATOM, OVERFLOW_ATOM);
+    }
+    if (available < count) {
+        mutex_exit(&adc_lock);
+        return adc_wait;
+    }
+    term binary = term_create_uninitialized_binary(bytes, &ctx->heap, ctx->global);
+    if (term_is_invalid_term(binary)) {
+        mutex_exit(&adc_lock);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    uint offset = s->consumed % RingSamples;
+    size_t first = MIN(count, RingSamples - offset) * sizeof(uint16_t);
+    char *dst = (char *) term_binary_data(binary);
+    __dmb();
+    memcpy(dst, adc_ring + offset, first);
+    memcpy(dst + first, adc_ring, bytes - first);
+    __dmb();
+    if (!adc_available(s, &available)) {
+        mutex_exit(&adc_lock);
+        return adc_pair(ctx, ERROR_ATOM, OVERFLOW_ATOM);
+    }
+    s->consumed = (s->consumed + count) & (Batch - 1);
+    mutex_exit(&adc_lock);
+    return adc_pair(ctx, OK_ATOM, binary);
+}
+
+static term nif_adc_stream_stop(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    void *obj;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], adc_stream_type, &obj)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    adc_close(obj);
+    return OK_ATOM;
+}
+
+static const struct Nif *adc_stream_get_nif(const char *name)
+{
+    static const struct Nif start = { .base.type = NIFFunctionType, .nif_ptr = nif_adc_stream_start };
+    static const struct Nif read = { .base.type = NIFFunctionType, .nif_ptr = nif_adc_stream_read };
+    static const struct Nif stop = { .base.type = NIFFunctionType, .nif_ptr = nif_adc_stream_stop };
+    if (!strcmp(name, "pico:adc_stream_start/2")) {
+        return &start;
+    }
+    if (!strcmp(name, "pico:adc_stream_read/2")) {
+        return &read;
+    }
+    if (!strcmp(name, "pico:adc_stream_stop/1")) {
+        return &stop;
+    }
+    return NULL;
+}
+
+REGISTER_NIF_COLLECTION(adc_stream, adc_stream_init, NULL, adc_stream_get_nif)
 #endif
 
 #if PICO_RP2040
