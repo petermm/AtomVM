@@ -7722,6 +7722,111 @@ fn term_to_binary_frees_buffer_when_heap_cannot_grow() {
 }
 
 #[test]
+fn spawn_opt_accepts_module_with_native_code() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"nat_spawn".to_vec(), b"go".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: vec![(2, 0, 1)],
+    });
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"nat_spawn"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            BifCall::new(
+                "code_server:set_native_code/3",
+                vec![
+                    BifArg::atom(b"nat_spawn"),
+                    int(2),
+                    BifArg::JitStream(64),
+                ],
+            ),
+            BifCall::new(
+                "erlang:spawn_opt/4",
+                vec![
+                    BifArg::atom(b"nat_spawn"),
+                    BifArg::atom(b"go"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Nil),
+                ],
+            ),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Value(value) => {
+            assert!(matches!(parse_compare_desc(value), Some(CompareTerm::Pid(_))));
+        }
+        other => panic!("expected a pid, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
+fn spawn_fun_opt_accepts_module_with_native_code() {
+    let beam = encode_module_table_case(&ModuleTableCase {
+        atoms: vec![b"nat_fun".to_vec(), b"f".to_vec()],
+        long_format: false,
+        imports: vec![[1, 2, 0]],
+        exports: vec![[2, 0, 1]],
+        locals: Some(vec![[2, 1, 2]]),
+        funs: Some(vec![[2, 0, 2, 0, 0, 42]]),
+        labels_count: 3,
+        code_labels: vec![1, 2],
+        corruption: None,
+    });
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"nat_fun"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            BifCall::new(
+                "code_server:set_native_code/3",
+                vec![
+                    BifArg::atom(b"nat_fun"),
+                    int(3),
+                    BifArg::JitStream(64),
+                ],
+            ),
+            BifCall::new(
+                "erlang:spawn_opt/2",
+                vec![
+                    BifArg::LocalFun {
+                        module: b"nat_fun".to_vec(),
+                        index: 0,
+                        free: Vec::new(),
+                    },
+                    BifArg::Term(CompareTerm::Nil),
+                ],
+            ),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Value(value) => {
+            assert!(matches!(parse_compare_desc(value), Some(CompareTerm::Pid(_))));
+        }
+        other => panic!("expected a pid, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
