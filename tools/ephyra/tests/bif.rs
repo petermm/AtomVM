@@ -6235,6 +6235,24 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn unalias_external_reference_returns_false() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "erlang:unalias/1",
+            vec![BifArg::Term(CompareTerm::ExternalRef)],
+        )],
+    });
+    match &results[0].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("false")));
+        }
+        other => panic!("expected false, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn alias_rejects_priority_and_reports_out_of_memory_when_heap_cannot_grow() {
     let mut limited = BifCall::new("erlang:alias/0", vec![]);
     limited.deny_growth = true;
