@@ -524,42 +524,39 @@ loop(Resource, Devices) ->
 handle_request(Resource, _Devices, close) ->
     ?MODULE:deinit(Resource),
     {reply, ok, stop};
-handle_request(_Resource, Devices, {Tag, DeviceName, _}) when
-    (Tag =:= write orelse Tag =:= write_read), not is_map_key(DeviceName, Devices)
-->
-    {reply, {error, {unknown_device, DeviceName}}};
-handle_request(_Resource, Devices, {Tag, DeviceName, _, _}) when
-    Tag =:= read_at, not is_map_key(DeviceName, Devices)
-->
-    {reply, {error, {unknown_device, DeviceName}}};
-handle_request(_Resource, Devices, {Tag, DeviceName, _, _, _}) when
-    Tag =:= write_at, not is_map_key(DeviceName, Devices)
-->
-    {reply, {error, {unknown_device, DeviceName}}};
-handle_request(Resource, Devices, {read_at, DeviceName, Address, LenBits}) ->
-    DeviceInfo = maps:get(DeviceName, Devices),
-    select_device(Resource, DeviceInfo),
+handle_request(Resource, Devices, Request) ->
+    Name = element(2, Request),
+    case maps:find(Name, Devices) of
+        error ->
+            {reply, {error, {unknown_device, Name}}};
+        {ok, DeviceInfo} ->
+            try
+                ok = select_device(Resource, DeviceInfo),
+                transfer(Resource, DeviceInfo, Request)
+            catch
+                error:Reason -> {reply, {error, Reason}}
+            after
+                deselect_device(DeviceInfo)
+            end
+    end.
+
+%% @private
+transfer(Resource, DeviceInfo, {read_at, _, Address, LenBits}) ->
     AddressLenBits = maps:get(address_len_bits, DeviceInfo),
     AddrBin = <<Address:AddressLenBits/big-unsigned>>,
     AddrLen = byte_size(AddrBin),
     AddrLen = ?MODULE:write_blocking(Resource, AddrBin),
     LenBytes = (LenBits + 7) div 8,
     {ok, Data} = ?MODULE:read_blocking(Resource, 0, LenBytes),
-    deselect_device(DeviceInfo),
     <<Value:LenBits/big-unsigned, _/bitstring>> = Data,
     {reply, {ok, Value}};
-handle_request(Resource, Devices, {write_at, DeviceName, Address, LenBits, Data}) ->
-    DeviceInfo = maps:get(DeviceName, Devices),
-    select_device(Resource, DeviceInfo),
+transfer(Resource, DeviceInfo, {write_at, _, Address, LenBits, Data}) ->
     AddressLenBits = maps:get(address_len_bits, DeviceInfo),
     TxBin = <<Address:AddressLenBits/big-unsigned, Data:LenBits/big-unsigned>>,
     {ok, RxBin} = ?MODULE:write_read_blocking(Resource, TxBin),
-    deselect_device(DeviceInfo),
     <<_:AddressLenBits, Value:LenBits/big-unsigned>> = RxBin,
     {reply, {ok, Value}};
-handle_request(Resource, Devices, {write, DeviceName, Transaction}) ->
-    DeviceInfo = maps:get(DeviceName, Devices),
-    select_device(Resource, DeviceInfo),
+transfer(Resource, DeviceInfo, {write, _, Transaction}) ->
     PrefixBin = build_tx_prefix(DeviceInfo, Transaction),
     WriteData = maps:get(write_data, Transaction, <<>>),
     WriteBits = maps:get(write_bits, Transaction, byte_size(WriteData) * 8),
@@ -568,11 +565,8 @@ handle_request(Resource, Devices, {write, DeviceName, Transaction}) ->
     TxBin = <<PrefixBin/binary, TxData/binary>>,
     TxLen = byte_size(TxBin),
     TxLen = ?MODULE:write_blocking(Resource, TxBin),
-    deselect_device(DeviceInfo),
     {reply, ok};
-handle_request(Resource, Devices, {write_read, DeviceName, Transaction}) ->
-    DeviceInfo = maps:get(DeviceName, Devices),
-    select_device(Resource, DeviceInfo),
+transfer(Resource, DeviceInfo, {write_read, _, Transaction}) ->
     PrefixBin = build_tx_prefix(DeviceInfo, Transaction),
     WriteData = maps:get(write_data, Transaction, <<>>),
     WriteBits = maps:get(write_bits, Transaction, byte_size(WriteData) * 8),
@@ -588,7 +582,6 @@ handle_request(Resource, Devices, {write_read, DeviceName, Transaction}) ->
     DataLen = max(WriteBytes, ReadBytes),
     TxData = pad_binary(binary:part(WriteData, 0, min(WriteBytes, byte_size(WriteData))), DataLen),
     {ok, RxBin} = ?MODULE:write_read_blocking(Resource, TxData),
-    deselect_device(DeviceInfo),
     ReadData = binary:part(RxBin, 0, ReadBytes),
     {reply, {ok, ReadData}}.
 

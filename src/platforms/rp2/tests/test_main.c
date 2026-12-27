@@ -193,6 +193,12 @@ TEST_CASE(test_i2c)
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
 
+TEST_CASE(test_spi)
+{
+    term ret_value = avm_test_case("test_spi.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+
 TEST_CASE(test_uart)
 {
     term ret_value = avm_test_case("test_uart.beam");

@@ -62,6 +62,7 @@ endfunction()
 compile_erlang(test_clocks "")
 compile_erlang(test_gpio "")
 compile_erlang(test_i2c "")
+compile_erlang(test_spi "")
 compile_erlang(test_uart "")
 compile_erlang(test_rp2_info "")
 compile_erlang(test_power "")
@@ -72,6 +73,7 @@ set(erlang_test_beams
     test_clocks.beam
     test_gpio.beam
     test_i2c.beam
+    test_spi.beam
     test_uart.beam
     test_rp2_info.beam
     test_power.beam
