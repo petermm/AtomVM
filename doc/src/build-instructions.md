@@ -1183,6 +1183,20 @@ $ npx tsx run-tests.ts ../build/tests/rp2040_tests.uf2 \
 ../build/tests/test_erl_sources/rp2040_test_modules.uf2
 ```
 
+The optional Pico W network test joins `Wokwi-GUEST`, obtains a DHCP lease,
+resolves a hostname, synchronizes time over SNTP, and starts an access point.
+Install [Wokwi CLI](https://docs.wokwi.com/wokwi-ci/getting-started), set
+`WOKWI_CLI_TOKEN`, and run these commands from the repository root:
+
+```shell
+$ cmake -S src/platforms/rp2 -B src/platforms/rp2/build.wokwi -G Ninja \
+    -DPICO_BOARD=pico_w -DAVM_DISABLE_SMP=ON -DAVM_RP2_WOKWI_TEST=ON
+$ cmake --build src/platforms/rp2/build.wokwi --target rp2_wokwi_tests
+$ cd src/platforms/rp2/tests
+$ wokwi-cli --timeout 420000 --expect-text PICO_SIMTEST_OK \
+    --fail-text PICO_SIMTEST_FAIL --diagram-file sim_boards/diagram.pico_w.json .
+```
+
 ## Building for `emscripten`
 
 Two different builds are possible, depending on link options: for NodeJS and

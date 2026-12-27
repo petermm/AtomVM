@@ -69,6 +69,11 @@ set(erlang_test_beams
     test_crypto.beam
 )
 
+if(AVM_RP2_WOKWI_TEST)
+    compile_erlang(test_picow_network "")
+    list(APPEND erlang_test_beams test_picow_network.beam)
+endif()
+
 if(NOT AVM_DISABLE_JIT)
     list(TRANSFORM erlang_test_beams PREPEND ${AVM_JIT_TARGET_ARCH}/)
 endif()

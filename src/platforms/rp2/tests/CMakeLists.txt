@@ -25,6 +25,14 @@ include(FetchUnity)
 
 add_executable(rp2_tests test_main.c)
 
+option(AVM_RP2_WOKWI_TEST "Run Pico W network tests in Wokwi" OFF)
+if(AVM_RP2_WOKWI_TEST)
+    if(NOT PICO_BOARD STREQUAL "pico_w" OR NOT AVM_DISABLE_SMP)
+        message(FATAL_ERROR "Wokwi requires -DPICO_BOARD=pico_w -DAVM_DISABLE_SMP=ON")
+    endif()
+    target_compile_definitions(rp2_tests PRIVATE AVM_RP2_WOKWI_TEST)
+endif()
+
 target_compile_features(rp2_tests PUBLIC c_std_11)
 if(CMAKE_COMPILER_IS_GNUCC)
     target_compile_options(rp2_tests PUBLIC -ggdb)
@@ -56,3 +64,13 @@ pico_add_extra_outputs(rp2_tests)
 
 add_subdirectory(test_erl_sources)
 add_dependencies(rp2_tests rp2_test_modules)
+
+if(AVM_RP2_WOKWI_TEST)
+    add_custom_target(rp2_wokwi_tests
+        COMMAND test_erl_sources/HostAtomVM-prefix/src/HostAtomVM-build/tools/uf2tool/uf2tool
+            join -o rp2_wokwi_tests.uf2 rp2_tests.uf2 test_erl_sources/rp2_test_modules.uf2
+        BYPRODUCTS rp2_wokwi_tests.uf2
+        DEPENDS rp2_tests
+        VERBATIM
+    )
+endif()

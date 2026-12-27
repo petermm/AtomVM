@@ -99,6 +99,7 @@ static term avm_test_case(const char *test_module)
     GlobalContext *glb = globalcontext_new();
     TEST_ASSERT_NOT_NULL(glb);
 
+    port_driver_init_all(glb);
     nif_collection_init_all(glb);
 
     uint32_t main_avm_size = 0;
@@ -128,11 +129,19 @@ static term avm_test_case(const char *test_module)
     term ret_value = ctx->x[0];
 
     nif_collection_destroy_all(glb);
-
+    port_driver_destroy_all(glb);
     globalcontext_destroy(glb);
 
     return ret_value;
 }
+
+#ifdef AVM_RP2_WOKWI_TEST
+TEST_CASE(test_picow_network)
+{
+    term ret_value = avm_test_case("test_picow_network.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+#endif
 
 TEST_CASE(test_atomvm_platform0)
 {
@@ -208,5 +217,9 @@ int main()
     stdio_init_all();
     UNITY_BEGIN();
     unity_run_all_tests();
-    return UNITY_END();
+    int result = UNITY_END();
+#ifdef AVM_RP2_WOKWI_TEST
+    printf("PICO_SIMTEST_%s\n", result == 0 ? "OK" : "FAIL");
+#endif
+    return result;
 }
