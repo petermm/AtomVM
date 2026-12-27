@@ -6728,6 +6728,38 @@ fn unicode_characters_to_binary_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn split_binary_validates_position_and_reports_out_of_memory_when_heap_cannot_grow() {
+    let binary = || BifArg::Term(CompareTerm::Binary(vec![1, 2]));
+    let mut limited = BifCall::new("erlang:split_binary/2", vec![binary(), int(1)]);
+    limited.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:split_binary/2", vec![binary(), int(3)]),
+            BifCall::new("erlang:split_binary/2", vec![binary(), int(-1)]),
+            limited,
+        ],
+    });
+    for result in &results[..2] {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+    }
+    match &results[2].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
