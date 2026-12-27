@@ -83,6 +83,11 @@ if (PICO_RP2040)
     target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC hardware_rtc)
 endif()
 
+if (AVM_RP2_ADC)
+    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_ADC)
+    target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC hardware_adc)
+endif()
+
 if (AVM_RP2_NVS)
     target_sources(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE nvs.c)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_NVS)

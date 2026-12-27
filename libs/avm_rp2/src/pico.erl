@@ -27,6 +27,10 @@
 -module(pico).
 
 -export([
+    adc_read/1,
+    adc_read_mv/1,
+    adc_temperature/0,
+    adc_vsys/0,
     deep_sleep/1,
     sleep_get_wakeup_cause/0,
     reset_reason/0,
@@ -41,6 +45,28 @@
     cyw43_arch_gpio_get/1,
     cyw43_arch_gpio_put/2
 ]).
+
+%% @doc Sample an analog GPIO once. Requires AVM_RP2_ADC=ON. Use GPIO
+%% numbers, not ADC channels. Invalid pins raise badarg.
+-spec adc_read(26..29 | 40..47) -> 0..4095.
+adc_read(_Pin) ->
+    erlang:nif_error(undefined).
+
+%% @doc Estimate the GPIO voltage in millivolts assuming a 3.3 V reference.
+-spec adc_read_mv(26..29 | 40..47) -> 0..3300.
+adc_read_mv(Pin) ->
+    (pico:adc_read(Pin) * 3300 + 2048) div 4096.
+
+%% @doc Estimate the chip temperature in degrees Celsius, not ambient temperature.
+-spec adc_temperature() -> float().
+adc_temperature() ->
+    erlang:nif_error(undefined).
+
+%% @doc Estimate VSYS in millivolts using the Pico's 3:1 divider, or return
+%% undefined if the board does not define a VSYS input.
+-spec adc_vsys() -> non_neg_integer() | undefined.
+adc_vsys() ->
+    erlang:nif_error(undefined).
 
 %% @doc Shut down the whole VM and boot the application again on wake.
 %% Pass milliseconds (minimum 2000 on RP2040, 10 on RP2350) or a bank 0 GPIO

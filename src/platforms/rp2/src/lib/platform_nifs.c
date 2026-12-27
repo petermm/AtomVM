@@ -20,6 +20,9 @@
 
 #include "nifs.h"
 
+#ifdef AVM_RP2_ADC
+#include "memory.h"
+#endif
 #include "platform_defaultatoms.h"
 #include "platform_nifs.h"
 #include "rp2_sys.h"
@@ -28,6 +31,10 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 
+#ifdef AVM_RP2_ADC
+#include <hardware/adc.h>
+#include <pico/mutex.h>
+#endif
 #if PICO_RP2040
 #include <hardware/rtc.h>
 #endif
@@ -59,6 +66,89 @@ static term nif_atomvm_platform(Context *ctx, int argc, term argv[])
 
     return PICO_ATOM;
 }
+
+#ifdef AVM_RP2_ADC
+auto_init_mutex(adc_lock);
+
+static uint16_t adc_sample(uint channel)
+{
+    static bool initialized;
+    mutex_enter_blocking(&adc_lock);
+    if (!initialized) {
+        adc_init();
+        initialized = true;
+    }
+    uint16_t raw;
+    if (channel == ADC_TEMPERATURE_CHANNEL_NUM) {
+        adc_set_temp_sensor_enabled(true);
+        adc_select_input(channel);
+        busy_wait_us_32(10);
+        raw = adc_read();
+        adc_set_temp_sensor_enabled(false);
+    } else {
+        uint pin = ADC_BASE_PIN + channel;
+#if CYW43_USES_VSYS_PIN && defined(LIB_PICO_CYW43_ARCH)
+        // The wireless SPI clock shares VSYS, including direct GPIO reads.
+        bool shared = pin == PICO_VSYS_PIN && cyw43_arch_async_context() != NULL;
+        if (shared) {
+            cyw43_thread_enter();
+        }
+#endif
+        uint32_t ctrl = io_bank0_hw->io[pin].ctrl;
+        uint32_t pad = pads_bank0_hw->io[pin];
+        adc_gpio_init(pin);
+        adc_select_input(channel);
+#ifdef PICO_VSYS_PIN
+        if (pin == PICO_VSYS_PIN) {
+            // Let the high-impedance divider settle after releasing the pin.
+            busy_wait_us_32(50);
+        }
+#endif
+        raw = adc_read();
+        pads_bank0_hw->io[pin] = pad;
+        io_bank0_hw->io[pin].ctrl = ctrl;
+#if CYW43_USES_VSYS_PIN && defined(LIB_PICO_CYW43_ARCH)
+        if (shared) {
+            cyw43_thread_exit();
+        }
+#endif
+    }
+    mutex_exit(&adc_lock);
+    return raw;
+}
+
+static term nif_pico_adc_read(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    if (!term_is_integer(argv[0]) || (uint) term_to_int(argv[0]) - ADC_BASE_PIN >= ADC_TEMPERATURE_CHANNEL_NUM) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    return term_from_int(adc_sample(term_to_int(argv[0]) - ADC_BASE_PIN));
+}
+
+static term nif_pico_adc_temperature(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    UNUSED(argv);
+    if (memory_ensure_free_opt(ctx, FLOAT_SIZE, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    avm_float_t volts = adc_sample(ADC_TEMPERATURE_CHANNEL_NUM) * (3.3f / 4096);
+    return term_from_float(27.0f - (volts - 0.706f) / 0.001721f, &ctx->heap);
+}
+
+static term nif_pico_adc_vsys(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    UNUSED(argv);
+#if defined(PICO_VSYS_PIN) && PICO_VSYS_PIN >= ADC_BASE_PIN && PICO_VSYS_PIN < ADC_BASE_PIN + ADC_TEMPERATURE_CHANNEL_NUM
+    return term_from_int((adc_sample(PICO_VSYS_PIN - ADC_BASE_PIN) * 9900 + 2048) / 4096);
+#else
+    return UNDEFINED_ATOM;
+#endif
+}
+#endif
 
 #if PICO_RP2040
 static term nif_pico_rtc_set_datetime(Context *ctx, int argc, term argv[])
@@ -190,6 +280,20 @@ const struct Nif *platform_nifs_get_nif(const char *nifname)
         TRACE("Resolved platform nif %s ...\n", nifname);
         return &atomvm_platform_nif;
     }
+#ifdef AVM_RP2_ADC
+    static const struct Nif read = { .base.type = NIFFunctionType, .nif_ptr = nif_pico_adc_read };
+    static const struct Nif temperature = { .base.type = NIFFunctionType, .nif_ptr = nif_pico_adc_temperature };
+    static const struct Nif vsys = { .base.type = NIFFunctionType, .nif_ptr = nif_pico_adc_vsys };
+    if (strcmp("pico:adc_read/1", nifname) == 0) {
+        return &read;
+    }
+    if (strcmp("pico:adc_temperature/0", nifname) == 0) {
+        return &temperature;
+    }
+    if (strcmp("pico:adc_vsys/0", nifname) == 0) {
+        return &vsys;
+    }
+#endif
 #if PICO_RP2040
     if (strcmp("pico:rtc_set_datetime/1", nifname) == 0) {
         TRACE("Resolved platform nif %s ...\n", nifname);

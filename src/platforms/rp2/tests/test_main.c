@@ -187,6 +187,14 @@ TEST_CASE(test_power)
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
 
+#ifdef AVM_RP2_ADC
+TEST_CASE(test_adc)
+{
+    term ret_value = avm_test_case("test_adc.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+#endif
+
 #ifdef AVM_RP2_NVS
 TEST_CASE(test_nvs)
 {

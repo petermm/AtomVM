@@ -77,6 +77,7 @@ option(AVM_WAIT_BOOTSEL_ON_EXIT "Wait in BOOTSEL rather than shutdown on exit" O
 option(AVM_REBOOT_ON_NOT_OK "Reboot Pico if result is not ok" OFF)
 option(AVM_CREATE_STACKTRACES "Create stacktraces" ON)
 option(AVM_DISABLE_JIT "Disable just in time compilation." ON)
+option(AVM_RP2_ADC "Enable single-shot ADC readings." OFF)
 set(AVM_RP2_NVS "OFF" CACHE STRING "RP2 nonvolatile storage: OFF, PLAINTEXT or OTP")
 set_property(CACHE AVM_RP2_NVS PROPERTY STRINGS OFF PLAINTEXT OTP)
 set(AVM_RP2_NVS_OTP_PAGE "" CACHE STRING "Dedicated RP2350 OTP page containing the NVS key (3-60)")

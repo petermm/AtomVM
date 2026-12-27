@@ -1144,6 +1144,19 @@ The default build configuration allows the device to be re-flashed with the `ato
 
 The 20 second default timeout for a USB serial connection can be changed using option `AVM_USB_WAIT_SECONDS`.  The device can also be configured to wait indefinitely for a serial connection using the option `AVM_WAIT_FOR_USB_CONNECT=on`.
 
+### Optional analog inputs on RP2
+
+Build the firmware with `-DAVM_RP2_ADC=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Each call takes one sample. Use GPIO numbers 26–29 on RP2040 and RP2350A, or 40–47 on RP2350B. Check which pins your board exposes. On Pico boards GPIO29 monitors VSYS, leaving GPIO26–28 for external inputs.
+
+```erlang
+Raw = pico:adc_read(26),          % 0 to 4095
+Millivolts = pico:adc_read_mv(26),
+ChipCelsius = pico:adc_temperature(),
+SupplyMillivolts = pico:adc_vsys().
+```
+
+Keep external signals within the ADC input range (0–3.3 V on Pico). Do not drive an input from another peripheral while sampling it. Voltage and chip temperature estimates assume a 3.3 V reference. `adc_vsys/0` assumes the Pico's 3:1 divider and returns `undefined` without an ADC-capable `PICO_VSYS_PIN`. On wireless Pico boards, the driver locks the radio bus while sampling its shared clock pin and restores the pin before releasing the lock.
+
 ### Optional nonvolatile settings on RP2
 
 `AVM_RP2_NVS` defaults to `OFF`. To use the `pico:nvs_*` functions, rebuild the RP2 firmware with one of these CMake configurations and update `atomvmlib-rp2.avm`:
