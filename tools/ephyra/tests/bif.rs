@@ -6499,6 +6499,35 @@ fn float_to_list_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn lists_subtract_reports_out_of_memory_when_heap_cannot_grow() {
+    let subtract = |first: Vec<i64>, second: Vec<i64>| {
+        let list_of = |items: Vec<i64>| {
+            BifArg::Term(list(
+                items.into_iter().map(CompareTerm::Int).collect(),
+                CompareTerm::Nil,
+            ))
+        };
+        let mut call = BifCall::new("erlang:--/2", vec![list_of(first), list_of(second)]);
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![subtract(vec![1, 2], vec![1]), subtract(vec![1, 2], vec![2])],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
