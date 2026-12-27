@@ -39,11 +39,16 @@
 %% {@link open/1}, {@link close/1}, {@link read_at/4}, {@link write_at/5},
 %% {@link write/3}, {@link write_read/3}.
 %% {@link open/1} handles pin setup and CS management automatically.
+%% Transfers of 64 bytes or more use DMA when two channels and a staging
+%% buffer are available. The server yields while DMA runs. Smaller transfers
+%% and the fallback path use the blocking SDK calls.
 %% @end
 %%-----------------------------------------------------------------------------
 -module(spi).
 
 -behaviour(spi_hal).
+
+-export([dma_start/3, dma_finish/1]).
 
 %% High-level API (spi_hal behaviour)
 -export([
@@ -547,13 +552,13 @@ transfer(Resource, DeviceInfo, {read_at, _, Address, LenBits}) ->
     AddrLen = byte_size(AddrBin),
     AddrLen = ?MODULE:write_blocking(Resource, AddrBin),
     LenBytes = (LenBits + 7) div 8,
-    {ok, Data} = ?MODULE:read_blocking(Resource, 0, LenBytes),
+    Data = exchange(Resource, <<0:LenBytes/unit:8>>, true),
     <<Value:LenBits/big-unsigned, _/bitstring>> = Data,
     {reply, {ok, Value}};
 transfer(Resource, DeviceInfo, {write_at, _, Address, LenBits, Data}) ->
     AddressLenBits = maps:get(address_len_bits, DeviceInfo),
     TxBin = <<Address:AddressLenBits/big-unsigned, Data:LenBits/big-unsigned>>,
-    {ok, RxBin} = ?MODULE:write_read_blocking(Resource, TxBin),
+    RxBin = exchange(Resource, TxBin, true),
     <<_:AddressLenBits, Value:LenBits/big-unsigned>> = RxBin,
     {reply, {ok, Value}};
 transfer(Resource, DeviceInfo, {write, _, Transaction}) ->
@@ -563,8 +568,7 @@ transfer(Resource, DeviceInfo, {write, _, Transaction}) ->
     WriteBytes = (WriteBits + 7) div 8,
     TxData = binary:part(WriteData, 0, min(WriteBytes, byte_size(WriteData))),
     TxBin = <<PrefixBin/binary, TxData/binary>>,
-    TxLen = byte_size(TxBin),
-    TxLen = ?MODULE:write_blocking(Resource, TxBin),
+    ok = exchange(Resource, TxBin, false),
     {reply, ok};
 transfer(Resource, DeviceInfo, {write_read, _, Transaction}) ->
     PrefixBin = build_tx_prefix(DeviceInfo, Transaction),
@@ -581,9 +585,41 @@ transfer(Resource, DeviceInfo, {write_read, _, Transaction}) ->
     end,
     DataLen = max(WriteBytes, ReadBytes),
     TxData = pad_binary(binary:part(WriteData, 0, min(WriteBytes, byte_size(WriteData))), DataLen),
-    {ok, RxBin} = ?MODULE:write_read_blocking(Resource, TxData),
+    RxBin = exchange(Resource, TxData, true),
     ReadData = binary:part(RxBin, 0, ReadBytes),
     {reply, {ok, ReadData}}.
+
+%% @private
+exchange(Resource, Data, Read) ->
+    case byte_size(Data) >= 64 andalso ?MODULE:dma_start(Resource, Data, Read) of
+        true ->
+            await_dma(Resource);
+        false when Read ->
+            {ok, Result} = ?MODULE:write_read_blocking(Resource, Data),
+            Result;
+        false ->
+            Size = byte_size(Data),
+            Size = ?MODULE:write_blocking(Resource, Data),
+            ok
+    end.
+
+%% @private
+await_dma(Resource) ->
+    case ?MODULE:dma_finish(Resource) of
+        false ->
+            timer:sleep(1),
+            await_dma(Resource);
+        Result ->
+            Result
+    end.
+
+%% @private
+dma_start(_Resource, _Data, _Read) ->
+    erlang:nif_error(undefined).
+
+%% @private
+dma_finish(_Resource) ->
+    erlang:nif_error(undefined).
 
 %% @private
 select_device(Resource, DeviceInfo) ->

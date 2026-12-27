@@ -23,7 +23,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <hardware/dma.h>
 #include <hardware/spi.h>
+#include <pico/mutex.h>
+#include <pico/time.h>
 
 #include "context.h"
 #include "defaultatoms.h"
@@ -33,6 +36,7 @@
 #include "interop.h"
 #include "memory.h"
 #include "nifs.h"
+#include "refc_binary.h"
 #include "rp2_sys.h"
 #include "term.h"
 
@@ -41,11 +45,17 @@
 
 static ErlNifResourceType *spi_resource_type;
 static bool spi_in_use[NUM_SPIS];
+auto_init_mutex(spi_lock);
 
 struct SPIResource
 {
     spi_inst_t *spi_inst;
     int peripheral;
+    struct RefcBinary *buffer;
+    int tx;
+    int rx;
+    absolute_time_t deadline;
+    bool read;
 };
 
 static term create_pair(Context *ctx, term term1, term term2)
@@ -77,31 +87,32 @@ static term nif_spi_init(Context *ctx, int argc, term argv[])
     if (UNLIKELY(peripheral < 0 || peripheral >= (int) NUM_SPIS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+    mutex_enter_blocking(&spi_lock);
     if (UNLIKELY(spi_in_use[peripheral])) {
+        mutex_exit(&spi_lock);
         if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         return create_pair(ctx, ERROR_ATOM, globalcontext_make_atom(ctx->global, ATOM_STR("\x4", "busy")));
     }
 
-    uint baudrate = (uint) term_to_int(argv[1]);
-    spi_inst_t *inst = spi_get_instance((uint) peripheral);
-
-    uint actual_baudrate = spi_init(inst, baudrate);
     spi_in_use[peripheral] = true;
+    mutex_exit(&spi_lock);
 
     struct SPIResource *rsrc_obj = enif_alloc_resource(spi_resource_type, sizeof(struct SPIResource));
     if (IS_NULL_PTR(rsrc_obj)) {
-        spi_deinit(inst);
+        mutex_enter_blocking(&spi_lock);
         spi_in_use[peripheral] = false;
+        mutex_exit(&spi_lock);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
+    spi_inst_t *inst = spi_get_instance((uint) peripheral);
+    uint actual_baudrate = spi_init(inst, (uint) term_to_int(argv[1]));
     rsrc_obj->spi_inst = inst;
     rsrc_obj->peripheral = peripheral;
+    rsrc_obj->buffer = NULL;
 
     if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE) != MEMORY_GC_OK)) {
-        spi_deinit(inst);
-        spi_in_use[peripheral] = false;
         enif_release_resource(rsrc_obj);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
@@ -120,6 +131,30 @@ static term nif_spi_init(Context *ctx, int argc, term argv[])
     return create_pair(ctx, OK_ATOM, inner);
 }
 
+static void release_channels(struct SPIResource *resource)
+{
+    dma_channel_cleanup(resource->tx);
+    dma_channel_cleanup(resource->rx);
+    dma_channel_unclaim(resource->tx);
+    dma_channel_unclaim(resource->rx);
+}
+
+static void close_spi(struct SPIResource *resource)
+{
+    mutex_enter_blocking(&spi_lock);
+    if (resource->spi_inst) {
+        if (resource->buffer) {
+            release_channels(resource);
+            free(resource->buffer);
+            resource->buffer = NULL;
+        }
+        spi_deinit(resource->spi_inst);
+        resource->spi_inst = NULL;
+        spi_in_use[resource->peripheral] = false;
+    }
+    mutex_exit(&spi_lock);
+}
+
 static term nif_spi_deinit(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -128,15 +163,104 @@ static term nif_spi_deinit(Context *ctx, int argc, term argv[])
     if (UNLIKELY(!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], spi_resource_type, &rsrc_obj_ptr))) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    struct SPIResource *rsrc_obj = (struct SPIResource *) rsrc_obj_ptr;
-
-    if (rsrc_obj->spi_inst != NULL) {
-        spi_deinit(rsrc_obj->spi_inst);
-        rsrc_obj->spi_inst = NULL;
-        spi_in_use[rsrc_obj->peripheral] = false;
-    }
-
+    close_spi(rsrc_obj_ptr);
     return OK_ATOM;
+}
+
+static term nif_spi_dma_start(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct SPIResource *resource;
+    VALIDATE_VALUE(argv[1], term_is_binary);
+    size_t len = term_binary_size(argv[1]);
+    if (!get_spi_resource(ctx, argv[0], &resource) || !len || len > SIZE_MAX - sizeof(struct RefcBinary)
+        || (argv[2] != TRUE_ATOM && argv[2] != FALSE_ATOM)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    // DMA must not hold pointers into a movable Erlang heap. Each RX byte
+    // arrives after the corresponding TX byte has left this buffer.
+    struct RefcBinary *buffer = refc_binary_create_refc(len);
+    if (!buffer) {
+        return FALSE_ATOM;
+    }
+    memcpy(buffer->data, term_binary_data(argv[1]), len);
+    mutex_enter_blocking(&spi_lock);
+    spi_inst_t *inst = resource->spi_inst;
+    if (!inst || resource->buffer || spi_is_busy(inst) || spi_is_readable(inst)) {
+        mutex_exit(&spi_lock);
+        free(buffer);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    int tx = dma_claim_unused_channel(false);
+    int rx = tx < 0 ? -1 : dma_claim_unused_channel(false);
+    if (rx < 0) {
+        if (tx >= 0) {
+            dma_channel_unclaim(tx);
+        }
+        mutex_exit(&spi_lock);
+        free(buffer);
+        return FALSE_ATOM;
+    }
+    resource->tx = tx;
+    resource->rx = rx;
+    resource->read = argv[2] == TRUE_ATOM;
+    // Allow twice the wire time plus 100 ms of scheduling slack.
+    resource->deadline = make_timeout_time_us(100000 + 16000000ull * len / spi_get_baudrate(inst));
+    resource->buffer = buffer;
+    dma_channel_config_t config = dma_channel_get_default_config(tx);
+    channel_config_set_transfer_data_size(&config, DMA_SIZE_8);
+    channel_config_set_dreq(&config, spi_get_dreq(inst, true));
+    dma_channel_configure(tx, &config, &spi_get_hw(inst)->dr, buffer->data, len, false);
+    config = dma_channel_get_default_config(rx);
+    channel_config_set_transfer_data_size(&config, DMA_SIZE_8);
+    channel_config_set_read_increment(&config, false);
+    channel_config_set_write_increment(&config, true);
+    channel_config_set_dreq(&config, spi_get_dreq(inst, false));
+    dma_channel_configure(rx, &config, buffer->data, &spi_get_hw(inst)->dr, len, false);
+    dma_start_channel_mask((1u << tx) | (1u << rx));
+    mutex_exit(&spi_lock);
+    return TRUE_ATOM;
+}
+
+static term nif_spi_dma_finish(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct SPIResource *resource;
+    if (!get_spi_resource(ctx, argv[0], &resource)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    mutex_enter_blocking(&spi_lock);
+    struct RefcBinary *buffer = resource->buffer;
+    if (!buffer) {
+        mutex_exit(&spi_lock);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    bool busy = dma_channel_is_busy(resource->rx) || dma_channel_is_busy(resource->tx) || spi_is_busy(resource->spi_inst);
+    bool failed = (dma_channel_hw_addr(resource->rx)->ctrl_trig | dma_channel_hw_addr(resource->tx)->ctrl_trig) & DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS;
+    if (!failed && busy && !time_reached(resource->deadline)) {
+        mutex_exit(&spi_lock);
+        return FALSE_ATOM;
+    }
+    release_channels(resource);
+    bool read = resource->read;
+    resource->buffer = NULL;
+    if (busy || failed) {
+        spi_init(resource->spi_inst, spi_get_baudrate(resource->spi_inst));
+    }
+    mutex_exit(&spi_lock);
+    if (busy || failed) {
+        free(buffer);
+        RAISE_ERROR(failed ? globalcontext_make_atom(ctx->global, ATOM_STR("\x3", "eio")) : TIMEOUT_ATOM);
+    }
+    if (!read) {
+        free(buffer);
+        return OK_ATOM;
+    }
+    if (memory_ensure_free(ctx, TERM_BOXED_REFC_BINARY_SIZE) != MEMORY_GC_OK) {
+        free(buffer);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    return term_from_refc_binary(buffer, &ctx->heap, ctx->global);
 }
 
 static term nif_spi_set_baudrate(Context *ctx, int argc, term argv[])
@@ -489,12 +613,7 @@ static term nif_spi_write_read16_blocking(Context *ctx, int argc, term argv[])
 static void spi_resource_dtor(ErlNifEnv *caller_env, void *obj)
 {
     UNUSED(caller_env);
-    struct SPIResource *rsrc_obj = (struct SPIResource *) obj;
-    if (!IS_NULL_PTR(rsrc_obj->spi_inst)) {
-        spi_deinit(rsrc_obj->spi_inst);
-        rsrc_obj->spi_inst = NULL;
-        spi_in_use[rsrc_obj->peripheral] = false;
-    }
+    close_spi(obj);
 }
 
 static const ErlNifResourceTypeInit SPIResourceTypeInit = {
@@ -508,6 +627,14 @@ static const ErlNifResourceTypeInit SPIResourceTypeInit = {
 static const struct Nif spi_init_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_spi_init
+};
+static const struct Nif spi_dma_start_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_spi_dma_start
+};
+static const struct Nif spi_dma_finish_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_spi_dma_finish
 };
 static const struct Nif spi_deinit_nif = {
     .base.type = NIFFunctionType,
@@ -579,6 +706,12 @@ static const struct Nif *spi_nif_get_nif(const char *nifname)
         return NULL;
     }
     const char *rest = nifname + 4;
+    if (strcmp("dma_start/3", rest) == 0) {
+        return &spi_dma_start_nif;
+    }
+    if (strcmp("dma_finish/1", rest) == 0) {
+        return &spi_dma_finish_nif;
+    }
     if (strcmp("init/2", rest) == 0) {
         TRACE("Resolved spi nif %s ...\n", nifname);
         return &spi_init_nif;

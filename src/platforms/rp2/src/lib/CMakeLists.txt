@@ -65,6 +65,7 @@ target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC ATOMVM_HAS_MBE
 target_link_libraries(
     libAtomVM${PLATFORM_LIB_SUFFIX}
     PUBLIC
+        hardware_dma
         hardware_gpio
         hardware_i2c
         hardware_spi

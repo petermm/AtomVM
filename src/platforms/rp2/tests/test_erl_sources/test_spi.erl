@@ -17,5 +17,9 @@ start() ->
     {error, badarg} = spi:write(Bus, device, #{write_data => invalid}),
     high = gpio:digital_read(17),
     ok = spi:write(Bus, device, #{write_data => <<42>>}),
+    Data = list_to_binary(lists:seq(0, 127)),
+    ok = spi:write(Bus, device, #{write_data => Data}),
+    {ok, Reply} = spi:write_read(Bus, device, #{write_data => Data, read_bits => 512}),
+    64 = byte_size(Reply),
     high = gpio:digital_read(17),
     ok = spi:close(Bus).

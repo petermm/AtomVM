@@ -93,6 +93,15 @@ for (const pin of mcu.gpio) {
   });
 }
 
+// Instantaneous SPI shifts let TX DMA fill and overrun the RX FIFO before
+// RX DMA gets a turn. Clock each frame at the configured wire speed.
+for (const spi of mcu.spi) {
+  const shift = simulator.clock.createAlarm(() => spi.completeTransmit(0));
+  spi.onTransmit = () => {
+    shift.schedule(Math.ceil((spi.dataBits * 1e9) / spi.clockFrequency));
+  };
+}
+
 let currentLine = "";
 mcu.uart[0].onByte = (value) => {
   process.stdout.write(new Uint8Array([value]));
