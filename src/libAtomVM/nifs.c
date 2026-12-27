@@ -6934,12 +6934,20 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
         }
         data = (const uint8_t *) term_binary_data(binary);
     } else {
-        uint8_t *allocated_data = malloc(bin_size);
-        if (IS_NULL_PTR(allocated_data)) {
+        if (UNLIKELY(memory_ensure_free_with_roots(
+                         ctx, TERM_BOXED_REFC_BINARY_SIZE, 1, &binary, MEMORY_CAN_SHRINK)
+                != MEMORY_GC_OK)) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
-        memcpy(allocated_data, term_binary_data(binary), bin_size);
-        data = allocated_data;
+        term copied_binary = term_alloc_refc_binary(bin_size, false, &ctx->heap, ctx->global);
+        if (UNLIKELY(term_is_invalid_term(copied_binary))) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        memcpy((void *) term_binary_data(copied_binary), term_binary_data(binary), bin_size);
+        // Atoms and the module point into this data after the caller's heap is
+        // gone. Keep it alive until the global context is destroyed.
+        refc_binary_increment_refcount((struct RefcBinary *) term_refc_binary_ptr(copied_binary));
+        data = (const uint8_t *) term_binary_data(copied_binary);
     }
 
     Module *new_module;

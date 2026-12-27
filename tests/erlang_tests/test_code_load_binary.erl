@@ -47,6 +47,8 @@ start() ->
     ),
     {module, export_test_module} = code:ensure_loaded(export_test_module),
     ok = test_stacktrace(),
+    24 = export_test_module:exported_func(4),
+    ok = test_sub_binary(Bin),
     export_test_module:exported_func(4).
 
 test_invalid_binaries() ->
@@ -203,6 +205,16 @@ map_chunks0(Fun, <<Name:4/binary, Size:32, Rest/binary>>) ->
 chunk(Name, Data) ->
     Size = byte_size(Data),
     [Name, <<Size:32>>, Data, binary:copy(<<0>>, (4 - Size rem 4) rem 4)].
+
+test_sub_binary(Bin) ->
+    Padded = <<"prefix", Bin/binary>>,
+    Sub = binary:part(Padded, 6, byte_size(Bin)),
+    {module, export_test_module} = code:load_binary(
+        export_test_module, "sub_binary.beam", Sub
+    ),
+    ok = test_stacktrace(),
+    24 = export_test_module:exported_func(4),
+    ok.
 
 test_stacktrace() ->
     try
