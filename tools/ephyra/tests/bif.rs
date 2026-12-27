@@ -7305,6 +7305,39 @@ fn term_to_binary_rejects_invalid_options() {
 }
 
 #[test]
+fn crc32_combine_handles_sizes_above_int32_max() {
+    let combine = |first: i64, second: i64, size: i64| {
+        BifCall::new(
+            "erlang:crc32_combine/3",
+            vec![int(first), int(second), int(size)],
+        )
+    };
+    let value = |result: &CallResult| match &result.outcome {
+        Outcome::Value(bytes) => parse_compare_desc(bytes).expect("invalid result descriptor"),
+        other => panic!("expected a value, got {other:?}"),
+    };
+    let chunk = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![combine(123, 0, i64::from(i32::MAX))],
+    });
+    let CompareTerm::Int(chunked) = value(&chunk[0]) else {
+        panic!("expected an integer from crc32_combine");
+    };
+    assert!(!chunk[0].leaked);
+    let composed = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![combine(chunked, 456, 1)],
+    });
+    let direct = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![combine(123, 456, i64::from(i32::MAX) + 1)],
+    });
+    assert_eq!(value(&composed[0]), value(&direct[0]));
+    assert!(!composed[0].leaked);
+    assert!(!direct[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
