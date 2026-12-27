@@ -7872,6 +7872,45 @@ fn math_operations_report_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn monotonic_time_integer_unit_overflow_raises_badarg() {
+    let call = |unit: BifArg| BifCall::new("erlang:monotonic_time/1", vec![unit]);
+    let mut saw_badarg = false;
+    for _ in 0..5 {
+        let seconds = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call(BifArg::atom(b"second"))],
+        });
+        let CompareTerm::Int(seconds) = parse_compare_desc(match &seconds[0].outcome {
+            Outcome::Value(bytes) => bytes,
+            other => panic!("expected seconds, got {other:?}"),
+        })
+        .expect("invalid monotonic time")
+        else {
+            panic!("expected an integer monotonic time");
+        };
+        let frequency = i64::MAX / seconds.max(1);
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call(BifArg::Term(CompareTerm::Int(frequency)))],
+        });
+        assert!(!results[0].leaked);
+        match &results[0].outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+                saw_badarg = true;
+            }
+            Outcome::Value(_) => {}
+            other => panic!("expected badarg or a value, got {other:?}"),
+        }
+        if saw_badarg {
+            break;
+        }
+    }
+    assert!(saw_badarg, "expected monotonic_time overflow badarg");
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
