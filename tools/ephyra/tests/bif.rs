@@ -6760,6 +6760,38 @@ fn split_binary_validates_position_and_reports_out_of_memory_when_heap_cannot_gr
 }
 
 #[test]
+fn maps_from_keys_reports_out_of_memory_when_heap_cannot_grow() {
+    let maps_from_keys = |keys: Vec<CompareTerm>| {
+        let mut call = BifCall::new(
+            "maps:from_keys/2",
+            vec![
+                BifArg::Term(list(keys, CompareTerm::Nil)),
+                BifArg::atom(b"value"),
+            ],
+        );
+        call.deny_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            maps_from_keys(vec![]),
+            maps_from_keys(vec![atom("a"), atom("b")]),
+        ],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
