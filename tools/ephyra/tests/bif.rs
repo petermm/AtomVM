@@ -4402,6 +4402,54 @@ fn atom_to_binary_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn list_to_binary_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "erlang:list_to_binary/1",
+        vec![BifArg::Term(CompareTerm::List(
+            vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+            Box::new(CompareTerm::Nil),
+        ))],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
+fn list_to_bitstring_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "erlang:list_to_bitstring/1",
+        vec![BifArg::Term(CompareTerm::List(
+            vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+            Box::new(CompareTerm::Nil),
+        ))],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn garbage_collect_signals_another_process() {
     let pack_options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
