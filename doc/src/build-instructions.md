@@ -1161,9 +1161,9 @@ Use `rising`, `falling` or `both` for edges. `high` and `low` also report an alr
 
 ### Optional programmable I/O on RP2
 
-Configure the RP2 firmware with `-DAVM_RP2_PIO=ON` (default `OFF`). Building `AtomVM` then compiles the native driver and produces `libs/avm_pio/src/avm_pio.avm` in the RP2 build directory. This requires Erlang and rebar3.
+Configure the RP2 firmware with `-DAVM_RP2_PIO=ON` (default `OFF`). Building `AtomVM` then compiles the native driver and produces `libs/avm_pio/src/avm_pio.avm` in the RP2 build directory. This requires Erlang and rebar3. The archive contains the driver interface (`pio`), assembler (`pio_asm`), program builder (`pio_program`) and LED driver (`ws2812`).
 
-The shared `atomvmlib-rp2.avm` contains no PIO modules. Pack `avm_pio.avm` with your application. For a standalone application, run these commands with `build` pointing to the PIO-enabled RP2 build and `main.beam` in the current directory:
+The shared `atomvmlib-rp2.avm` contains no PIO modules. Pack `avm_pio.avm` with your application. The PIO examples do this automatically with `pack_uf2(pio_changes pio_changes avm_pio)`. For a standalone application, run these commands with `build` pointing to the PIO-enabled RP2 build and `main.beam` in the current directory:
 
 ```sh
 build/tools/packbeam/packbeam create main.avm main.beam build/libs/avm_pio/src/avm_pio.avm
@@ -1256,9 +1256,19 @@ Use named waits to watch a clock on GPIO7 and sample GPIO6 once per rising edge.
 }).
 ```
 
-`pio:get(SM)` returns `{ok, Byte}` after eight samples or `{error, empty}` if no complete word is ready. The first bit becomes the most significant bit of the result. Choose 1–32 bits per word (default 32). Drain the receive FIFO promptly: a full FIFO stalls the machine and external edges can be missed. Call `pio:close(SM)` to release both pins.
+`pio:get(SM)` returns `{ok, Word}` after eight samples or `{error, empty}` if no complete word is ready. Choose 1–32 bits per word (default 32). With `bit_order => msb_first` (default), the first bit is the most significant and the value sits at the low end of the FIFO word. With `lsb_first`, the first bit is the least significant and the value sits at the high end. For example, `pio:unpack_word(16#96000000, 8, lsb_first)` returns `16#96`.
 
-Each instruction runs at 1 MHz. The sample follows the observed high level by one instruction, so keep data stable through that interval and allow time to rearm before the next edge. This is a level wait followed by a sample, not an edge latch. Use distinct GPIOs for all input names. A program can wait on multiple names but sample only one data pin. Use named waits throughout a named program. Long delays that need the input shift register return `sampling_conflict` at compile time.
+Sampling programs combine both FIFOs into an eight-word receive queue and disable `pio:put/2`. Drain the queue promptly: a full FIFO stalls the machine and external edges can be missed. Call `pio:close(SM)` to release both pins.
+
+For parallel input, replace `sample_input_pin(data)` with `sample_input_pins([d0, d1, d2, d3])` and bind `#{clock => 7, d0 => 8, d1 => 9, d2 => 10, d3 => 11}`. One instruction reads all four data pins. With eight bits per word, two samples form a byte. `d0` is bit zero within each sample. `msb_first` places the first sample in the upper nibble, `lsb_first` in the lower nibble after unpacking. Use one consistent group of consecutive ascending GPIOs. Its width must divide `bits_per_word` exactly.
+
+Each instruction in this example runs at 1 MHz. The sample follows the observed high level by one instruction, so keep data stable through that interval and allow time to rearm before the next edge. This is a level wait followed by a sample, not an edge latch. Use distinct GPIOs for all input names. Use named waits throughout a named program. Long delays that need the input shift register return `sampling_conflict` at compile time.
+
+#### Capturing input changes
+
+Use `pio_program:repeat_forever([pio_program:capture_input_change([a, b])])` as the entire program body. Bind `#{input => #{a => 6, b => 7}}` at start. List 1–32 consecutive GPIOs in ascending order, with the first name in bit zero. `pio:get/1` returns the initial state and then only changed samples. PIO reads all pins together every 5 µs at 1 MHz while the FIFO has room. Shorter pulses can be missed. A full FIFO stops sampling until Erlang reads a word.
+
+`pio_changes.erl` monitors a button and an encoder independently. It reports raw states. Debounce and direction decoding belong in the application.
 
 #### Sending bits as timed pulses
 
@@ -1316,7 +1326,7 @@ ok = pio:close(SM).
 
 Use 1–32 PIO v0 instructions. Write `nop`, `pull`, `push` or tuples such as `{in, pins, 8}`, `{out, x, 1}`, `{mov, isr, osr}`, `{wait, 1, gpio, 6}`, `{irq, clear, 1}` and `{jmp, not_x, done}`. Define `{label, done}` anywhere before the target instruction. `wrap_target` and `wrap` enclose the repeating part. `{side_set, Bits}` reserves mandatory side-set bits; `{side_set, Bits, optional, pins}` reserves an extra enable bit. Decorate an instruction as `{Instruction, SideValueOrNone, ExtraCycles}`. Side-set and delay share five bits. Errors report a one-based source item index.
 
-`pio:open/2` requires `clock_hz`. Map `set_pins` and `out_pins` as `{Base, Count}`, and `in_base`, `jmp_pin` and `side_set_base` as GPIO numbers. Pins start as inputs unless listed in `outputs`. Choose `{left | right, manual | {auto, 1..32}}` for `in_shift` and `out_shift` (default right, manual). Set `fifo_join` to `none`, `tx` or `rx`. Use only trusted programs and unused pins. PIO instructions can access pins beyond the declared mappings. Do not reconfigure these pins through other drivers.
+`pio:open/2` requires `clock_hz`. Map `set_pins` and `out_pins` as `{Base, Count}`, and `in_base`, `jmp_pin` and `side_set_base` as GPIO numbers. Pins start as inputs unless listed in `outputs`. Reserve additional pins used by relative waits or multi-pin reads with `inputs => [{Base, Count}]`. Choose `{left | right, manual | {auto, 1..32}}` for `in_shift` and `out_shift` (default right, manual). Set `fifo_join` to `none`, `tx` or `rx`. Use only trusted programs and unused pins. PIO instructions can access pins beyond the declared mappings. Do not reconfigure these pins through other drivers.
 
 The machine starts disabled unless `enabled => true`. `pio:disable/1` pauses it. `pio:restart/1` clears FIFOs and shift counters and leaves it disabled at entry. `pio:info/1` reports the actual clock, allocation and FIFO levels. `pio:put/2` and `pio:get/1` transfer unsigned 32-bit words without waiting; they report `full`, `empty` or `disabled` in error tuples. Close promptly to release the pins, machine and program rather than waiting for garbage collection.
 

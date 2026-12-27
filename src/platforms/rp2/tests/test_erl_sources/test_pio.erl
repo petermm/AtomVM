@@ -52,6 +52,8 @@ start() ->
     ok = test_program(),
     ok = test_outputs(),
     ok = test_inputs(),
+    ok = test_parallel(),
+    ok = test_changes(),
     ok = test_uart_tx(),
     test_frames(Echo, Opts#{enabled => true}).
 
@@ -77,6 +79,21 @@ test_uart_tx() ->
     low = gpio:digital_read(6),
     ok = pio:restart(SM),
     high = gpio:digital_read(6),
+    pio:close(SM).
+
+test_changes() ->
+    {error, {1, bad_names}} = pio_program:compile([
+        pio_program:repeat_forever([pio_program:capture_input_change([a, a])])
+    ]),
+    {ok, Program} = pio_program:compile([
+        pio_program:repeat_forever([pio_program:capture_input_change([b, a])])
+    ]),
+    {error, badarg} = pio_program:start(Program, #{input => #{b => 7, a => 6}}),
+    {ok, SM} = pio_program:start(Program, #{input => #{b => 6, a => 7}}),
+    timer:sleep(1),
+    {ok, Initial} = pio:get(SM),
+    true = Initial >= 0 andalso Initial < 4,
+    {error, empty} = pio:get(SM),
     pio:close(SM).
 
 test_inputs() ->
@@ -116,7 +133,45 @@ test_inputs() ->
     timer:sleep(2),
     {ok, 16#BB} = pio:get(SM),
     {error, empty} = pio:get(SM),
-    pio:close(SM).
+    ok = pio:close(SM),
+    {ok, LSB} = pio_program:start(Loopback, Opts#{output => Pins, bit_order => lsb_first}),
+    timer:sleep(2),
+    {ok, Raw = 16#DD000000} = pio:get(LSB),
+    16#DD = pio:unpack_word(Raw, 8, lsb_first),
+    ok = pio:close(LSB),
+    {ok, RX} = pio_program:start(Loopback, Opts#{output => Pins, bits_per_word => 1}),
+    timer:sleep(2),
+    #{rx_level := 8} = pio:info(RX),
+    {error, disabled} = pio:put(RX, 0),
+    lists:foreach(fun(Bit) -> {ok, Bit} = pio:get(RX) end, [1, 0, 1, 1, 1, 0, 1, 1]),
+    pio:close(RX).
+
+test_parallel() ->
+    Sample = pio_program:sample_input_pins([d0, d1]),
+    {error, {1, bad_names}} = pio_program:compile([pio_program:sample_input_pins([d0, d0])]),
+    {error, {2, sampling_conflict}} = pio_program:compile([Sample, pio_program:wait_milliseconds(2)]),
+    {ok, Program} = pio_program:compile([
+        pio_program:set_output_pins([low, high, low]),
+        pio_program:wait_for_input_pin(clock, low),
+        Sample,
+        pio_program:set_output_pins([high, high, high]),
+        pio_program:wait_for_input_pin(clock, high),
+        Sample
+    ]),
+    Pins = #{clock => 6, d0 => 7, d1 => 8},
+    Options = #{input => Pins, output => [6, 7, 8], bits_per_word => 4},
+    {error, badarg} = pio_program:start(Program, Options#{bits_per_word => 3}),
+    {error, badarg} = pio_program:start(Program, Options#{input => Pins#{d1 => 9}}),
+    lists:foreach(
+        fun({Order, Expected}) ->
+            {ok, SM} = pio_program:start(Program, Options#{bit_order => Order}),
+            timer:sleep(1),
+            {ok, Word} = pio:get(SM),
+            Expected = pio:unpack_word(Word, 4, Order),
+            ok = pio:close(SM)
+        end,
+        [{msb_first, 7}, {lsb_first, 13}]
+    ).
 
 test_program() ->
     {ok, Pulses} = pio_program:compile([

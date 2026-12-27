@@ -5,7 +5,7 @@
 %% @doc Runtime PIO v0 state machines. Requires AVM_RP2_PIO. Use trusted programs only.
 -module(pio).
 -export([open/2, enable/1, disable/1, restart/1, close/1, info/1, put/2, get/1]).
--export([write/3, pack_bytes/2]).
+-export([write/3, pack_bytes/2, unpack_word/3]).
 -export([open_nif/4, command/2, start_write/5, poll_write/1]).
 -export_type([sm/0]).
 -opaque sm() :: reference().
@@ -94,6 +94,25 @@ put(SM, Word) when is_integer(Word), Word >= 0, Word =< 16#FFFFFFFF -> ?MODULE:c
 put(_, _) -> error(badarg).
 -spec get(sm()) -> {ok, non_neg_integer()} | {error, atom()}.
 get(SM) -> ?MODULE:command(SM, get).
+
+%% @doc Extract a sampled value from a raw FIFO word using the sampling options.
+-spec unpack_word(0..16#FFFFFFFF, 1..32, msb_first | lsb_first) -> non_neg_integer().
+unpack_word(Word, Bits, Order) when
+    is_integer(Word),
+    Word >= 0,
+    Word =< 16#FFFFFFFF,
+    is_integer(Bits),
+    Bits >= 1,
+    Bits =< 32
+->
+    case Order of
+        msb_first -> Word band ((1 bsl Bits) - 1);
+        lsb_first -> Word bsr (32 - Bits);
+        _ -> error(badarg)
+    end;
+unpack_word(_, _, _) ->
+    error(badarg).
+
 -spec info(sm()) -> map() | {error, atom()}.
 info(SM) ->
     case ?MODULE:command(SM, info) of

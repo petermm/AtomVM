@@ -19,7 +19,7 @@
  */
 
 import * as fs from "fs";
-import { Simulator, ConsoleLogger, GPIOPinState, LogLevel } from "rp2040js";
+import { Simulator, ConsoleLogger, FIFO, GPIOPinState, LogLevel } from "rp2040js";
 
 import { decodeBlock } from "uf2";
 import fetch from "sync-fetch";
@@ -108,7 +108,8 @@ for (const pio of mcu.pio) {
       pio.checkChangedPins();
       if ((old ^ sm.shiftCtrl) & 0xc0000000) {
         sm.txFIFO.reset();
-        sm.rxFIFO.reset();
+        // FJOIN_RX doubles the receive depth. rp2040js fixes it at four.
+        Object.assign(sm, { rxFIFO: new FIFO(sm.shiftCtrl & 0x80000000 ? 8 : 4) });
         mcu.dma.setDREQ(sm.dreqTx);
         mcu.dma.clearDREQ(sm.dreqRx);
       }

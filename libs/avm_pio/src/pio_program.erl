@@ -19,6 +19,8 @@
     wait_for_input_pin/1,
     wait_for_input_pin/2,
     sample_input_pin/1,
+    sample_input_pins/1,
+    capture_input_change/1,
     repeat/2,
     repeat_forever/1,
     compile/1,
@@ -38,18 +40,19 @@
     | {set_output_pins, levels()}
     | {wait_for_input_pin, level()}
     | {wait_for_input_pin, atom(), level()}
-    | {sample_input_pin, atom()}
+    | {sample_input_pins, [atom()]}
+    | {capture_input_change, [atom()]}
     | {wait, pos_integer(), nanoseconds | microseconds | milliseconds}.
 -type script() :: [step()] | [{repeat_forever, [step()]}].
 -opaque program() ::
     #{
-        input := boolean() | {[atom()], [] | atom()},
+        input := boolean() | {[atom()], [atom()]},
         output := false | any | 1..5 | [atom()],
         instructions := list()
     }
     | #{
         code := binary(),
-        input := boolean() | map(),
+        input := boolean() | map() | {capture, [atom()]},
         output := false | any | 1..5,
         bit_clock_hz => pos_integer()
     }.
@@ -102,9 +105,17 @@ wait_for_input_pin(Level) -> {wait_for_input_pin, Level}.
 -spec wait_for_input_pin(atom(), level()) -> step().
 wait_for_input_pin(Name, Level) -> {wait_for_input_pin, Name, Level}.
 
-%% @doc Shift in one bit from the program's data pin, most significant bit first.
+%% @doc Shift in one bit from the program's data pin, MSB first by default.
 -spec sample_input_pin(atom()) -> step().
-sample_input_pin(Name) -> {sample_input_pin, Name}.
+sample_input_pin(Name) -> sample_input_pins([Name]).
+
+%% @doc Sample consecutive pins together. The first pin is bit zero of each sample.
+-spec sample_input_pins([atom(), ...]) -> step().
+sample_input_pins(Names) -> {sample_input_pins, Names}.
+
+%% @doc Queue the initial state and changes of consecutive inputs, low bit first.
+-spec capture_input_change([atom(), ...]) -> step().
+capture_input_change(Names) -> {capture_input_change, Names}.
 
 %% @doc Run the entire sequence N times, then hold the final output level.
 -spec repeat(1..32, [step()]) -> {repeat, 1..32, [step()]}.
@@ -157,6 +168,31 @@ compile([{repeat_forever, [read_output_bit, {if_bit_zero, Zero}, {if_bit_one, On
             manchester(Half);
         _ ->
             {error, {3, timing}}
+    end;
+compile([{repeat_forever, [{capture_input_change, Names}]}]) ->
+    case valid_group(Names) of
+        true ->
+            %% PUSH clears ISR. Clear it explicitly on the unchanged path too.
+            Read = {in, pins, length(Names)},
+            {ok, Program} = pio_asm:assemble([
+                Read,
+                {mov, y, isr},
+                push,
+                wrap_target,
+                {label, again},
+                Read,
+                {mov, x, isr},
+                {jmp, x_ne_y, changed},
+                {mov, isr, null},
+                {jmp, again},
+                {label, changed},
+                {mov, y, x},
+                push,
+                wrap
+            ]),
+            {ok, Program#{input => {capture, Names}, output => false}};
+        false ->
+            {error, {1, bad_names}}
     end;
 compile([{repeat_forever, Body}]) ->
     build(Body, forever);
@@ -286,8 +322,9 @@ steps([Step | Tail], I, Times, Code, In, Out, Tick) ->
                 {{wait, level(L, I), pin, 0}, untimed, Tail, I + 1, Out};
             {{wait_for_input_pin, Name, L}, _} when is_atom(Name) ->
                 {{wait, level(L, I), pin, Name}, untimed, Tail, I + 1, Out};
-            {{sample_input_pin, Name}, _} when is_atom(Name) ->
-                {{in, pins, 1}, untimed, Tail, I + 1, Out};
+            {{sample_input_pins, Group}, _} ->
+                valid_group(Group) orelse throw({I, bad_names}),
+                {{in, pins, length(Group)}, untimed, Tail, I + 1, Out};
             {{wait, N, U}, _} ->
                 {nop, duration(N, U, I, Tick), Tail, I + 1, Out};
             _ ->
@@ -318,7 +355,7 @@ steps([Step | Tail], I, Times, Code, In, Out, Tick) ->
     %% Long waits build their counter in the input shift register. Autopush
     %% would send counter bits to the caller or discard a partial sample.
     case Input of
-        {_, Sample} when is_atom(Sample) ->
+        {_, [_ | _]} ->
             lists:member({mov, isr, y}, Result) andalso throw({I, sampling_conflict});
         _ ->
             ok
@@ -329,20 +366,24 @@ steps(_, I, _, _, _, _, _) ->
 
 input_step({wait_for_input_pin, _}, In, _) when is_boolean(In) -> true;
 input_step({wait_for_input_pin, _}, _, I) -> throw({I, bad_names});
-input_step({wait_for_input_pin, Name, _}, In, I) -> named_input(Name, false, In, I);
-input_step({sample_input_pin, Name}, In, I) -> named_input(Name, true, In, I);
+input_step({wait_for_input_pin, Name, _}, In, I) -> named_input([Name], false, In, I);
+input_step({sample_input_pins, Group}, In, I) -> named_input(Group, true, In, I);
 input_step(_, In, _) -> In.
+
+valid_group(Names) ->
+    is_list(Names) andalso length(Names) >= 1 andalso length(Names) =< 32 andalso
+        lists:all(fun is_atom/1, Names) andalso length(lists:usort(Names)) =:= length(Names).
 
 named_input(_, _, true, I) ->
     throw({I, bad_names});
-named_input(Name, Read, false, I) ->
-    named_input(Name, Read, {[], []}, I);
-named_input(Name, Read, {Names, Sample}, I) ->
-    (not Read orelse Sample =:= [] orelse Sample =:= Name) orelse throw({I, multiple_data_pins}),
+named_input(Group, Read, false, I) ->
+    named_input(Group, Read, {[], []}, I);
+named_input(Group, Read, {Names, Sample}, I) ->
+    (not Read orelse Sample =:= [] orelse Sample =:= Group) orelse throw({I, multiple_data_pins}),
     {
-        lists:usort([Name | Names]),
+        lists:usort(Group ++ Names),
         case Read of
-            true -> Name;
+            true -> Group;
             false -> Sample
         end
     }.
@@ -431,6 +472,23 @@ emit(Op, N, Acc) ->
     idle_level => high
 }) ->
     {ok, pio:sm()} | {error, atom()}.
+start(#{input := {capture, Names}} = Program, #{input := Wiring}) when
+    is_map(Wiring), map_size(Wiring) =:= length(Names)
+->
+    N = length(Names),
+    case input_base(Names, Wiring) of
+        Base when is_integer(Base) ->
+            pio:open(Program, #{
+                clock_hz => 1000000,
+                enabled => true,
+                in_base => Base,
+                inputs => [{Base, N}],
+                in_shift => {left, manual},
+                fifo_join => rx
+            });
+        invalid ->
+            {error, badarg}
+    end;
 start(
     #{input := {Names, Sample}, instructions := Ops, output := Out, clock_hz := Clock},
     #{input := Wiring} = Pins
@@ -438,15 +496,18 @@ start(
     is_map(Wiring)
 ->
     GPIOs = maps:values(Wiring),
+    Bits = maps:get(bits_per_word, Pins, 32),
+    Base = input_base(Sample, Wiring),
     case
-        lists:sort(maps:keys(Wiring)) =:= Names andalso
+        is_integer(Base) andalso
+            (Sample =:= [] orelse (is_integer(Bits) andalso Bits rem length(Sample) =:= 0)) andalso
+            lists:sort(maps:keys(Wiring)) =:= Names andalso
             lists:all(fun(P) -> is_integer(P) andalso P >= 0 andalso P < 48 end, GPIOs) andalso
             length(lists:usort(GPIOs)) =:= length(Names)
     of
         false ->
             {error, badarg};
         true ->
-            Base = maps:get(Sample, Wiring, hd(GPIOs)),
             Input = #{in_base => Base, inputs => [{P, 1} || P <- GPIOs]},
             Config =
                 case Sample of
@@ -454,7 +515,8 @@ start(
                         Input;
                     _ ->
                         Input#{
-                            in_shift => {left, {auto, maps:get(bits_per_word, Pins, 32)}}
+                            fifo_join => rx,
+                            in_shift => {shift_direction(Pins), {auto, Bits}}
                         }
                 end,
             case assemble([bind_input(Op, Wiring, Base) || Op <- Ops], Config, Out, Clock) of
@@ -528,19 +590,13 @@ start(#{bit_clock_hz := Clock} = Program, Pins) when is_map(Pins) ->
             #{side_set := {0, _, _}} -> #{out_pins => {Pin, 1}};
             _ -> #{side_set_base => Pin}
         end,
-    Direction =
-        case maps:get(bit_order, Pins, msb_first) of
-            msb_first -> left;
-            lsb_first -> right;
-            _ -> invalid
-        end,
     %% Require an exact 16.8 divider rather than rounding the requested rate.
     case Hz >= Clock andalso Hz =< Clock * 65536 andalso (Hz * 256) rem Clock =:= 0 of
         true ->
             pio:open(Program, Mapping#{
                 clock_hz => Clock,
                 outputs => [{Pin, 1}],
-                out_shift => {Direction, {auto, Bits}},
+                out_shift => {shift_direction(Pins), {auto, Bits}},
                 fifo_join => tx,
                 enabled => true
             });
@@ -569,6 +625,30 @@ start(#{input := In, output := Out, clock_hz := Clock} = Program, Pins) when is_
             end;
         _ ->
             {error, inexact_clock}
+    end.
+
+input_base([], Wiring) ->
+    %% WAIT-only programs can use any of their pins as the base.
+    case maps:values(Wiring) of
+        [Base | _] -> Base;
+        [] -> invalid
+    end;
+input_base([First | _] = Names, Wiring) ->
+    Base = maps:get(First, Wiring, undefined),
+    case
+        is_integer(Base) andalso
+            [maps:get(Name, Wiring, undefined) || Name <- Names] =:=
+                lists:seq(Base, Base + length(Names) - 1)
+    of
+        true -> Base;
+        false -> invalid
+    end.
+
+shift_direction(Pins) ->
+    case maps:get(bit_order, Pins, msb_first) of
+        msb_first -> left;
+        lsb_first -> right;
+        _ -> invalid
     end.
 
 bind_input({wait, Level, pin, Name}, Wiring, Base) ->
