@@ -4322,6 +4322,41 @@ fn garbage_collect_signals_another_process() {
 }
 
 #[test]
+fn code_all_available_unlocks_and_reports_out_of_memory_when_heap_cannot_grow() {
+    let pack_options = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    );
+    let mut call = BifCall::new("code:all_available/0", vec![]);
+    call.deny_growth = true;
+    let calls = vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+                BifArg::Term(pack_options),
+            ],
+        ),
+        BifCall::new(
+            "code:ensure_loaded/1",
+            vec![BifArg::atom(b"ephyra_probe")],
+        ),
+        call,
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[2].leaked);
+}
+
+#[test]
 fn code_server_import_resolver_matches_import_table() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![
