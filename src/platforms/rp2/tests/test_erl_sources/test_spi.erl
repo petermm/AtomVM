@@ -10,10 +10,17 @@
 -export([start/0]).
 
 start() ->
-    Bus = spi:open([
+    Config = [
         {bus_config, [{sclk, 18}, {mosi, 19}, {miso, 16}]},
         {device_config, [{device, [{cs, 17}]}]}
-    ]),
+    ],
+    ok = gpio:init(17),
+    {error, busy} = spi:open(Config),
+    ok = gpio:deinit(17),
+    Bus = spi:open(Config),
+    error = gpio:set_function(18, uart),
+    error = gpio:digital_write(17, low),
+    error = gpio:deinit(19),
     {error, badarg} = spi:write(Bus, device, #{write_data => invalid}),
     high = gpio:digital_read(17),
     ok = spi:write(Bus, device, #{write_data => <<42>>}),
@@ -22,4 +29,5 @@ start() ->
     {ok, Reply} = spi:write_read(Bus, device, #{write_data => Data, read_bits => 512}),
     64 = byte_size(Reply),
     high = gpio:digital_read(17),
-    ok = spi:close(Bus).
+    ok = spi:close(Bus),
+    ok = spi:close(spi:open(Config)).

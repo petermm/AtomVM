@@ -61,6 +61,7 @@
 %% Low-level API (Pico SDK)
 -export([
     init/2,
+    init/3,
     deinit/1,
     set_baudrate/2,
     set_format/4,
@@ -169,17 +170,13 @@ open(Params) ->
     (is_boolean(Active) orelse Active =:= once) orelse error(badarg),
     PeripheralParam = proplists:get_value(peripheral, Params, ?DEFAULT_PERIPHERAL),
     Peripheral = normalize_peripheral(PeripheralParam),
-    gpio:set_function(TX, uart),
-    gpio:set_function(RX, uart),
-    maybe_set_uart_function(RTS),
-    maybe_set_uart_function(CTS),
     case FlowControl of
         hardware when RTS =:= undefined andalso CTS =:= undefined ->
             error({missing_required_param, rts_or_cts});
         _ ->
             ok
     end,
-    {ok, {_ActualBaudrate, Resource}} = ?MODULE:init(Peripheral, Speed),
+    {ok, {_ActualBaudrate, Resource}} = ?MODULE:init(Peripheral, Speed, [TX, RX, RTS, CTS]),
     ?MODULE:set_format(Resource, DataBits, StopBits, Parity),
     case FlowControl of
         hardware ->
@@ -583,8 +580,8 @@ normalize_peripheral(<<"UART0">>) -> 0;
 normalize_peripheral(<<"UART1">>) -> 1.
 
 %% @private
-maybe_set_uart_function(undefined) -> ok;
-maybe_set_uart_function(Pin) -> gpio:set_function(Pin, uart).
+init(_Peripheral, _Baudrate, _Pins) ->
+    erlang:nif_error(undefined).
 
 %% @private
 is_iolist([]) ->

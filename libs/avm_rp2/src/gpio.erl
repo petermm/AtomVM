@@ -243,7 +243,7 @@ configure_interrupt(_Pin, _Trigger, _Ref) ->
 %%          This is required on RP2040.
 %% @end
 %%-----------------------------------------------------------------------------
--spec init(Pin :: pin()) -> ok.
+-spec init(Pin :: pin()) -> ok | error.
 init(_Pin) ->
     erlang:nif_error(undefined).
 
@@ -253,7 +253,7 @@ init(_Pin) ->
 %% @doc     Reset a pin back to the NULL function.
 %% @end
 %%-----------------------------------------------------------------------------
--spec deinit(Pin :: pin()) -> ok.
+-spec deinit(Pin :: pin()) -> ok | error.
 deinit(_Pin) ->
     erlang:nif_error(undefined).
 
@@ -267,7 +267,7 @@ deinit(_Pin) ->
 %%          Common functions: `sio' (default GPIO), `i2c', `spi', `uart', `pwm'.
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_function(Pin :: non_neg_integer(), Function :: gpio_function()) -> ok.
+-spec set_function(Pin :: non_neg_integer(), Function :: gpio_function()) -> ok | error.
 set_function(_Pin, _Function) ->
     erlang:nif_error(undefined).
 

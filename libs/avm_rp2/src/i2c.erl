@@ -73,6 +73,7 @@
 %% Low-level API (Pico SDK)
 -export([
     init/2,
+    init/3,
     deinit/1,
     set_baudrate/2,
     set_slave_mode/3,
@@ -146,11 +147,7 @@ open(Params) ->
     ClockSpeedHz = proplists:get_value(clock_speed_hz, Params, ?DEFAULT_CLOCK_SPEED_HZ),
     Peripheral = proplists:get_value(peripheral, Params, ?DEFAULT_PERIPHERAL),
     SendTimeoutMs = proplists:get_value(send_timeout_ms, Params, ?DEFAULT_SEND_TIMEOUT_MS),
-    gpio:set_function(SCL, i2c),
-    gpio:set_function(SDA, i2c),
-    gpio:set_pin_pull(SCL, up),
-    gpio:set_pin_pull(SDA, up),
-    {ok, {_ActualBaudrate, Resource}} = ?MODULE:init(Peripheral, ClockSpeedHz),
+    {ok, {_ActualBaudrate, Resource}} = ?MODULE:init(Peripheral, ClockSpeedHz, [SCL, SDA]),
     spawn_link(fun() -> loop({Resource, SCL, SDA}, SendTimeoutMs, undefined) end).
 
 %% @doc Clear a stuck single-controller bus with up to nine clock pulses and
@@ -320,6 +317,10 @@ write_bytes(Pid, Address, Register, Data) ->
 -spec init(Peripheral :: peripheral(), Baudrate :: freq_hz()) ->
     {ok, {ActualBaudrate :: freq_hz(), Resource :: i2c_resource()}}.
 init(_Peripheral, _Baudrate) ->
+    erlang:nif_error(undefined).
+
+%% @private
+init(_Peripheral, _Baudrate, _Pins) ->
     erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------

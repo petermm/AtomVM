@@ -24,6 +24,12 @@
 #include "context.h"
 #include "nifs.h"
 
+bool rp2_gpio_mask(term list, uint64_t *mask);
+bool rp2_gpio_claim(uint64_t pins);
+void rp2_gpio_release(uint64_t pins);
+void rp2_gpio_mux(uint64_t pins, uint function);
+void rp2_gpio_close(uint64_t pins);
+
 const struct Nif *gpiodriver_get_nif(const char *nifname);
 
 #endif

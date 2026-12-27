@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <hardware/gpio.h>
 #include <hardware/irq.h>
 #include <hardware/uart.h>
 #include <pico/critical_section.h>
@@ -32,6 +33,7 @@
 #include "erl_nif.h"
 #include "erl_nif_priv.h"
 #include "globalcontext.h"
+#include "gpiodriver.h"
 #include "interop.h"
 #include "memory.h"
 #include "nifs.h"
@@ -55,6 +57,7 @@ struct UARTReceiver
 
 struct UARTResource
 {
+    uint64_t pins;
     uart_inst_t *uart_inst;
     struct UARTReceiver *rx;
 };
@@ -137,6 +140,9 @@ static bool close_uart(struct UARTResource *resource)
         resource->rx = NULL;
     }
     critical_section_exit(&serial.lock);
+    if (inst) {
+        rp2_gpio_close(resource->pins);
+    }
     free(rx);
     return inst != NULL;
 }
@@ -177,6 +183,10 @@ static term nif_uart_init(Context *ctx, int argc, term argv[])
     }
     uint baudrate = (uint) baudrate_val;
     uart_inst_t *inst = uart_get_instance((uint) peripheral);
+    uint64_t pins = 0;
+    if (argc == 3 && (!rp2_gpio_mask(argv[2], &pins) || __builtin_popcountll(pins) < 2)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
 
     if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_RESOURCE_SIZE + 2 * TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -186,16 +196,23 @@ static term nif_uart_init(Context *ctx, int argc, term argv[])
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     *rsrc_obj = (struct UARTResource){ 0 };
+    if (!rp2_gpio_claim(pins)) {
+        enif_release_resource(rsrc_obj);
+        return create_pair(ctx, ERROR_ATOM, globalcontext_make_atom(ctx->global, ATOM_STR("\x4", "busy")));
+    }
     critical_section_enter_blocking(&serial.lock);
     if (serial.owners[peripheral] || uart_is_enabled(inst)) {
         critical_section_exit(&serial.lock);
+        rp2_gpio_release(pins);
         enif_release_resource(rsrc_obj);
         RAISE_ERROR(BADARG_ATOM);
     }
     serial.owners[peripheral] = rsrc_obj;
+    rsrc_obj->pins = pins;
     rsrc_obj->uart_inst = inst;
     critical_section_exit(&serial.lock);
     uint actual_baudrate = uart_init(inst, baudrate);
+    rp2_gpio_mux(pins, GPIO_FUNC_UART);
     term obj = term_from_resource(rsrc_obj, &ctx->heap);
     enif_release_resource(rsrc_obj);
 
@@ -800,7 +817,7 @@ static const struct Nif *uart_nif_get_nif(const char *nifname)
     if (strcmp("read_buffer/2", rest) == 0) {
         return &uart_read_buffer_nif;
     }
-    if (strcmp("init/2", rest) == 0) {
+    if (strcmp("init/2", rest) == 0 || strcmp("init/3", rest) == 0) {
         TRACE("Resolved uart nif %s ...\n", nifname);
         return &uart_init_nif;
     }

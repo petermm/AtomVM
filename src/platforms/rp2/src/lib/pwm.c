@@ -8,6 +8,7 @@
 
 #include "context.h"
 #include "defaultatoms.h"
+#include "gpiodriver.h"
 #include "nifs.h"
 #include "rp2_sys.h"
 
@@ -33,7 +34,7 @@ auto_init_mutex(pwm_lock);
 static void stop_channel(uint slice, uint channel)
 {
     struct PWMSlice *s = &slices[slice];
-    gpio_deinit(s->pin_plus_one[channel] - 1);
+    rp2_gpio_close(1ull << (s->pin_plus_one[channel] - 1));
     s->pin_plus_one[channel] = 0;
     if (!s->pin_plus_one[channel ^ 1]) {
         pwm_set_enabled(slice, false);
@@ -85,7 +86,7 @@ static term nif_pwm(Context *ctx, int argc, term argv[])
         }
         uint64_t rate = (uint64_t) divider * frequency;
         mutex_enter_blocking(&pwm_lock);
-        if (s->pin_plus_one[channel] || (s->frequency && s->frequency != frequency)) {
+        if (s->pin_plus_one[channel] || (s->frequency && s->frequency != frequency) || !rp2_gpio_claim(1ull << pin)) {
             mutex_exit(&pwm_lock);
             return ERROR_ATOM;
         }

@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include <hardware/dma.h>
+#include <hardware/gpio.h>
 #include <hardware/spi.h>
 #include <pico/mutex.h>
 #include <pico/time.h>
@@ -33,6 +34,7 @@
 #include "erl_nif.h"
 #include "erl_nif_priv.h"
 #include "globalcontext.h"
+#include "gpiodriver.h"
 #include "interop.h"
 #include "memory.h"
 #include "nifs.h"
@@ -49,6 +51,7 @@ auto_init_mutex(spi_lock);
 
 struct SPIResource
 {
+    uint64_t pins, selects;
     spi_inst_t *spi_inst;
     int peripheral;
     struct RefcBinary *buffer;
@@ -87,8 +90,12 @@ static term nif_spi_init(Context *ctx, int argc, term argv[])
     if (UNLIKELY(peripheral < 0 || peripheral >= (int) NUM_SPIS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+    uint64_t pins = 0, selects = 0;
+    if (argc == 4 && (!rp2_gpio_mask(argv[2], &pins) || !pins || !rp2_gpio_mask(argv[3], &selects) || (pins & selects))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
     mutex_enter_blocking(&spi_lock);
-    if (UNLIKELY(spi_in_use[peripheral])) {
+    if (UNLIKELY(spi_in_use[peripheral] || !rp2_gpio_claim(pins | selects))) {
         mutex_exit(&spi_lock);
         if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -104,8 +111,18 @@ static term nif_spi_init(Context *ctx, int argc, term argv[])
         mutex_enter_blocking(&spi_lock);
         spi_in_use[peripheral] = false;
         mutex_exit(&spi_lock);
+        rp2_gpio_release(pins | selects);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
+    rsrc_obj->pins = pins | selects;
+    rsrc_obj->selects = selects;
+    for (uint64_t bits = selects; bits; bits &= bits - 1) {
+        uint pin = __builtin_ctzll(bits);
+        gpio_init(pin);
+        gpio_put(pin, true);
+        gpio_set_dir(pin, GPIO_OUT);
+    }
+    rp2_gpio_mux(pins, GPIO_FUNC_SPI);
     spi_inst_t *inst = spi_get_instance((uint) peripheral);
     uint actual_baudrate = spi_init(inst, (uint) term_to_int(argv[1]));
     rsrc_obj->spi_inst = inst;
@@ -149,10 +166,29 @@ static void close_spi(struct SPIResource *resource)
             resource->buffer = NULL;
         }
         spi_deinit(resource->spi_inst);
+        rp2_gpio_close(resource->pins);
         resource->spi_inst = NULL;
         spi_in_use[resource->peripheral] = false;
     }
     mutex_exit(&spi_lock);
+}
+
+static term nif_spi_select(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct SPIResource *resource;
+    if (!term_is_integer(argv[1]) || (uint) term_to_int(argv[1]) >= NUM_BANK0_GPIOS || (argv[2] != TRUE_ATOM && argv[2] != FALSE_ATOM)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    uint pin = term_to_int(argv[1]);
+    mutex_enter_blocking(&spi_lock);
+    if (!get_spi_resource(ctx, argv[0], &resource) || !(resource->selects & (1ull << pin))) {
+        mutex_exit(&spi_lock);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    gpio_put(pin, argv[2] == FALSE_ATOM);
+    mutex_exit(&spi_lock);
+    return OK_ATOM;
 }
 
 static term nif_spi_deinit(Context *ctx, int argc, term argv[])
@@ -712,7 +748,11 @@ static const struct Nif *spi_nif_get_nif(const char *nifname)
     if (strcmp("dma_finish/1", rest) == 0) {
         return &spi_dma_finish_nif;
     }
-    if (strcmp("init/2", rest) == 0) {
+    if (strcmp("select/3", rest) == 0) {
+        static const struct Nif select_nif = { .base.type = NIFFunctionType, .nif_ptr = nif_spi_select };
+        return &select_nif;
+    }
+    if (strcmp("init/2", rest) == 0 || strcmp("init/4", rest) == 0) {
         TRACE("Resolved spi nif %s ...\n", nifname);
         return &spi_init_nif;
     }

@@ -1144,6 +1144,10 @@ The default build configuration allows the device to be re-flashed with the `ato
 
 The 20 second default timeout for a USB serial connection can be changed using option `AVM_USB_WAIT_SECONDS`.  The device can also be configured to wait indefinitely for a serial connection using the option `AVM_WAIT_FOR_USB_CONNECT=on`.
 
+### GPIO ownership on RP2
+
+High-level I²C, SPI (including chip selects), UART, PWM and PIO drivers reserve their pins together. Release a manually configured pin with `gpio:deinit/1` before opening a peripheral. Close the peripheral before reusing its pins. Raw GPIO initialization, deinitialization, function changes, direction changes and writes return `error` on reserved pins. Reads and pad settings such as pull-ups remain available. The low-level `init/2` bus functions leave pin selection and cleanup to the caller.
+
 ### Optional GPIO interrupts on RP2
 
 Build with `-DAVM_RP2_GPIO_IRQ=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Configure the input and pulls first. Use a bank 0 GPIO number, not a wireless chip pin or the radio wake pin.

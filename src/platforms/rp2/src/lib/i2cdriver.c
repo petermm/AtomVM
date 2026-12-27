@@ -23,6 +23,7 @@
 
 #include <hardware/gpio.h>
 #include <hardware/i2c.h>
+#include <pico/mutex.h>
 #include <pico/time.h>
 
 #include "context.h"
@@ -30,6 +31,7 @@
 #include "erl_nif.h"
 #include "erl_nif_priv.h"
 #include "globalcontext.h"
+#include "gpiodriver.h"
 #include "interop.h"
 #include "memory.h"
 #include "nifs.h"
@@ -43,9 +45,11 @@
 
 static ErlNifResourceType *i2c_resource_type;
 static bool i2c_in_use[NUM_I2C_INSTANCES] = { false, false };
+auto_init_mutex(i2c_lock);
 
 struct I2CResource
 {
+    uint64_t pins;
     i2c_inst_t *i2c_inst;
     uint peripheral_index;
     uint baudrate;
@@ -128,24 +132,34 @@ static term nif_i2c_init(Context *ctx, int argc, term argv[])
     if (UNLIKELY(baudrate <= 0)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    if (UNLIKELY(i2c_in_use[peripheral])) {
+    uint64_t pins = 0;
+    if (argc == 3 && (!rp2_gpio_mask(argv[2], &pins) || __builtin_popcountll(pins) != 2)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    mutex_enter_blocking(&i2c_lock);
+    if (UNLIKELY(i2c_in_use[peripheral] || !rp2_gpio_claim(pins))) {
+        mutex_exit(&i2c_lock);
         if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         return create_error_tuple(ctx, globalcontext_make_atom(ctx->global, ATOM_STR("\x4", "busy")));
     }
 
-    i2c_inst_t *inst = i2c_get_instance((uint) peripheral);
-
-    uint actual_baudrate = i2c_init(inst, (uint) baudrate);
     i2c_in_use[peripheral] = true;
+    mutex_exit(&i2c_lock);
 
     struct I2CResource *rsrc_obj = enif_alloc_resource(i2c_resource_type, sizeof(struct I2CResource));
     if (IS_NULL_PTR(rsrc_obj)) {
+        mutex_enter_blocking(&i2c_lock);
         i2c_in_use[peripheral] = false;
-        i2c_deinit(inst);
+        mutex_exit(&i2c_lock);
+        rp2_gpio_release(pins);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
+    i2c_inst_t *inst = i2c_get_instance((uint) peripheral);
+    uint actual_baudrate = i2c_init(inst, (uint) baudrate);
+    rp2_gpio_mux(pins, GPIO_FUNC_I2C);
+    rsrc_obj->pins = pins;
     rsrc_obj->i2c_inst = inst;
     rsrc_obj->peripheral_index = (uint) peripheral;
     rsrc_obj->baudrate = baudrate;
@@ -153,8 +167,6 @@ static term nif_i2c_init(Context *ctx, int argc, term argv[])
     // Return {ok, {ActualBaudrate, Resource}}
     size_t requested_size = TERM_BOXED_RESOURCE_SIZE + TUPLE_SIZE(2) + TUPLE_SIZE(2);
     if (UNLIKELY(memory_ensure_free(ctx, requested_size) != MEMORY_GC_OK)) {
-        i2c_in_use[peripheral] = false;
-        i2c_deinit(inst);
         enif_release_resource(rsrc_obj);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
@@ -189,6 +201,7 @@ static term nif_i2c_recover_bus(Context *ctx, int argc, term argv[])
     uint scl = term_to_int(argv[1]);
     uint sda = term_to_int(argv[2]);
     if (!get_i2c_resource(ctx, argv[0], &resource) || scl == sda || scl >= NUM_BANK0_GPIOS || sda >= NUM_BANK0_GPIOS
+        || resource->pins != ((1ull << scl) | (1ull << sda))
         || gpio_get_function(scl) != GPIO_FUNC_I2C || gpio_get_function(sda) != GPIO_FUNC_I2C) {
         RAISE_ERROR(BADARG_ATOM);
     }
@@ -225,6 +238,18 @@ static term nif_i2c_recover_bus(Context *ctx, int argc, term argv[])
     return OK_ATOM;
 }
 
+static void close_i2c(struct I2CResource *resource)
+{
+    mutex_enter_blocking(&i2c_lock);
+    if (resource->i2c_inst) {
+        i2c_deinit(resource->i2c_inst);
+        rp2_gpio_close(resource->pins);
+        i2c_in_use[resource->peripheral_index] = false;
+        resource->i2c_inst = NULL;
+    }
+    mutex_exit(&i2c_lock);
+}
+
 static term nif_i2c_deinit(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -233,12 +258,7 @@ static term nif_i2c_deinit(Context *ctx, int argc, term argv[])
     if (UNLIKELY(!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], i2c_resource_type, &rsrc_obj_ptr))) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    struct I2CResource *rsrc_obj = (struct I2CResource *) rsrc_obj_ptr;
-    if (!IS_NULL_PTR(rsrc_obj->i2c_inst)) {
-        i2c_in_use[rsrc_obj->peripheral_index] = false;
-        i2c_deinit(rsrc_obj->i2c_inst);
-        rsrc_obj->i2c_inst = NULL;
-    }
+    close_i2c(rsrc_obj_ptr);
 
     return OK_ATOM;
 }
@@ -758,12 +778,7 @@ static term nif_i2c_get_read_available(Context *ctx, int argc, term argv[])
 static void i2c_resource_dtor(ErlNifEnv *caller_env, void *obj)
 {
     UNUSED(caller_env);
-    struct I2CResource *rsrc_obj = (struct I2CResource *) obj;
-    if (!IS_NULL_PTR(rsrc_obj->i2c_inst)) {
-        i2c_in_use[rsrc_obj->peripheral_index] = false;
-        i2c_deinit(rsrc_obj->i2c_inst);
-        rsrc_obj->i2c_inst = NULL;
-    }
+    close_i2c(obj);
 }
 
 static const ErlNifResourceTypeInit I2CResourceTypeInit = {
@@ -867,7 +882,7 @@ static const struct Nif *i2c_nif_get_nif(const char *nifname)
     if (strcmp("recover_bus/3", rest) == 0) {
         return &i2c_recover_bus_nif;
     }
-    if (strcmp("init/2", rest) == 0) {
+    if (strcmp("init/2", rest) == 0 || strcmp("init/3", rest) == 0) {
         TRACE("Resolved i2c nif %s ...\n", nifname);
         return &i2c_init_nif;
     }

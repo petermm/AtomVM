@@ -47,6 +47,80 @@ static const struct Nif *gpio_nif_get_nif(const char *nifname);
 // Keep the SIO output latch low in open-drain mode. Only change output enable.
 auto_init_mutex(gpio_lock);
 static bool open_drain[NUM_BANK0_GPIOS];
+static uint64_t claimed_pins;
+
+bool rp2_gpio_mask(term list, uint64_t *mask)
+{
+    *mask = 0;
+    while (term_is_nonempty_list(list)) {
+        term pin = term_get_list_head(list);
+        list = term_get_list_tail(list);
+        if (pin == UNDEFINED_ATOM) {
+            continue;
+        }
+        if (!term_is_integer(pin) || (uint) term_to_int(pin) >= NUM_BANK0_GPIOS) {
+            return false;
+        }
+        uint64_t bit = 1ull << term_to_int(pin);
+        if (*mask & bit) {
+            return false;
+        }
+        *mask |= bit;
+    }
+    return term_is_nil(list);
+}
+
+// Serialize the mux check and reservation with raw GPIO configuration. A
+// claim also covers pins with no mux function (e.g. analog inputs).
+bool rp2_gpio_claim(uint64_t pins)
+{
+    mutex_enter_blocking(&gpio_lock);
+    bool available = !(claimed_pins & pins);
+    for (uint64_t bits = pins; bits && available; bits &= bits - 1) {
+        available = gpio_get_function(__builtin_ctzll(bits)) == GPIO_FUNC_NULL;
+    }
+    if (available) {
+        claimed_pins |= pins;
+    }
+    mutex_exit(&gpio_lock);
+    return available;
+}
+
+void rp2_gpio_release(uint64_t pins)
+{
+    mutex_enter_blocking(&gpio_lock);
+    claimed_pins &= ~pins;
+    mutex_exit(&gpio_lock);
+}
+
+void rp2_gpio_mux(uint64_t pins, uint function)
+{
+    for (; pins; pins &= pins - 1) {
+        uint pin = __builtin_ctzll(pins);
+        gpio_set_function(pin, function);
+        if (function == GPIO_FUNC_I2C) {
+            gpio_pull_up(pin);
+        }
+    }
+}
+
+void rp2_gpio_close(uint64_t pins)
+{
+    for (uint64_t bits = pins; bits; bits &= bits - 1) {
+        gpio_deinit(__builtin_ctzll(bits));
+    }
+    rp2_gpio_release(pins);
+}
+
+static bool lock_unclaimed(uint pin)
+{
+    mutex_enter_blocking(&gpio_lock);
+    if (claimed_pins & (1ull << pin)) {
+        mutex_exit(&gpio_lock);
+        return false;
+    }
+    return true;
+}
 
 static const AtomStringIntPair gpio_function_table[] = {
     { ATOM_STR("\x3", "spi"), GPIO_FUNC_SPI },
@@ -230,7 +304,9 @@ static term nif_gpio_init(Context *ctx, int argc, term argv[])
     if (UNLIKELY(pin >= NUM_BANK0_GPIOS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    mutex_enter_blocking(&gpio_lock);
+    if (!lock_unclaimed(pin)) {
+        return ERROR_ATOM;
+    }
     open_drain[pin] = false;
     gpio_init(pin);
     mutex_exit(&gpio_lock);
@@ -247,10 +323,12 @@ static term nif_gpio_deinit(Context *ctx, int argc, term argv[])
     if (UNLIKELY(gpio_num >= NUM_BANK0_GPIOS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+    if (!lock_unclaimed(gpio_num)) {
+        return ERROR_ATOM;
+    }
 #ifdef AVM_RP2_GPIO_IRQ
     configure_irq(gpio_num, 0, 0, 0);
 #endif
-    mutex_enter_blocking(&gpio_lock);
     open_drain[gpio_num] = false;
     gpio_deinit(gpio_num);
     mutex_exit(&gpio_lock);
@@ -270,7 +348,11 @@ static term nif_gpio_set_function(Context *ctx, int argc, term argv[])
     if (UNLIKELY(func < 0)) {
         RAISE_ERROR(BADARG_ATOM);
     }
+    if (!lock_unclaimed(gpio_num)) {
+        return ERROR_ATOM;
+    }
     gpio_set_function(gpio_num, (gpio_function_t) func);
+    mutex_exit(&gpio_lock);
     return OK_ATOM;
 }
 
@@ -287,7 +369,9 @@ static term nif_gpio_set_pin_mode(Context *ctx, int argc, term argv[])
     if (UNLIKELY(mode < 0)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    mutex_enter_blocking(&gpio_lock);
+    if (!lock_unclaimed(gpio_num)) {
+        return ERROR_ATOM;
+    }
     open_drain[gpio_num] = mode == OpenDrain;
     gpio_set_dir(gpio_num, mode == GPIO_OUT);
     if (mode == OpenDrain) {
@@ -389,7 +473,9 @@ static term nif_gpio_digital_write(Context *ctx, int argc, term argv[])
         if (UNLIKELY(gpio_num >= NUM_BANK0_GPIOS)) {
             RAISE_ERROR(BADARG_ATOM);
         }
-        mutex_enter_blocking(&gpio_lock);
+        if (!lock_unclaimed(gpio_num)) {
+            return ERROR_ATOM;
+        }
         if (open_drain[gpio_num]) {
             gpio_set_dir(gpio_num, !level);
         } else {

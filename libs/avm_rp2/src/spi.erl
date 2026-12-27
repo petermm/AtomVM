@@ -63,6 +63,8 @@
 %% Low-level API (Pico SDK)
 -export([
     init/2,
+    init/4,
+    select/3,
     deinit/1,
     set_baudrate/2,
     set_format/4,
@@ -152,12 +154,14 @@ open(Params) ->
                     MOSI = get_value(mosi, BusConfig, undefined),
                     MISO = get_value(miso, BusConfig, undefined),
                     Peripheral = get_value(peripheral, BusConfig, ?DEFAULT_PERIPHERAL),
-                    gpio:set_function(SCLK, spi),
-                    maybe_set_spi_function(MOSI),
-                    maybe_set_spi_function(MISO),
-                    case ?MODULE:init(Peripheral, ?DEFAULT_CLOCK_SPEED_HZ) of
+                    Devices = setup_devices(DeviceConfigList),
+                    Selects = [CS || {_, #{cs := CS}} <- maps:to_list(Devices)],
+                    case
+                        ?MODULE:init(
+                            Peripheral, ?DEFAULT_CLOCK_SPEED_HZ, [SCLK, MOSI, MISO], Selects
+                        )
+                    of
                         {ok, {_ActualBaud, Resource}} ->
-                            Devices = setup_devices(DeviceConfigList),
                             spawn_link(fun() -> loop(Resource, Devices) end);
                         {error, _} = Error ->
                             Error
@@ -469,8 +473,12 @@ call(Pid, Request) ->
     end.
 
 %% @private
-maybe_set_spi_function(undefined) -> ok;
-maybe_set_spi_function(Pin) -> gpio:set_function(Pin, spi).
+init(_Peripheral, _Baudrate, _Pins, _Selects) ->
+    erlang:nif_error(undefined).
+
+%% @private
+select(_Resource, _Pin, _Selected) ->
+    erlang:nif_error(undefined).
 
 %% @private
 get_value(Key, Map, Default) when is_map(Map) ->
@@ -495,14 +503,6 @@ setup_device({Name, Config}, Acc) ->
     Mode = get_value(mode, Config, ?DEFAULT_MODE),
     AddressLenBits = get_value(address_len_bits, Config, ?DEFAULT_ADDRESS_LEN_BITS),
     CommandLenBits = get_value(command_len_bits, Config, ?DEFAULT_COMMAND_LEN_BITS),
-    case CS of
-        undefined ->
-            ok;
-        _ ->
-            gpio:set_function(CS, sio),
-            gpio:set_pin_mode(CS, output),
-            gpio:digital_write(CS, 1)
-    end,
     DeviceInfo = #{
         cs => CS,
         clock_speed_hz => ClockSpeedHz,
@@ -541,7 +541,7 @@ handle_request(Resource, Devices, Request) ->
             catch
                 error:Reason -> {reply, {error, Reason}}
             after
-                deselect_device(DeviceInfo)
+                deselect_device(Resource, DeviceInfo)
             end
     end.
 
@@ -630,14 +630,14 @@ select_device(Resource, DeviceInfo) ->
     ?MODULE:set_format(Resource, 8, CPOL, CPHA),
     case maps:get(cs, DeviceInfo) of
         undefined -> ok;
-        CS -> gpio:digital_write(CS, 0)
+        CS -> ?MODULE:select(Resource, CS, true)
     end.
 
 %% @private
-deselect_device(DeviceInfo) ->
+deselect_device(Resource, DeviceInfo) ->
     case maps:get(cs, DeviceInfo) of
         undefined -> ok;
-        CS -> gpio:digital_write(CS, 1)
+        CS -> ?MODULE:select(Resource, CS, false)
     end.
 
 %% @private

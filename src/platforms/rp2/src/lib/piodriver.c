@@ -7,6 +7,7 @@
 #include "context.h"
 #include "defaultatoms.h"
 #include "erl_nif_priv.h"
+#include "gpiodriver.h"
 #include "nifs.h"
 #include "rp2_sys.h"
 
@@ -20,7 +21,6 @@
 static ErlNifResourceType *sm_type;
 static ErlNifResourceType *transfer_type;
 auto_init_mutex(pio_lock);
-static uint64_t claimed_pins;
 
 struct Machine
 {
@@ -206,12 +206,7 @@ static void close_machine(struct Machine *m)
         end_transfer(m, true);
     }
     pio_sm_set_enabled(m->pio, m->sm, false);
-    for (uint i = 0; i < NUM_BANK0_GPIOS; i++) {
-        if ((m->pins & (1ull << i)) && gpio_get_function(i) == pio_get_funcsel(m->pio)) {
-            gpio_deinit(i);
-        }
-    }
-    claimed_pins &= ~m->pins;
+    rp2_gpio_close(m->pins);
     // Removal needs only the length, not the caller's original code binary.
     pio_program_t program = { .length = m->length, .origin = -1 };
     pio_remove_program_and_unclaim_sm(&program, m->pio, m->sm, m->offset);
@@ -337,18 +332,12 @@ static term open_machine(Context *ctx, int argc, term argv[])
     *m = (struct Machine){ .length = bytes / 2, .join = v[Join], .enabled = v[Enabled], .hz = (uint64_t) sys * 256 / div, .reader = INVALID_PROCESS_ID };
     pio_program_t program = { .instructions = words, .length = m->length, .origin = -1 };
     mutex_enter_blocking(&pio_lock);
-    bool busy = (claimed_pins & pins) != 0;
-    for (uint i = first; i <= last && !busy; i++) {
-        if (pins & (1ull << i)) {
-            busy = gpio_get_function(i) != GPIO_FUNC_NULL;
-        }
-    }
+    bool busy = !rp2_gpio_claim(pins);
     if (!busy && pio_claim_free_sm_and_add_program_for_gpio_range(&program, &m->pio, &m->sm, &m->offset, first, last - first + 1, true)) {
         sm_config_set_wrap(&config, m->offset + v[Start], m->offset + v[End]);
         if (pio_sm_init(m->pio, m->sm, m->offset, &config) != PICO_OK) {
             close_machine(m);
         } else {
-            claimed_pins |= pins;
             m->pins = pins;
             m->idle_high = v[IdleHigh] ? outputs : 0;
             pio_sm_set_pins_with_mask64(m->pio, m->sm, m->idle_high, pins);
@@ -360,6 +349,9 @@ static term open_machine(Context *ctx, int argc, term argv[])
             }
             pio_sm_set_enabled(m->pio, m->sm, m->enabled);
         }
+    }
+    if (!busy && !m->pio) {
+        rp2_gpio_release(pins);
     }
     mutex_exit(&pio_lock);
     term result = m->pio ? pair(ctx, OK_ATOM, term_from_resource(m, &ctx->heap)) : (busy ? PIO_ERROR("\x4", "busy") : PIO_ERROR("\x6", "no_pio"));
