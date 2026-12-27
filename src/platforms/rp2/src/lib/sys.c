@@ -325,6 +325,9 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
         }
         synclist_unlock(&glb->listeners);
     }
+#ifdef AVM_RP2_PIO
+    rp2_pio_dispatch(glb);
+#endif
 }
 
 #ifndef AVM_NO_SMP

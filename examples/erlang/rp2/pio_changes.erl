@@ -10,18 +10,23 @@
 start() ->
     Button = monitor_pins([button], #{button => 5}),
     Encoder = monitor_pins([a, b], #{a => 6, b => 7}),
-    poll(Button, Encoder).
+    listen(Button, Encoder).
 
 monitor_pins(Names, Wiring) ->
     {ok, Program} = pio_program:compile([
         pio_program:repeat_forever([pio_program:capture_input_change(Names)])
     ]),
     {ok, SM} = pio_program:start(Program, #{input => Wiring}),
+    ok = pio:set_active(SM, once),
     SM.
 
-poll(Button, Encoder) ->
-    case {pio:get(Button), pio:get(Encoder)} of
-        {{error, empty}, {error, empty}} -> timer:sleep(1);
-        {B, E} -> io:format("button: ~p encoder: ~p~n", [B, E])
+listen(Button, Encoder) ->
+    receive
+        {pio, Button, Level} ->
+            io:format("button: ~p~n", [Level]),
+            ok = pio:set_active(Button, once);
+        {pio, Encoder, State} ->
+            io:format("encoder: ~p~n", [State]),
+            ok = pio:set_active(Encoder, once)
     end,
-    poll(Button, Encoder).
+    listen(Button, Encoder).

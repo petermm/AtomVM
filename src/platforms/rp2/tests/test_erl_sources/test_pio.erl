@@ -42,6 +42,7 @@ start() ->
     ok = pio:close(A),
     {ok, B} = pio:open(Pins, Mapping#{fifo_join => tx}),
     {error, disabled} = pio:get(B),
+    {error, disabled} = pio:set_active(B, once),
     ok = pio:close(B),
     Machines = exhaust(Echo, Opts, []),
     true = length(Machines) >= 4,
@@ -49,6 +50,7 @@ start() ->
     {ok, C} = pio:open(Echo, Opts#{fifo_join => rx}),
     {error, disabled} = pio:put(C, 1),
     ok = pio:close(C),
+    ok = test_active(Echo, Opts),
     ok = test_program(),
     ok = test_outputs(),
     ok = test_inputs(),
@@ -56,6 +58,62 @@ start() ->
     ok = test_changes(),
     ok = test_uart_tx(),
     test_frames(Echo, Opts#{enabled => true}).
+
+test_active(Echo, Opts) ->
+    {ok, SM} = pio:open(Echo, Opts),
+    ok = pio:set_active(SM, once),
+    {error, busy} = pio:set_active(SM, once),
+    {error, busy} = pio:get(SM),
+    ok = pio:put(SM, 16#FEDCBA98),
+    ok = pio:put(SM, 37),
+    ok = pio:enable(SM),
+    16#FEDCBA98 = receive_word(SM),
+    timer:sleep(1),
+    #{rx_level := 1} = pio:info(SM),
+    ok = pio:set_active(SM, once),
+    37 = receive_word(SM),
+    ok = pio:set_active(SM, once),
+    ok = pio:set_active(SM, false),
+    ok = pio:put(SM, 42),
+    timer:sleep(1),
+    {ok, 42} = pio:get(SM),
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(
+        fun() ->
+            ok = pio:set_active(SM, once),
+            Parent ! armed,
+            receive
+                stop -> ok
+            end
+        end,
+        [monitor]
+    ),
+    receive
+        armed -> ok
+    after 100 -> error(arm_timeout)
+    end,
+    {error, busy} = pio:set_active(SM, false),
+    Pid ! stop,
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 100 -> error(down_timeout)
+    end,
+    timer:sleep(1),
+    ok = pio:set_active(SM, once),
+    ok = pio:restart(SM),
+    ok = pio:set_active(SM, once),
+    ok = pio:close(SM),
+    {error, closed} = pio:set_active(SM, once),
+    receive
+        {pio, SM, _} -> error(extra_word)
+    after 0 -> ok
+    end.
+
+receive_word(SM) ->
+    receive
+        {pio, SM, Word} -> Word
+    after 100 -> error(rx_timeout)
+    end.
 
 test_uart_tx() ->
     Period = pio_program:wait_bit_periods(1),
@@ -91,7 +149,8 @@ test_changes() ->
     {error, badarg} = pio_program:start(Program, #{input => #{b => 7, a => 6}}),
     {ok, SM} = pio_program:start(Program, #{input => #{b => 6, a => 7}}),
     timer:sleep(1),
-    {ok, Initial} = pio:get(SM),
+    ok = pio:set_active(SM, once),
+    Initial = receive_word(SM),
     true = Initial >= 0 andalso Initial < 4,
     {error, empty} = pio:get(SM),
     pio:close(SM).

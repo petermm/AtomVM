@@ -1268,7 +1268,20 @@ Each instruction in this example runs at 1 MHz. The sample follows the observed 
 
 Use `pio_program:repeat_forever([pio_program:capture_input_change([a, b])])` as the entire program body. Bind `#{input => #{a => 6, b => 7}}` at start. List 1–32 consecutive GPIOs in ascending order, with the first name in bit zero. `pio:get/1` returns the initial state and then only changed samples. PIO reads all pins together every 5 µs at 1 MHz while the FIFO has room. Shorter pulses can be missed. A full FIFO stops sampling until Erlang reads a word.
 
-`pio_changes.erl` monitors a button and an encoder independently. It reports raw states. Debounce and direction decoding belong in the application.
+`pio_changes.erl` monitors a button and an encoder independently using one-shot messages. It reports raw states. Debounce and direction decoding belong in the application.
+
+#### Receiving a word without polling
+
+```erlang
+ok = pio:set_active(SM, once),
+receive
+    {pio, SM, Word} -> io:format("Received ~p~n", [Word])
+end.
+```
+
+The calling process receives exactly one raw word, starting with the oldest queued word. Call `pio:set_active(SM, once)` again for the next one. The receiver can cancel with `pio:set_active(SM, false)`. Cancellation leaves queued words in the FIFO and does not recall messages already sent. Restart, close and receiver exit cancel a pending receive. Disabling the machine only pauses execution.
+
+While armed, `pio:get/1`, another arm and cancellation by another process return `{error, busy}`. A TX-only machine returns `{error, disabled}` when armed. The driver uses IRQ1 on each PIO block when available. If that interrupt is already in use at startup, arming on that block returns `{error, busy}` and polling still works.
 
 #### Sending bits as timed pulses
 

@@ -5,7 +5,7 @@
 %% @doc Runtime PIO v0 state machines. Requires AVM_RP2_PIO. Use trusted programs only.
 -module(pio).
 -export([open/2, enable/1, disable/1, restart/1, close/1, info/1, put/2, get/1]).
--export([write/3, pack_bytes/2, unpack_word/3]).
+-export([set_active/2, write/3, pack_bytes/2, unpack_word/3]).
 -export([open_nif/4, command/2, start_write/5, poll_write/1]).
 -export_type([sm/0]).
 -opaque sm() :: reference().
@@ -94,6 +94,12 @@ put(SM, Word) when is_integer(Word), Word >= 0, Word =< 16#FFFFFFFF -> ?MODULE:c
 put(_, _) -> error(badarg).
 -spec get(sm()) -> {ok, non_neg_integer()} | {error, atom()}.
 get(SM) -> ?MODULE:command(SM, get).
+
+%% @doc Deliver one raw RX word as {pio, SM, Word} to the calling process.
+%% Only that process can cancel a pending receive. Already sent messages remain.
+-spec set_active(sm(), once | false) -> result().
+set_active(SM, Mode) when Mode =:= once; Mode =:= false -> ?MODULE:command(SM, Mode);
+set_active(_, _) -> error(badarg).
 
 %% @doc Extract a sampled value from a raw FIFO word using the sampling options.
 -spec unpack_word(0..16#FFFFFFFF, 1..32, msb_first | lsb_first) -> non_neg_integer().

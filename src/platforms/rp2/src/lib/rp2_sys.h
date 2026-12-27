@@ -63,6 +63,10 @@ uint32_t rp2_checksum(const uint8_t *bytes, size_t size);
 void rp2_power_init(void);
 void rp2_apply_power_request(void);
 
+#ifdef AVM_RP2_PIO
+void rp2_pio_dispatch(GlobalContext *global);
+#endif
+
 typedef queue_t *listener_event_t;
 
 struct EventListener

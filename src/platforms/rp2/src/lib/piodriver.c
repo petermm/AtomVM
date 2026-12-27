@@ -12,6 +12,7 @@
 
 #include <hardware/clocks.h>
 #include <hardware/dma.h>
+#include <hardware/irq.h>
 #include <hardware/pio.h>
 #include <pico/mutex.h>
 #include <pico/time.h>
@@ -30,7 +31,14 @@ struct Machine
     enum pio_fifo_join join;
     bool enabled;
     struct Transfer *writer;
+    ErlNifPid reader;
+    ErlNifMonitor monitor;
 };
+
+static GlobalContext *pio_global;
+static bool rx_pending;
+static bool irq_installed[NUM_PIOS];
+static struct Machine *armed[NUM_PIOS][NUM_PIO_STATE_MACHINES];
 
 struct Transfer
 {
@@ -54,8 +62,96 @@ static term pair(Context *ctx, term tag, term value)
 #define PIO_ATOM(len, name) globalcontext_make_atom(ctx->global, ATOM_STR(len, name))
 #define PIO_ERROR(len, name) pair(ctx, ERROR_ATOM, PIO_ATOM(len, name))
 
+// Only core 0 handles IRQ1. Never touch resources or consume FIFO data in
+// the ISR: a close or rearm can race with an interrupt on the other core.
+static void rx_irq(void)
+{
+    for (uint i = 0; i < NUM_PIOS; i++) {
+        if (irq_installed[i]) {
+            PIO p = pio_get_instance(i);
+            uint ready = p->ints1 & ((1u << NUM_PIO_STATE_MACHINES) - 1);
+            hw_clear_bits(&p->inte1, ready);
+        }
+    }
+    // Keep the wakeup independent of the bounded RP2 listener queue.
+    __atomic_store_n(&rx_pending, true, __ATOMIC_RELEASE);
+#ifndef AVM_NO_SMP
+    sys_signal(pio_global);
+#endif
+}
+
+static void disarm(struct Machine *m)
+{
+    pio_set_irqn_source_enabled(m->pio, 1, pio_get_rx_fifo_not_empty_interrupt_source(m->sm), false);
+    armed[pio_get_index(m->pio)][m->sm] = NULL;
+    m->reader = INVALID_PROCESS_ID;
+}
+
+// Called with pio_lock and a separate live reference (NIF argument, DMA
+// transfer or message). Dropping the arm cannot run the destructor here.
+static void cancel_reader(struct Machine *m)
+{
+    if (m->reader != INVALID_PROCESS_ID) {
+        ErlNifEnv env;
+        erl_nif_env_partial_init_from_globalcontext(&env, pio_global);
+        disarm(m);
+        enif_demonitor_process(&env, m, &m->monitor);
+        enif_release_resource(m);
+    }
+}
+
+static void reader_down(ErlNifEnv *env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon)
+{
+    UNUSED(env);
+    struct Machine *m = obj;
+    mutex_enter_blocking(&pio_lock);
+    bool current = m->reader == *pid && enif_compare_monitors(mon, &m->monitor) == 0;
+    if (current) {
+        disarm(m);
+    }
+    mutex_exit(&pio_lock);
+    if (current) {
+        enif_release_resource(m);
+    }
+}
+
+void rp2_pio_dispatch(GlobalContext *global)
+{
+    if (!__atomic_load_n(&rx_pending, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    // One scheduler drains all armed slots. An IRQ during this scan requests
+    // another pass; an IRQ before the clear is covered by this pass.
+    __atomic_store_n(&rx_pending, false, __ATOMIC_RELEASE);
+    for (uint i = 0; i < NUM_PIOS; i++) {
+        for (uint sm = 0; sm < NUM_PIO_STATE_MACHINES; sm++) {
+            mutex_enter_blocking(&pio_lock);
+            struct Machine *m = armed[i][sm];
+            if (!m || pio_sm_is_rx_fifo_empty(m->pio, sm)) {
+                if (m) {
+                    // A stale IRQ may have masked a newly armed empty slot.
+                    pio_set_irqn_source_enabled(m->pio, 1, pio_get_rx_fifo_not_empty_interrupt_source(sm), true);
+                }
+                mutex_exit(&pio_lock);
+                continue;
+            }
+            ErlNifPid reader = m->reader;
+            BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3) + TERM_BOXED_REFERENCE_RESOURCE_SIZE + BOXED_INT64_SIZE, heap);
+            term msg = term_alloc_tuple(3, &heap);
+            term_put_tuple_element(msg, 0, globalcontext_make_atom(global, ATOM_STR("\x3", "pio")));
+            term_put_tuple_element(msg, 1, term_from_resource(m, &heap));
+            term_put_tuple_element(msg, 2, term_make_maybe_boxed_int64(pio_sm_get(m->pio, sm), &heap));
+            cancel_reader(m);
+            globalcontext_send_message(global, reader, msg);
+            mutex_exit(&pio_lock);
+            END_WITH_STACK_HEAP(heap, global);
+        }
+    }
+}
+
 static void restart_machine(struct Machine *m)
 {
+    cancel_reader(m);
     m->enabled = false;
     pio_sm_set_enabled(m->pio, m->sm, false);
     pio_sm_clear_fifos(m->pio, m->sm);
@@ -105,6 +201,7 @@ static void close_machine(struct Machine *m)
     if (!m->pio) {
         return;
     }
+    cancel_reader(m);
     if (m->writer) {
         end_transfer(m, true);
     }
@@ -237,7 +334,7 @@ static term open_machine(Context *ctx, int argc, term argv[])
     if (!m) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    *m = (struct Machine){ .length = bytes / 2, .join = v[Join], .enabled = v[Enabled], .hz = (uint64_t) sys * 256 / div };
+    *m = (struct Machine){ .length = bytes / 2, .join = v[Join], .enabled = v[Enabled], .hz = (uint64_t) sys * 256 / div, .reader = INVALID_PROCESS_ID };
     pio_program_t program = { .instructions = words, .length = m->length, .origin = -1 };
     mutex_enter_blocking(&pio_lock);
     bool busy = (claimed_pins & pins) != 0;
@@ -287,6 +384,27 @@ static term command(Context *ctx, int argc, term argv[])
     uint sm = m->sm;
     if (!p) {
         result = PIO_ERROR("\x6", "closed");
+    } else if (op == PIO_ATOM("\x4", "once")) {
+        uint i = pio_get_index(p);
+        if (m->join == PIO_FIFO_JOIN_TX) {
+            result = PIO_ERROR("\x8", "disabled");
+        } else if (m->reader != INVALID_PROCESS_ID || !irq_installed[i]) {
+            result = PIO_ERROR("\x4", "busy");
+        } else if (enif_monitor_process(erl_nif_env_from_context(ctx), m, &ctx->process_id, &m->monitor) != 0) {
+            result = pair(ctx, ERROR_ATOM, OUT_OF_MEMORY_ATOM);
+        } else {
+            enif_keep_resource(m);
+            m->reader = ctx->process_id;
+            armed[i][sm] = m;
+            // Level-triggered, including words queued before this call.
+            pio_set_irqn_source_enabled(p, 1, pio_get_rx_fifo_not_empty_interrupt_source(sm), true);
+        }
+    } else if (op == FALSE_ATOM) {
+        if (m->reader != INVALID_PROCESS_ID && m->reader != ctx->process_id) {
+            result = PIO_ERROR("\x4", "busy");
+        } else {
+            cancel_reader(m);
+        }
     } else if (m->writer && op != PIO_ATOM("\x5", "close") && op != PIO_ATOM("\x4", "info") && op != PIO_ATOM("\x3", "get")) {
         result = PIO_ERROR("\x4", "busy");
     } else if (term_is_uint32(op)) {
@@ -300,6 +418,8 @@ static term command(Context *ctx, int argc, term argv[])
     } else if (op == PIO_ATOM("\x3", "get")) {
         if (m->join == PIO_FIFO_JOIN_TX) {
             result = PIO_ERROR("\x8", "disabled");
+        } else if (m->reader != INVALID_PROCESS_ID) {
+            result = PIO_ERROR("\x4", "busy");
         } else if (pio_sm_is_rx_fifo_empty(p, sm)) {
             result = PIO_ERROR("\x5", "empty");
         } else {
@@ -459,12 +579,45 @@ static term poll_write(Context *ctx, int argc, term argv[])
 
 static void init_pio(GlobalContext *global)
 {
-    static const ErlNifResourceTypeInit type = { .members = 1, .dtor = destroy_machine };
+    static const ErlNifResourceTypeInit type = { .members = 3, .dtor = destroy_machine, .down = reader_down };
     static const ErlNifResourceTypeInit transfer = { .members = 1, .dtor = destroy_transfer };
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, global);
     sm_type = enif_init_resource_type(&env, "pio_sm", &type, ERL_NIF_RT_CREATE, NULL);
     transfer_type = enif_init_resource_type(&env, "pio_transfer", &transfer, ERL_NIF_RT_CREATE, NULL);
+    pio_global = global;
+    rx_pending = false;
+    for (uint i = 0; i < NUM_PIOS; i++) {
+        PIO p = pio_get_instance(i);
+        uint irq = pio_get_irq_num(p, 1);
+        irq_installed[i] = !irq_has_handler(irq) && !p->inte1 && !p->intf1;
+        if (irq_installed[i]) {
+            irq_set_exclusive_handler(irq, rx_irq);
+            irq_set_enabled(irq, true);
+        }
+    }
+}
+
+static void destroy_pio(GlobalContext *global)
+{
+    UNUSED(global);
+    for (uint i = 0; i < NUM_PIOS; i++) {
+        if (!irq_installed[i]) {
+            continue;
+        }
+        uint irq = pio_get_irq_num(pio_get_instance(i), 1);
+        irq_set_enabled(irq, false);
+        irq_remove_handler(irq, rx_irq);
+        irq_installed[i] = false;
+        for (uint sm = 0; sm < NUM_PIO_STATE_MACHINES; sm++) {
+            struct Machine *m = armed[i][sm];
+            if (m) {
+                enif_keep_resource(m);
+                cancel_reader(m);
+                enif_release_resource(m);
+            }
+        }
+    }
 }
 
 static const struct Nif *get_pio_nif(const char *name)
@@ -488,4 +641,4 @@ static const struct Nif *get_pio_nif(const char *name)
     return NULL;
 }
 
-REGISTER_NIF_COLLECTION(pio, init_pio, NULL, get_pio_nif)
+REGISTER_NIF_COLLECTION(pio, init_pio, destroy_pio, get_pio_nif)
