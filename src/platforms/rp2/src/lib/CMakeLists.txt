@@ -83,6 +83,13 @@ if (PICO_RP2040)
     target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC hardware_rtc)
 endif()
 
+if (AVM_RP2_PWM)
+    target_sources(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE pwm.c)
+    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_PWM)
+    target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC hardware_pwm)
+    target_link_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC "SHELL:-Wl,-u -Wl,pwm_nif")
+endif()
+
 if (AVM_RP2_GPIO_IRQ)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_GPIO_IRQ)
 endif()

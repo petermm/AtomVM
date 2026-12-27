@@ -31,6 +31,9 @@
     adc_read_mv/1,
     adc_temperature/0,
     adc_vsys/0,
+    pwm_start/3,
+    pwm_set_duty/2,
+    pwm_stop/1,
     deep_sleep/1,
     sleep_get_wakeup_cause/0,
     reset_reason/0,
@@ -45,6 +48,23 @@
     cyw43_arch_gpio_get/1,
     cyw43_arch_gpio_put/2
 ]).
+
+%% @doc Start hardware PWM. Requires AVM_RP2_PWM=ON. Returns error if the
+%% channel is busy or the other channel needs a different frequency.
+%% Invalid pins, unachievable frequency ranges and invalid duties raise badarg.
+-spec pwm_start(non_neg_integer(), pos_integer(), 0..100) -> ok | error.
+pwm_start(_Pin, _FrequencyHz, _DutyPercent) ->
+    erlang:nif_error(undefined).
+
+%% @doc Change the duty percentage. Returns error if the pin is not running.
+-spec pwm_set_duty(non_neg_integer(), 0..100) -> ok | error.
+pwm_set_duty(_Pin, _DutyPercent) ->
+    erlang:nif_error(undefined).
+
+%% @doc Release a PWM pin. Returns error if the pin is not running.
+-spec pwm_stop(non_neg_integer()) -> ok | error.
+pwm_stop(_Pin) ->
+    erlang:nif_error(undefined).
 
 %% @doc Sample an analog GPIO once. Requires AVM_RP2_ADC=ON. Use GPIO
 %% numbers, not ADC channels. Invalid pins raise badarg.

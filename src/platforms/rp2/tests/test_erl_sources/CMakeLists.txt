@@ -71,6 +71,11 @@ set(erlang_test_beams
     test_crypto.beam
 )
 
+if(AVM_RP2_PWM)
+    compile_erlang(test_pwm "")
+    list(APPEND erlang_test_beams test_pwm.beam)
+endif()
+
 if(AVM_RP2_GPIO_IRQ)
     compile_erlang(test_gpio_irq "")
     list(APPEND erlang_test_beams test_gpio_irq.beam)

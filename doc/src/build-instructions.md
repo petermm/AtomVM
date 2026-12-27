@@ -1159,6 +1159,20 @@ ok = gpio:remove_int(GPIO, 2).
 
 Use `rising`, `falling` or `both` for edges. `high` and `low` also report an already active level once. `gpio:set_int/4` takes a recipient PID as the last argument. Each pin has one recipient. Closing the driver or exiting the recipient removes the subscription. Events can be lost if the queue fills, so use this for notifications rather than pulse counting.
 
+### Optional PWM outputs on RP2
+
+Build with `-DAVM_RP2_PWM=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Choose an unused bank 0 GPIO. Do not change its function or use it with another driver until you stop PWM.
+
+```erlang
+ok = pico:pwm_start(2, 1000, 25),  % GPIO2, 1 kHz, 25% duty
+ok = pico:pwm_set_duty(2, 75),
+ok = pico:pwm_stop(2).
+```
+
+The hardware rounds frequency and duty to available counter steps. The minimum frequency is 8 Hz at 125 MHz or 9 Hz at 150 MHz. The maximum is half the system clock, where only 0%, 50% and 100% are possible. Invalid arguments raise `badarg`.
+
+Each PWM slice has two channels sharing a frequency. GPIO2 and GPIO3 can run at the same frequency with independent duties, but GPIO18 aliases GPIO2. Starting a busy channel or requesting a conflicting frequency returns `error`, as does updating or stopping an inactive pin. Stop both channels before changing the slice frequency. PWM continues after the calling process exits, until explicitly stopped or the VM shuts down.
+
 ### Optional analog inputs on RP2
 
 Build the firmware with `-DAVM_RP2_ADC=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Each call takes one sample. Use GPIO numbers 26–29 on RP2040 and RP2350A, or 40–47 on RP2350B. Check which pins your board exposes. On Pico boards GPIO29 monitors VSYS, leaving GPIO26–28 for external inputs.
