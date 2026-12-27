@@ -36,6 +36,7 @@
 #include <hardware/rtc.h>
 #endif
 #include <lwip/apps/sntp.h>
+#include <lwip/dhcp.h>
 #include <pico/cyw43_arch.h>
 #include <string.h>
 
@@ -67,6 +68,7 @@ enum network_cmd
     NetworkInvalidCmd = 0,
     NetworkStartCmd,
     NetworkConnectCmd,
+    NetworkHaltStaCmd,
     NetworkScanCmd,
     NetworkScanPollCmd,
     NetworkCancelScanCmd,
@@ -76,6 +78,7 @@ enum network_cmd
 static const AtomStringIntPair cmd_table[] = {
     { ATOM_STR("\x5", "start"), NetworkStartCmd },
     { ATOM_STR("\x7", "connect"), NetworkConnectCmd },
+    { ATOM_STR("\x8", "halt_sta"), NetworkHaltStaCmd },
     { ATOM_STR("\x4", "scan"), NetworkScanCmd },
     { ATOM_STR("\x9", "scan_poll"), NetworkScanPollCmd },
     { ATOM_STR("\xB", "cancel_scan"), NetworkCancelScanCmd },
@@ -344,23 +347,48 @@ static term start_sta(term sta_config, GlobalContext *global)
     netif_set_hostname(&cyw43_state.netif[CYW43_ITF_STA], hostname);
     free(driver_data->hostname);
     driver_data->hostname = hostname;
-    cyw43_arch_lwip_end();
 
     uint32_t auth = (psk == NULL) ? CYW43_AUTH_OPEN : CYW43_AUTH_WPA2_MIXED_PSK;
     int result = cyw43_arch_wifi_connect_async(ssid, psk, auth);
-    // We need to set the callback after calling connect async because it's
-    // erased by cyw43_arch_wifi_connect_async.
-    // There could be a race condition here.
-    netif_set_status_callback(&cyw43_state.netif[CYW43_ITF_STA], network_driver_netif_status_cb);
-    network_driver_netif_status_cb(&cyw43_state.netif[CYW43_ITF_STA]);
+    if (result == 0) {
+        netif_set_status_callback(&cyw43_state.netif[CYW43_ITF_STA], network_driver_netif_status_cb);
+        network_driver_netif_status_cb(&cyw43_state.netif[CYW43_ITF_STA]);
+    }
+    cyw43_arch_lwip_end();
     free(ssid);
     free(psk);
-    if (result != 0) {
-        cyw43_arch_disable_sta_mode();
-        return BADARG_ATOM;
-    }
+    return result == 0 ? OK_ATOM : BADARG_ATOM;
+}
 
-    return OK_ATOM;
+// Both lwIP callbacks and explicit disconnects hold the CYW43 lock.
+static void sta_disconnected(void)
+{
+    if (driver_data->link_status != CYW43_LINK_DOWN) {
+        driver_data->link_status = CYW43_LINK_DOWN;
+        struct NetworkDriverEvent event = { .type = NetworkDriverEventTypeSTADisconnected };
+        sys_try_post_listener_event_from_isr(driver_data->global, &driver_data->queue, &event);
+    }
+}
+
+static int disconnect_sta(void)
+{
+    cyw43_arch_lwip_begin();
+    int result = 0;
+    if (driver_data->link_status != CYW43_LINK_DOWN) {
+        result = cyw43_wifi_leave(&cyw43_state, CYW43_ITF_STA);
+        if (result == 0) {
+            // Link loss alone need not trigger lwIP's address callback. Drop
+            // the lease and let DHCP wait for the next join, keeping STA up for scans.
+            struct netif *sta = &cyw43_state.netif[CYW43_ITF_STA];
+            netif_set_status_callback(sta, NULL);
+            netif_set_link_down(sta);
+            dhcp_release_and_stop(sta);
+            result = dhcp_start(sta);
+            sta_disconnected();
+        }
+    }
+    cyw43_arch_lwip_end();
+    return result;
 }
 
 static void network_driver_do_cyw43_assoc(GlobalContext *glb)
@@ -614,19 +642,12 @@ static void setup_sntp(term sntp_config, GlobalContext *global)
 
 static void network_driver_netif_status_cb(struct netif *netif)
 {
-    // We don't really need to lock to call cyw43_tcpip_link_status
-    // However, we take advantage of this lock to protect driver_data->link_status.
-    cyw43_arch_lwip_begin();
     int link_status = cyw43_tcpip_link_status(&cyw43_state, CYW43_ITF_STA);
-    int previous_link_status = driver_data->link_status;
-    driver_data->link_status = link_status;
-    cyw43_arch_lwip_end();
-    if (link_status != previous_link_status) {
-        if (link_status == CYW43_LINK_DOWN) {
-            struct NetworkDriverEvent event;
-            event.type = NetworkDriverEventTypeSTADisconnected;
-            sys_try_post_listener_event_from_isr(driver_data->global, &driver_data->queue, &event);
-        } else if (link_status == CYW43_LINK_JOIN) {
+    if (link_status == CYW43_LINK_DOWN) {
+        sta_disconnected();
+    } else if (link_status != driver_data->link_status) {
+        driver_data->link_status = link_status;
+        if (link_status == CYW43_LINK_JOIN) {
             struct NetworkDriverEvent event;
             event.type = NetworkDriverEventTypeSTAConnected;
             sys_try_post_listener_event_from_isr(driver_data->global, &driver_data->queue, &event);
@@ -942,6 +963,11 @@ static NativeHandlerResult consume_mailbox(Context *ctx)
             case NetworkConnectCmd: {
                 term result = start_sta(interop_kv_get_value(config, sta_atom, ctx->global), ctx->global);
                 port_send_reply(ctx, pid, ref, result == OK_ATOM ? OK_ATOM : port_create_error_tuple(ctx, result));
+                break;
+            }
+            case NetworkHaltStaCmd: {
+                int result = disconnect_sta();
+                port_send_reply(ctx, pid, ref, result == 0 ? OK_ATOM : port_create_error_tuple(ctx, term_from_int(result)));
                 break;
             }
             case NetworkScanCmd: {

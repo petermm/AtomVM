@@ -311,7 +311,7 @@ disconnect a station from the associated access point. Note that using this func
 providing a custom `disconnected` event callback function will result in the driver immediately
 attempting to reconnect to the last associated access point.
 
-This function is currently only supported on the ESP32 platform.
+On ESP32, Pico W and Pico 2 W, use a `disconnected` callback to remain disconnected. You can still scan and call `network:sta_connect()` to rejoin the last configured network.
 
 #### `sta_connect`
 

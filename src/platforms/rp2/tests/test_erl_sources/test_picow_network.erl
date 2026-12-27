@@ -15,6 +15,7 @@ start() ->
             managed,
             {ssid, "previous"},
             {psk, "test-only"},
+            {disconnected, fun() -> Self ! disconnected end},
             {got_ip, fun(IpInfo) -> Self ! {got_ip, IpInfo} end}
         ]},
         {sntp, [
@@ -33,11 +34,7 @@ start() ->
             Name =:= <<"Wokwi-GUEST">>
         ],
         ok = network:sta_connect([{ssid, SSID}, {psk, ""}]),
-        receive
-            {got_ip, {IP, _, _}} when IP =/= {0, 0, 0, 0} ->
-                io:format("PICO_SIMTEST got_ip ~p~n", [IP])
-        after 60000 -> error(got_ip_timeout)
-        end,
+        ok = wait_for_ip(),
         ok = pico:wifi_set_power_management(none),
         ok = pico:wifi_set_power_management(aggressive),
         ok = pico:wifi_set_power_management(performance),
@@ -47,7 +44,16 @@ start() ->
             {sntp_sync, {Seconds, _}} when Seconds > 1704067200 ->
                 io:format("PICO_SIMTEST sntp ~p~n", [Seconds])
         after 180000 -> error(sntp_timeout)
-        end
+        end,
+        ok = network:sta_disconnect(),
+        receive
+            disconnected -> ok
+        after 5000 -> error(disconnect_timeout)
+        end,
+        disconnected = network:sta_status(),
+        {ok, {_, [_ | _]}} = network:wifi_scan(),
+        ok = network:sta_connect(),
+        ok = wait_for_ip()
     after
         ok = network:stop()
     end,
@@ -55,6 +61,15 @@ start() ->
     ok = network:wait_for_ap([{ssid, "AtomVM-test"}], 15000),
     io:format("PICO_SIMTEST ap_started~n"),
     ok = network:stop().
+
+wait_for_ip() ->
+    receive
+        {got_ip, {IP, _, _}} when IP =/= {0, 0, 0, 0} ->
+            io:format("PICO_SIMTEST got_ip ~p~n", [IP])
+    after 60000 -> error(got_ip_timeout)
+    end,
+    connected = network:sta_status(),
+    ok.
 
 test_saved_station() ->
     {error, badarg} = pico:wifi_save_credentials(<<"Wokwi-GUEST">>, <<>>),
