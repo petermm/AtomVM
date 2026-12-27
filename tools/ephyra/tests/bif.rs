@@ -7393,6 +7393,31 @@ fn binary_match_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn binary_part_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "binary:part/3",
+        vec![
+            BifArg::Term(CompareTerm::Binary(vec![1, 2])),
+            int(0),
+            int(1),
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
