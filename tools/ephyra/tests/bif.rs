@@ -6846,6 +6846,30 @@ fn processes_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn concat_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "erlang:++/2",
+        vec![
+            BifArg::Term(list(vec![CompareTerm::Int(1)], CompareTerm::Nil)),
+            BifArg::Term(CompareTerm::Nil),
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
