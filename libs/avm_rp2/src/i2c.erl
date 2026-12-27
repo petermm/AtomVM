@@ -167,7 +167,9 @@ close(Pid) ->
 %% @doc     Begin a transmission of I2C commands
 %%
 %%          This command is typically followed by one or more calls to
-%%          `write_byte/2' and then a call to `end_transmission/1'
+%%          `write_byte/2' and then a call to `end_transmission/1'.
+%%          Other callers receive `{error, {einprogress, Owner}}' until the
+%%          owner ends the transmission or exits, discarding pending bytes.
 %% @end
 %%-----------------------------------------------------------------------------
 -spec begin_transmission(I2C :: i2c(), Address :: address()) -> ok | {error, Reason :: term()}.
@@ -617,6 +619,17 @@ call(Pid, Request) ->
 %% @private
 loop(Resource, SendTimeoutMs, TxState) ->
     receive
+        {'DOWN', Monitor, process, Owner, _} when
+            element(1, TxState) =:= Owner, element(2, TxState) =:= Monitor
+        ->
+            loop(Resource, SendTimeoutMs, undefined);
+        {From, Ref, {begin_transmission, Address}} when TxState =:= undefined ->
+            Monitor = monitor(process, From),
+            From ! {Ref, ok},
+            loop(Resource, SendTimeoutMs, {From, Monitor, Address, []});
+        {From, Ref, _} when element(1, TxState) =/= From ->
+            From ! {Ref, {error, {einprogress, element(1, TxState)}}},
+            loop(Resource, SendTimeoutMs, TxState);
         {From, Ref, Request} ->
             case handle_request(Resource, SendTimeoutMs, TxState, Request) of
                 {reply, Reply, stop} ->
@@ -631,19 +644,18 @@ loop(Resource, SendTimeoutMs, TxState) ->
 handle_request(Resource, _SendTimeoutMs, _TxState, close) ->
     ?MODULE:deinit(Resource),
     {reply, ok, stop};
-handle_request(_Resource, _SendTimeoutMs, undefined, {begin_transmission, Address}) ->
-    {reply, ok, {Address, []}};
-handle_request(_Resource, _SendTimeoutMs, {_Address, _Acc}, {begin_transmission, _NewAddress}) ->
-    {reply, {error, transaction_already_in_progress}, {_Address, _Acc}};
-handle_request(_Resource, _SendTimeoutMs, {Address, Acc}, {write_byte, Byte}) ->
-    {reply, ok, {Address, [<<Byte:8>> | Acc]}};
+handle_request(_Resource, _SendTimeoutMs, TxState, {begin_transmission, _NewAddress}) ->
+    {reply, {error, transaction_already_in_progress}, TxState};
+handle_request(_Resource, _SendTimeoutMs, {Owner, Monitor, Address, Acc}, {write_byte, Byte}) ->
+    {reply, ok, {Owner, Monitor, Address, [<<Byte:8>> | Acc]}};
 handle_request(_Resource, _SendTimeoutMs, undefined, {write_byte, _Byte}) ->
     {reply, {error, no_transaction}, undefined};
-handle_request(_Resource, _SendTimeoutMs, {Address, Acc}, {write_bytes_tx, Bytes}) ->
-    {reply, ok, {Address, [Bytes | Acc]}};
+handle_request(_Resource, _SendTimeoutMs, {Owner, Monitor, Address, Acc}, {write_bytes_tx, Bytes}) ->
+    {reply, ok, {Owner, Monitor, Address, [Bytes | Acc]}};
 handle_request(_Resource, _SendTimeoutMs, undefined, {write_bytes_tx, _Bytes}) ->
     {reply, {error, no_transaction}, undefined};
-handle_request(Resource, SendTimeoutMs, {Address, Acc}, end_transmission) ->
+handle_request(Resource, SendTimeoutMs, {_Owner, Monitor, Address, Acc}, end_transmission) ->
+    demonitor(Monitor, [flush]),
     Data = erlang:iolist_to_binary(lists:reverse(Acc)),
     Result =
         case do_write(Resource, Address, Data, false, SendTimeoutMs) of

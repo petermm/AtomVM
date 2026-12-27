@@ -187,6 +187,12 @@ TEST_CASE(test_gpio)
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
 
+TEST_CASE(test_i2c)
+{
+    term ret_value = avm_test_case("test_i2c.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+
 TEST_CASE(test_uart)
 {
     term ret_value = avm_test_case("test_uart.beam");
