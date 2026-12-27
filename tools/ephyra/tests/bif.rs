@@ -4305,6 +4305,49 @@ fn binary_split_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn maps_next_rejects_invalid_post() {
+    let iterator = CompareTerm::List(
+        vec![atom("bad")],
+        Box::new(CompareTerm::Map(vec![(
+            atom("a"),
+            CompareTerm::Int(1),
+        )])),
+    );
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "maps:next/1",
+            vec![BifArg::Term(iterator)],
+        )],
+    });
+}
+
+#[test]
+fn maps_next_reports_out_of_memory_when_heap_cannot_grow() {
+    let iterator = CompareTerm::List(
+        vec![CompareTerm::Int(0)],
+        Box::new(CompareTerm::Map(vec![(
+            atom("a"),
+            CompareTerm::Int(1),
+        )])),
+    );
+    let mut call = BifCall::new("maps:next/1", vec![BifArg::Term(iterator)]);
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn garbage_collect_signals_another_process() {
     let pack_options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
