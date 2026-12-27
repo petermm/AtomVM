@@ -1349,6 +1349,16 @@ The machine starts disabled unless `enabled => true`. `pio:disable/1` pauses it.
 
 #### DMA frames and WS2812 LEDs
 
+`pio:read(SM, WordCount, Options)` receives exactly `WordCount` raw RX FIFO words, oldest first, using one DMA channel. The machine must be enabled and have an RX FIFO. The result is `{ok, Binary}` with four bytes per word, even for narrower samples. Zero words returns `{ok, <<>>}`. For example:
+
+```erlang
+{ok, <<First:32/little, Second:32/little>>} = pio:read(SM, 2, #{timeout_ms => 100}).
+```
+
+The caller sleeps between checks. `timeout_ms` applies to the whole read (default 1000). An armed `once` receive blocks DMA reads. While reading, `get`, another read, arming `once`, enabling, disabling and restarting return `{error, busy}`. You can still use `put` or `write` on a machine with both FIFOs. Closing the machine or a TX failure that resets it cancels the read with `{error, closed}`.
+
+`{error, no_dma}` consumes nothing. On timeout, DMA fault or reader exit, RX DMA stops without resetting the machine or interrupting TX. Words already taken from the FIFO are lost; no partial binary is returned.
+
 `pio:write(SM, Words, Options)` stages a binary of little-endian 32-bit FIFO words in RAM and uses DMA. The caller sleeps between checks. The default `completion => queued` means the FIFO accepted the last word. `completion => tx_stall` waits for an empty blocking pull or autopull after the last word, then holds the writer lock for `idle_us` (default 0). Use this only with a program that stalls at the desired idle level. FIFO empty alone does not mean the last bit has left the pin.
 
 For `continuous => true` or `tx_stall`, start with an enabled, idle machine and an empty TX FIFO. The driver pauses it to prefill the FIFO. Frames over four words use a second DMA channel to check for underruns. `no_dma` and `busy` errors send nothing. A timeout (`timeout_ms`, default 1000), DMA fault or underrun can leave a partial frame on the wire. The driver resets the machine and leaves it disabled. Re-enable it before retrying.

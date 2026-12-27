@@ -46,6 +46,8 @@ start() ->
     {ok, B} = pio:open(Pins, Mapping#{fifo_join => tx}),
     {error, disabled} = pio:get(B),
     {error, disabled} = pio:set_active(B, once),
+    ok = pio:enable(B),
+    {error, disabled} = pio:read(B, 1, #{}),
     ok = pio:close(B),
     Machines = exhaust(Echo, Opts, []),
     true = length(Machines) >= 4,
@@ -54,6 +56,7 @@ start() ->
     {error, disabled} = pio:put(C, 1),
     ok = pio:close(C),
     ok = test_active(Echo, Opts),
+    ok = test_read(Echo, Opts),
     ok = test_program(),
     ok = test_outputs(),
     ok = test_inputs(),
@@ -117,6 +120,61 @@ receive_word(SM) ->
         {pio, SM, Word} -> Word
     after 100 -> error(rx_timeout)
     end.
+
+test_read(Echo, Opts) ->
+    {ok, SM} = pio:open(Echo, Opts),
+    {error, disabled} = pio:read(SM, 1, #{}),
+    ok = pio:enable(SM),
+    {ok, <<>>} = pio:read(SM, 0, #{}),
+    lists:foreach(
+        fun({Count, Options}) ->
+            try pio:read(SM, Count, Options) of
+                _ -> error(expected_badarg)
+            catch
+                error:badarg -> ok
+            end
+        end,
+        [{-1, #{}}, {16#10000000, #{}}, {1, #{timeout_ms => -1}}, {1, []}]
+    ),
+    ok = pio:set_active(SM, once),
+    {error, busy} = pio:read(SM, 1, #{}),
+    ok = pio:set_active(SM, false),
+    {ok, Transfer} = pio:start_read(SM, 1, 1000),
+    wait = pio:poll_read(Transfer),
+    {error, busy} = pio:get(SM),
+    {error, busy} = pio:set_active(SM, once),
+    {error, busy} = pio:read(SM, 1, #{}),
+    {error, busy} = pio:restart(SM),
+    {error, busy} = pio:disable(SM),
+    ok = pio:put(SM, 16#FE012345),
+    timer:sleep(2),
+    {ok, <<16#45, 16#23, 1, 16#FE>>} = pio:poll_read(Transfer),
+    {error, closed} = pio:poll_read(Transfer),
+    %% More words than both FIFOs combined: TX and RX must progress together.
+    Frame = <<<<W:32/little>> || W <- lists:seq(1, 32)>>,
+    Parent = self(),
+    spawn(fun() -> Parent ! {written, pio:write(SM, Frame, #{})} end),
+    {ok, Frame} = pio:read(SM, 32, #{}),
+    receive
+        {written, ok} -> ok
+    after 1000 -> error(write_timeout)
+    end,
+    ok = pio:put(SM, 42),
+    {error, timeout} = pio:read(SM, 2, #{timeout_ms => 10}),
+    ok = pio:put(SM, 37),
+    {ok, <<37:32/little>>} = pio:read(SM, 1, #{}),
+    %% The transfer's last reference dies with its owner, not the shared SM.
+    {Pid, Ref} = spawn_opt(fun() -> {ok, _} = pio:start_read(SM, 1, 1000) end, [monitor]),
+    receive
+        {'DOWN', Ref, process, Pid, normal} -> ok
+    after 1000 -> error(reader_exit_timeout)
+    end,
+    timer:sleep(1),
+    {ok, Pending} = pio:start_read(SM, 1, 1000),
+    ok = pio:close(SM),
+    {error, closed} = pio:poll_read(Pending),
+    {error, closed} = pio:read(SM, 1, #{}),
+    ok.
 
 test_uart_tx() ->
     Period = pio_program:wait_bit_periods(1),
@@ -205,7 +263,8 @@ test_inputs() ->
     timer:sleep(2),
     #{rx_level := 8} = pio:info(RX),
     {error, disabled} = pio:put(RX, 0),
-    lists:foreach(fun(Bit) -> {ok, Bit} = pio:get(RX) end, [1, 0, 1, 1, 1, 0, 1, 1]),
+    {ok, <<1:32/little, 0:32/little, 1:32/little, 1:32/little>>} = pio:read(RX, 4, #{}),
+    lists:foreach(fun(Bit) -> {ok, Bit} = pio:get(RX) end, [1, 0, 1, 1]),
     pio:close(RX).
 
 test_parallel() ->
@@ -340,7 +399,9 @@ test_frames(Echo, Opts) ->
     %% there is no second PULL: neither the old stall nor empty TX suffices.
     {ok, Stuck} = pio_asm:assemble([pull, {wait, 1, irq, 0}]),
     {ok, Blocked} = pio:open(Stuck, Opts),
+    {ok, Pending} = pio:start_read(Blocked, 1, 1000),
     {error, timeout} = pio:write(Blocked, <<0:32>>, #{completion => tx_stall, timeout_ms => 10}),
+    {error, closed} = pio:poll_read(Pending),
     #{enabled := false, tx_level := 0} = pio:info(Blocked),
     ok = pio:close(Blocked),
     {ok, Leds} = ws2812:init(6),

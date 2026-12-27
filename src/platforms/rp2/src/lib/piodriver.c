@@ -9,6 +9,7 @@
 #include "erl_nif_priv.h"
 #include "gpiodriver.h"
 #include "nifs.h"
+#include "refc_binary.h"
 #include "rp2_sys.h"
 
 #include <hardware/clocks.h>
@@ -31,6 +32,7 @@ struct Machine
     enum pio_fifo_join join;
     bool enabled;
     struct Transfer *writer;
+    struct Transfer *rx;
     ErlNifPid reader;
     ErlNifMonitor monitor;
 };
@@ -43,7 +45,8 @@ static struct Machine *armed[NUM_PIOS][NUM_PIO_STATE_MACHINES];
 struct Transfer
 {
     struct Machine *machine;
-    int tx, snapshot;
+    int tx, snapshot, rx;
+    struct RefcBinary *buffer;
     volatile uint32_t debug;
     absolute_time_t deadline, idle_until;
     uint32_t idle_us;
@@ -149,8 +152,22 @@ void rp2_pio_dispatch(GlobalContext *global)
     }
 }
 
+static void end_read(struct Machine *m)
+{
+    struct Transfer *t = m->rx;
+    if (t) {
+        dma_channel_cleanup(t->rx);
+        dma_channel_unclaim(t->rx);
+        free(t->buffer);
+        t->buffer = NULL;
+        m->rx = NULL;
+    }
+}
+
 static void restart_machine(struct Machine *m)
 {
+    // A failed TX resets both FIFOs. Stop RX before changing the DREQ.
+    end_read(m);
     cancel_reader(m);
     m->enabled = false;
     pio_sm_set_enabled(m->pio, m->sm, false);
@@ -191,6 +208,8 @@ static void destroy_transfer(ErlNifEnv *env, void *obj)
     mutex_enter_blocking(&pio_lock);
     if (m->writer == t) {
         end_transfer(m, true);
+    } else if (m->rx == t) {
+        end_read(m);
     }
     mutex_exit(&pio_lock);
     enif_release_resource(m);
@@ -201,6 +220,7 @@ static void close_machine(struct Machine *m)
     if (!m->pio) {
         return;
     }
+    end_read(m);
     cancel_reader(m);
     if (m->writer) {
         end_transfer(m, true);
@@ -380,7 +400,7 @@ static term command(Context *ctx, int argc, term argv[])
         uint i = pio_get_index(p);
         if (m->join == PIO_FIFO_JOIN_TX) {
             result = PIO_ERROR("\x8", "disabled");
-        } else if (m->reader != INVALID_PROCESS_ID || !irq_installed[i]) {
+        } else if (m->rx || m->reader != INVALID_PROCESS_ID || !irq_installed[i]) {
             result = PIO_ERROR("\x4", "busy");
         } else if (enif_monitor_process(erl_nif_env_from_context(ctx), m, &ctx->process_id, &m->monitor) != 0) {
             result = pair(ctx, ERROR_ATOM, OUT_OF_MEMORY_ATOM);
@@ -397,11 +417,11 @@ static term command(Context *ctx, int argc, term argv[])
         } else {
             cancel_reader(m);
         }
-    } else if (m->writer && op != PIO_ATOM("\x5", "close") && op != PIO_ATOM("\x4", "info") && op != PIO_ATOM("\x3", "get")) {
-        result = PIO_ERROR("\x4", "busy");
     } else if (term_is_uint32(op)) {
         if (m->join == PIO_FIFO_JOIN_RX) {
             result = PIO_ERROR("\x8", "disabled");
+        } else if (m->writer) {
+            result = PIO_ERROR("\x4", "busy");
         } else if (pio_sm_is_tx_fifo_full(p, sm)) {
             result = PIO_ERROR("\x4", "full");
         } else {
@@ -410,7 +430,7 @@ static term command(Context *ctx, int argc, term argv[])
     } else if (op == PIO_ATOM("\x3", "get")) {
         if (m->join == PIO_FIFO_JOIN_TX) {
             result = PIO_ERROR("\x8", "disabled");
-        } else if (m->reader != INVALID_PROCESS_ID) {
+        } else if (m->rx || m->reader != INVALID_PROCESS_ID) {
             result = PIO_ERROR("\x4", "busy");
         } else if (pio_sm_is_rx_fifo_empty(p, sm)) {
             result = PIO_ERROR("\x5", "empty");
@@ -428,6 +448,8 @@ static term command(Context *ctx, int argc, term argv[])
         term_put_tuple_element(result, 6, term_from_int(pio_sm_get_rx_fifo_level(p, sm)));
     } else if (op == PIO_ATOM("\x5", "close")) {
         close_machine(m);
+    } else if (m->writer || m->rx) {
+        result = PIO_ERROR("\x4", "busy");
     } else if (op == PIO_ATOM("\x7", "restart")) {
         restart_machine(m);
     } else if (op == PIO_ATOM("\x6", "enable") || op == PIO_ATOM("\x7", "disable")) {
@@ -438,6 +460,97 @@ static term command(Context *ctx, int argc, term argv[])
     }
     mutex_exit(&pio_lock);
     return result;
+}
+
+static term start_read(Context *ctx, int argc, term argv[])
+{
+    if (memory_ensure_free_with_roots(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE + TUPLE_SIZE(2), argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    void *obj;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], sm_type, &obj)
+        || !term_is_uint32(argv[1]) || !term_is_uint32(argv[2])) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct Machine *m = obj;
+    uint32_t count = term_to_uint32(argv[1]);
+    // RP2350 reserves the upper four count bits for the transfer mode.
+    if (count > 0x0FFFFFFF) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct Transfer *t = enif_alloc_resource(transfer_type, sizeof(*t));
+    if (!t) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    *t = (struct Transfer){ .deadline = make_timeout_time_ms(term_to_uint32(argv[2])) };
+    mutex_enter_blocking(&pio_lock);
+    term result;
+    if (!m->pio) {
+        result = PIO_ERROR("\x6", "closed");
+    } else if (m->rx || m->reader != INVALID_PROCESS_ID) {
+        result = PIO_ERROR("\x4", "busy");
+    } else if (m->join == PIO_FIFO_JOIN_TX || !m->enabled) {
+        result = PIO_ERROR("\x8", "disabled");
+    } else if (!count) {
+        result = pair(ctx, OK_ATOM, term_create_uninitialized_binary(0, &ctx->heap, ctx->global));
+    } else if (time_reached(t->deadline)) {
+        result = PIO_ERROR("\x7", "timeout");
+    } else if ((t->rx = dma_claim_unused_channel(false)) < 0) {
+        result = PIO_ERROR("\x6", "no_dma");
+    } else if (!(t->buffer = refc_binary_create_refc(count * sizeof(uint32_t)))) {
+        dma_channel_unclaim(t->rx);
+        mutex_exit(&pio_lock);
+        enif_release_resource(t);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    } else {
+        enif_keep_resource(m);
+        t->machine = m;
+        m->rx = t;
+        dma_channel_config_t config = dma_channel_get_default_config(t->rx);
+        channel_config_set_read_increment(&config, false);
+        channel_config_set_write_increment(&config, true);
+        channel_config_set_dreq(&config, pio_get_dreq(m->pio, m->sm, false));
+        dma_channel_configure(t->rx, &config, t->buffer->data, &m->pio->rxf[m->sm], count, true);
+        result = pair(ctx, OK_ATOM, term_from_resource(t, &ctx->heap));
+    }
+    mutex_exit(&pio_lock);
+    enif_release_resource(t);
+    return result;
+}
+
+static term poll_read(Context *ctx, int argc, term argv[])
+{
+    if (memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2) + TERM_BOXED_REFC_BINARY_SIZE, argc, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    void *obj;
+    if (!enif_get_resource(erl_nif_env_from_context(ctx), argv[0], transfer_type, &obj)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct Transfer *t = obj;
+    struct Machine *m = t->machine;
+    mutex_enter_blocking(&pio_lock);
+    if (m->rx != t) {
+        mutex_exit(&pio_lock);
+        return PIO_ERROR("\x6", "closed");
+    }
+    bool busy = dma_channel_is_busy(t->rx);
+    bool failed = dma_channel_hw_addr(t->rx)->ctrl_trig & DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS;
+    if (failed || time_reached(t->deadline)) {
+        end_read(m);
+        mutex_exit(&pio_lock);
+        return failed ? PIO_ERROR("\x3", "dma") : PIO_ERROR("\x7", "timeout");
+    }
+    if (busy) {
+        mutex_exit(&pio_lock);
+        return PIO_ATOM("\x4", "wait");
+    }
+    // Only a complete, immutable buffer can be handed to the Erlang heap.
+    struct RefcBinary *buffer = t->buffer;
+    t->buffer = NULL;
+    end_read(m);
+    mutex_exit(&pio_lock);
+    return pair(ctx, OK_ATOM, term_from_refc_binary(buffer, &ctx->heap, ctx->global));
 }
 
 static term start_write(Context *ctx, int argc, term argv[])
@@ -616,8 +729,16 @@ static const struct Nif *get_pio_nif(const char *name)
 {
     static const struct Nif open = { .base.type = NIFFunctionType, .nif_ptr = open_machine };
     static const struct Nif cmd = { .base.type = NIFFunctionType, .nif_ptr = command };
+    static const struct Nif rx_start = { .base.type = NIFFunctionType, .nif_ptr = start_read };
+    static const struct Nif rx_poll = { .base.type = NIFFunctionType, .nif_ptr = poll_read };
     static const struct Nif start = { .base.type = NIFFunctionType, .nif_ptr = start_write };
     static const struct Nif poll = { .base.type = NIFFunctionType, .nif_ptr = poll_write };
+    if (!strcmp(name, "pio:start_read/3")) {
+        return &rx_start;
+    }
+    if (!strcmp(name, "pio:poll_read/1")) {
+        return &rx_poll;
+    }
     if (!strcmp(name, "pio:start_write/5")) {
         return &start;
     }

@@ -5,8 +5,8 @@
 %% @doc Runtime PIO v0 state machines. Requires AVM_RP2_PIO. Use trusted programs only.
 -module(pio).
 -export([open/2, enable/1, disable/1, restart/1, close/1, info/1, put/2, get/1]).
--export([set_active/2, write/3, pack_bytes/2, unpack_word/3]).
--export([open_nif/4, command/2, start_write/5, poll_write/1]).
+-export([set_active/2, read/3, write/3, pack_bytes/2, unpack_word/3]).
+-export([open_nif/4, command/2, start_write/5, poll_write/1, start_read/3, poll_read/1]).
 -export_type([sm/0]).
 -opaque sm() :: reference().
 -type result() :: ok | {error, atom()}.
@@ -142,6 +142,26 @@ pack_bytes(Bytes, msb_first) when is_binary(Bytes) -> <<<<0:24, B>> || <<B>> <= 
 pack_bytes(Bytes, lsb_first) when is_binary(Bytes) -> <<<<B, 0:24>> || <<B>> <= Bytes>>;
 pack_bytes(_, _) -> error(badarg).
 
+%% @doc Receive WordCount raw little-endian 32-bit FIFO words by DMA.
+%% timeout_ms (default 1000) covers the entire transfer, not each word.
+-spec read(sm(), non_neg_integer(), map()) -> {ok, binary()} | {error, atom()}.
+read(SM, WordCount, Options) when is_integer(WordCount), WordCount >= 0, is_map(Options) ->
+    case ?MODULE:start_read(SM, WordCount, maps:get(timeout_ms, Options, 1000)) of
+        {ok, Transfer} when is_reference(Transfer) -> wait_read(Transfer);
+        Result -> Result
+    end;
+read(_, _, _) ->
+    error(badarg).
+
+wait_read(Transfer) ->
+    case ?MODULE:poll_read(Transfer) of
+        wait ->
+            timer:sleep(1),
+            wait_read(Transfer);
+        Result ->
+            Result
+    end.
+
 -spec write(sm(), binary(), map()) -> result().
 write(SM, Words, Options) when is_binary(Words), byte_size(Words) rem 4 =:= 0, is_map(Options) ->
     Completion = maps:get(completion, Options, queued),
@@ -175,5 +195,7 @@ wait(Transfer) ->
 
 start_write(_, _, _, _, _) -> erlang:nif_error(undefined).
 poll_write(_) -> erlang:nif_error(undefined).
+start_read(_, _, _) -> erlang:nif_error(undefined).
+poll_read(_) -> erlang:nif_error(undefined).
 open_nif(_, _, _, _) -> erlang:nif_error(undefined).
 command(_, _) -> erlang:nif_error(undefined).
