@@ -4281,6 +4281,30 @@ fn code_load_binary_sub_binary_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn binary_split_reports_out_of_memory_when_heap_cannot_grow() {
+    let mut call = BifCall::new(
+        "binary:split/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(b"a,b".to_vec())),
+            BifArg::Term(CompareTerm::Binary(b",".to_vec())),
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn garbage_collect_signals_another_process() {
     let pack_options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
