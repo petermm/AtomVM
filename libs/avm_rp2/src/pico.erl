@@ -49,6 +49,8 @@
     nvs_erase_key/2,
     nvs_erase_all/1,
     rtc_set_datetime/1,
+    wifi_set_power_management/1,
+    wifi_get_power_management/0,
     cyw43_arch_gpio_get/1,
     cyw43_arch_gpio_put/2
 ]).
@@ -198,6 +200,19 @@ nvs_erase_all(_Namespace) ->
 %%-----------------------------------------------------------------------------
 -spec rtc_set_datetime(Datetime :: calendar:datetime()) -> ok.
 rtc_set_datetime(_Datetime) ->
+    erlang:nif_error(undefined).
+
+-type wifi_power_mode() :: none | aggressive | performance.
+
+%% @doc Select a CYW43 station power profile. Performance is the SDK default.
+%% Returns error if the station is inactive or the driver reports a failure.
+-spec wifi_set_power_management(wifi_power_mode()) -> ok | error.
+wifi_set_power_management(_Mode) ->
+    erlang:nif_error(undefined).
+
+%% @doc Read the current power mode from the station radio, or error if unavailable.
+-spec wifi_get_power_management() -> wifi_power_mode() | error.
+wifi_get_power_management() ->
     erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------

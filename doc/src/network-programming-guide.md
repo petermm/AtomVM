@@ -20,6 +20,8 @@ This document describes the basic design of the AtomVM network interfaces, and h
 
 In STA mode, the ESP32 or the Pico W/Pico 2 W connect to an existing WiFi network.
 
+On Pico W and Pico 2 W, call `pico:wifi_set_power_management(performance)` after starting the station to select the SDK default, which saves power when idle. Use `aggressive` to trade throughput for power savings or `none` to disable power saving. The setting applies to the radio, not the CPU, and is not saved across restarts. `pico:wifi_get_power_management()` reads the mode from the radio and returns `error` if the station is inactive or the read fails.
+
 In this case, the input configuration should be a properties list containing a tuple of the form
 `{sta, <sta-properties>}`, where `<sta-properties>` is a property list containing configuration
 properties for the device in station mode.

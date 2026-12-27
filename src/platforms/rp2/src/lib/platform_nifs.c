@@ -233,6 +233,53 @@ static term nif_pico_rtc_set_datetime(Context *ctx, int argc, term argv[])
 #endif
 
 #ifdef LIB_PICO_CYW43_ARCH
+static term nif_pico_wifi_power_management(Context *ctx, int argc, term argv[])
+{
+    term none = globalcontext_make_atom(ctx->global, ATOM_STR("\x4", "none"));
+    term aggressive = globalcontext_make_atom(ctx->global, ATOM_STR("\xA", "aggressive"));
+    term performance = globalcontext_make_atom(ctx->global, ATOM_STR("\xB", "performance"));
+    uint32_t pm = 0;
+    if (argc) {
+        if (argv[0] == none) {
+            pm = CYW43_NONE_PM;
+        } else if (argv[0] == aggressive) {
+            pm = CYW43_AGGRESSIVE_PM;
+        } else if (argv[0] == performance) {
+            pm = CYW43_PERFORMANCE_PM;
+        } else {
+            RAISE_ERROR(BADARG_ATOM);
+        }
+    }
+    if (!cyw43_arch_async_context()) {
+        return ERROR_ATOM;
+    }
+    cyw43_thread_enter();
+    int result = -1;
+    if (cyw43_state.itf_state & (1 << CYW43_ITF_STA)) {
+        // cyw43_wifi_get_pm masks ioctl timeouts as mode zero. Request just
+        // WLC_GET_PM (85), encoded with the low bit clear for a read.
+        const uint32_t get_pm = 85u << 1;
+        result = argc ? cyw43_wifi_pm(&cyw43_state, pm) : cyw43_ioctl(&cyw43_state, get_pm, sizeof(pm), (uint8_t *) &pm, CYW43_ITF_STA);
+    }
+    cyw43_thread_exit();
+    if (result != 0) {
+        return ERROR_ATOM;
+    }
+    if (argc) {
+        return OK_ATOM;
+    }
+    switch (pm) {
+        case CYW43_NO_POWERSAVE_MODE:
+            return none;
+        case CYW43_PM1_POWERSAVE_MODE:
+            return aggressive;
+        case CYW43_PM2_POWERSAVE_MODE:
+            return performance;
+        default:
+            return ERROR_ATOM;
+    }
+}
+
 static term nif_pico_cyw43_arch_gpio_get(Context *ctx, int argc, term argv[])
 {
     UNUSED(argc);
@@ -301,6 +348,10 @@ const struct Nif *platform_nifs_get_nif(const char *nifname)
     }
 #endif
 #ifdef LIB_PICO_CYW43_ARCH
+    static const struct Nif pm = { .base.type = NIFFunctionType, .nif_ptr = nif_pico_wifi_power_management };
+    if (strcmp("pico:wifi_set_power_management/1", nifname) == 0 || strcmp("pico:wifi_get_power_management/0", nifname) == 0) {
+        return &pm;
+    }
     if (strcmp("pico:cyw43_arch_gpio_get/1", nifname) == 0) {
         TRACE("Resolved platform nif %s ...\n", nifname);
         return &pico_cyw43_arch_gpio_get_nif;

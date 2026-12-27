@@ -8,6 +8,7 @@
 -export([start/0]).
 
 start() ->
+    error = pico:wifi_get_power_management(),
     Self = self(),
     {ok, _} = network:start([
         {sta, [
@@ -35,6 +36,9 @@ start() ->
                 io:format("PICO_SIMTEST got_ip ~p~n", [IP])
         after 60000 -> error(got_ip_timeout)
         end,
+        ok = pico:wifi_set_power_management(none),
+        ok = pico:wifi_set_power_management(aggressive),
+        ok = pico:wifi_set_power_management(performance),
         {ok, [_ | _]} = net:getaddrinfo("example.com"),
         io:format("PICO_SIMTEST dns_ok~n"),
         receive
