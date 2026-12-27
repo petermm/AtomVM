@@ -7675,6 +7675,35 @@ fn binary_split_rejects_pattern_list_with_non_binary_element() {
 }
 
 #[test]
+fn system_info_port_count_counts_native_ports() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:open_port/2",
+                vec![
+                    BifArg::Term(CompareTerm::Tuple(vec![
+                        atom("spawn"),
+                        CompareTerm::Binary(b"echo".to_vec()),
+                    ])),
+                    BifArg::Term(CompareTerm::Nil),
+                ],
+            ),
+            BifCall::new("erlang:system_info/1", vec![BifArg::atom(b"port_count")]),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    match &results[1].outcome {
+        Outcome::Value(value) => match parse_compare_desc(value) {
+            Some(CompareTerm::Int(count)) => assert!(count >= 1, "unexpected port count {count}"),
+            other => panic!("expected an integer port count, got {other:?}"),
+        },
+        other => panic!("expected a value, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
