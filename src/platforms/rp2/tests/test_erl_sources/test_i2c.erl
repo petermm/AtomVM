@@ -11,6 +11,11 @@
 
 start() ->
     Bus = i2c:open([{sda, 8}, {scl, 9}]),
+    ok = i2c:recover(Bus),
+    ok = gpio:set_pin_pull(8, down),
+    {error, timeout} = i2c:recover(Bus),
+    ok = gpio:set_pin_pull(8, up),
+    ok = i2c:recover(Bus),
     Parent = self(),
     Owner = spawn_link(fun() ->
         ok = i2c:begin_transmission(Bus, 42),
@@ -30,6 +35,7 @@ start() ->
     Busy = i2c:end_transmission(Bus),
     Owner ! stop,
     ok = acquire(Bus, 50),
+    {error, transaction_already_in_progress} = i2c:recover(Bus),
     ok = i2c:close(Bus).
 
 acquire(Bus, Retries) ->

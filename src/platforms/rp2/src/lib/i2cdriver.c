@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <string.h>
 
+#include <hardware/gpio.h>
 #include <hardware/i2c.h>
 #include <pico/time.h>
 
@@ -47,6 +48,7 @@ struct I2CResource
 {
     i2c_inst_t *i2c_inst;
     uint peripheral_index;
+    uint baudrate;
 };
 
 static term create_pair(Context *ctx, term term1, term term2)
@@ -146,6 +148,7 @@ static term nif_i2c_init(Context *ctx, int argc, term argv[])
     }
     rsrc_obj->i2c_inst = inst;
     rsrc_obj->peripheral_index = (uint) peripheral;
+    rsrc_obj->baudrate = baudrate;
 
     // Return {ok, {ActualBaudrate, Resource}}
     size_t requested_size = TERM_BOXED_RESOURCE_SIZE + TUPLE_SIZE(2) + TUPLE_SIZE(2);
@@ -163,6 +166,63 @@ static term nif_i2c_init(Context *ctx, int argc, term argv[])
     term_put_tuple_element(inner, 1, obj);
 
     return create_pair(ctx, OK_ATOM, inner);
+}
+
+static bool release_scl(uint scl, absolute_time_t deadline)
+{
+    gpio_set_dir(scl, GPIO_IN);
+    while (!gpio_get(scl)) {
+        if (time_reached(deadline)) {
+            return false;
+        }
+    }
+    busy_wait_us_32(5);
+    return true;
+}
+
+static term nif_i2c_recover_bus(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct I2CResource *resource;
+    VALIDATE_VALUE(argv[1], term_is_integer);
+    VALIDATE_VALUE(argv[2], term_is_integer);
+    uint scl = term_to_int(argv[1]);
+    uint sda = term_to_int(argv[2]);
+    if (!get_i2c_resource(ctx, argv[0], &resource) || scl == sda || scl >= NUM_BANK0_GPIOS || sda >= NUM_BANK0_GPIOS
+        || gpio_get_function(scl) != GPIO_FUNC_I2C || gpio_get_function(sda) != GPIO_FUNC_I2C) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    i2c_deinit(resource->i2c_inst);
+    // gpio_init clears the output latch. Only drive low or release to the pull-up.
+    gpio_init(scl);
+    gpio_init(sda);
+    absolute_time_t deadline = make_timeout_time_us(1000);
+    bool ready = release_scl(scl, deadline);
+    for (int i = 0; ready && !gpio_get(sda) && i < 9; i++) {
+        gpio_set_dir(scl, GPIO_OUT);
+        busy_wait_us_32(5);
+        ready = release_scl(scl, deadline);
+    }
+    if (ready && gpio_get(sda)) {
+        // STOP: release SDA while SCL is high.
+        gpio_set_dir(scl, GPIO_OUT);
+        gpio_set_dir(sda, GPIO_OUT);
+        busy_wait_us_32(5);
+        ready = release_scl(scl, deadline);
+        gpio_set_dir(sda, GPIO_IN);
+        busy_wait_us_32(5);
+    }
+    ready = ready && gpio_get(sda) && gpio_get(scl);
+    i2c_init(resource->i2c_inst, resource->baudrate);
+    gpio_set_function(sda, GPIO_FUNC_I2C);
+    gpio_set_function(scl, GPIO_FUNC_I2C);
+    if (!ready) {
+        if (memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        return create_error_tuple(ctx, TIMEOUT_ATOM);
+    }
+    return OK_ATOM;
 }
 
 static term nif_i2c_deinit(Context *ctx, int argc, term argv[])
@@ -718,6 +778,10 @@ static const struct Nif i2c_init_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_i2c_init
 };
+static const struct Nif i2c_recover_bus_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_i2c_recover_bus
+};
 static const struct Nif i2c_deinit_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_i2c_deinit
@@ -800,6 +864,9 @@ static const struct Nif *i2c_nif_get_nif(const char *nifname)
         return NULL;
     }
     const char *rest = nifname + 4;
+    if (strcmp("recover_bus/3", rest) == 0) {
+        return &i2c_recover_bus_nif;
+    }
     if (strcmp("init/2", rest) == 0) {
         TRACE("Resolved i2c nif %s ...\n", nifname);
         return &i2c_init_nif;

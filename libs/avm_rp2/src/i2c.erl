@@ -56,10 +56,13 @@
 
 -behaviour(i2c_hal).
 
+-export([recover_bus/3]).
+
 %% High-level API (i2c_hal behaviour)
 -export([
     open/1,
     close/1,
+    recover/1,
     begin_transmission/2,
     write_byte/2,
     end_transmission/1,
@@ -148,7 +151,18 @@ open(Params) ->
     gpio:set_pin_pull(SCL, up),
     gpio:set_pin_pull(SDA, up),
     {ok, {_ActualBaudrate, Resource}} = ?MODULE:init(Peripheral, ClockSpeedHz),
-    spawn_link(fun() -> loop(Resource, SendTimeoutMs, undefined) end).
+    spawn_link(fun() -> loop({Resource, SCL, SDA}, SendTimeoutMs, undefined) end).
+
+%% @doc Clear a stuck single-controller bus with up to nine clock pulses and
+%% a STOP, then reset the controller. Never retries the previous transfer.
+%% Returns `{error, timeout}' if either line stays low.
+-spec recover(i2c()) -> ok | {error, term()}.
+recover(Pid) ->
+    call(Pid, recover).
+
+%% @private
+recover_bus(_Resource, _SCL, _SDA) ->
+    erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------
 %% @param   I2C I2C handle created via `open/1'
@@ -617,26 +631,34 @@ call(Pid, Request) ->
     end.
 
 %% @private
-loop(Resource, SendTimeoutMs, TxState) ->
+loop({Resource, SCL, SDA} = Bus, SendTimeoutMs, TxState) ->
     receive
         {'DOWN', Monitor, process, Owner, _} when
             element(1, TxState) =:= Owner, element(2, TxState) =:= Monitor
         ->
-            loop(Resource, SendTimeoutMs, undefined);
+            loop(Bus, SendTimeoutMs, undefined);
         {From, Ref, {begin_transmission, Address}} when TxState =:= undefined ->
             Monitor = monitor(process, From),
             From ! {Ref, ok},
-            loop(Resource, SendTimeoutMs, {From, Monitor, Address, []});
+            loop(Bus, SendTimeoutMs, {From, Monitor, Address, []});
         {From, Ref, _} when element(1, TxState) =/= From ->
             From ! {Ref, {error, {einprogress, element(1, TxState)}}},
-            loop(Resource, SendTimeoutMs, TxState);
+            loop(Bus, SendTimeoutMs, TxState);
+        {From, Ref, recover} ->
+            Reply =
+                case TxState of
+                    undefined -> ?MODULE:recover_bus(Resource, SCL, SDA);
+                    _ -> {error, transaction_already_in_progress}
+                end,
+            From ! {Ref, Reply},
+            loop(Bus, SendTimeoutMs, TxState);
         {From, Ref, Request} ->
             case handle_request(Resource, SendTimeoutMs, TxState, Request) of
                 {reply, Reply, stop} ->
                     From ! {Ref, Reply};
                 {reply, Reply, NewTxState} ->
                     From ! {Ref, Reply},
-                    loop(Resource, SendTimeoutMs, NewTxState)
+                    loop(Bus, SendTimeoutMs, NewTxState)
             end
     end.
 
