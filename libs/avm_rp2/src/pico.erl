@@ -33,7 +33,11 @@
     adc_vsys/0,
     pwm_start/3,
     pwm_set_duty/2,
+    pwm_set_frequency/2,
     pwm_stop/1,
+    pwm_count_start/1,
+    pwm_count_read/1,
+    pwm_count_stop/1,
     watchdog_enable/1,
     watchdog_update/0,
     watchdog_disable/0,
@@ -71,9 +75,33 @@ pwm_start(_Pin, _FrequencyHz, _DutyPercent) ->
 pwm_set_duty(_Pin, _DutyPercent) ->
     erlang:nif_error(undefined).
 
+%% @doc Change frequency while keeping the requested duty percentage.
+%% Returns error for an inactive pin or a change affecting another output.
+-spec pwm_set_frequency(non_neg_integer(), pos_integer()) -> ok | error.
+pwm_set_frequency(_Pin, _FrequencyHz) ->
+    erlang:nif_error(undefined).
+
 %% @doc Release a PWM pin. Returns error if the pin is not running.
 -spec pwm_stop(non_neg_integer()) -> ok | error.
 pwm_stop(_Pin) ->
+    erlang:nif_error(undefined).
+
+%% @doc Start counting rising edges from zero on a PWM channel B (odd) GPIO.
+%% Requires AVM_RP2_PWM=ON. Invalid pins raise badarg. Returns error if the
+%% pin or either channel of its PWM slice is busy.
+-spec pwm_count_start(non_neg_integer()) -> ok | error.
+pwm_count_start(_Pin) ->
+    erlang:nif_error(undefined).
+
+%% @doc Read the counter without waiting or resetting it. The count wraps
+%% from 65535 to zero. Returns error if the counter is not running.
+-spec pwm_count_read(non_neg_integer()) -> 0..65535 | error.
+pwm_count_read(_Pin) ->
+    erlang:nif_error(undefined).
+
+%% @doc Release the input pin and slice. Returns error if not counting.
+-spec pwm_count_stop(non_neg_integer()) -> ok | error.
+pwm_count_stop(_Pin) ->
     erlang:nif_error(undefined).
 
 %% @doc Sample an analog GPIO once. Requires AVM_RP2_ADC=ON. Use GPIO

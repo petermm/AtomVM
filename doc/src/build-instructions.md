@@ -1361,19 +1361,33 @@ ok = ws2812:write(Strip, [{32, 0, 0}, {0, 16, 8}]),
 ok = ws2812:deinit(Strip).
 ```
 
-### Optional PWM outputs on RP2
+### Optional PWM outputs and pulse counting on RP2
 
 Build with `-DAVM_RP2_PWM=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Choose an unused bank 0 GPIO. Do not change its function or use it with another driver until you stop PWM.
 
 ```erlang
 ok = pico:pwm_start(2, 1000, 25),  % GPIO2, 1 kHz, 25% duty
 ok = pico:pwm_set_duty(2, 75),
+ok = pico:pwm_set_frequency(2, 500),  % 500 Hz, still 75% duty
 ok = pico:pwm_stop(2).
 ```
 
 The hardware rounds frequency and duty to available counter steps. The minimum frequency is 8 Hz at 125 MHz or 9 Hz at 150 MHz. The maximum is half the system clock, where only 0%, 50% and 100% are possible. Invalid arguments raise `badarg`.
 
-Each PWM slice has two channels sharing a frequency. GPIO2 and GPIO3 can run at the same frequency with independent duties, but GPIO18 aliases GPIO2. Starting a busy channel or requesting a conflicting frequency returns `error`, as does updating or stopping an inactive pin. Stop both channels before changing the slice frequency. PWM continues after the calling process exits, until explicitly stopped or the VM shuts down.
+Each PWM slice has two channels sharing a frequency. GPIO2 and GPIO3 can run at the same frequency with independent duties, but GPIO18 aliases GPIO2. Starting a busy channel or requesting a conflicting frequency returns `error`, as does updating or stopping an inactive pin. Stop the other channel before changing frequency. A frequency change restarts the waveform with the last requested duty percentage. Outputs and counters continue after the calling process exits, until explicitly stopped or the VM shuts down.
+
+On RP2040 and RP2350, use a channel B pin (odd GPIO number) to count rising edges in hardware. The counter reserves the whole PWM slice, so neither channel can generate PWM while counting. An invalid pin raises `badarg`; a busy pin or slice returns `error`. Start resets the count to zero. Reads return immediately without clearing the count. Reading or stopping an inactive counter returns `error`.
+
+```erlang
+ok = pico:pwm_count_start(3),
+Before = pico:pwm_count_read(3),
+timer:sleep(100),
+After = pico:pwm_count_read(3),
+ok = pico:pwm_count_stop(3),
+Pulses = (After - Before) band 16#FFFF.
+```
+
+The 16-bit count wraps from 65535 to zero. The subtraction above handles wraparound only if fewer than 65536 pulses arrive between reads. Sample often enough for the maximum input rate.
 
 ### Optional analog inputs on RP2
 
