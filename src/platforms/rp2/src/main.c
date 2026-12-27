@@ -216,7 +216,7 @@ int main()
 {
     rp2_power_init();
     int reboot = app_main();
-    rp2_sleep_if_requested();
+    rp2_apply_power_request();
     exit_handler(reboot);
 #ifdef WAIT_BOOTSEL_ON_EXIT
     reset_to_bootsel();

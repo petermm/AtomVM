@@ -30,7 +30,8 @@ enum WakeSource
 {
     NoWake,
     TimerWake,
-    GpioWake
+    GpioWake,
+    Restart
 };
 
 struct SleepRequest
@@ -44,6 +45,7 @@ struct SleepRequest
 
 static struct SleepRequest request;
 static enum WakeSource wake_source;
+static bool watchdog_reset;
 auto_init_mutex(power_lock);
 
 struct PersistentData
@@ -86,6 +88,8 @@ uint32_t rp2_checksum(const uint8_t *bytes, size_t size)
 
 void rp2_power_init(void)
 {
+    // watchdog_enable overwrites scratch[4], even after a software reboot.
+    watchdog_reset = watchdog_enable_caused_reboot();
 #if PICO_RP2040
     uint32_t marker = watchdog_hw->scratch[0];
     watchdog_hw->scratch[0] = 0;
@@ -165,7 +169,7 @@ static term nif_reset_reason(Context *ctx, int argc, term argv[])
     if (wake_source != NoWake) {
         return globalcontext_make_atom(glb, ATOM_STR("\xA", "deep_sleep"));
     }
-    if (watchdog_enable_caused_reboot()) {
+    if (watchdog_reset) {
         return globalcontext_make_atom(glb, ATOM_STR("\x8", "watchdog"));
     }
     if (watchdog_caused_reboot()) {
@@ -190,6 +194,69 @@ static term nif_reset_reason(Context *ctx, int argc, term argv[])
         return globalcontext_make_atom(glb, ATOM_STR("\x8", "power_on"));
     }
     return globalcontext_make_atom(glb, ATOM_STR("\x7", "unknown"));
+}
+
+static term nif_watchdog_enable(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+#if PICO_RP2040
+    // RP2040-E1: the counter decrements twice per microsecond.
+    const uint max_ms = WATCHDOG_LOAD_BITS / 2000;
+#else
+    const uint max_ms = WATCHDOG_LOAD_BITS / 1000;
+#endif
+    if (!term_is_integer(argv[0]) || term_to_int(argv[0]) <= 0 || (uint) term_to_int(argv[0]) > max_ms) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    mutex_enter_blocking(&power_lock);
+    if (request.source == NoWake) {
+        watchdog_enable(term_to_int(argv[0]), true);
+    }
+    mutex_exit(&power_lock);
+    return OK_ATOM;
+}
+
+static term nif_watchdog_update(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    UNUSED(argv);
+    mutex_enter_blocking(&power_lock);
+    watchdog_update();
+    mutex_exit(&power_lock);
+    return OK_ATOM;
+}
+
+static term nif_watchdog_disable(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    UNUSED(argv);
+    mutex_enter_blocking(&power_lock);
+    watchdog_disable();
+    mutex_exit(&power_lock);
+    return OK_ATOM;
+}
+
+static term request_shutdown(Context *ctx, struct SleepRequest action)
+{
+    // Either scheduler may request shutdown. Core 0 acts after VM teardown.
+    mutex_enter_blocking(&power_lock);
+    if (request.source == NoWake) {
+        watchdog_disable();
+        request = action;
+    }
+    mutex_exit(&power_lock);
+    scheduler_stop_all(ctx->global);
+    context_update_flags(ctx, ~NoFlags, Trap);
+    return term_invalid_term();
+}
+
+static term nif_restart(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    UNUSED(argv);
+    return request_shutdown(ctx, (struct SleepRequest){ .source = Restart });
 }
 
 static term nif_deep_sleep(Context *ctx, int argc, term argv[])
@@ -230,18 +297,18 @@ static term nif_deep_sleep(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    // Either scheduler can request sleep. Only core 0 enters it, after regular VM teardown.
-    mutex_enter_blocking(&power_lock);
-    if (request.source == NoWake) {
-        request = sleep;
-    }
-    mutex_exit(&power_lock);
-    scheduler_stop_all(ctx->global);
-    context_update_flags(ctx, ~NoFlags, Trap);
-    return term_invalid_term();
+    return request_shutdown(ctx, sleep);
 }
 
-void rp2_sleep_if_requested(void)
+static void reboot_board(void)
+{
+    watchdog_reboot(0, 0, 0);
+    while (true) {
+        tight_loop_contents();
+    }
+}
+
+void rp2_apply_power_request(void)
 {
     if (request.source == NoWake) {
         return;
@@ -252,6 +319,9 @@ void rp2_sleep_if_requested(void)
 #ifdef AVM_USB_PORT_DRIVERS_ENABLED
     sys_tinyusb_deinit();
 #endif
+    if (request.source == Restart) {
+        reboot_board();
+    }
     if (request.source == GpioWake) {
         gpio_init(request.pin);
     }
@@ -272,19 +342,32 @@ void rp2_sleep_if_requested(void)
     if (rc != PICO_OK) {
         fprintf(stderr, "Deep sleep failed: %d\n", rc);
     }
-    watchdog_reboot(0, 0, 0);
-    while (true) {
-        tight_loop_contents();
-    }
+    reboot_board();
 }
 
 static const struct Nif *power_get_nif(const char *name)
 {
+    static const struct Nif enable = { .base.type = NIFFunctionType, .nif_ptr = nif_watchdog_enable };
+    static const struct Nif update = { .base.type = NIFFunctionType, .nif_ptr = nif_watchdog_update };
+    static const struct Nif disable = { .base.type = NIFFunctionType, .nif_ptr = nif_watchdog_disable };
+    static const struct Nif restart = { .base.type = NIFFunctionType, .nif_ptr = nif_restart };
     static const struct Nif deep_sleep = { .base.type = NIFFunctionType, .nif_ptr = nif_deep_sleep };
     static const struct Nif wakeup = { .base.type = NIFFunctionType, .nif_ptr = nif_sleep_get_wakeup_cause };
     static const struct Nif reset = { .base.type = NIFFunctionType, .nif_ptr = nif_reset_reason };
     static const struct Nif get = { .base.type = NIFFunctionType, .nif_ptr = nif_persistent_get_binary };
     static const struct Nif set = { .base.type = NIFFunctionType, .nif_ptr = nif_persistent_set_binary };
+    if (strcmp(name, "pico:watchdog_enable/1") == 0) {
+        return &enable;
+    }
+    if (strcmp(name, "pico:watchdog_update/0") == 0) {
+        return &update;
+    }
+    if (strcmp(name, "pico:watchdog_disable/0") == 0) {
+        return &disable;
+    }
+    if (strcmp(name, "pico:restart/0") == 0) {
+        return &restart;
+    }
     if (strcmp(name, "pico:deep_sleep/1") == 0) {
         return &deep_sleep;
     }

@@ -61,7 +61,7 @@ uint32_t rp2_checksum(const uint8_t *bytes, size_t size);
 
 // Called on core 0 before VM startup and after teardown, respectively.
 void rp2_power_init(void);
-void rp2_sleep_if_requested(void);
+void rp2_apply_power_request(void);
 
 typedef queue_t *listener_event_t;
 

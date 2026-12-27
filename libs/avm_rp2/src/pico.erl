@@ -34,6 +34,10 @@
     pwm_start/3,
     pwm_set_duty/2,
     pwm_stop/1,
+    watchdog_enable/1,
+    watchdog_update/0,
+    watchdog_disable/0,
+    restart/0,
     deep_sleep/1,
     sleep_get_wakeup_cause/0,
     reset_reason/0,
@@ -86,6 +90,29 @@ adc_temperature() ->
 %% undefined if the board does not define a VSYS input.
 -spec adc_vsys() -> non_neg_integer() | undefined.
 adc_vsys() ->
+    erlang:nif_error(undefined).
+
+%% @doc Arm the board-wide watchdog, or replace its timeout in milliseconds.
+%% Valid ranges are 1..8388 on RP2040 and 1..16777 on RP2350. Other values
+%% raise badarg. The timer pauses during debugger halts. If no process
+%% feeds it in time, the board resets without VM cleanup.
+-spec watchdog_enable(1..16777) -> ok.
+watchdog_enable(_TimeoutMs) ->
+    erlang:nif_error(undefined).
+
+%% @doc Reload the watchdog timeout. Does not start a disabled watchdog.
+-spec watchdog_update() -> ok.
+watchdog_update() ->
+    erlang:nif_error(undefined).
+
+%% @doc Stop the hardware watchdog. Deep sleep and restart also stop it.
+-spec watchdog_disable() -> ok.
+watchdog_disable() ->
+    erlang:nif_error(undefined).
+
+%% @doc Shut down AtomVM and reboot the board. The next reset reason is software.
+-spec restart() -> no_return().
+restart() ->
     erlang:nif_error(undefined).
 
 %% @doc Shut down the whole VM and boot the application again on wake.

@@ -1416,6 +1416,12 @@ Remember to properly unmount any mounted filesystems before powering off or rese
 
 ### Restart and Sleep
 
+On RP2, `pico:restart()` shuts down the VM and reboots the board. It does not return. On the next boot, `pico:reset_reason()` reports `software`.
+
+To recover from an unresponsive application, call `pico:watchdog_enable(5000)` to arm a five-second hardware watchdog. The timeout is 1–8388 ms on RP2040 or 1–16777 ms on RP2350. Call `pico:watchdog_update()` after checking that the application is making progress. If the timer expires, the board resets without running cleanup and `pico:reset_reason()` reports `watchdog`.
+
+The watchdog is shared by all processes and stays armed if the process that enabled it exits. Stop it with `pico:watchdog_disable()`. Both `pico:restart/0` and `pico:deep_sleep/1` disable it before shutdown.
+
 You can use the [`esp:restart/0`](./apidocs/erlang/eavmlib/esp.md#restart0) function to immediately restart the ESP32 device.  This function does not return a value.
 
 ```erlang
