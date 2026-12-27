@@ -44,9 +44,20 @@
 
 #define EVENT_QUEUE_LEN 16
 
+#ifdef AVM_RP2_NVS
+// Reserve two erase sectors at the end of the configured physical flash.
+#define RP2_NVS_SIZE 8192u
+#define RP2_AVM_END (XIP_BASE + PICO_FLASH_SIZE_BYTES - RP2_NVS_SIZE)
+_Static_assert(PICO_FLASH_SIZE_BYTES > 0x180000 + RP2_NVS_SIZE && PICO_FLASH_SIZE_BYTES <= 0x1000000
+        && PICO_FLASH_SIZE_BYTES % 4096 == 0,
+    "NVS needs sector-aligned flash within CS0 and room for the application");
+#else
 // 16 MiB XIP window of flash chip select 0, always mapped on RP2040 and RP2350 (a smaller chip
 // mirrors), unlike PICO_FLASH_SIZE_BYTES, which a board file can understate
-#define RP2_XIP_CS0_END (XIP_BASE + 16 * 1024 * 1024)
+#define RP2_AVM_END (XIP_BASE + 16 * 1024 * 1024)
+#endif
+
+uint32_t rp2_checksum(const uint8_t *bytes, size_t size);
 
 // Called on core 0 before VM startup and after teardown, respectively.
 void rp2_power_init(void);

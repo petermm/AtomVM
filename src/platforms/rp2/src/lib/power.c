@@ -71,12 +71,12 @@ bool __wrap_stdio_usb_init(void)
 static struct PersistentData __persistent_data(retained);
 #endif
 
-// CRC-32 over the retained payload. A zeroed header must not represent a stored empty binary.
-static uint32_t retained_checksum(void)
+// CRC-32 without the final inversion, so an empty binary has a nonzero checksum.
+uint32_t rp2_checksum(const uint8_t *bytes, size_t size)
 {
     uint32_t crc = UINT32_MAX;
-    for (size_t i = 0; i < retained.size; i++) {
-        crc ^= retained.bytes[i];
+    for (size_t i = 0; i < size; i++) {
+        crc ^= bytes[i];
         for (int bit = 0; bit < 8; bit++) {
             crc = (crc >> 1) ^ ((crc & 1) ? 0xEDB88320u : 0);
         }
@@ -106,7 +106,7 @@ void rp2_power_init(void)
         }
     }
 #endif
-    if (wake_source == NoWake || retained.size > sizeof(retained.bytes) || retained.checksum != retained_checksum()) {
+    if (wake_source == NoWake || retained.size > sizeof(retained.bytes) || retained.checksum != rp2_checksum(retained.bytes, retained.size)) {
         retained.size = UINT32_MAX;
     }
 }
@@ -120,7 +120,7 @@ static term nif_persistent_set_binary(Context *ctx, int argc, term argv[])
     mutex_enter_blocking(&power_lock);
     retained.size = term_binary_size(argv[0]);
     memcpy(retained.bytes, term_binary_data(argv[0]), retained.size);
-    retained.checksum = retained_checksum();
+    retained.checksum = rp2_checksum(retained.bytes, retained.size);
     mutex_exit(&power_lock);
     return OK_ATOM;
 }

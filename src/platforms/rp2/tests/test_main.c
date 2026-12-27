@@ -103,7 +103,7 @@ static term avm_test_case(const char *test_module)
     nif_collection_init_all(glb);
 
     uint32_t main_avm_size = 0;
-    if (!avmpack_compute_size(MAIN_AVM, RP2_XIP_CS0_END - (uintptr_t) MAIN_AVM, &main_avm_size)) {
+    if (!avmpack_compute_size(MAIN_AVM, RP2_AVM_END - (uintptr_t) MAIN_AVM, &main_avm_size)) {
         TEST_FAIL_MESSAGE("Fatal error: invalid or truncated main.avm packbeam");
         return term_invalid_term();
     }
@@ -186,6 +186,14 @@ TEST_CASE(test_power)
     term ret_value = avm_test_case("test_power.beam");
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
+
+#ifdef AVM_RP2_NVS
+TEST_CASE(test_nvs)
+{
+    term ret_value = avm_test_case("test_nvs.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
+#endif
 
 TEST_CASE(test_crypto)
 {

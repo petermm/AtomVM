@@ -68,6 +68,11 @@ bool jit_stream_flash_platform_erase_sector(struct JSFlashPlatformContext *pf_ct
 {
     UNUSED(pf_ctx);
 
+#ifdef AVM_RP2_NVS
+    if (addr > RP2_AVM_END - FLASH_SECTOR_SIZE) {
+        return false;
+    }
+#endif
     struct EraseParams params = {
         .addr = addr
     };
@@ -85,6 +90,11 @@ bool jit_stream_flash_platform_write_page(struct JSFlashPlatformContext *pf_ctx,
 {
     UNUSED(pf_ctx);
 
+#ifdef AVM_RP2_NVS
+    if (addr > RP2_AVM_END - FLASH_PAGE_SIZE) {
+        return false;
+    }
+#endif
     struct WriteParams params = {
         .addr = addr,
         .data = data,

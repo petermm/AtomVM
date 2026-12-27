@@ -77,6 +77,16 @@ option(AVM_WAIT_BOOTSEL_ON_EXIT "Wait in BOOTSEL rather than shutdown on exit" O
 option(AVM_REBOOT_ON_NOT_OK "Reboot Pico if result is not ok" OFF)
 option(AVM_CREATE_STACKTRACES "Create stacktraces" ON)
 option(AVM_DISABLE_JIT "Disable just in time compilation." ON)
+set(AVM_RP2_NVS "OFF" CACHE STRING "RP2 nonvolatile storage: OFF, PLAINTEXT or OTP")
+set_property(CACHE AVM_RP2_NVS PROPERTY STRINGS OFF PLAINTEXT OTP)
+set(AVM_RP2_NVS_OTP_PAGE "" CACHE STRING "Dedicated RP2350 OTP page containing the NVS key (3-60)")
+if (AVM_RP2_NVS STREQUAL "OTP")
+    if (NOT PICO_RP2350 OR NOT AVM_RP2_NVS_OTP_PAGE MATCHES "^([3-9]|[1-5][0-9]|60)$")
+        message(FATAL_ERROR "OTP NVS requires RP2350 and AVM_RP2_NVS_OTP_PAGE=3..60")
+    endif()
+elseif (NOT AVM_RP2_NVS STREQUAL "OFF" AND NOT AVM_RP2_NVS STREQUAL "PLAINTEXT")
+    message(FATAL_ERROR "AVM_RP2_NVS must be OFF, PLAINTEXT or OTP")
+endif()
 option(AVM_USB_CDC_PORT_DRIVER_ENABLED "Enable USB CDC port driver." OFF)
 set(AVM_USB_CDC_VID "0x2E8A" CACHE STRING "USB CDC vendor ID (default: Raspberry Pi VID)")
 set(AVM_USB_CDC_PID "0x0009" CACHE STRING "USB CDC product ID (default: Pi standard Pico SDK CDC UART, chip-agnostic)")
@@ -111,8 +121,8 @@ else()
 endif()
 
 # Flash erase/program unpins XIP cache lines. Keep the SDK's default SRAM0
-# placement when the flash-backed JIT can write flash.
-if (PICO_RP2350 AND AVM_DISABLE_JIT)
+# placement when NVS or the flash-backed JIT can write flash.
+if (PICO_RP2350 AND NOT AVM_RP2_NVS AND AVM_DISABLE_JIT)
     set(AVM_RP2_RETAIN_XIP ON)
 endif()
 

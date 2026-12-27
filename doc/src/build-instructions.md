@@ -1144,6 +1144,66 @@ The default build configuration allows the device to be re-flashed with the `ato
 
 The 20 second default timeout for a USB serial connection can be changed using option `AVM_USB_WAIT_SECONDS`.  The device can also be configured to wait indefinitely for a serial connection using the option `AVM_WAIT_FOR_USB_CONNECT=on`.
 
+### Optional nonvolatile settings on RP2
+
+`AVM_RP2_NVS` defaults to `OFF`. To use the `pico:nvs_*` functions, rebuild the RP2 firmware with one of these CMake configurations and update `atomvmlib-rp2.avm`:
+
+* `-DAVM_RP2_NVS=PLAINTEXT` on RP2040 or RP2350 stores settings with a checksum. Anyone who reads the flash can read these values.
+* `-DAVM_RP2_NVS=OTP -DAVM_RP2_NVS_OTP_PAGE=16` on RP2350 encrypts and authenticates each snapshot with AES-256-GCM. Page 16 is an example, not a default. Choose an unused page from 3 through 60 after checking the board's OTP allocation.
+
+Both modes reserve the last 8 KiB of `PICO_FLASH_SIZE_BYTES`. Check that the board configuration matches the device before enabling NVS. Start with both sectors erased. Keep application and JIT data below this boundary. For a 2 MiB Pico the application at `0x10180000` can occupy 504 KiB; for a 4 MiB Pico 2 it can occupy 2552 KiB. External flashing tools and full-chip erases can overwrite settings. Back up settings before changing modes, keys or flash layouts. There is no automatic migration.
+
+```erlang
+ok = pico:nvs_put_binary(settings, name, <<"sensor-1">>),
+{ok, <<"sensor-1">>} = pico:nvs_fetch_binary(settings, name),
+ok = pico:nvs_erase_key(settings, name).
+```
+
+The two sectors hold eight successive snapshots, not eight independent stores. All live entries together can use 980 bytes, including four bytes per entry and the UTF-8 bytes of each namespace and key. Unchanged writes do not consume a snapshot. Use this for infrequently updated configuration. Erasing a key or namespace does not physically scrub older snapshots.
+
+#### Provisioning an RP2350 NVS key
+
+AtomVM only reads OTP. Selecting a page does not program or lock it. This example uses Python 3 on a trusted host to generate a unique key for one Pico 2 or Pico 2 W, then [picotool 2.3.1](https://github.com/raspberrypi/picotool/tree/2.3.1) to store it on the board. It assumes `-DAVM_RP2_NVS=OTP -DAVM_RP2_NVS_OTP_PAGE=16` and a dedicated, unused page 16.
+
+Connect only the intended board over USB while holding BOOTSEL. Check the board's OTP allocation and permissions first. In a private terminal without session logging, inspect the page before generating a key. This command displays raw contents, so do not run it on a provisioned page.
+
+```sh
+page=16
+picotool otp get -r "${page}:"
+```
+
+**Stop unless all 64 rows are readable and zero and the page is available for your use.** In the same shell, create the record in a private temporary directory outside the source tree. Use a RAM-backed or encrypted temporary filesystem. Run this once per device; never reuse the file for another board.
+
+```sh
+keydir=$(mktemp -d) && python3 - "$keydir/nvs.bin" <<'PY'
+import hashlib
+import secrets
+import sys
+
+key = secrets.token_bytes(32)
+with open(sys.argv[1], "xb") as out:
+    out.write(key + hashlib.sha256(key).digest())
+PY
+```
+
+**The next command permanently programs OTP.** Check that generation succeeded, the same board is connected and `page` still matches the firmware. The start row is the page number times 64. Use `-e` for two bytes per ECC row, low byte first. On page 16 the key occupies rows 1024–1039 and its SHA-256 digest occupies rows 1040–1055.
+
+```sh
+test "$page" = 16 && test "$(wc -c < "$keydir/nvs.bin")" -eq 64 &&
+    picotool otp load -e -s "$((page * 64))" "$keydir/nvs.bin"
+```
+
+Wait for `Verified OK` from picotool's readback. If verification fails, stop and investigate before attempting any further OTP writes. Do not generate a replacement key for a partially written page. After success, remove the host copy and reboot the board. File deletion does not guarantee secure erasure.
+
+```sh
+rm "$keydir/nvs.bin" && rmdir "$keydir"
+picotool reboot
+```
+
+The digest detects incomplete programming. Blank, inaccessible or incomplete records return `{error, key_unavailable}`. A wrong key, invalid payload or incompatible format returns `{error, corrupt}`. There is no plaintext fallback.
+
+OTP programming is irreversible. Check the [RP2350 security guide](https://pip-assets.raspberrypi.com/categories/1214-rp2350/documents/RP-009377-WP-1-Understanding%20RP2350_s%20security%20features.pdf) before provisioning. Keep the page readable by the firmware, protect it against unauthorized reads and writes, and restrict debug and BOOTSEL access. Encryption protects against reading external flash alone. It does not prevent rollback, protect against code running on the device or authenticate separately flashed AVM packs. Any application running on this VM can call the NVS functions.
+
 ### libAtomVM build steps for RP2
 
 Build of standard libraries is part of the generic unix build.

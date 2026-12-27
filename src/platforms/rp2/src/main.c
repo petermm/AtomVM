@@ -87,7 +87,7 @@ static int app_main()
 
     uint32_t main_avm_size = 0;
     uint32_t lib_avm_size = 0;
-    if (!avmpack_is_valid(MAIN_AVM, RP2_XIP_CS0_END - (uintptr_t) MAIN_AVM)) {
+    if (!avmpack_is_valid(MAIN_AVM, RP2_AVM_END - (uintptr_t) MAIN_AVM)) {
         sleep_ms(5000);
         fprintf(stderr, "No application loaded. Please flash your application to get started.\n");
         if (avmpack_compute_size(LIB_AVM, (uintptr_t) MAIN_AVM - (uintptr_t) LIB_AVM,
@@ -96,7 +96,7 @@ static int app_main()
         }
         AVM_ABORT();
     }
-    if (!avmpack_compute_size(MAIN_AVM, RP2_XIP_CS0_END - (uintptr_t) MAIN_AVM, &main_avm_size)) {
+    if (!avmpack_compute_size(MAIN_AVM, RP2_AVM_END - (uintptr_t) MAIN_AVM, &main_avm_size)) {
         sleep_ms(5000);
         fprintf(stderr, "main.avm is truncated or corrupt. Please flash your application.\n");
         AVM_ABORT();

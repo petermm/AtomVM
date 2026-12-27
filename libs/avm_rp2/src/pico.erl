@@ -32,6 +32,11 @@
     reset_reason/0,
     persistent_set_binary/1,
     persistent_get_binary/0,
+    nvs_fetch_binary/2,
+    nvs_get_binary/2, nvs_get_binary/3,
+    nvs_put_binary/3,
+    nvs_erase_key/2,
+    nvs_erase_all/1,
     rtc_set_datetime/1,
     cyw43_arch_gpio_get/1,
     cyw43_arch_gpio_put/2
@@ -61,7 +66,7 @@ reset_reason() ->
 
 %% @doc Replace the binary retained across deep sleep. The maximum size is
 %% 4096 bytes. Larger binaries and non-binary values raise badarg.
-%% RP2350 retains SRAM0 when the flash-backed JIT is enabled.
+%% RP2350 retains SRAM0 when NVS or the flash-backed JIT is enabled.
 %% Other RP2350 builds retain only XIP SRAM.
 -spec persistent_set_binary(binary()) -> ok.
 persistent_set_binary(_Data) ->
@@ -71,6 +76,45 @@ persistent_set_binary(_Data) ->
 %% or lost on a reset other than a deep-sleep wake. No flash is written.
 -spec persistent_get_binary() -> binary() | undefined.
 persistent_get_binary() ->
+    erlang:nif_error(undefined).
+
+%% @doc Read a binary from flash. Requires AVM_RP2_NVS=PLAINTEXT or OTP.
+%% Namespace and key are atoms of at most 255 UTF-8 bytes each.
+-spec nvs_fetch_binary(atom(), atom()) -> {ok, binary()} | {error, atom()}.
+nvs_fetch_binary(_Namespace, _Key) ->
+    erlang:nif_error(undefined).
+
+%% @doc Return undefined for a missing key. Throw other storage errors.
+-spec nvs_get_binary(atom(), atom()) -> binary() | undefined.
+nvs_get_binary(Namespace, Key) ->
+    case pico:nvs_fetch_binary(Namespace, Key) of
+        {ok, Value} -> Value;
+        {error, not_found} -> undefined;
+        {error, Reason} -> throw(Reason)
+    end.
+
+%% @doc Return Default only if the key is missing.
+-spec nvs_get_binary(atom(), atom(), binary()) -> binary().
+nvs_get_binary(Namespace, Key, Default) when is_binary(Default) ->
+    case nvs_get_binary(Namespace, Key) of
+        undefined -> Default;
+        Value -> Value
+    end.
+
+%% @doc Store or replace a binary. All entries share 980 bytes, including
+%% namespace and key bytes and four bytes per entry. Intended for settings.
+-spec nvs_put_binary(atom(), atom(), binary()) -> ok | {error, atom()}.
+nvs_put_binary(_Namespace, _Key, _Value) ->
+    erlang:nif_error(undefined).
+
+%% @doc Remove a key if present. Older snapshots may remain in flash.
+-spec nvs_erase_key(atom(), atom()) -> ok | {error, atom()}.
+nvs_erase_key(_Namespace, _Key) ->
+    erlang:nif_error(undefined).
+
+%% @doc Remove all keys in one namespace, leaving other namespaces intact.
+-spec nvs_erase_all(atom()) -> ok | {error, atom()}.
+nvs_erase_all(_Namespace) ->
     erlang:nif_error(undefined).
 
 %%-----------------------------------------------------------------------------
