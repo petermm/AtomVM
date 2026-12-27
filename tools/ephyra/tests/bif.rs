@@ -7271,6 +7271,40 @@ fn code_get_object_code_reports_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn term_to_binary_rejects_invalid_options() {
+    let call = |option: CompareTerm| {
+        BifCall::new(
+            "erlang:term_to_binary/2",
+            vec![
+                int(1),
+                BifArg::Term(list(vec![option], CompareTerm::Nil)),
+            ],
+        )
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(CompareTerm::Tuple(vec![
+                atom("minor_version"),
+                atom("bad"),
+            ])),
+            call(atom("bogus")),
+            call(CompareTerm::Tuple(vec![atom("unknown"), CompareTerm::Int(1)])),
+        ],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
