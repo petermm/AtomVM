@@ -1,0 +1,112 @@
+%% This file is part of AtomVM.
+%% Copyright 2026 Peter Madsen-Mygdal <petermm@gmail.com>
+%% SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+
+%% @doc Runtime PIO v0 state machines. Requires AVM_RP2_PIO. Use trusted programs only.
+-module(pio).
+-export([open/2, enable/1, disable/1, restart/1, close/1, info/1, put/2, get/1]).
+-export([open_nif/3, command/2]).
+-export_type([sm/0]).
+-opaque sm() :: reference().
+-type result() :: ok | {error, atom()}.
+
+-spec open(map(), map()) -> {ok, sm()} | {error, atom()}.
+open(
+    #{
+        code := Code,
+        version := 0,
+        origin := auto,
+        wrap := {Start, End},
+        side_set := {Bits, Mode, Dest}
+    },
+    #{clock_hz := Hz} = Opts
+) ->
+    try
+        {Out, OutN} = group(out_pins, Opts),
+        {Set, SetN} = group(set_pins, Opts),
+        {InRight, Push} = shift(maps:get(in_shift, Opts, {right, manual})),
+        {OutRight, Pull} = shift(maps:get(out_shift, Opts, {right, manual})),
+        Join =
+            case maps:get(fifo_join, Opts, none) of
+                none -> 0;
+                tx -> 1;
+                rx -> 2
+            end,
+        Side =
+            case Bits of
+                0 -> 0;
+                _ -> maps:get(side_set_base, Opts)
+            end,
+        Outputs = outputs(maps:get(outputs, Opts, []), 0),
+        Config =
+            {Hz, Start, End, Bits, flag(Mode, optional, required), flag(Dest, pindirs, pins), Side,
+                Out, OutN, Set, SetN, pin(in_base, Opts), pin(jmp_pin, Opts), InRight, Push,
+                OutRight, Pull, Join, flag(maps:get(enabled, Opts, false), true, false)},
+        ?MODULE:open_nif(Code, Config, Outputs)
+    catch
+        error:out_of_memory -> error(out_of_memory);
+        error:undefined -> error(undefined);
+        error:_ -> {error, badarg}
+    end;
+open(_, _) ->
+    {error, badarg}.
+
+group(Key, Opts) ->
+    case maps:find(Key, Opts) of
+        error -> {0, 0};
+        {ok, {Base, N}} when is_integer(N), N > 0 -> {Base, N}
+    end.
+
+pin(Key, Opts) ->
+    case maps:find(Key, Opts) of
+        error -> 255;
+        {ok, P} when is_integer(P), P >= 0, P < 48 -> P
+    end.
+
+flag(A, A, _) -> 1;
+flag(B, _, B) -> 0.
+
+shift({Direction, manual}) ->
+    {flag(Direction, right, left), 0};
+shift({Direction, {auto, N}}) when is_integer(N), N > 0, N =< 32 ->
+    {flag(Direction, right, left), N}.
+
+outputs([], Mask) ->
+    Mask;
+outputs([{Base, N} | Rest], Mask) when
+    is_integer(Base), Base >= 0, is_integer(N), N > 0, Base + N =< 48
+->
+    outputs(Rest, Mask bor (((1 bsl N) - 1) bsl Base)).
+
+-spec enable(sm()) -> result().
+enable(SM) -> ?MODULE:command(SM, enable).
+-spec disable(sm()) -> result().
+disable(SM) -> ?MODULE:command(SM, disable).
+-spec restart(sm()) -> result().
+restart(SM) -> ?MODULE:command(SM, restart).
+-spec close(sm()) -> result().
+close(SM) -> ?MODULE:command(SM, close).
+-spec put(sm(), 0..16#FFFFFFFF) -> result().
+put(SM, Word) when is_integer(Word), Word >= 0, Word =< 16#FFFFFFFF -> ?MODULE:command(SM, Word);
+put(_, _) -> error(badarg).
+-spec get(sm()) -> {ok, non_neg_integer()} | {error, atom()}.
+get(SM) -> ?MODULE:command(SM, get).
+-spec info(sm()) -> map() | {error, atom()}.
+info(SM) ->
+    case ?MODULE:command(SM, info) of
+        {Block, Index, Offset, Hz, Enabled, Tx, Rx} ->
+            #{
+                block => Block,
+                sm => Index,
+                offset => Offset,
+                clock_hz => Hz,
+                enabled => Enabled,
+                tx_level => Tx,
+                rx_level => Rx
+            };
+        Error ->
+            Error
+    end.
+
+open_nif(_, _, _) -> erlang:nif_error(undefined).
+command(_, _) -> erlang:nif_error(undefined).

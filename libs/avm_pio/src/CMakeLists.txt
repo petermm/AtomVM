@@ -7,7 +7,7 @@ project(avm_pio)
 include(BuildErlang)
 include(../../../version.cmake)
 
-pack_archive(avm_pio ERLC_FLAGS +warnings_as_errors MODULES pio_asm)
+pack_archive(avm_pio ERLC_FLAGS +warnings_as_errors MODULES pio pio_asm)
 
 set(AVM_PIO_DEST lib/atomvm/lib/avm_pio-${ATOMVM_BASE_VERSION})
 install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/beams/

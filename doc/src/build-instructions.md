@@ -1161,7 +1161,13 @@ Use `rising`, `falling` or `both` for edges. `high` and `low` also report an alr
 
 ### Optional programmable I/O on RP2
 
-Build `avm_pio` on the host to assemble PIO v0 programs with `pio_asm:assemble/1`.
+Configure the RP2 firmware with `-DAVM_RP2_PIO=ON` (default `OFF`). Building `AtomVM` then compiles the native driver and produces `libs/avm_pio/src/avm_pio.avm` in the RP2 build directory. This requires Erlang and rebar3.
+
+The shared `atomvmlib-rp2.avm` contains no PIO modules. Pack `avm_pio.avm` with your application. For a standalone application, run these commands with `build` pointing to the PIO-enabled RP2 build and `main.beam` in the current directory:
+
+```sh
+build/tools/packbeam/packbeam create main.avm main.beam build/libs/avm_pio/src/avm_pio.avm
+```
 
 #### Low-level PIO assembly
 
@@ -1171,10 +1177,18 @@ Use `pio_asm` for custom instructions, multiple pins or sub-microsecond timing. 
 {ok, Blink} = pio_asm:assemble([
     {{set, pins, 1}, none, 24},
     {{set, pins, 0}, none, 24}
-]).
+]),
+{ok, SM} = pio:open(Blink, #{clock_hz => 5000, set_pins => {6, 1}, outputs => [{6, 1}]}),
+ok = pio:enable(SM),
+timer:sleep(1000),
+ok = pio:close(SM).
 ```
 
 Use 1–32 PIO v0 instructions. Write `nop`, `pull`, `push` or tuples such as `{in, pins, 8}`, `{out, x, 1}`, `{mov, isr, osr}`, `{wait, 1, gpio, 6}`, `{irq, clear, 1}` and `{jmp, not_x, done}`. Define `{label, done}` anywhere before the target instruction. `wrap_target` and `wrap` enclose the repeating part. `{side_set, Bits}` reserves mandatory side-set bits; `{side_set, Bits, optional, pins}` reserves an extra enable bit. Decorate an instruction as `{Instruction, SideValueOrNone, ExtraCycles}`. Side-set and delay share five bits. Errors report a one-based source item index.
+
+`pio:open/2` requires `clock_hz`. Map `set_pins` and `out_pins` as `{Base, Count}`, and `in_base`, `jmp_pin` and `side_set_base` as GPIO numbers. Pins start as inputs unless listed in `outputs`. Choose `{left | right, manual | {auto, 1..32}}` for `in_shift` and `out_shift` (default right, manual). Set `fifo_join` to `none`, `tx` or `rx`. Use only trusted programs and unused pins. PIO instructions can access pins beyond the declared mappings. Do not reconfigure these pins through other drivers.
+
+The machine starts disabled unless `enabled => true`. `pio:disable/1` pauses it. `pio:restart/1` clears FIFOs and shift counters and leaves it disabled at entry. `pio:info/1` reports the actual clock, allocation and FIFO levels. `pio:put/2` and `pio:get/1` transfer unsigned 32-bit words without waiting; they report `full`, `empty` or `disabled` in error tuples. Close promptly to release the pins, machine and program rather than waiting for garbage collection.
 
 ### Optional PWM outputs on RP2
 

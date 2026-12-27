@@ -87,7 +87,10 @@ if (PICO_RP2040)
 endif()
 
 if (AVM_RP2_PIO)
+    target_sources(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE piodriver.c)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_PIO)
+    target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC hardware_pio)
+    target_link_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC "SHELL:-Wl,-u -Wl,pio_nif")
 endif()
 
 if (AVM_RP2_PWM)

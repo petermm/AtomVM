@@ -223,6 +223,12 @@ TEST_CASE(test_pio_asm)
     term ret_value = avm_test_case("test_pio_asm.beam");
     TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
 }
+
+TEST_CASE(test_pio)
+{
+    term ret_value = avm_test_case("test_pio.beam");
+    TEST_ASSERT_EQUAL_INT(OK_ATOM, ret_value);
+}
 #endif
 
 #ifdef AVM_RP2_PWM
