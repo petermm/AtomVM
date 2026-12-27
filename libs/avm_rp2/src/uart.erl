@@ -54,6 +54,7 @@
     open/1, open/2,
     close/1,
     read/1, read/2,
+    set_active/2,
     write/2
 ]).
 
@@ -81,6 +82,7 @@
 -type pin() :: non_neg_integer().
 -type freq_hz() :: non_neg_integer().
 -type peripheral() :: 0 | 1.
+-type active() :: boolean() | once.
 -type param() ::
     {tx, pin()}
     | {rx, pin()}
@@ -91,6 +93,7 @@
     | {stop_bits, 1 | 2}
     | {parity, none | even | odd}
     | {flow_control, none | hardware}
+    | {active, active()}
     | {peripheral, peripheral() | string() | binary()}.
 -type params() :: [param()].
 -type uart_resource() :: reference().
@@ -144,6 +147,7 @@ open(Name, Params) ->
 %%              <li>`{stop_bits, 1 | 2}' - stop bits (default: 1)</li>
 %%              <li>`{parity, none | even | odd}' - parity (default: none)</li>
 %%              <li>`{flow_control, none | hardware}' - flow control (default: none)</li>
+%%              <li>`{active, false | true | once}' - see {@link set_active/2} (default: false)</li>
 %%              <li>`{peripheral, 0 | 1 | "UART0" | "UART1"}' - UART peripheral (default: 0)</li>
 %%          </ul>
 %% @end
@@ -161,6 +165,8 @@ open(Params) ->
     StopBits = proplists:get_value(stop_bits, Params, ?DEFAULT_STOP_BITS),
     Parity = proplists:get_value(parity, Params, ?DEFAULT_PARITY),
     FlowControl = proplists:get_value(flow_control, Params, ?DEFAULT_FLOW_CONTROL),
+    Active = proplists:get_value(active, Params, false),
+    (is_boolean(Active) orelse Active =:= once) orelse error(badarg),
     PeripheralParam = proplists:get_value(peripheral, Params, ?DEFAULT_PERIPHERAL),
     Peripheral = normalize_peripheral(PeripheralParam),
     gpio:set_function(TX, uart),
@@ -182,7 +188,21 @@ open(Params) ->
             ok
     end,
     ok = ?MODULE:enable_rx(Resource),
-    spawn_link(fun() -> loop(Resource) end).
+    Owner = self(),
+    spawn_link(fun() ->
+        Monitor = monitor(process, Owner),
+        loop(Resource, Owner, Monitor, deliver(Resource, Owner, Active))
+    end).
+
+%% @doc Only the opener can change delivery mode. `true' sends the opener
+%% `{uart, UART, Binary}' messages. `once' sends one chunk and switches back
+%% to passive reads. Use `once' for backpressure. While active, reads return
+%% `{error, active}'. Disabling delivery leaves already sent messages intact.
+-spec set_active(uart(), active()) -> ok | {error, not_owner}.
+set_active(Pid, Mode) when is_boolean(Mode); Mode =:= once ->
+    call(Pid, {active, Mode});
+set_active(_, _) ->
+    error(badarg).
 
 %%-----------------------------------------------------------------------------
 %% @param   UART UART handle created via `open/1'
@@ -453,41 +473,74 @@ call(Pid, Request) ->
     end.
 
 %% @private
-loop(Resource) ->
+loop(Resource, Owner, Monitor, Active) ->
+    % Recover from a lost IRQ notification if the platform queue overflows.
+    Retry =
+        case Active of
+            false -> infinity;
+            _ -> 100
+        end,
     receive
+        {'DOWN', Monitor, process, Owner, _} when Active =/= false ->
+            ?MODULE:deinit(Resource);
         uart_ready ->
-            % An interrupt raced with a timeout. The bytes remain buffered.
-            loop(Resource);
-        {From, Ref, Request} ->
-            case handle_request(Resource, Request) of
-                {reply, Reply, stop} ->
-                    From ! {Ref, Reply};
-                {reply, Reply} ->
-                    From ! {Ref, Reply},
-                    loop(Resource)
-            end
+            loop(Resource, Owner, Monitor, deliver(Resource, Owner, Active));
+        {Owner, Ref, {active, Mode}} ->
+            Owner ! {Ref, ok},
+            loop(Resource, Owner, Monitor, deliver(Resource, Owner, Mode));
+        {From, Ref, {active, _}} ->
+            From ! {Ref, {error, not_owner}},
+            loop(Resource, Owner, Monitor, Active);
+        {From, Ref, close} ->
+            ?MODULE:deinit(Resource),
+            From ! {Ref, ok};
+        {From, Ref, {write, Data}} ->
+            Next = write_pending(Resource, erlang:iolist_to_binary(Data), 0, Owner, Active),
+            From ! {Ref, ok},
+            loop(Resource, Owner, Monitor, Next);
+        {From, Ref, Request} when Request =:= read; element(1, Request) =:= read ->
+            Reply =
+                case {Active, Request} of
+                    {false, read} ->
+                        ?MODULE:read_buffer(Resource, false);
+                    {false, {read, Timeout}} ->
+                        read_until(Resource, erlang:monotonic_time(millisecond) + Timeout);
+                    _ ->
+                        {error, active}
+                end,
+            From ! {Ref, Reply},
+            loop(Resource, Owner, Monitor, Active)
+    after Retry ->
+        loop(Resource, Owner, Monitor, deliver(Resource, Owner, Active))
     end.
 
 %% @private
-handle_request(Resource, close) ->
-    ?MODULE:deinit(Resource),
-    {reply, ok, stop};
-handle_request(Resource, read) ->
-    {reply, ?MODULE:read_buffer(Resource, false)};
-handle_request(Resource, {read, Timeout}) ->
-    {reply, read_until(Resource, erlang:monotonic_time(millisecond) + Timeout)};
-handle_request(Resource, {write, Data}) ->
-    write_pending(Resource, erlang:iolist_to_binary(Data), 0),
-    {reply, ok}.
+deliver(_Resource, _Owner, false) ->
+    false;
+deliver(Resource, Owner, Active) ->
+    case ?MODULE:read_buffer(Resource, true) of
+        wait ->
+            Active;
+        {ok, Data} ->
+            Owner ! {uart, self(), Data},
+            case Active of
+                once ->
+                    false;
+                true ->
+                    % Re-arm after giving queued calls a chance to run.
+                    self() ! uart_ready,
+                    true
+            end
+    end.
 
 %% @private
 write_available(_Resource, _Data, _Offset) ->
     erlang:nif_error(undefined).
 
 %% @private
-write_pending(_Resource, Data, Offset) when Offset =:= byte_size(Data) ->
-    ok;
-write_pending(Resource, Data, Offset) ->
+write_pending(_Resource, Data, Offset, _Owner, Active) when Offset =:= byte_size(Data) ->
+    Active;
+write_pending(Resource, Data, Offset, Owner, Active) ->
     case ?MODULE:write_available(Resource, Data, Offset) of
         0 ->
             % Retry if the platform event queue dropped the interrupt.
@@ -495,9 +548,9 @@ write_pending(Resource, Data, Offset) ->
                 uart_ready -> ok
             after 10 -> ok
             end,
-            write_pending(Resource, Data, Offset);
+            write_pending(Resource, Data, Offset, Owner, deliver(Resource, Owner, Active));
         Sent ->
-            write_pending(Resource, Data, Offset + Sent)
+            write_pending(Resource, Data, Offset + Sent, Owner, Active)
     end.
 
 %% @private

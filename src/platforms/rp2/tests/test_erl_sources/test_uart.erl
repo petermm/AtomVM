@@ -18,6 +18,18 @@ start() ->
     Start = erlang:monotonic_time(millisecond),
     {error, timeout} = uart:read(UART, 20),
     true = erlang:monotonic_time(millisecond) - Start >= 19,
+    ok = uart:set_active(UART, once),
+    {error, active} = uart:read(UART),
+    Parent = self(),
+    spawn_link(fun() -> Parent ! uart:set_active(UART, false) end),
+    receive
+        {error, not_owner} -> ok
+    after 500 -> error(timeout)
+    end,
+    ok = uart:set_active(UART, true),
+    {error, active} = uart:read(UART, 10),
+    ok = uart:set_active(UART, false),
+    {error, timeout} = uart:read(UART),
     ok = uart:write(UART, <<>>),
     ok = uart:write(UART, [<<0>>, lists:seq(1, 64), <<255>>]),
     ok = uart:close(UART),
