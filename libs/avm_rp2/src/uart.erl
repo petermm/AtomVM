@@ -39,11 +39,15 @@
 %% {@link open/1}, {@link open/2}, {@link close/1},
 %% {@link read/1}, {@link read/2}, {@link write/2}.
 %% {@link open/1} handles pin setup automatically.
+%% Incoming bytes are buffered by interrupts (256 bytes per open UART).
+%% Read regularly or use hardware flow control to avoid FIFO overruns.
 %% @end
 %%-----------------------------------------------------------------------------
 -module(uart).
 
 -behaviour(uart_hal).
+
+-export([enable_rx/1, read_buffer/2]).
 
 %% High-level API (uart_hal behaviour)
 -export([
@@ -177,6 +181,7 @@ open(Params) ->
         none ->
             ok
     end,
+    ok = ?MODULE:enable_rx(Resource),
     spawn_link(fun() -> loop(Resource) end).
 
 %%-----------------------------------------------------------------------------
@@ -192,7 +197,7 @@ close(Pid) ->
 %%-----------------------------------------------------------------------------
 %% @param   UART UART handle created via `open/1'
 %% @returns `{ok, Data}' or `{error, timeout}'
-%% @doc     Read currently available data from the UART FIFO.
+%% @doc     Read up to 256 currently available bytes.
 %%
 %%          Returns `{error, timeout}' immediately if no data is available.
 %% @end
@@ -208,11 +213,10 @@ read(Pid) ->
 %% @doc     Read data from the UART with a timeout.
 %%
 %%          Waits up to `Timeout' milliseconds for data to become available.
-%%          Once data arrives, reads all currently available bytes from the
-%%          FIFO.
+%%          Once data arrives, reads up to 256 currently available bytes.
 %% @end
 %%-----------------------------------------------------------------------------
--spec read(UART :: uart(), Timeout :: pos_integer()) ->
+-spec read(UART :: uart(), Timeout :: non_neg_integer()) ->
     {ok, binary()} | {error, Reason :: term()}.
 read(Pid, Timeout) ->
     call(Pid, {read, Timeout}).
@@ -449,6 +453,9 @@ call(Pid, Request) ->
 %% @private
 loop(Resource) ->
     receive
+        uart_ready ->
+            % An interrupt raced with a timeout. The bytes remain buffered.
+            loop(Resource);
         {From, Ref, Request} ->
             case handle_request(Resource, Request) of
                 {reply, Reply, stop} ->
@@ -464,51 +471,34 @@ handle_request(Resource, close) ->
     ?MODULE:deinit(Resource),
     {reply, ok, stop};
 handle_request(Resource, read) ->
-    case ?MODULE:is_readable(Resource) of
-        true ->
-            Data = read_available(Resource),
-            {reply, {ok, Data}};
-        false ->
-            {reply, {error, timeout}}
-    end;
+    {reply, ?MODULE:read_buffer(Resource, false)};
 handle_request(Resource, {read, Timeout}) ->
-    Deadline = erlang:system_time(millisecond) + Timeout,
-    case poll_readable(Resource, Deadline) of
-        true ->
-            Data = read_available(Resource),
-            {reply, {ok, Data}};
-        false ->
-            {reply, {error, timeout}}
-    end;
+    {reply, read_until(Resource, erlang:monotonic_time(millisecond) + Timeout)};
 handle_request(Resource, {write, Data}) ->
     Bin = erlang:iolist_to_binary(Data),
     ?MODULE:write_blocking(Resource, Bin),
     {reply, ok}.
 
 %% @private
-read_available(Resource) ->
-    read_available(Resource, []).
+enable_rx(_Resource) ->
+    erlang:nif_error(undefined).
 
 %% @private
-read_available(Resource, Acc) ->
-    {ok, Byte} = ?MODULE:read_blocking(Resource, 1),
-    case ?MODULE:is_readable(Resource) of
-        true ->
-            read_available(Resource, [Byte | Acc]);
-        false ->
-            erlang:iolist_to_binary(lists:reverse([Byte | Acc]))
-    end.
+read_buffer(_Resource, _Wait) ->
+    erlang:nif_error(undefined).
 
 %% @private
-poll_readable(Resource, Deadline) ->
-    case ?MODULE:is_readable_within_us(Resource, 1000) of
-        true ->
-            true;
-        false ->
-            case erlang:system_time(millisecond) >= Deadline of
-                true -> false;
-                false -> poll_readable(Resource, Deadline)
-            end
+read_until(Resource, Deadline) ->
+    case ?MODULE:read_buffer(Resource, true) of
+        wait ->
+            Remaining = max(0, Deadline - erlang:monotonic_time(millisecond)),
+            receive
+                uart_ready -> read_until(Resource, Deadline)
+            after Remaining ->
+                ?MODULE:read_buffer(Resource, false)
+            end;
+        Result ->
+            Result
     end.
 
 %% @private

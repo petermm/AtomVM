@@ -1,0 +1,23 @@
+%
+% This file is part of AtomVM.
+%
+% Copyright 2026 Peter Madsen-Mygdal <petermm@gmail.com>
+%
+% SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+%
+
+-module(test_uart).
+-export([start/0]).
+
+start() ->
+    % Keep an unconnected RX pin at the UART idle level.
+    ok = gpio:set_pin_pull(5, up),
+    UART = uart:open("UART1", [{tx, 4}, {rx, 5}]),
+    {error, timeout} = uart:read(UART),
+    {error, timeout} = uart:read(UART, 0),
+    Start = erlang:monotonic_time(millisecond),
+    {error, timeout} = uart:read(UART, 20),
+    true = erlang:monotonic_time(millisecond) - Start >= 19,
+    ok = uart:close(UART),
+    ok = gpio:deinit(4),
+    ok = gpio:deinit(5).

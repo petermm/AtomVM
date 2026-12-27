@@ -20,9 +20,12 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include <hardware/irq.h>
 #include <hardware/uart.h>
+#include <pico/critical_section.h>
 
 #include "context.h"
 #include "defaultatoms.h"
@@ -38,14 +41,102 @@
 // #define ENABLE_TRACE
 #include "trace.h"
 
-#define NUM_UART_INSTANCES 2
+#define RX_BUFFER_SIZE 256
 
 static ErlNifResourceType *uart_resource_type;
+
+struct UARTReceiver
+{
+    int32_t waiter;
+    size_t count;
+    uint8_t bytes[RX_BUFFER_SIZE];
+};
 
 struct UARTResource
 {
     uart_inst_t *uart_inst;
+    struct UARTReceiver *rx;
 };
+
+static struct
+{
+    GlobalContext *global;
+    critical_section_t lock;
+    struct UARTResource *owners[NUM_UARTS];
+    bool installed[NUM_UARTS];
+    queue_t queue;
+    EventListener listener;
+} serial;
+
+static void drain_fifo(uart_inst_t *inst, struct UARTReceiver *rx)
+{
+    while (rx->count < RX_BUFFER_SIZE && uart_is_readable(inst)) {
+        rx->bytes[rx->count++] = uart_get_hw(inst)->dr;
+    }
+}
+
+static void uart_rx_irq(uint index)
+{
+    int32_t waiter = INVALID_PROCESS_ID;
+    critical_section_enter_blocking(&serial.lock);
+    struct UARTResource *owner = serial.owners[index];
+    if (owner && owner->rx) {
+        struct UARTReceiver *rx = owner->rx;
+        drain_fifo(owner->uart_inst, rx);
+        if (rx->count == RX_BUFFER_SIZE) {
+            // Leave further bytes in the FIFO so hardware RTS can apply backpressure.
+            uart_set_irqs_enabled(owner->uart_inst, false, false);
+        }
+        if (rx->count) {
+            waiter = rx->waiter;
+            rx->waiter = INVALID_PROCESS_ID;
+        }
+    }
+    critical_section_exit(&serial.lock);
+    if (waiter != INVALID_PROCESS_ID) {
+        sys_try_post_listener_event_from_isr(serial.global, &serial.queue, &waiter);
+    }
+}
+
+static void uart0_rx_irq(void)
+{
+    uart_rx_irq(0);
+}
+
+static void uart1_rx_irq(void)
+{
+    uart_rx_irq(1);
+}
+
+static const irq_handler_t handlers[NUM_UARTS] = { uart0_rx_irq, uart1_rx_irq };
+
+static EventListener *uart_events(GlobalContext *global, EventListener *listener)
+{
+    int32_t waiter;
+    while (queue_try_remove(listener->queue, &waiter)) {
+        globalcontext_send_message(global, waiter, globalcontext_make_atom(global, ATOM_STR("\xA", "uart_ready")));
+    }
+    return listener;
+}
+
+static bool close_uart(struct UARTResource *resource)
+{
+    critical_section_enter_blocking(&serial.lock);
+    uart_inst_t *inst = resource->uart_inst;
+    struct UARTReceiver *rx = resource->rx;
+    if (inst) {
+        if (rx) {
+            uart_set_irqs_enabled(inst, false, false);
+        }
+        uart_deinit(inst);
+        serial.owners[uart_get_index(inst)] = NULL;
+        resource->uart_inst = NULL;
+        resource->rx = NULL;
+    }
+    critical_section_exit(&serial.lock);
+    free(rx);
+    return inst != NULL;
+}
 
 static term create_pair(Context *ctx, term term1, term term2)
 {
@@ -72,8 +163,8 @@ static term nif_uart_init(Context *ctx, int argc, term argv[])
     VALIDATE_VALUE(argv[0], term_is_integer);
     VALIDATE_VALUE(argv[1], term_is_integer);
 
-    int peripheral = term_to_int(argv[0]);
-    if (UNLIKELY(peripheral < 0 || peripheral >= NUM_UART_INSTANCES)) {
+    uint peripheral = term_to_int(argv[0]);
+    if (UNLIKELY(peripheral >= NUM_UARTS)) {
         RAISE_ERROR(BADARG_ATOM);
     }
 
@@ -84,33 +175,26 @@ static term nif_uart_init(Context *ctx, int argc, term argv[])
     uint baudrate = (uint) baudrate_val;
     uart_inst_t *inst = uart_get_instance((uint) peripheral);
 
-    if (UNLIKELY(uart_is_enabled(inst))) {
-        RAISE_ERROR(BADARG_ATOM);
+    if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_RESOURCE_SIZE + 2 * TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-
-    uint actual_baudrate = uart_init(inst, baudrate);
-
     struct UARTResource *rsrc_obj = enif_alloc_resource(uart_resource_type, sizeof(struct UARTResource));
     if (IS_NULL_PTR(rsrc_obj)) {
-        uart_deinit(inst);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    rsrc_obj->uart_inst = inst;
-
-    if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_RESOURCE_SIZE) != MEMORY_GC_OK)) {
-        uart_deinit(inst);
+    *rsrc_obj = (struct UARTResource){ 0 };
+    critical_section_enter_blocking(&serial.lock);
+    if (serial.owners[peripheral] || uart_is_enabled(inst)) {
+        critical_section_exit(&serial.lock);
         enif_release_resource(rsrc_obj);
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        RAISE_ERROR(BADARG_ATOM);
     }
+    serial.owners[peripheral] = rsrc_obj;
+    rsrc_obj->uart_inst = inst;
+    critical_section_exit(&serial.lock);
+    uint actual_baudrate = uart_init(inst, baudrate);
     term obj = term_from_resource(rsrc_obj, &ctx->heap);
     enif_release_resource(rsrc_obj);
-
-    size_t requested_size = TUPLE_SIZE(2) + TUPLE_SIZE(2);
-    if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, 1, &obj, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        uart_deinit(rsrc_obj->uart_inst);
-        rsrc_obj->uart_inst = NULL;
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
 
     term inner = term_alloc_tuple(2, &ctx->heap);
     term_put_tuple_element(inner, 0, term_from_int28((int32_t) actual_baudrate));
@@ -128,13 +212,72 @@ static term nif_uart_deinit(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    if (IS_NULL_PTR(rsrc_obj->uart_inst)) {
+    if (!close_uart(rsrc_obj)) {
         RAISE_ERROR(BADARG_ATOM);
     }
-    uart_deinit(rsrc_obj->uart_inst);
-    rsrc_obj->uart_inst = NULL;
 
     return OK_ATOM;
+}
+
+static term nif_uart_enable_rx(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct UARTResource *resource;
+    if (!get_uart_resource(ctx, argv[0], &resource)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    struct UARTReceiver *rx = calloc(1, sizeof(struct UARTReceiver));
+    if (!rx) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    critical_section_enter_blocking(&serial.lock);
+    uart_inst_t *inst = resource->uart_inst;
+    if (!inst || resource->rx || !serial.installed[uart_get_index(inst)]) {
+        critical_section_exit(&serial.lock);
+        free(rx);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    resource->rx = rx;
+    uart_set_irqs_enabled(inst, true, false);
+    critical_section_exit(&serial.lock);
+    return OK_ATOM;
+}
+
+static term nif_uart_read_buffer(Context *ctx, int argc, term argv[])
+{
+    UNUSED(argc);
+    struct UARTResource *resource;
+    if (!get_uart_resource(ctx, argv[0], &resource) || (argv[1] != TRUE_ATOM && argv[1] != FALSE_ATOM)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    bool wait = argv[1] == TRUE_ATOM;
+    uint8_t bytes[RX_BUFFER_SIZE];
+    critical_section_enter_blocking(&serial.lock);
+    struct UARTReceiver *rx = resource->rx;
+    if (!rx) {
+        critical_section_exit(&serial.lock);
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    // Include bytes below the interrupt threshold and arm the waiter atomically.
+    drain_fifo(resource->uart_inst, rx);
+    size_t count = rx->count;
+    rx->waiter = !count && wait ? ctx->process_id : INVALID_PROCESS_ID;
+    memcpy(bytes, rx->bytes, count);
+    rx->count = 0;
+    if (count == RX_BUFFER_SIZE) {
+        uart_set_irqs_enabled(resource->uart_inst, true, false);
+    }
+    critical_section_exit(&serial.lock);
+    if (!count && wait) {
+        return globalcontext_make_atom(ctx->global, ATOM_STR("\x4", "wait"));
+    }
+    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2) + term_binary_heap_size(count)) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+    if (!count) {
+        return create_pair(ctx, ERROR_ATOM, TIMEOUT_ATOM);
+    }
+    return create_pair(ctx, OK_ATOM, term_from_literal_binary(bytes, count, &ctx->heap, ctx->global));
 }
 
 static term nif_uart_set_baudrate(Context *ctx, int argc, term argv[])
@@ -478,8 +621,7 @@ static void uart_resource_dtor(ErlNifEnv *caller_env, void *obj)
     UNUSED(caller_env);
     struct UARTResource *rsrc_obj = (struct UARTResource *) obj;
     if (!IS_NULL_PTR(rsrc_obj->uart_inst)) {
-        uart_deinit(rsrc_obj->uart_inst);
-        rsrc_obj->uart_inst = NULL;
+        close_uart(rsrc_obj);
     }
 }
 
@@ -494,6 +636,14 @@ static const ErlNifResourceTypeInit UARTResourceTypeInit = {
 static const struct Nif uart_init_nif = {
     .base.type = NIFFunctionType,
     .nif_ptr = nif_uart_init
+};
+static const struct Nif uart_enable_rx_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_uart_enable_rx
+};
+static const struct Nif uart_read_buffer_nif = {
+    .base.type = NIFFunctionType,
+    .nif_ptr = nif_uart_read_buffer
 };
 static const struct Nif uart_deinit_nif = {
     .base.type = NIFFunctionType,
@@ -565,6 +715,41 @@ static void uart_nif_init(GlobalContext *global)
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, global);
     uart_resource_type = enif_init_resource_type(&env, "uart_resource", &UARTResourceTypeInit, ERL_NIF_RT_CREATE, NULL);
+    serial.global = global;
+    critical_section_init(&serial.lock);
+    if (!queue_init(&serial.queue, sizeof(int32_t), EVENT_QUEUE_LEN)) {
+        AVM_ABORT();
+    }
+    serial.listener.handler = uart_events;
+    serial.listener.queue = &serial.queue;
+    sys_register_listener(global, &serial.listener);
+    // NIFs can migrate between schedulers. Keep IRQ delivery on core 0.
+    for (uint i = 0; i < NUM_UARTS; i++) {
+        uart_inst_t *inst = uart_get_instance(i);
+        uint irq = UART_IRQ_NUM(inst);
+        serial.installed[i] = !uart_is_enabled(inst) && !irq_has_handler(irq);
+        if (serial.installed[i]) {
+            irq_set_exclusive_handler(irq, handlers[i]);
+            irq_set_enabled(irq, true);
+        }
+    }
+}
+
+static void uart_nif_destroy(GlobalContext *global)
+{
+    for (uint i = 0; i < NUM_UARTS; i++) {
+        if (serial.owners[i]) {
+            close_uart(serial.owners[i]);
+        }
+        if (serial.installed[i]) {
+            uint irq = UART_IRQ_NUM(uart_get_instance(i));
+            irq_set_enabled(irq, false);
+            irq_remove_handler(irq, handlers[i]);
+        }
+    }
+    sys_unregister_listener(global, &serial.listener);
+    queue_free(&serial.queue);
+    critical_section_deinit(&serial.lock);
 }
 
 static const struct Nif *uart_nif_get_nif(const char *nifname)
@@ -573,6 +758,12 @@ static const struct Nif *uart_nif_get_nif(const char *nifname)
         return NULL;
     }
     const char *rest = nifname + 5;
+    if (strcmp("enable_rx/1", rest) == 0) {
+        return &uart_enable_rx_nif;
+    }
+    if (strcmp("read_buffer/2", rest) == 0) {
+        return &uart_read_buffer_nif;
+    }
     if (strcmp("init/2", rest) == 0) {
         TRACE("Resolved uart nif %s ...\n", nifname);
         return &uart_init_nif;
@@ -644,4 +835,4 @@ static const struct Nif *uart_nif_get_nif(const char *nifname)
     return NULL;
 }
 
-REGISTER_NIF_COLLECTION(uart, uart_nif_init, NULL, uart_nif_get_nif)
+REGISTER_NIF_COLLECTION(uart, uart_nif_init, uart_nif_destroy, uart_nif_get_nif)
