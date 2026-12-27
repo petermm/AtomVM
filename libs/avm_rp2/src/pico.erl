@@ -40,6 +40,7 @@
     restart/0,
     deep_sleep/1,
     sleep_get_wakeup_cause/0,
+    sleep_get_wakeup_pin/0,
     reset_reason/0,
     persistent_set_binary/1,
     persistent_get_binary/0,
@@ -141,6 +142,14 @@ deep_sleep(_Wake) ->
 %% @doc Return the wake source for this boot, or undefined on ordinary boots.
 -spec sleep_get_wakeup_cause() -> undefined | sleep_wakeup_timer | sleep_wakeup_gpio.
 sleep_get_wakeup_cause() ->
+    erlang:nif_error(undefined).
+
+%% @doc Return the bank 0 GPIO number that woke the board, or undefined on
+%% ordinary boots, timer wakes or when no unique pin can be identified.
+%% On RP2040 with multiple pins, hold level triggers until the board wakes:
+%% unlike edges, levels are not latched. Reading the pin does not clear it.
+-spec sleep_get_wakeup_pin() -> undefined | non_neg_integer().
+sleep_get_wakeup_pin() ->
     erlang:nif_error(undefined).
 
 %% @doc Return the last reset reason. RP2040 reports brownouts as power_on.

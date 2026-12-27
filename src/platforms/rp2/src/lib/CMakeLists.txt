@@ -82,6 +82,7 @@ target_link_libraries(
 
 if (PICO_RP2040)
     target_link_libraries(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC hardware_rtc)
+    pico_wrap_function(libAtomVM${PLATFORM_LIB_SUFFIX} rosc_set_dormant)
 endif()
 
 if (AVM_RP2_PWM)

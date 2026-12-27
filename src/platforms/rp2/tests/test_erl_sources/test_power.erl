@@ -11,6 +11,7 @@
 
 start() ->
     undefined = pico:sleep_get_wakeup_cause(),
+    undefined = pico:sleep_get_wakeup_pin(),
     Reason = pico:reset_reason(),
     true = lists:member(Reason, [
         power_on, external, watchdog, software, brownout, unknown

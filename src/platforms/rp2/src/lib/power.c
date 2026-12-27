@@ -55,6 +55,7 @@ struct SleepRequest
 
 static struct SleepRequest request;
 static enum WakeSource wake_source;
+static uint wake_pin = NUM_BANK0_GPIOS;
 static bool watchdog_reset;
 auto_init_mutex(power_lock);
 
@@ -69,6 +70,32 @@ struct PersistentData
 // The SDK uses watchdog scratch 4-7 for reboot. Consume our marker once, before starting the VM.
 #define WAKE_MAGIC 0x41564D00u
 static struct PersistentData __uninitialized_ram(retained);
+
+// Capture masked dormant events before pico_low_power acknowledges the first
+// GPIO and restores the clocks. Each pin occupies four bits in INTS.
+extern void __real_rosc_set_dormant(void);
+void __wrap_rosc_set_dormant(void)
+{
+    __real_rosc_set_dormant();
+    if (request.pin_count == 1) {
+        wake_pin = request.pins[0].pin;
+    } else if (request.pin_count > 1) {
+        uint32_t pending[4];
+        for (uint i = 0; i < count_of(pending); i++) {
+            pending[i] = io_bank0_hw->dormant_wake_irq_ctrl.ints[i];
+        }
+        for (uint i = 0; i < request.pin_count; i++) {
+            uint pin = request.pins[i].pin;
+            if (pending[pin / 8] & (0xFu << (4 * (pin % 8)))) {
+                if (wake_pin != NUM_BANK0_GPIOS) {
+                    wake_pin = NUM_BANK0_GPIOS;
+                    break;
+                }
+                wake_pin = pin;
+            }
+        }
+    }
+}
 
 #ifndef AVM_USB_PORT_DRIVERS_ENABLED
 // Dormant restores USB before returning. Don't wait for a host connection
@@ -106,17 +133,23 @@ void rp2_power_init(void)
     if (watchdog_hw->reason & WATCHDOG_REASON_FORCE_BITS) {
         if (marker == (WAKE_MAGIC | TimerWake)) {
             wake_source = TimerWake;
-        } else if (marker == (WAKE_MAGIC | GpioWake)) {
+        } else if ((marker & ~0xFCu) == (WAKE_MAGIC | GpioWake)) {
             wake_source = GpioWake;
+            wake_pin = (marker & 0xFCu) >> 2;
         }
     }
 #else
     if (powman_hw->chip_reset & POWMAN_CHIP_RESET_HAD_SWCORE_PD_BITS) {
         // LAST_SWCORE_PWRUP bits 1-4 are PWRUP0-3, bit 6 is the alarm.
+        uint32_t slots = (powman_hw->last_swcore_pwrup & 0x1Eu) >> 1;
         if (powman_hw->last_swcore_pwrup & (1u << 6)) {
             wake_source = TimerWake;
-        } else if (powman_hw->last_swcore_pwrup & 0x1Eu) {
+        } else if (slots) {
             wake_source = GpioWake;
+            // The SDK disables the slots on boot but leaves SOURCE intact.
+            if ((slots & (slots - 1)) == 0) {
+                wake_pin = powman_hw->pwrup[__builtin_ctz(slots)] & POWMAN_PWRUP0_SOURCE_BITS;
+            }
         }
     }
 #endif
@@ -169,6 +202,14 @@ static term nif_sleep_get_wakeup_cause(Context *ctx, int argc, term argv[])
         default:
             return UNDEFINED_ATOM;
     }
+}
+
+static term nif_sleep_get_wakeup_pin(Context *ctx, int argc, term argv[])
+{
+    UNUSED(ctx);
+    UNUSED(argc);
+    UNUSED(argv);
+    return wake_source == GpioWake && wake_pin < NUM_BANK0_GPIOS ? term_from_int(wake_pin) : UNDEFINED_ATOM;
 }
 
 static term nif_reset_reason(Context *ctx, int argc, term argv[])
@@ -382,7 +423,8 @@ void rp2_apply_power_request(void)
         rc = low_power_dormant_until_gpio_pin_state(first.pin, first.edge, first.high, DORMANT_CLOCK_SOURCE_ROSC, NULL);
     }
     if (rc == PICO_OK) {
-        watchdog_hw->scratch[0] = WAKE_MAGIC | request.source;
+        // Low byte: two bits for the cause, six for the GPIO or sentinel.
+        watchdog_hw->scratch[0] = WAKE_MAGIC | request.source | (request.source == GpioWake ? wake_pin << 2 : 0);
     }
 #else
     // NULL selects the power domains backing .persistent_data.
@@ -405,6 +447,7 @@ static const struct Nif *power_get_nif(const char *name)
     static const struct Nif restart = { .base.type = NIFFunctionType, .nif_ptr = nif_restart };
     static const struct Nif deep_sleep = { .base.type = NIFFunctionType, .nif_ptr = nif_deep_sleep };
     static const struct Nif wakeup = { .base.type = NIFFunctionType, .nif_ptr = nif_sleep_get_wakeup_cause };
+    static const struct Nif pin = { .base.type = NIFFunctionType, .nif_ptr = nif_sleep_get_wakeup_pin };
     static const struct Nif reset = { .base.type = NIFFunctionType, .nif_ptr = nif_reset_reason };
     static const struct Nif get = { .base.type = NIFFunctionType, .nif_ptr = nif_persistent_get_binary };
     static const struct Nif set = { .base.type = NIFFunctionType, .nif_ptr = nif_persistent_set_binary };
@@ -425,6 +468,9 @@ static const struct Nif *power_get_nif(const char *name)
     }
     if (strcmp(name, "pico:sleep_get_wakeup_cause/0") == 0) {
         return &wakeup;
+    }
+    if (strcmp(name, "pico:sleep_get_wakeup_pin/0") == 0) {
+        return &pin;
     }
     if (strcmp(name, "pico:reset_reason/0") == 0) {
         return &reset;
