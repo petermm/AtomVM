@@ -7338,6 +7338,37 @@ fn crc32_combine_handles_sizes_above_int32_max() {
 }
 
 #[test]
+fn binary_match_rejects_malformed_scope_options() {
+    let call = |option: CompareTerm| {
+        BifCall::new(
+            "binary:match/3",
+            vec![
+                BifArg::Term(CompareTerm::Binary(vec![1, 2])),
+                BifArg::Term(CompareTerm::Binary(vec![1])),
+                BifArg::Term(list(vec![option], CompareTerm::Nil)),
+            ],
+        )
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            call(atom("bad_option")),
+            call(CompareTerm::Tuple(vec![atom("scope"), atom("bad")])),
+        ],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
 fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sysinfo_loaded".to_vec()],
