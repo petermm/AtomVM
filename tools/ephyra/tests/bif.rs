@@ -4272,6 +4272,56 @@ fn code_load_binary_sub_binary_out_of_memory_when_heap_cannot_grow() {
 }
 
 #[test]
+fn garbage_collect_signals_another_process() {
+    let pack_options = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    );
+    let calls = vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+                BifArg::Term(pack_options),
+            ],
+        ),
+        BifCall::new(
+            "code:ensure_loaded/1",
+            vec![BifArg::atom(b"ephyra_probe")],
+        ),
+        BifCall::new(
+            "erlang:spawn_opt/4",
+            vec![
+                BifArg::atom(b"ephyra_probe"),
+                BifArg::atom(b"probe"),
+                BifArg::Term(list(vec![CompareTerm::Int(1)], CompareTerm::Nil)),
+                BifArg::Term(CompareTerm::Nil),
+            ],
+        ),
+        BifCall::new(
+            "erlang:garbage_collect/1",
+            vec![BifArg::Term(CompareTerm::Pid(2))],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(CompareTerm::Pid(2)));
+        }
+        other => panic!("expected Pid(2), got {other:?}"),
+    }
+    match &results[3].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("true")));
+        }
+        other => panic!("expected true, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
 fn code_server_import_resolver_matches_import_table() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![
