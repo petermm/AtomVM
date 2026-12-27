@@ -2439,7 +2439,16 @@ fn model(
                 String::from_utf8_lossy(m),
                 String::from_utf8_lossy(f)
             );
-            boolean(registered_bif_names().contains(&mfa) || NIF_NAMES.contains(&mfa.as_str()))
+            let builtin = registered_bif_names().contains(&mfa) || NIF_NAMES.contains(&mfa.as_str());
+            if name.ends_with("is_builtin/3") {
+                boolean(builtin)
+            } else {
+                let exported = process.probe_loaded
+                    && m.as_slice() == b"ephyra_probe"
+                    && f.as_slice() == b"probe"
+                    && arity == 1;
+                boolean(builtin || exported)
+            }
         }
         "garbage_collect/0" => boolean(true),
         "garbage_collect/1" | "is_process_alive/1" => match args[0] {
@@ -4354,6 +4363,43 @@ fn code_all_available_unlocks_and_reports_out_of_memory_when_heap_cannot_grow() 
         other => panic!("expected out_of_memory, got {other:?}"),
     }
     assert!(!results[2].leaked);
+}
+
+#[test]
+fn function_exported_checks_loaded_module_exports() {
+    let pack_options = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    );
+    let exported = |function: &[u8], arity: i64| {
+        BifCall::new(
+            "erlang:function_exported/3",
+            vec![
+                BifArg::atom(b"ephyra_probe"),
+                BifArg::atom(function),
+                BifArg::Term(CompareTerm::Int(arity)),
+            ],
+        )
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+                    BifArg::Term(pack_options),
+                ],
+            ),
+            BifCall::new(
+                "code:ensure_loaded/1",
+                vec![BifArg::atom(b"ephyra_probe")],
+            ),
+            exported(b"probe", 1),
+            exported(b"missing", 1),
+            exported(b"probe", 2),
+        ],
+    });
 }
 
 #[test]
