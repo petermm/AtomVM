@@ -86,6 +86,10 @@ if (PICO_RP2040)
     pico_wrap_function(libAtomVM${PLATFORM_LIB_SUFFIX} rosc_set_dormant)
 endif()
 
+if (AVM_RP2_PIO)
+    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_PIO)
+endif()
+
 if (AVM_RP2_PWM)
     target_sources(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE pwm.c)
     target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC AVM_RP2_PWM)

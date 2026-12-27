@@ -1159,6 +1159,23 @@ ok = gpio:remove_int(GPIO, 2).
 
 Use `rising`, `falling` or `both` for edges. `high` and `low` also report an already active level once. `gpio:set_int/4` takes a recipient PID as the last argument. Each pin has one recipient. Closing the driver or exiting the recipient removes the subscription. Events can be lost if the queue fills, so use this for notifications rather than pulse counting.
 
+### Optional programmable I/O on RP2
+
+Build `avm_pio` on the host to assemble PIO v0 programs with `pio_asm:assemble/1`.
+
+#### Low-level PIO assembly
+
+Use `pio_asm` for custom instructions, multiple pins or sub-microsecond timing. For example, toggle an unused GPIO at 100 Hz using two 25-cycle instructions:
+
+```erlang
+{ok, Blink} = pio_asm:assemble([
+    {{set, pins, 1}, none, 24},
+    {{set, pins, 0}, none, 24}
+]).
+```
+
+Use 1–32 PIO v0 instructions. Write `nop`, `pull`, `push` or tuples such as `{in, pins, 8}`, `{out, x, 1}`, `{mov, isr, osr}`, `{wait, 1, gpio, 6}`, `{irq, clear, 1}` and `{jmp, not_x, done}`. Define `{label, done}` anywhere before the target instruction. `wrap_target` and `wrap` enclose the repeating part. `{side_set, Bits}` reserves mandatory side-set bits; `{side_set, Bits, optional, pins}` reserves an extra enable bit. Decorate an instruction as `{Instruction, SideValueOrNone, ExtraCycles}`. Side-set and delay share five bits. Errors report a one-based source item index.
+
 ### Optional PWM outputs on RP2
 
 Build with `-DAVM_RP2_PWM=ON` (default `OFF`) and update `atomvmlib-rp2.avm`. Choose an unused bank 0 GPIO. Do not change its function or use it with another driver until you stop PWM.

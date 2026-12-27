@@ -81,6 +81,13 @@ set(erlang_test_beams
     test_crypto.beam
 )
 
+if(AVM_RP2_PIO)
+    set(pio_archive ${CMAKE_BINARY_DIR}/libs/avm_pio/src/avm_pio.avm)
+    set(pio_target avm_pio)
+    compile_erlang(test_pio_asm "")
+    list(APPEND erlang_test_beams test_pio_asm.beam)
+endif()
+
 if(AVM_RP2_PWM)
     compile_erlang(test_pwm "")
     list(APPEND erlang_test_beams test_pwm.beam)
@@ -114,9 +121,12 @@ add_custom_command(
     OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/rp2_test_modules.avm"
     COMMAND HostAtomVM-prefix/src/HostAtomVM-build/tools/packbeam/packbeam create rp2_test_modules.avm
         HostAtomVM-prefix/src/HostAtomVM-build/libs/${atomvlib_name}
+        ${pio_archive}
         ${erlang_test_beams}
     DEPENDS
         HostAtomVM
+        ${pio_target}
+        ${pio_archive}
         ${erlang_test_beams}
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
     VERBATIM
