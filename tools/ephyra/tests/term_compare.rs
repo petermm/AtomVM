@@ -384,3 +384,136 @@ fn term_compare_external_and_local_funs() {
     assert_eq!(cmp_raw(&fun1_desc, &base), TERM_GREATER_THAN);
     assert_eq!(cmp_raw(&base, &fun1_desc), TERM_LESS_THAN);
 }
+
+#[test]
+fn term_compare_allocation_failure_paths() {
+    let global = Global::new();
+    let nested_list = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for _ in 0..depth {
+            term = CompareTerm::List(vec![term, CompareTerm::Int(1)], Box::new(CompareTerm::Nil));
+        }
+        term
+    };
+    let nested_tuple = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for i in 0..depth {
+            term = CompareTerm::Tuple(vec![
+                term,
+                CompareTerm::Int(i as i64),
+                CompareTerm::Int(7),
+            ]);
+        }
+        term
+    };
+    let nested_map = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for _ in 0..depth {
+            term = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), term),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+                (CompareTerm::Int(3), CompareTerm::Int(3)),
+            ]);
+        }
+        term
+    };
+    let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for depth in 1..=12 {
+        pairs.push((
+            encode_compare_desc(&nested_list(depth, CompareTerm::Int(1))),
+            encode_compare_desc(&nested_list(depth, CompareTerm::Int(2))),
+        ));
+        pairs.push((
+            encode_compare_desc(&nested_tuple(depth, CompareTerm::Int(1))),
+            encode_compare_desc(&nested_tuple(depth, CompareTerm::Int(2))),
+        ));
+        pairs.push((
+            encode_compare_desc(&nested_map(depth, CompareTerm::Int(1))),
+            encode_compare_desc(&nested_map(depth, CompareTerm::Int(2))),
+        ));
+    }
+    for entries in 1..=8i64 {
+        let left: Vec<_> = (0..entries)
+            .map(|i| (CompareTerm::Int(i + 1), CompareTerm::Int(1)))
+            .collect();
+        let right: Vec<_> = (0..entries)
+            .map(|i| (CompareTerm::Int(i + 1), CompareTerm::Int(2)))
+            .collect();
+        pairs.push((
+            encode_compare_desc(&CompareTerm::Map(left)),
+            encode_compare_desc(&CompareTerm::Map(right)),
+        ));
+    }
+    for free in 2..=6 {
+        let left: Vec<_> = (0..free).map(|i| CompareTerm::Int(i)).collect();
+        let mut right = left.clone();
+        if let Some(last) = right.last_mut() {
+            *last = CompareTerm::Int(99);
+        }
+        let free_left: Vec<_> = left.iter().map(|t| t.clone()).collect();
+        let free_right: Vec<_> = right.iter().map(|t| t.clone()).collect();
+        pairs.push((
+            encode_unresolved_fun_desc(b"mod", 1, free as u8, 0, 0, &free_left),
+            encode_unresolved_fun_desc(b"mod", 1, free as u8, 0, 0, &free_right),
+        ));
+    }
+    for arity_l in 0..=3u8 {
+        for arity_r in 0..=3u8 {
+            if arity_l == arity_r {
+                continue;
+            }
+            let left = CompareTerm::Tuple(vec![
+                CompareTerm::Fun(arity_l),
+                CompareTerm::Int(1),
+                CompareTerm::Int(2),
+                CompareTerm::Int(3),
+            ]);
+            let right = CompareTerm::Tuple(vec![
+                CompareTerm::Fun(arity_r),
+                CompareTerm::Int(1),
+                CompareTerm::Int(2),
+                CompareTerm::Int(3),
+            ]);
+            pairs.push((encode_compare_desc(&left), encode_compare_desc(&right)));
+            let left_map = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), CompareTerm::Fun(arity_l)),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+                (CompareTerm::Int(3), CompareTerm::Int(3)),
+            ]);
+            let right_map = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), CompareTerm::Fun(arity_r)),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+                (CompareTerm::Int(3), CompareTerm::Int(3)),
+            ]);
+            pairs.push((
+                encode_compare_desc(&left_map),
+                encode_compare_desc(&right_map),
+            ));
+        }
+    }
+    for (a, b) in &pairs {
+        for fail_at in 1..=8 {
+            let mut result = -99;
+            let ok = unsafe {
+                ffi::avm_shim_term_compare_fail(
+                    global.0,
+                    a.as_ptr(),
+                    a.len(),
+                    b.as_ptr(),
+                    b.len(),
+                    false,
+                    fail_at,
+                    &mut result,
+                )
+            };
+            assert!(ok, "compare fail_at={fail_at} a={a:?} b={b:?}");
+            assert!(
+                result == 0
+                    || result == TERM_EQUALS
+                    || result == TERM_LESS_THAN
+                    || result == TERM_GREATER_THAN,
+                "unexpected result {result} for fail_at={fail_at}"
+            );
+        }
+    }
+}

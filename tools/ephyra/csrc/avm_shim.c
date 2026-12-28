@@ -2332,6 +2332,91 @@ void avm_shim_global_destroy(void *glb)
     }
 }
 
+bool avm_shim_context_oom_cleanup(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    bool ok = true;
+    bool saw_failure = false;
+    for (int fail_at = 1; fail_at <= 2; fail_at++) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        Context *ctx = context_new(glb);
+        avm_shim_clear_malloc_fail();
+        if (IS_NULL_PTR(ctx)) {
+            saw_failure = true;
+        } else {
+            context_destroy(ctx);
+        }
+    }
+    globalcontext_destroy(glb);
+    return ok && saw_failure;
+}
+
+bool avm_shim_match_state_size_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+    if (memory_ensure_free(ctx, 64) != MEMORY_GC_OK) {
+        ok = false;
+    }
+    static const uint8_t bytes[] = { 0xAA, 0xF0 };
+    term base = term_from_literal_binary(bytes, sizeof(bytes), &ctx->heap, glb);
+    term state = term_alloc_bin_match_state(base, 1, &ctx->heap);
+    term_set_match_state_offset(state, 3);
+    if (bif_erlang_byte_size_1(ctx, 0, 0, state) != term_from_int(2)) {
+        ok = false;
+    }
+    if (bif_erlang_bit_size_1(ctx, 0, 0, state) != term_from_int(13)) {
+        ok = false;
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+bool avm_shim_memory_env_ensure_free_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    bool ok = true;
+    ErlNifEnv env;
+    memset(&env, 0, sizeof(env));
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+
+    avm_shim_set_malloc_fail_at(1);
+    enum MemoryGCResult fail_init = memory_erl_nif_env_ensure_free(&env, 16);
+    avm_shim_clear_malloc_fail();
+    if (fail_init == MEMORY_GC_OK) {
+        ok = false;
+    }
+
+    if (memory_erl_nif_env_ensure_free(&env, 16) != MEMORY_GC_OK) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    avm_shim_set_malloc_fail_at(1);
+    enum MemoryGCResult fail_fragment = memory_erl_nif_env_ensure_free(&env, 1024);
+    avm_shim_clear_malloc_fail();
+    if (fail_fragment == MEMORY_GC_OK) {
+        ok = false;
+    }
+    memory_destroy_heap(&env.heap, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
 bool avm_shim_global_insert_atom(void *glb_ptr, const uint8_t *data, size_t len,
     bool copy, uint32_t *index_out)
 {
@@ -2422,6 +2507,63 @@ bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
             ta, tb, exact ? TermCompareExact : TermCompareNoOpts, glb);
         if (LIKELY(cmp != TermCompareMemoryAllocFail)) {
             *result = (int32_t) cmp;
+            ok = true;
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    return ok;
+}
+
+bool avm_shim_term_compare_fail(void *glb_ptr, const uint8_t *a, size_t a_len,
+    const uint8_t *b, size_t b_len, bool exact, int32_t fail_at, int32_t *result)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(result) || IS_NULL_PTR(a) || a_len == 0
+        || a_len > 4096 || IS_NULL_PTR(b) || b_len == 0 || b_len > 4096 || fail_at <= 0) {
+        return false;
+    }
+    GlobalContext *glb = (GlobalContext *) glb_ptr;
+
+    const uint8_t *a_end = a + a_len;
+    const uint8_t *scan = a;
+    size_t a_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, a_end, 0, &a_bound, true) || scan != a_end) {
+        return false;
+    }
+    const uint8_t *b_end = b + b_len;
+    scan = b;
+    size_t b_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, b_end, 0, &b_bound, true) || scan != b_end) {
+        return false;
+    }
+    if (a_bound > AVM_SHIM_MAX_TERM_HEAP_TERMS
+        || b_bound > AVM_SHIM_MAX_TERM_HEAP_TERMS - a_bound) {
+        return false;
+    }
+    size_t heap_words = a_bound + b_bound;
+    if (heap_words == 0) {
+        heap_words = 1;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_words) != MEMORY_GC_OK)) {
+        return false;
+    }
+    const uint8_t *p = a;
+    term ta = avm_shim_build_external_desc(&p, a_end, &heap, glb, 0);
+    const uint8_t *q = b;
+    term tb = avm_shim_build_external_desc(&q, b_end, &heap, glb, 0);
+    bool built = !term_is_invalid_term(ta) && p == a_end && !term_is_invalid_term(tb)
+        && q == b_end && heap.heap_ptr <= heap.heap_end;
+    bool ok = false;
+    if (LIKELY(built)) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        TermCompareResult cmp = term_compare(
+            ta, tb, exact ? TermCompareExact : TermCompareNoOpts, glb);
+        avm_shim_clear_malloc_fail();
+        if (cmp != TermCompareMemoryAllocFail) {
+            *result = (int32_t) cmp;
+            ok = true;
+        } else {
+            *result = 0;
             ok = true;
         }
     }
@@ -4745,6 +4887,108 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
     term prebuilt_var = prebuilt_info;
     AVM_ST_CHECK(stacktrace_build(ctx, &prebuilt_var, 1) == list_direct);
 
+    if (found_line) {
+        // stacktrace_build OOM paths: module_paths, default filename and the
+        // heap reservation for the built frames.
+        AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+        term oom_frame = term_alloc_tuple(2, &ctx->heap);
+        term_put_tuple_element(oom_frame, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(oom_frame, 1, term_from_int(line_offset));
+        term oom_frames = term_list_prepend(oom_frame, term_nil(), &ctx->heap);
+        term oom_info = term_alloc_tuple(6, &ctx->heap);
+        term_put_tuple_element(oom_info, 0, term_from_int(1));
+        term_put_tuple_element(oom_info, 1, term_from_int(0));
+        term_put_tuple_element(oom_info, 2, term_from_int(0));
+        term_put_tuple_element(oom_info, 3, term_from_int(1));
+        term_put_tuple_element(oom_info, 4, oom_frames);
+        term_put_tuple_element(oom_info, 5, ERROR_ATOM);
+        ctx->x[2] = oom_info;
+
+        avm_shim_set_malloc_fail_at(1);
+        term build_fail = stacktrace_build(ctx, &ctx->x[2], 3);
+        avm_shim_clear_malloc_fail();
+        AVM_ST_CHECK(build_fail == ctx->x[2]);
+
+        for (int fail_at = 2; fail_at <= 4; fail_at++) {
+            avm_shim_set_malloc_fail_at(fail_at);
+            term ret = stacktrace_build(ctx, &ctx->x[2], 3);
+            avm_shim_clear_malloc_fail();
+            AVM_ST_CHECK(!term_is_invalid_term(ret));
+        }
+
+        ctx->has_max_heap_size = 1;
+        ctx->max_heap_size = 0;
+        ctx->heap_growth_strategy = MinimumHeapGrowth;
+        term build_oom = stacktrace_build(ctx, &ctx->x[2], 3);
+        ctx->has_max_heap_size = 0;
+        ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
+        AVM_ST_CHECK(build_oom == OUT_OF_MEMORY_ATOM);
+    }
+
+    // Raw stacktrace OOM and location-set cleanup paths.
+    Context *raw_ctx = context_new(glb);
+    AVM_ST_CHECK(!IS_NULL_PTR(raw_ctx));
+    if (!IS_NULL_PTR(raw_ctx)) {
+        raw_ctx->leader = 1;
+        context_set_exception_class_use_live_flag(raw_ctx, ERROR_ATOM);
+        raw_ctx->exception_reason = BADARG_ATOM;
+        AVM_ST_CHECK(memory_ensure_free(raw_ctx, 64) == MEMORY_GC_OK);
+
+        // Prebuilt stacktrace list cannot reserve its raw tuple.
+        term raw_list = term_list_prepend(term_from_int(1), term_nil(), &raw_ctx->heap);
+        raw_ctx->exception_stacktrace = raw_list;
+        raw_ctx->has_max_heap_size = 1;
+        raw_ctx->max_heap_size = 0;
+        raw_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        term prebuilt_oom = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
+            module_get_name(mod), UNDEFINED_ATOM, 0);
+        raw_ctx->has_max_heap_size = 0;
+        raw_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
+        AVM_ST_CHECK(term_is_atom(prebuilt_oom));
+
+        // Normal raw stacktrace cannot reserve its tuple.
+        raw_ctx->exception_stacktrace = term_invalid_term();
+        raw_ctx->e = raw_ctx->heap.heap_end;
+        raw_ctx->has_max_heap_size = 1;
+        raw_ctx->max_heap_size = 0;
+        raw_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        term raw_oom = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
+            module_get_name(mod), UNDEFINED_ATOM, 0);
+        raw_ctx->has_max_heap_size = 0;
+        raw_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
+        AVM_ST_CHECK(term_is_atom(raw_oom));
+
+        // location_sets_append realloc failure from each frame kind.
+        // CP frame.
+        AVM_ST_CHECK(memory_ensure_free(raw_ctx, 32) == MEMORY_GC_OK);
+        raw_ctx->e = raw_ctx->heap.heap_end;
+        *--raw_ctx->e = module_address(mod->module_index, line_offset);
+        avm_shim_set_malloc_fail_at(1);
+        term cp_fail = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
+            module_get_name(mod), UNDEFINED_ATOM, 0);
+        avm_shim_clear_malloc_fail();
+        AVM_ST_CHECK(term_is_atom(cp_fail));
+
+        // Catch-label frame.
+        raw_ctx->e = raw_ctx->heap.heap_end;
+        *--raw_ctx->e = term_from_catch_label(mod->module_index, 1);
+        avm_shim_set_malloc_fail_at(1);
+        term catch_fail = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
+            module_get_name(mod), UNDEFINED_ATOM, 0);
+        avm_shim_clear_malloc_fail();
+        AVM_ST_CHECK(term_is_atom(catch_fail));
+
+        // Current module frame only.
+        raw_ctx->e = raw_ctx->heap.heap_end;
+        avm_shim_set_malloc_fail_at(1);
+        term cur_fail = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
+            module_get_name(mod), UNDEFINED_ATOM, 0);
+        avm_shim_clear_malloc_fail();
+        AVM_ST_CHECK(term_is_atom(cur_fail));
+
+        context_destroy(raw_ctx);
+    }
+
 #undef AVM_ST_CHECK
     context_destroy(ctx);
     globalcontext_destroy(glb);
@@ -5672,8 +5916,6 @@ bool avm_shim_jit_callable_run(const uint8_t *beam, size_t beam_len)
     bool ok = true;
     const ModuleNativeInterface *ji = &module_native_interface;
     JITState js = { .module = mod, .remaining_reductions = 100 };
-    term nil = term_nil();
-
     // maybe_call_native through call_fun for every BIF/GCBIF arity plus NIF.
     Context *cf = avm_shim_jit_ctx(glb, true);
     AVM_JIT2_CHECK(!IS_NULL_PTR(cf));
@@ -5997,6 +6239,412 @@ bool avm_shim_jit_callable_run(const uint8_t *beam, size_t beam_len)
 
 #undef AVM_JIT2_CHECK
     memory_destroy_heap(&scratch, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static term avm_shim_jit_deep_nested_tuple(Heap *heap, int depth, term leaf)
+{
+    term t = leaf;
+    for (int i = 0; i < depth; i++) {
+        term tup = term_alloc_tuple(2, heap);
+        term_put_tuple_element(tup, 0, t);
+        term_put_tuple_element(tup, 1, term_from_int(i));
+        t = tup;
+    }
+    return t;
+}
+
+// Exercises the JIT primitives' allocation and error cleanup paths.
+bool avm_shim_jit_oom_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    glb->online_schedulers = 1;
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_JITOOM_CHECK(cond)                                                          \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            fprintf(stderr, "jit oom check failed at %d: %s\n", __LINE__, #cond);      \
+            ok = false;                                                                 \
+        }                                                                               \
+    } while (0)
+    bool ok = true;
+    const ModuleNativeInterface *ji = &module_native_interface;
+    JITState js = { .module = mod, .remaining_reductions = 100 };
+    term mod_addr = module_address(mod->module_index, 0);
+
+    // handle_error exit reason allocation failure.
+    Context *he_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(he_ctx));
+    if (!IS_NULL_PTR(he_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(he_ctx, 128) == MEMORY_GC_OK);
+        he_ctx->has_max_heap_size = 1;
+        he_ctx->max_heap_size = 0;
+        he_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->raise(he_ctx, &js, THROW_ATOM, term_from_int(9));
+        AVM_JITOOM_CHECK(res != he_ctx);
+        AVM_JITOOM_CHECK(he_ctx->exit_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+
+    // raise_error_tuple allocation failure.
+    Context *ret_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(ret_ctx));
+    if (!IS_NULL_PTR(ret_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(ret_ctx, 128) == MEMORY_GC_OK);
+        ret_ctx->has_max_heap_size = 1;
+        ret_ctx->max_heap_size = 0;
+        ret_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->raise_error_tuple(ret_ctx, &js, 0, BADARG_ATOM, term_from_int(5));
+        AVM_JITOOM_CHECK(res != ret_ctx);
+        AVM_JITOOM_CHECK(ret_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+
+    // allocate allocation failure.
+    Context *alloc_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(alloc_ctx));
+    if (!IS_NULL_PTR(alloc_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(alloc_ctx, 64) == MEMORY_GC_OK);
+        alloc_ctx->has_max_heap_size = 1;
+        alloc_ctx->max_heap_size = 0;
+        alloc_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        AVM_JITOOM_CHECK(!ji->allocate(alloc_ctx, &js, 1, 100000, 0));
+        AVM_JITOOM_CHECK(alloc_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+
+    // deallocate allocation failure with a non-root heap fragment.
+    Context *dealloc_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(dealloc_ctx));
+    if (!IS_NULL_PTR(dealloc_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(dealloc_ctx, 64) == MEMORY_GC_OK);
+        AVM_JITOOM_CHECK(memory_ensure_free_with_roots(
+            dealloc_ctx, 1024, 0, NULL, MEMORY_NO_GC) == MEMORY_GC_OK);
+        dealloc_ctx->e = dealloc_ctx->heap.heap_end;
+        *--dealloc_ctx->e = mod_addr;
+        dealloc_ctx->has_max_heap_size = 1;
+        dealloc_ctx->max_heap_size = 0;
+        dealloc_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        AVM_JITOOM_CHECK(!ji->deallocate(dealloc_ctx, &js, 0));
+        AVM_JITOOM_CHECK(dealloc_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+
+    // term_compare stack growth failure.
+    Context *cmp_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(cmp_ctx));
+    if (!IS_NULL_PTR(cmp_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(cmp_ctx, 512) == MEMORY_GC_OK);
+        term a = avm_shim_jit_deep_nested_tuple(&cmp_ctx->heap, 16, term_from_int(1));
+        term b = avm_shim_jit_deep_nested_tuple(&cmp_ctx->heap, 16, term_from_int(2));
+        avm_shim_set_malloc_fail_at(1);
+        AVM_JITOOM_CHECK(ji->term_compare(cmp_ctx, &js, a, b, TermCompareExact) == 0);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(cmp_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+
+    // test_heap shrink-path allocation failure.
+    Context *heap_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(heap_ctx));
+    if (!IS_NULL_PTR(heap_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(heap_ctx, 4096) == MEMORY_GC_OK);
+        heap_ctx->has_max_heap_size = 1;
+        heap_ctx->max_heap_size = 0;
+        heap_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        AVM_JITOOM_CHECK(!ji->test_heap(heap_ctx, &js, 1, 0));
+        AVM_JITOOM_CHECK(heap_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+
+    // Boxed integer fragment allocation failures.
+    Context *box_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(box_ctx));
+    if (!IS_NULL_PTR(box_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(box_ctx, 512) == MEMORY_GC_OK);
+        avm_shim_set_malloc_fail_at(1);
+        term boxed = ji->alloc_boxed_integer_fragment(box_ctx, 42);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(term_is_invalid_term(boxed));
+        context_clear_exception(box_ctx);
+
+        avm_shim_set_malloc_fail_at(1);
+        term big = ji->alloc_big_integer_fragment(box_ctx, 4, TermPositiveInteger);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(term_is_invalid_term(big));
+        context_clear_exception(box_ctx);
+
+        term bin64 = term_create_empty_binary(8, &box_ctx->heap, glb);
+        uint8_t *data64 = (uint8_t *) term_binary_data(bin64);
+        memset(data64, 0, 8);
+        data64[0] = 0x10;
+        avm_shim_set_malloc_fail_at(1);
+        term extracted = ji->bitstring_extract_integer(
+            box_ctx, &js, term_to_term_ptr(bin64), 0, 64, 0);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(term_is_invalid_term(extracted));
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(box_ctx);
+
+        term bin9 = term_create_empty_binary(9, &box_ctx->heap, glb);
+        uint8_t *data9 = (uint8_t *) term_binary_data(bin9);
+        memset(data9, 0, 9);
+        data9[1] = 0x10;
+        avm_shim_set_malloc_fail_at(1);
+        term extracted_big = ji->bitstring_extract_integer(
+            box_ctx, &js, term_to_term_ptr(bin9), 0, 72, 0);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(extracted_big == FALSE_ATOM);
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(box_ctx);
+
+        term bin17 = term_create_empty_binary(17, &box_ctx->heap, glb);
+        uint8_t *data17 = (uint8_t *) term_binary_data(bin17);
+        memset(data17, 0xFF, 17);
+        avm_shim_set_malloc_fail_at(1);
+        term extracted_huge = ji->bitstring_extract_integer(
+            box_ctx, &js, term_to_term_ptr(bin17), 0, 136, 0);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(extracted_huge == FALSE_ATOM);
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(box_ctx);
+
+        term bin40 = term_create_empty_binary(40, &box_ctx->heap, glb);
+        term unsupported = ji->bitstring_extract_integer(
+            box_ctx, &js, term_to_term_ptr(bin40), 0, 264, 0);
+        AVM_JITOOM_CHECK(term_is_invalid_term(unsupported));
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == UNSUPPORTED_ATOM);
+        context_clear_exception(box_ctx);
+
+        term fbin = term_create_empty_binary(4, &box_ctx->heap, glb);
+        uint8_t *fdata = (uint8_t *) term_binary_data(fbin);
+        fdata[0] = 0x3F;
+        fdata[1] = 0x80;
+        fdata[2] = 0;
+        fdata[3] = 0;
+        term ms = term_alloc_bin_match_state(fbin, 1, &box_ctx->heap);
+        box_ctx->has_max_heap_size = 1;
+        box_ctx->max_heap_size = 0;
+        box_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        term fval = ji->bitstring_extract_float(
+            box_ctx, &js, term_to_term_ptr(ms), 32, 0, 0);
+        AVM_JITOOM_CHECK(term_is_invalid_term(fval));
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        box_ctx->has_max_heap_size = 0;
+        box_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
+        context_clear_exception(box_ctx);
+
+        term outbin = term_create_empty_binary(8, &box_ctx->heap, glb);
+        AVM_JITOOM_CHECK(ji->bitstring_insert_utf8(outbin, 0, -1) == 0);
+        AVM_JITOOM_CHECK(ji->bitstring_insert_utf16(outbin, 0, -1, BigEndianInteger) == 0);
+
+        avm_shim_set_malloc_fail_at(1);
+        void *failed_mem = ji->malloc(box_ctx, &js, 8);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(failed_mem == NULL);
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(box_ctx);
+
+        // put_map_assoc: key sorting failure and merge comparison failure.
+        term empty_map = term_alloc_map(0, &box_ctx->heap);
+        term key_a = avm_shim_jit_deep_nested_tuple(&box_ctx->heap, 16, term_from_int(1));
+        term key_b = avm_shim_jit_deep_nested_tuple(&box_ctx->heap, 16, term_from_int(2));
+        term *kv2 = memory_heap_alloc(&box_ctx->heap, 4);
+        kv2[0] = key_a;
+        kv2[1] = term_from_int(1);
+        kv2[2] = key_b;
+        kv2[3] = term_from_int(2);
+        avm_shim_set_malloc_fail_at(1);
+        term map_fail = ji->put_map_assoc(box_ctx, &js, empty_map, 2, 2, kv2);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(term_is_invalid_term(map_fail));
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(box_ctx);
+
+        term src_map = term_alloc_map(1, &box_ctx->heap);
+        term_set_map_assoc(src_map, 0, key_a, term_from_int(1));
+        term *kv1 = memory_heap_alloc(&box_ctx->heap, 2);
+        kv1[0] = key_b;
+        kv1[1] = term_from_int(2);
+        avm_shim_set_malloc_fail_at(1);
+        term merge_fail = ji->put_map_assoc(box_ctx, &js, src_map, 1, 1, kv1);
+        avm_shim_clear_malloc_fail();
+        AVM_JITOOM_CHECK(term_is_invalid_term(merge_fail));
+        AVM_JITOOM_CHECK(box_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(box_ctx);
+    }
+
+    // call_ext NIF path: shrink after NIF fails, and cp == -1 sentinel.
+    Context *ce_oom = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(ce_oom));
+    if (!IS_NULL_PTR(ce_oom)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(ce_oom, 64) == MEMORY_GC_OK);
+        AVM_JITOOM_CHECK(memory_ensure_free_with_roots(
+            ce_oom, 1024, 0, NULL, MEMORY_NO_GC) == MEMORY_GC_OK);
+        ce_oom->cp = mod_addr;
+        ce_oom->e = ce_oom->heap.heap_end;
+        *--ce_oom->e = mod_addr;
+        ce_oom->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        ce_oom->has_max_heap_size = 1;
+        ce_oom->max_heap_size = 0;
+        ce_oom->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->call_ext(ce_oom, &js, 0, 1, 8, CALL_EXT_NO_DEALLOC);
+        AVM_JITOOM_CHECK(res != ce_oom);
+        AVM_JITOOM_CHECK(ce_oom->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *ce_sentinel = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(ce_sentinel));
+    if (!IS_NULL_PTR(ce_sentinel)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(ce_sentinel, 64) == MEMORY_GC_OK);
+        ce_sentinel->cp = (term) -1;
+        ce_sentinel->e = ce_sentinel->heap.heap_end;
+        ce_sentinel->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        AVM_JITOOM_CHECK(ji->call_ext(ce_sentinel, &js, 0, 1, 8,
+            CALL_EXT_NO_DEALLOC) == NULL);
+    }
+    Context *ce_modfun = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(ce_modfun));
+    if (!IS_NULL_PTR(ce_modfun)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(ce_modfun, 128) == MEMORY_GC_OK);
+        ce_modfun->cp = mod_addr;
+        ce_modfun->e = ce_modfun->heap.heap_end;
+        *--ce_modfun->e = mod_addr;
+        Context *res = ji->call_ext(ce_modfun, &js, 0, 0, 9, 0);
+        AVM_JITOOM_CHECK(res != NULL);
+        glb->scheduler_stop_all = false;
+    }
+
+    // call_fun and apply native-call cleanup failures.
+    Context *cf_oom = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(cf_oom));
+    if (!IS_NULL_PTR(cf_oom)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(cf_oom, 64) == MEMORY_GC_OK);
+        AVM_JITOOM_CHECK(memory_ensure_free_with_roots(
+            cf_oom, 1024, 0, NULL, MEMORY_NO_GC) == MEMORY_GC_OK);
+        cf_oom->cp = mod_addr;
+        cf_oom->e = cf_oom->heap.heap_end;
+        *--cf_oom->e = mod_addr;
+        term fun = avm_shim_jit_external_fun(cf_oom, glb, "atom_to_list", 1);
+        cf_oom->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        cf_oom->has_max_heap_size = 1;
+        cf_oom->max_heap_size = 0;
+        cf_oom->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->call_fun(cf_oom, &js, 0, fun, 1);
+        AVM_JITOOM_CHECK(res != cf_oom);
+        AVM_JITOOM_CHECK(cf_oom->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *ap_oom = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(ap_oom));
+    if (!IS_NULL_PTR(ap_oom)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(ap_oom, 64) == MEMORY_GC_OK);
+        AVM_JITOOM_CHECK(memory_ensure_free_with_roots(
+            ap_oom, 1024, 0, NULL, MEMORY_NO_GC) == MEMORY_GC_OK);
+        ap_oom->cp = mod_addr;
+        ap_oom->e = ap_oom->heap.heap_end;
+        *--ap_oom->e = mod_addr;
+        term erlang = globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+        term tolist = globalcontext_make_atom(glb, ATOM_STR("\xC", "atom_to_list"));
+        ap_oom->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        ap_oom->has_max_heap_size = 1;
+        ap_oom->max_heap_size = 0;
+        ap_oom->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->apply(ap_oom, &js, 0, erlang, tolist, 1);
+        AVM_JITOOM_CHECK(res != ap_oom);
+        AVM_JITOOM_CHECK(ap_oom->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+
+    // Signal handling OOM paths: GC signal and group leader copy.
+    Context *gc_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(gc_ctx));
+    if (!IS_NULL_PTR(gc_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(gc_ctx, 64) == MEMORY_GC_OK);
+        gc_ctx->x[0] = term_list_prepend(term_from_int(1), term_nil(), &gc_ctx->heap);
+        mailbox_send_empty_body_signal(gc_ctx, GCSignal);
+        gc_ctx->has_max_heap_size = 1;
+        gc_ctx->max_heap_size = 0;
+        gc_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->process_signal_messages(gc_ctx, &js);
+        AVM_JITOOM_CHECK(res != gc_ctx);
+        AVM_JITOOM_CHECK(gc_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *gl_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(gl_ctx));
+    if (!IS_NULL_PTR(gl_ctx)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(gl_ctx, 64) == MEMORY_GC_OK);
+        gl_ctx->x[0] = term_list_prepend(term_from_int(1), term_nil(), &gl_ctx->heap);
+        term leader = term_list_prepend(term_from_int(31), term_nil(), &gl_ctx->heap);
+        mailbox_send_term_signal(gl_ctx, SetGroupLeaderSignal, leader);
+        gl_ctx->has_max_heap_size = 1;
+        gl_ctx->max_heap_size = 0;
+        gl_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        Context *res = ji->process_signal_messages(gl_ctx, &js);
+        AVM_JITOOM_CHECK(res != gl_ctx);
+        AVM_JITOOM_CHECK(gl_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    // wait_timeout returns an early signal-processing result.
+    Context *wt_sig = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(wt_sig));
+    if (!IS_NULL_PTR(wt_sig)) {
+        AVM_JITOOM_CHECK(memory_ensure_free(wt_sig, 64) == MEMORY_GC_OK);
+        mailbox_send_term_signal(wt_sig, KillSignal, BADARG_ATOM);
+        Context *res = ji->wait_timeout(wt_sig, &js, INFINITY_ATOM, 0);
+        AVM_JITOOM_CHECK(res != wt_sig);
+        AVM_JITOOM_CHECK(wt_sig->exit_reason == BADARG_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+
+    // catch_end OOM and direct memory ensure failure.
+    Context *catch_err = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(catch_err));
+    if (!IS_NULL_PTR(catch_err)) {
+        context_set_exception_class(catch_err, ERROR_ATOM);
+        catch_err->exception_reason = BADARG_ATOM;
+        catch_err->x[1] = BADARG_ATOM;
+        catch_err->x[2] = term_nil();
+        catch_err->has_max_heap_size = 1;
+        catch_err->max_heap_size = 0;
+        catch_err->heap_growth_strategy = MinimumHeapGrowth;
+        AVM_JITOOM_CHECK(!ji->catch_end(catch_err, &js));
+        AVM_JITOOM_CHECK(catch_err->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+    Context *catch_exit = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(catch_exit));
+    if (!IS_NULL_PTR(catch_exit)) {
+        context_set_exception_class(catch_exit, LOWERCASE_EXIT_ATOM);
+        catch_exit->exception_reason = BADARG_ATOM;
+        catch_exit->x[1] = BADARG_ATOM;
+        catch_exit->has_max_heap_size = 1;
+        catch_exit->max_heap_size = 0;
+        catch_exit->heap_growth_strategy = MinimumHeapGrowth;
+        AVM_JITOOM_CHECK(!ji->catch_end(catch_exit, &js));
+        AVM_JITOOM_CHECK(catch_exit->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+    Context *ensure_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JITOOM_CHECK(!IS_NULL_PTR(ensure_ctx));
+    if (!IS_NULL_PTR(ensure_ctx)) {
+        ensure_ctx->has_max_heap_size = 1;
+        ensure_ctx->max_heap_size = 0;
+        ensure_ctx->heap_growth_strategy = MinimumHeapGrowth;
+        AVM_JITOOM_CHECK(!ji->memory_ensure_free_with_roots(ensure_ctx, &js, 1000000, 0, 0));
+        AVM_JITOOM_CHECK(ensure_ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+    }
+
+#undef AVM_JITOOM_CHECK
     globalcontext_destroy(glb);
     return ok;
 }

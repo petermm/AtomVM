@@ -730,12 +730,12 @@ fn posix_tcsetattr_options() {
     );
     add_tcs(&mut calls, &mut expects, 
         "tcsanow",
-        map(vec![("ispeed", int(-1))]),
+        map(vec![("ispeed", int(9600))]),
         Expect::AnyValue,
     );
     add_tcs(&mut calls, &mut expects, 
         "tcsanow",
-        map(vec![("ospeed", int(-1))]),
+        map(vec![("ospeed", int(9600))]),
         Expect::AnyValue,
     );
     add_tcs(&mut calls, &mut expects, "bad", map(vec![]), Expect::Badarg);
@@ -2855,4 +2855,67 @@ fn interop_string_allocation_failures_are_badarg() {
     for outcome in &outcomes {
         expect_raise(outcome, "badarg");
     }
+}
+
+#[test]
+fn posix_open_oom_tcsetattr_closed_and_select_disown() {
+    let file_path = b"/dev/null";
+    for fail_at in 1..=8u16 {
+        let (outcomes, left, leaked) = run(&[
+            RawCall::new(
+                "atomvm:posix_open/2",
+                0,
+                vec![
+                    Arg::Desc(binary(file_path)),
+                    Arg::Desc(list(vec![atom("o_rdonly")])),
+                ],
+            )
+            .with_malloc_fail_at(fail_at),
+            RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+        ]);
+        assert!(!left, "posix_open fail_at={fail_at}: outcomes={outcomes:?}");
+        assert_eq!(leaked, 0, "posix_open fail_at={fail_at}: outcomes={outcomes:?}");
+        assert_eq!(outcomes.len(), 2);
+    }
+
+    let pty = Pty::new();
+    let (outcomes, left, leaked) = run(&[
+        open_call(&pty),
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(atom("tcsanow")),
+                Arg::Desc(map(vec![])),
+            ],
+        ),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert!(matches!(outcomes[0], Outcome::Value(_)));
+    assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+    assert!(matches!(&outcomes[2], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")));
+
+    // Selecting then closing without select_stop logs the missing stop, and
+    // destroying the process exercises the monitor-down callback.
+    let pty = Pty::new();
+    let (outcomes, _left, leaked) = run(&[
+        open_call(&pty),
+        RawCall::new(
+            "atomvm:posix_select_read/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::SelfPid,
+                Arg::Desc(CompareTerm::Ref(11)),
+            ],
+        ),
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert_eq!(leaked, 0, "select-close leaked descriptors: {outcomes:?}");
+    assert!(matches!(outcomes[0], Outcome::Value(_)));
+    assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
 }

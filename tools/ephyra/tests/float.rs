@@ -376,3 +376,11 @@ fn unlocalized_float_edge_cases() {
         -1
     );
 }
+
+#[test]
+fn double_write_short_integer_and_small_branch_values() {
+    assert_eq!(format_short(15.0), "15.0");
+    assert_eq!(format_short(150.0), "150.0");
+    assert_eq!(format_short(1.0), "1.0");
+    assert_eq!(format_short(-150.0), "-150.0");
+}

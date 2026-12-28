@@ -12979,3 +12979,8 @@ fn term_compare_allocation_failure_push_edges() {
         }
     }
 }
+
+#[test]
+fn match_state_size_bifs() {
+    assert!(unsafe { ffi::avm_shim_match_state_size_run() });
+}

@@ -274,6 +274,16 @@ pub mod ffi {
             exact: bool,
             result: *mut i32,
         ) -> bool;
+        pub fn avm_shim_term_compare_fail(
+            glb: *mut core::ffi::c_void,
+            a: *const u8,
+            a_len: usize,
+            b: *const u8,
+            b_len: usize,
+            exact: bool,
+            fail_at: i32,
+            result: *mut i32,
+        ) -> bool;
         pub fn avm_shim_term_format(
             desc: *const u8,
             desc_len: usize,
@@ -664,12 +674,16 @@ pub mod ffi {
         pub fn avm_shim_interop_direct_run() -> bool;
         pub fn avm_shim_context_dump_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_context_extra_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_context_oom_cleanup() -> bool;
+        pub fn avm_shim_match_state_size_run() -> bool;
+        pub fn avm_shim_memory_env_ensure_free_run() -> bool;
         pub fn avm_shim_term_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_ets_multimap_extra_run() -> bool;
         pub fn avm_shim_resources_extra_run() -> bool;
         pub fn avm_shim_stacktrace_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_jit_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_jit_callable_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_jit_oom_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_globalcontext_extra_run(
             startup_beam: *const u8,
             startup_len: usize,

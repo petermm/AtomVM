@@ -25,3 +25,8 @@ fn context_lifecycle_and_monitor_paths() {
     let beam = module_beam();
     assert!(unsafe { ffi::avm_shim_context_extra_run(beam.as_ptr(), beam.len()) });
 }
+
+#[test]
+fn context_new_allocation_failure_cleanup() {
+    assert!(unsafe { ffi::avm_shim_context_oom_cleanup() });
+}

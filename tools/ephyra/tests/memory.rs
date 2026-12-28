@@ -183,3 +183,8 @@ fn memory_estimate_known_terms() {
         assert!(exact_equal(&copied, term), "term={term:?}");
     }
 }
+
+#[test]
+fn nif_env_heap_ensure_free_failure_paths() {
+    assert!(unsafe { ffi::avm_shim_memory_env_ensure_free_run() });
+}

@@ -44,3 +44,9 @@ fn jit_call_fun_apply_and_timeouts() {
     let beam = module_beam();
     assert!(unsafe { ffi::avm_shim_jit_callable_run(beam.as_ptr(), beam.len()) });
 }
+
+#[test]
+fn jit_oom_cleanup_paths() {
+    let beam = module_beam();
+    assert!(unsafe { ffi::avm_shim_jit_oom_run(beam.as_ptr(), beam.len()) });
+}
