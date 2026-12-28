@@ -12,8 +12,7 @@
 //! - `base64` also accepts iolists, but no white space, and always raises
 //!   `badarg`
 //! - `lists:reverse/1` always raises `badarg`
-//! - `binary:split/3` has no `scope` option, and `binary:replace/3,4` takes
-//!   a single pattern
+//! - `binary:replace/3,4` takes a single pattern
 //! - time BIFs raise `badarg` instead of returning a bignum when a time unit
 //!   frequency would overflow an int64
 
@@ -3271,21 +3270,45 @@ fn model(
             let Some((options, _)) = as_list(args.get(2).unwrap_or(&nil)) else {
                 return error("badarg");
             };
-            let known = ["global", "trim", "trim_all"].map(atom);
-            if !options.iter().all(|option| known.contains(option)) {
-                return error("badarg");
+            let mut global = false;
+            let mut trim = false;
+            let mut trim_all = false;
+            let mut scope = (0, bytes.len());
+            for option in options {
+                match option {
+                    CompareTerm::Atom(name) if name == b"global" => global = true,
+                    CompareTerm::Atom(name) if name == b"trim" => trim = true,
+                    CompareTerm::Atom(name) if name == b"trim_all" => trim_all = true,
+                    CompareTerm::Tuple(items) if items.len() == 2 => {
+                        let [CompareTerm::Atom(key), CompareTerm::Tuple(range)] = &items[..] else {
+                            return error("badarg");
+                        };
+                        let [CompareTerm::Int(pos), CompareTerm::Int(len)] = range[..] else {
+                            return error("badarg");
+                        };
+                        let (pos, end) = (pos as i128, pos as i128 + len as i128);
+                        let valid = 0..=bytes.len() as i128;
+                        if key != b"scope" || !valid.contains(&pos) || !valid.contains(&end) {
+                            return error("badarg");
+                        }
+                        scope = (pos.min(end) as usize, pos.max(end) as usize);
+                    }
+                    _ => return error("badarg"),
+                }
             }
-            let [global, trim, trim_all] = known.map(|option| options.contains(&option));
             let mut parts = Vec::new();
-            let mut rest = &bytes[..];
-            while let Some((pos, len)) = find_pattern(rest, &patterns) {
-                parts.push(rest[..pos].to_vec());
-                rest = &rest[pos + len..];
+            let mut segment_start = 0;
+            let mut search_start = scope.0;
+            while let Some((offset, len)) = find_pattern(&bytes[search_start..scope.1], &patterns) {
+                let found = search_start + offset;
+                parts.push(bytes[segment_start..found].to_vec());
+                search_start = found + len;
+                segment_start = search_start;
                 if !global {
                     break;
                 }
             }
-            parts.push(rest.to_vec());
+            parts.push(bytes[segment_start..].to_vec());
             if trim_all {
                 parts.retain(|part| !part.is_empty());
             } else if trim {
@@ -7698,6 +7721,87 @@ fn binary_split_rejects_improper_pattern_list() {
         other => panic!("expected badarg, got {other:?}"),
     }
     assert!(!results[0].leaked);
+}
+
+#[test]
+fn binary_split_scopes_match_model() {
+    let range = |pos: i64, len: i64| {
+        CompareTerm::Tuple(vec![
+            atom("scope"),
+            CompareTerm::Tuple(vec![CompareTerm::Int(pos), CompareTerm::Int(len)]),
+        ])
+    };
+    let opts = |items: Vec<CompareTerm>| list(items, CompareTerm::Nil);
+    let split = |bin: &[u8], pattern: BifArg, options: CompareTerm| {
+        BifCall::new(
+            "binary:split/3",
+            vec![binary(bin), pattern, BifArg::Term(options)],
+        )
+    };
+    let comma = || binary(b",");
+    let calls = vec![
+        split(b"a,b,c", comma(), opts(vec![range(2, 3)])),
+        split(b"a,b,c", comma(), opts(vec![range(4, -3), atom("global")])),
+        split(b"a,b,c", comma(), opts(vec![range(1, 1), atom("global")])),
+        split(b"a,b,c", comma(), opts(vec![range(2, 0), atom("global")])),
+        split(b"a,b,c", binary(b"b,c"), opts(vec![range(2, 2)])),
+        split(
+            b"a,b,c",
+            BifArg::Term(list(
+                vec![CompareTerm::Binary(b",".to_vec()), CompareTerm::Binary(b"b,".to_vec())],
+                CompareTerm::Nil,
+            )),
+            opts(vec![range(3, 2), atom("global")]),
+        ),
+        split(b"a,b,", comma(), opts(vec![range(3, 1), atom("trim")])),
+        split(
+            b"a,b,c",
+            comma(),
+            opts(vec![range(1, 1), range(3, 1), atom("global")]),
+        ),
+        split(b"a,b,c", comma(), opts(vec![range(5, -5), atom("global")])),
+        split(
+            b"a,,b",
+            comma(),
+            opts(vec![range(0, 4), atom("global"), atom("trim_all")]),
+        ),
+        split(
+            b"a,b,c",
+            comma(),
+            list(vec![range(1, 1)], atom("ignored")),
+        ),
+        split(b"a,b,c", comma(), opts(vec![range(1, 9)])),
+        split(b"a,b,c", comma(), opts(vec![range(0, -6)])),
+        split(
+            b"a,b,c",
+            comma(),
+            opts(vec![CompareTerm::Tuple(vec![atom("scope"), atom("bad")])]),
+        ),
+        split(
+            b"a,b,c",
+            comma(),
+            opts(vec![CompareTerm::Tuple(vec![
+                atom("other"),
+                CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(1)]),
+            ])]),
+        ),
+        split(
+            b"a,b,c",
+            comma(),
+            opts(vec![CompareTerm::Tuple(vec![atom("scope")])]),
+        ),
+        split(
+            b"a,b,c",
+            comma(),
+            opts(vec![CompareTerm::Tuple(vec![
+                atom("scope"),
+                CompareTerm::Tuple(vec![atom("bad"), CompareTerm::Int(1)]),
+            ])]),
+        ),
+        split(b"a,b,c", comma(), opts(vec![atom("other")])),
+        split(b"a,b,c", comma(), atom("global")),
+    ];
+    check(&BifCase { ref_ticks: 0, calls });
 }
 
 #[test]

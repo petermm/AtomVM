@@ -13065,6 +13065,37 @@ fn gen_nif_options(g: &mut Source, names: &[&str]) -> CompareTerm {
     nif_list(options, gen_nif_tail(g))
 }
 
+fn gen_nif_split_option(g: &mut Source, size: usize) -> CompareTerm {
+    let scope = |range: CompareTerm| {
+        CompareTerm::Tuple(vec![CompareTerm::Atom(b"scope".to_vec()), range])
+    };
+    match g.index(16) {
+        0..=5 => {
+            CompareTerm::Atom((*g.pick(&[&b"global"[..], b"trim", b"trim_all"])).to_vec())
+        }
+        6..=10 => scope(if g.bool_with(0.9) {
+            CompareTerm::Tuple(gen_nif_range(g, size).to_vec())
+        } else {
+            gen_compare_term(g, 1)
+        }),
+        11 => CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"other".to_vec()),
+            CompareTerm::Tuple(gen_nif_range(g, size).to_vec()),
+        ]),
+        12 => scope(CompareTerm::Tuple(vec![CompareTerm::Int(1)])),
+        13 => scope(CompareTerm::Tuple(vec![
+            gen_compare_term(g, 1),
+            gen_compare_term(g, 1),
+        ])),
+        14 => gen_compare_term(g, 1),
+        _ => scope(CompareTerm::Tuple(if g.bool_with(0.5) {
+            vec![CompareTerm::Int(size as i64), CompareTerm::Int(0)]
+        } else {
+            vec![CompareTerm::Int(0), CompareTerm::Int(-(size as i64))]
+        })),
+    }
+}
+
 fn gen_nif_iolist(g: &mut Source, depth: usize, allow_bits: bool) -> CompareTerm {
     let count = g.int(0usize..=4);
     let piece = |g: &mut Source| {
@@ -14846,14 +14877,18 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 BifArg::Term(options),
             ]
         }
-        "binary:split/2" | "binary:split/3" => vec![
-            BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
-            BifArg::Term(gen_nif_patterns(g)),
-            BifArg::Term(gen_nif_options(
-                g,
-                &["global", "global", "global", "global", "trim", "trim", "trim_all", "other"],
-            )),
-        ],
+        "binary:split/2" | "binary:split/3" => {
+            let text = gen_nif_text(g);
+            let count = g.int(0usize..=3);
+            let options = (0..count)
+                .map(|_| gen_nif_split_option(g, text.len()))
+                .collect();
+            vec![
+                BifArg::Term(CompareTerm::Binary(text)),
+                BifArg::Term(gen_nif_patterns(g)),
+                BifArg::Term(nif_list(options, gen_nif_tail(g))),
+            ]
+        }
         "binary:replace/3" | "binary:replace/4" => vec![
             BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
             BifArg::Term(gen_nif_pattern(g)),
