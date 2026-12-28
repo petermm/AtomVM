@@ -2129,3 +2129,354 @@ fn assert_closed_connect() {
     assert_eq!(outcomes[1], Outcome::Value(error(atom("econnrefused"))));
     assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
 }
+
+fn expect_oom_raise(outcome: &Outcome) {
+    match outcome {
+        Outcome::Raise(term) => {
+            assert!(
+                *term == atom("out_of_memory")
+                    || matches!(term, CompareTerm::Tuple(items) if items.iter().any(|item| *item == atom("out_of_memory"))),
+                "expected out_of_memory raise, got {term:?}"
+            );
+        }
+        other => panic!("expected out_of_memory raise, got {other:?}"),
+    }
+}
+
+#[test]
+fn crypto_streaming_state_operations() {
+    let key16 = binary(&[0u8; 16]);
+    let iv16 = binary(&[0u8; 16]);
+    let data16 = binary(&[0u8; 16]);
+    let calls = vec![
+        RawCall::new("crypto:hash_init/1", 0, vec![Arg::Desc(atom("sha256"))]),
+        RawCall::new(
+            "crypto:hash_update/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(binary(b"abc"))],
+        ),
+        RawCall::new(
+            "crypto:hash_update/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new("crypto:hash_final/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "crypto:mac_init/3",
+            1,
+            vec![
+                Arg::Desc(atom("hmac")),
+                Arg::Desc(atom("sha256")),
+                Arg::Desc(binary(&[1u8; 16])),
+            ],
+        ),
+        RawCall::new(
+            "crypto:mac_update/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(binary(b"abc"))],
+        ),
+        RawCall::new(
+            "crypto:mac_update/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "crypto:mac_finalN/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(int(8))],
+        ),
+        RawCall::new("crypto:mac_final/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new(
+            "crypto:mac_init/3",
+            6,
+            vec![
+                Arg::Desc(atom("hmac")),
+                Arg::Desc(atom("sha256")),
+                Arg::Desc(binary(&[2u8; 16])),
+            ],
+        ),
+        RawCall::new(
+            "crypto:mac_update/2",
+            6,
+            vec![Arg::Slot(6), Arg::Desc(binary(b"def"))],
+        ),
+        RawCall::new("crypto:mac_final/1", 6, vec![Arg::Slot(6)]),
+        RawCall::new(
+            "crypto:crypto_init/4",
+            2,
+            vec![
+                Arg::Desc(atom("aes_128_cbc")),
+                Arg::Desc(key16.clone()),
+                Arg::Desc(iv16.clone()),
+                Arg::Desc(atom("true")),
+            ],
+        ),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            2,
+            vec![Arg::Slot(2), Arg::Desc(data16.clone())],
+        ),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            2,
+            vec![Arg::Slot(2), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new("crypto:crypto_final/1", 2, vec![Arg::Slot(2)]),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            2,
+            vec![Arg::Slot(2), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new("crypto:crypto_final/1", 2, vec![Arg::Slot(2)]),
+        // Padding none with a partial block must reject the final call.
+        RawCall::new(
+            "crypto:crypto_init/4",
+            3,
+            vec![
+                Arg::Desc(atom("aes_128_cbc")),
+                Arg::Desc(key16.clone()),
+                Arg::Desc(iv16.clone()),
+                Arg::Desc(list(vec![
+                    tuple(vec![atom("padding"), atom("none")]),
+                    tuple(vec![atom("encrypt"), atom("true")]),
+                ])),
+            ],
+        ),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            3,
+            vec![Arg::Slot(3), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new("crypto:crypto_final/1", 3, vec![Arg::Slot(3)]),
+        // Default padding silently drops a partial block.
+        RawCall::new(
+            "crypto:crypto_init/4",
+            4,
+            vec![
+                Arg::Desc(atom("aes_128_cbc")),
+                Arg::Desc(key16.clone()),
+                Arg::Desc(iv16.clone()),
+                Arg::Desc(atom("true")),
+            ],
+        ),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            4,
+            vec![Arg::Slot(4), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new("crypto:crypto_final/1", 4, vec![Arg::Slot(4)]),
+        // Invalid inputs on stateful operations.
+        RawCall::new(
+            "crypto:mac_update/2",
+            5,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new(
+            "crypto:hash_update/2",
+            5,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new(
+            "crypto:mac_final/1",
+            5,
+            vec![Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "crypto:mac_finalN/2",
+            5,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(int(4))],
+        ),
+        RawCall::new(
+            "crypto:hash_final/1",
+            5,
+            vec![Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            5,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new(
+            "crypto:crypto_final/1",
+            5,
+            vec![Arg::Desc(atom("bad"))],
+        ),
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    for index in [
+        0usize, 1, 3, 4, 5, 7, 9, 10, 11, 12, 13, 15, 18, 19, 21, 22, 23,
+    ] {
+        assert!(
+            matches!(&outcomes[index], Outcome::Value(term) if *term == atom("resource") || matches!(term, CompareTerm::Binary(_))),
+            "call {index}: {:?}",
+            outcomes[index]
+        );
+    }
+    for index in [2usize, 6, 8, 14, 16, 17, 20, 24, 25, 26, 27, 28, 29, 30] {
+        assert!(
+            matches!(outcomes[index], Outcome::Raise(_)),
+            "call {index}: {:?}",
+            outcomes[index]
+        );
+    }
+}
+
+#[test]
+fn crypto_streaming_allocation_and_heap_failure_paths() {
+    let key16 = binary(&[0u8; 16]);
+    let iv16 = binary(&[0u8; 16]);
+    let init_hash = || RawCall::new("crypto:hash_init/1", 0, vec![Arg::Desc(atom("sha256"))]);
+    let init_mac = |slot: u8| {
+        RawCall::new(
+            "crypto:mac_init/3",
+            slot,
+            vec![
+                Arg::Desc(atom("hmac")),
+                Arg::Desc(atom("sha256")),
+                Arg::Desc(binary(&[1u8; 16])),
+            ],
+        )
+    };
+    let init_cipher = |slot: u8, options: CompareTerm| {
+        RawCall::new(
+            "crypto:crypto_init/4",
+            slot,
+            vec![
+                Arg::Desc(atom("aes_128_cbc")),
+                Arg::Desc(key16.clone()),
+                Arg::Desc(iv16.clone()),
+                Arg::Desc(options),
+            ],
+        )
+    };
+
+    // Heap-limit failures after valid state creation.
+    let calls = vec![
+        init_hash(),
+        RawCall::new(
+            "crypto:hash_update/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(binary(b"x"))],
+        )
+        .with_flags(1),
+        RawCall::new("crypto:hash_final/1", 0, vec![Arg::Slot(0)]).with_flags(1),
+        init_mac(1),
+        RawCall::new("crypto:mac_final/1", 1, vec![Arg::Slot(1)]).with_flags(1),
+        init_mac(1),
+        RawCall::new(
+            "crypto:mac_finalN/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(int(4))],
+        )
+        .with_flags(1),
+        init_cipher(2, atom("true")),
+        init_mac(3).with_flags(1),
+        init_cipher(4, atom("true")).with_flags(1),
+        init_cipher(5, atom("true")),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            5,
+            vec![Arg::Slot(5), Arg::Desc(binary(&[0u8; 16]))],
+        )
+        .with_flags(1),
+        init_cipher(6, atom("true")),
+        RawCall::new("crypto:crypto_final/1", 6, vec![Arg::Slot(6)]).with_flags(1),
+        init_cipher(7, atom("true")),
+        RawCall::new(
+            "crypto:crypto_update/2",
+            7,
+            vec![Arg::Slot(7), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new("crypto:crypto_final/1", 7, vec![Arg::Slot(7)]).with_flags(1),
+    ];
+    let expected_raise = [1usize, 2, 4, 6, 8, 9, 11, 13, 16];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    for (index, outcome) in outcomes.iter().enumerate() {
+        if expected_raise.contains(&index) {
+            expect_oom_raise(outcome);
+        } else {
+            assert!(
+                matches!(outcome, Outcome::Value(_)),
+                "call {index}: {outcome:?}"
+            );
+        }
+    }
+
+    // Malloc failures on the first allocation of each operation.
+    let cases: Vec<(&str, Vec<RawCall>, Vec<usize>)> = vec![
+        ("hash_init", vec![init_hash().with_malloc_fail_at(1)], vec![0]),
+        (
+            "hash_update",
+            vec![
+                init_hash(),
+                RawCall::new(
+                    "crypto:hash_update/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(binary(b"x"))],
+                )
+                .with_malloc_fail_at(1),
+            ],
+            vec![1],
+        ),
+        ("mac_init", vec![init_mac(1).with_malloc_fail_at(1)], vec![0]),
+        (
+            "mac_finalN",
+            vec![
+                init_mac(1),
+                RawCall::new(
+                    "crypto:mac_finalN/2",
+                    1,
+                    vec![Arg::Slot(1), Arg::Desc(int(4))],
+                )
+                .with_malloc_fail_at(1),
+            ],
+            vec![1],
+        ),
+        (
+            "crypto_init",
+            vec![init_cipher(2, atom("true")).with_malloc_fail_at(1)],
+            vec![0],
+        ),
+        (
+            "crypto_update",
+            vec![
+                init_cipher(3, atom("true")),
+                RawCall::new(
+                    "crypto:crypto_update/2",
+                    3,
+                    vec![Arg::Slot(3), Arg::Desc(binary(&[0u8; 16]))],
+                )
+                .with_malloc_fail_at(1),
+            ],
+            vec![1],
+        ),
+        (
+            "crypto_final",
+            vec![
+                init_cipher(4, atom("true")),
+                RawCall::new("crypto:crypto_final/1", 4, vec![Arg::Slot(4)])
+                    .with_malloc_fail_at(1),
+            ],
+            vec![1],
+        ),
+    ];
+    for (label, calls, expected_raise) in cases {
+        let (outcomes, left, leaked) = run(&calls);
+        assert!(!left, "{label}");
+        assert_eq!(leaked, 0, "{label}");
+        for (index, outcome) in outcomes.iter().enumerate() {
+            if expected_raise.contains(&index) {
+                expect_oom_raise(outcome);
+            } else {
+                assert!(
+                    matches!(outcome, Outcome::Value(_)),
+                    "{label} call {index}: {outcome:?}"
+                );
+            }
+        }
+    }
+}
