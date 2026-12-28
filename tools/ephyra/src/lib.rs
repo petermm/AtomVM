@@ -12460,6 +12460,8 @@ pub struct BifCall {
     pub fail_label: bool,
     /// The heap of the process may not grow during the call.
     pub deny_growth: bool,
+    /// The heap of the process may not allocate anything during the call.
+    pub deny_any_growth: bool,
     /// Fail the N-th product malloc family call with `ENOMEM`; zero disables.
     pub malloc_fail_at: u16,
     pub args: Vec<BifArg>,
@@ -12471,6 +12473,7 @@ impl BifCall {
             name: name.to_string(),
             fail_label: false,
             deny_growth: false,
+            deny_any_growth: false,
             malloc_fail_at: 0,
             args,
         }
@@ -12493,6 +12496,9 @@ pub fn encode_bif_calls(case: &BifCase) -> Vec<u8> {
         let mut flags = u8::from(call.fail_label) | (u8::from(call.deny_growth) << 1);
         if call.malloc_fail_at != 0 {
             flags |= 4;
+        }
+        if call.deny_any_growth {
+            flags |= 8;
         }
         out.push(flags);
         if call.malloc_fail_at != 0 {
@@ -12948,6 +12954,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
                     name: name.clone(),
                     fail_label: g.bool_with(0.3),
                     deny_growth: false,
+                    deny_any_growth: false,
                     malloc_fail_at: 0,
                     args,
                 }

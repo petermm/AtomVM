@@ -12984,3 +12984,581 @@ fn term_compare_allocation_failure_push_edges() {
 fn match_state_size_bifs() {
     assert!(unsafe { ffi::avm_shim_match_state_size_run() });
 }
+
+#[test]
+fn nifs_hard_heap_limit_and_malloc_sweeps() {
+    let py = |text: &str| BifArg::Term(byte_list(text.as_bytes()));
+    let mut gc0 = BifCall::new("erlang:garbage_collect/0", vec![]);
+    gc0.deny_any_growth = true;
+    let mut gc1 = BifCall::new(
+        "erlang:garbage_collect/1",
+        vec![BifArg::Term(CompareTerm::Pid(1))],
+    );
+    gc1.deny_any_growth = true;
+    let mut memory = BifCall::new("erlang:memory/1", vec![BifArg::atom(b"binary")]);
+    memory.deny_any_growth = true;
+    let mut creation = BifCall::new("atomvm:get_creation/0", vec![]);
+    creation.deny_any_growth = true;
+    let mut read_priv_missing_pack = BifCall::new("atomvm:read_priv/2", vec![BifArg::atom(b"probe"), py("data")]);
+    read_priv_missing_pack.deny_any_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:put/2", vec![BifArg::atom(b"live"), BifArg::Term(CompareTerm::Binary(vec![1; 100]))]),
+            gc0,
+            gc1,
+            memory,
+            creation,
+            read_priv_missing_pack,
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    expect_oom(&results[1], "garbage_collect/0 hard limit");
+    expect_oom(&results[2], "garbage_collect/1 hard limit");
+    assert!(matches!(results[3].outcome, Outcome::Value(_)));
+    assert!(matches!(results[4].outcome, Outcome::Value(_)));
+    assert!(matches!(results[5].outcome, Outcome::Raise { .. }));
+
+    let hundred = BifArg::Term(CompareTerm::List(
+        (0..100i64).map(CompareTerm::Int).collect(),
+        Box::new(CompareTerm::Nil),
+    ));
+    let deep = BifArg::Term(nested_branch_list(20, CompareTerm::Int(2)));
+    let cases: Vec<(&str, BifCall, u16)> = vec![
+        (
+            "list_to_binary refc binary",
+            BifCall::new("erlang:list_to_binary/1", vec![hundred.clone()]),
+            8,
+        ),
+        (
+            "list_to_bitstring refc binary",
+            BifCall::new("erlang:list_to_bitstring/1", vec![hundred.clone()]),
+            8,
+        ),
+        (
+            "zlib compress large",
+            BifCall::new(
+                "zlib:compress/1",
+                vec![BifArg::Term(CompareTerm::Binary(vec![7; 1024]))],
+            ),
+            8,
+        ),
+        (
+            "lists flatten deep",
+            BifCall::new("lists:flatten/1", vec![deep]),
+            10,
+        ),
+    ];
+    sweep_malloc_failures(cases);
+
+    // `erlang:memory/1` with a hard heap limit and no extra allocation.
+    let creation_after_put = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:put/2", vec![BifArg::atom(b"k"), BifArg::atom(b"v")]),
+            {
+                let mut c = BifCall::new("atomvm:get_creation/0", vec![]);
+                c.deny_growth = true;
+                c
+            },
+        ],
+    });
+    assert!(matches!(creation_after_put[0].outcome, Outcome::Value(_)));
+    assert!(matches!(creation_after_put[1].outcome, Outcome::Value(_)));
+}
+
+fn expect_crypto_outcome(result: &CallResult, label: &str) {
+    match &result.outcome {
+        Outcome::Value(_) => {}
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(
+                parse_compare_desc(class),
+                Some(atom("error")),
+                "{label} class: {reason:?}"
+            );
+        }
+        other => panic!("{label}: unexpected outcome {other:?}"),
+    }
+}
+
+#[test]
+fn crypto_validation_and_oom_edge_paths() {
+    let bin = |bytes: &[u8]| BifArg::Term(CompareTerm::Binary(bytes.to_vec()));
+    let call = |name: &str, args: Vec<BifArg>| BifCall::new(name, args);
+    let curves: [(&str, usize, bool); 11] = [
+        ("x25519", 32, true),
+        ("x448", 56, true),
+        ("ed25519", 32, false),
+        ("ed448", 57, false),
+        ("secp256r1", 32, false),
+        ("secp384r1", 48, false),
+        ("secp521r1", 66, false),
+        ("secp256k1", 32, false),
+        ("brainpoolP256r1", 32, false),
+        ("brainpoolP384r1", 48, false),
+        ("brainpoolP512r1", 64, false),
+    ];
+    let mut calls: Vec<(&'static str, BifCall)> = Vec::new();
+
+    let mut error_oom = call("crypto:hash_equals/2", vec![int(1), bin(b"x")]);
+    error_oom.deny_any_growth = true;
+    calls.push(("hash_equals error oom", error_oom));
+
+    // All key type/curve combinations; the curve table accepts them and PSA
+    // decides whether the parameter set is supported.
+    for key_type in ["eddh", "eddsa", "ecdh", "mlkem768", "bogus"] {
+        for (curve, _, _) in curves {
+            calls.push((
+                "generate_key combo",
+                call(
+                    "crypto:generate_key/2",
+                    vec![BifArg::atom(key_type.as_bytes()), BifArg::atom(curve.as_bytes())],
+                ),
+            ));
+        }
+        calls.push((
+            "generate_key bogus curve",
+            call(
+                "crypto:generate_key/2",
+                vec![BifArg::atom(key_type.as_bytes()), BifArg::atom(b"bogus")],
+            ),
+        ));
+    }
+
+    for (curve, len, montgomery) in curves {
+        let mut priv_bytes = vec![0u8; len];
+        priv_bytes[len - 1] = 1;
+        let mut pub_bytes = if montgomery {
+            vec![9u8; len]
+        } else {
+            let mut p = vec![0u8; len * 2 + 1];
+            p[0] = 4;
+            p
+        };
+        if curve == "ed25519" || curve == "ed448" {
+            pub_bytes = vec![1u8; len];
+        }
+        let priv_key = bin(&priv_bytes);
+        let pub_key = bin(&pub_bytes);
+        for key_type in ["ecdh", "eddh", "eddsa", "bogus"] {
+            calls.push((
+                "compute_key combo",
+                call(
+                    "crypto:compute_key/4",
+                    vec![
+                        BifArg::atom(key_type.as_bytes()),
+                        pub_key.clone(),
+                        priv_key.clone(),
+                        BifArg::atom(curve.as_bytes()),
+                    ],
+                ),
+            ));
+        }
+        let key_list_priv = BifArg::Term(CompareTerm::List(
+            vec![
+                CompareTerm::Binary(priv_bytes.clone()),
+                CompareTerm::Atom(curve.as_bytes().to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ));
+        let key_list_pub = BifArg::Term(CompareTerm::List(
+            vec![
+                CompareTerm::Binary(pub_bytes.clone()),
+                CompareTerm::Atom(curve.as_bytes().to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ));
+        calls.push((
+            "sign curve combo",
+            call(
+                "crypto:sign/4",
+                vec![
+                    BifArg::atom(b"ecdsa"),
+                    BifArg::atom(b"sha256"),
+                    bin(b"hello"),
+                    key_list_priv.clone(),
+                ],
+            ),
+        ));
+        // Valid-looking DER sequence with zero integers, plus empty and
+        // malformed signatures.
+        let sig = bin(&[0x30, 0x06, 0x02, 0x01, 0x00, 0x02, 0x01, 0x00]);
+        calls.push((
+            "verify curve combo",
+            call(
+                "crypto:verify/5",
+                vec![
+                    BifArg::atom(b"ecdsa"),
+                    BifArg::atom(b"sha256"),
+                    bin(b"hello"),
+                    sig,
+                    key_list_pub.clone(),
+                ],
+            ),
+        ));
+        calls.push((
+            "verify malformed sig",
+            call(
+                "crypto:verify/5",
+                vec![
+                    BifArg::atom(b"ecdsa"),
+                    BifArg::atom(b"sha256"),
+                    bin(b"hello"),
+                    bin(&[0x30, 0xff]),
+                    key_list_pub,
+                ],
+            ),
+        ));
+    }
+
+    // Hashes accepted by the PSA algorithm table, including SHA-3/RIPEMD
+    // which may not be compiled in.
+    let hashes = [
+        "md5",
+        "sha",
+        "sha224",
+        "sha256",
+        "sha384",
+        "sha512",
+        "sha3_224",
+        "sha3_256",
+        "sha3_384",
+        "sha3_512",
+        "ripemd160",
+        "sha999",
+        "bogus",
+    ];
+    let secp_priv = {
+        let mut p = vec![0u8; 32];
+        p[31] = 1;
+        p
+    };
+    let key_list = BifArg::Term(CompareTerm::List(
+        vec![
+            CompareTerm::Binary(secp_priv),
+            CompareTerm::Atom(b"secp256r1".to_vec()),
+        ],
+        Box::new(CompareTerm::Nil),
+    ));
+    for hash in hashes {
+        calls.push((
+            "sign hash combo",
+            call(
+                "crypto:sign/4",
+                vec![
+                    BifArg::atom(b"ecdsa"),
+                    BifArg::atom(hash.as_bytes()),
+                    bin(b"data"),
+                    key_list.clone(),
+                ],
+            ),
+        ));
+        calls.push((
+            "hash_init combo",
+            call("crypto:hash_init/1", vec![BifArg::atom(hash.as_bytes())]),
+        ));
+    }
+
+    // MAC and streaming MAC init combinations.
+    let mac_types = ["hmac", "cmac", "bogus"];
+    let mac_subtypes = [
+        "sha",
+        "sha3_256",
+        "ripemd160",
+        "md5",
+        "aes_128_cbc",
+        "aes_192_ecb",
+        "aes_256_cbc",
+        "aes_128_ecb",
+        "bogus",
+    ];
+    for mac_type in mac_types {
+        for subtype in mac_subtypes {
+            for key in [
+                bin(b""),
+                bin(&[7u8; 16]),
+                bin(&[7u8; 24]),
+                bin(&[7u8; 32]),
+                BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Atom(b"bad".to_vec())],
+                    Box::new(CompareTerm::Nil),
+                )),
+            ] {
+                calls.push((
+                    "mac combo",
+                    call(
+                        "crypto:mac/4",
+                        vec![
+                            BifArg::atom(mac_type.as_bytes()),
+                            BifArg::atom(subtype.as_bytes()),
+                            key.clone(),
+                            bin(b"data"),
+                        ],
+                    ),
+                ));
+                calls.push((
+                    "mac_init combo",
+                    call(
+                        "crypto:mac_init/3",
+                        vec![
+                            BifArg::atom(mac_type.as_bytes()),
+                            BifArg::atom(subtype.as_bytes()),
+                            key,
+                        ],
+                    ),
+                ));
+            }
+        }
+    }
+
+    // Cipher init combinations: valid, invalid key/iv/options/padding, and
+    // all table ciphers (including OFB).
+    let ciphers = [
+        ("aes_128_ecb", 16, 0),
+        ("aes_192_ecb", 24, 0),
+        ("aes_256_ecb", 32, 0),
+        ("aes_128_cbc", 16, 16),
+        ("aes_192_cbc", 24, 16),
+        ("aes_256_cbc", 32, 16),
+        ("aes_128_cfb128", 16, 16),
+        ("aes_192_cfb128", 24, 16),
+        ("aes_256_cfb128", 32, 16),
+        ("aes_128_ctr", 16, 16),
+        ("aes_192_ctr", 24, 16),
+        ("aes_256_ctr", 32, 16),
+        ("aes_128_ofb", 16, 16),
+        ("aes_192_ofb", 24, 16),
+        ("aes_256_ofb", 32, 16),
+        ("bogus", 16, 12),
+    ];
+    let options = [
+        BifArg::atom(b"true"),
+        BifArg::atom(b"false"),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![atom("encrypt"), atom("true")])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("padding"),
+                atom("pkcs_padding"),
+            ])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("padding"),
+                atom("none"),
+            ])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("padding"),
+                atom("bogus"),
+            ])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("encrypt"),
+                atom("bogus"),
+            ])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("bogus"),
+                atom("value"),
+            ])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(vec![atom("malformed")], CompareTerm::Nil)),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![atom("encrypt")])],
+            CompareTerm::Nil,
+        )),
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![atom("encrypt"), atom("true")])],
+            CompareTerm::Atom(b"bad_tail".to_vec()),
+        )),
+        BifArg::atom(b"bogus"),
+    ];
+    for (cipher, key_len, iv_len) in ciphers {
+        for opt in &options {
+            calls.push((
+                "crypto_init combo",
+                call(
+                    "crypto:crypto_init/4",
+                    vec![
+                        BifArg::atom(cipher.as_bytes()),
+                        bin(&vec![0u8; key_len]),
+                        bin(&vec![0u8; iv_len]),
+                        opt.clone(),
+                    ],
+                ),
+            ));
+        }
+        calls.push((
+            "crypto_init bad key type",
+            call(
+                "crypto:crypto_init/4",
+                vec![
+                    BifArg::atom(cipher.as_bytes()),
+                    BifArg::atom(b"bad"),
+                    BifArg::Term(CompareTerm::Binary(vec![0u8; iv_len])),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+        ));
+        calls.push((
+            "crypto_init short key",
+            call(
+                "crypto:crypto_init/4",
+                vec![
+                    BifArg::atom(cipher.as_bytes()),
+                    BifArg::Term(CompareTerm::Binary(vec![0u8; key_len.saturating_sub(1).min(1)])),
+                    BifArg::Term(CompareTerm::Binary(vec![0u8; iv_len])),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+        ));
+        calls.push((
+            "crypto_init bad iv type",
+            call(
+                "crypto:crypto_init/4",
+                vec![
+                    BifArg::atom(cipher.as_bytes()),
+                    BifArg::Term(CompareTerm::Binary(vec![0u8; key_len])),
+                    BifArg::atom(b"bad"),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+        ));
+        calls.push((
+            "crypto_init short iv",
+            call(
+                "crypto:crypto_init/4",
+                vec![
+                    BifArg::atom(cipher.as_bytes()),
+                    BifArg::Term(CompareTerm::Binary(vec![0u8; key_len])),
+                    BifArg::Term(CompareTerm::Binary(vec![0u8; iv_len.saturating_sub(1).min(1)])),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+        ));
+    }
+
+    // AEAD unknown cipher OOM path and unsupported/key/parameter combos.
+    for cipher in [
+        "aes_128_gcm",
+        "aes_192_gcm",
+        "aes_256_gcm",
+        "aes_128_ccm",
+        "aes_192_ccm",
+        "aes_256_ccm",
+        "chacha20_poly1305",
+        "bogus",
+    ] {
+        let key_len = match cipher {
+            "aes_128_gcm" | "aes_128_ccm" => 16,
+            "aes_192_gcm" | "aes_192_ccm" => 24,
+            "aes_256_gcm" | "aes_256_ccm" | "chacha20_poly1305" => 32,
+            _ => 16,
+        };
+        let iv = match cipher {
+            "aes_128_ccm" | "aes_192_ccm" | "aes_256_ccm" => vec![0u8; 12],
+            "chacha20_poly1305" => vec![0u8; 12],
+            _ => vec![0u8; 12],
+        };
+        for enc in [true, false] {
+            calls.push((
+                "one_time_aead combo",
+                call(
+                    "crypto:crypto_one_time_aead/6",
+                    vec![
+                        BifArg::atom(cipher.as_bytes()),
+                        bin(&vec![0u8; key_len]),
+                        bin(&iv),
+                        bin(b"payload"),
+                        bin(b"aad"),
+                        BifArg::atom(if enc { b"true" } else { b"false" }),
+                    ],
+                ),
+            ));
+            // 7-arity with length/tag forms, including invalid tag lengths.
+            for tag_arg in [
+                int(0),
+                int(1),
+                int(4),
+                int(16),
+                int(100),
+                int(-1),
+                bin(b""),
+                bin(&[0u8; 16]),
+            ] {
+                calls.push((
+                    "one_time_aead7 combo",
+                    call(
+                        "crypto:crypto_one_time_aead/7",
+                        vec![
+                            BifArg::atom(cipher.as_bytes()),
+                            bin(&vec![0u8; key_len]),
+                            bin(&iv),
+                            bin(b"payload"),
+                            bin(b"aad"),
+                            tag_arg.clone(),
+                            BifArg::atom(if enc { b"true" } else { b"false" }),
+                        ],
+                    ),
+                ));
+            }
+        }
+    }
+    let mut aead_oom = call(
+        "crypto:crypto_one_time_aead/6",
+        vec![
+            BifArg::atom(b"unknown"),
+            bin(&[0u8; 16]),
+            bin(&[0u8; 12]),
+            bin(b"data"),
+            bin(b""),
+            BifArg::atom(b"true"),
+        ],
+    );
+    aead_oom.deny_any_growth = true;
+    calls.push(("aead unknown cipher oom", aead_oom));
+
+    // PBKDF2 invalid inputs and derivation failure.
+    for digest in ["sha", "sha3_256", "ripemd160", "bogus"] {
+        for iterations in [int(0), int(1), int(-1), BifArg::atom(b"x")] {
+            for key_len in [int(0), int(-1), int(1), int(16)] {
+                calls.push((
+                    "pbkdf2 combo",
+                    call(
+                        "crypto:pbkdf2_hmac/5",
+                        vec![
+                            BifArg::atom(digest.as_bytes()),
+                            bin(b"password"),
+                            bin(b"salt"),
+                            iterations.clone(),
+                            key_len,
+                        ],
+                    ),
+                ));
+            }
+        }
+    }
+
+    for chunk in calls.chunks(1) {
+        let case = BifCase {
+            ref_ticks: 0,
+            calls: chunk.iter().map(|(_, c)| c.clone()).collect(),
+        };
+        let results = run(&case);
+        assert_eq!(results.len(), chunk.len());
+        for ((label, call), result) in chunk.iter().zip(&results) {
+            expect_crypto_outcome(result, &format!("{label}: {}", call.name));
+        }
+    }
+}

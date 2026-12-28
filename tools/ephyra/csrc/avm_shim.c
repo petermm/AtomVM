@@ -5016,11 +5016,6 @@ static Context *avm_shim_jit_ready_stopper(GlobalContext *glb)
     return stopper;
 }
 
-static term avm_shim_jit_list2(Heap *heap, term a, term b)
-{
-    return term_list_prepend(a, term_list_prepend(b, term_nil(), heap), heap);
-}
-
 // Direct calls into the JIT primitives through module_native_interface.
 bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
 {
@@ -12530,7 +12525,7 @@ static bool avm_shim_bif_step(
         const struct Nif *nif = nifs_get(name);
         func = IS_NULL_PTR(nif) ? NULL : &nif->base;
     }
-    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &flags) || flags > 7) {
+    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &flags) || (flags & ~0x0F) != 0) {
         return false;
     }
     uint16_t malloc_fail_at = 0;
@@ -12543,6 +12538,7 @@ static bool avm_shim_bif_step(
     }
     uint8_t fail_label = flags & 1;
     bool deny_growth = flags & 2;
+    bool deny_any_growth = flags & 8;
 
     const uint8_t *scan = *p;
     size_t heap_words = TUPLE_SIZE(argc);
@@ -12744,9 +12740,9 @@ static bool avm_shim_bif_step(
     context_clear_exception(ctx);
     int block_count = 0;
     avm_shim_count_blocks(&block_count);
-    if (deny_growth) {
+    if (deny_growth || deny_any_growth) {
         ctx->has_max_heap_size = 1;
-        ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
+        ctx->max_heap_size = deny_any_growth ? 0 : memory_heap_memory_size(&ctx->heap);
     }
     if (malloc_fail_at != 0) {
         avm_shim_set_malloc_fail_at((int) malloc_fail_at);
@@ -12761,6 +12757,12 @@ static bool avm_shim_bif_step(
     uint8_t kind = !failed ? 0 : !fail_label ? 1 : !raised ? 2 : 3;
     if (raised != (failed && !fail_label) && kind != 3) {
         return false;
+    }
+    // A helper that raises out of memory while building an error term can
+    // leave an invalid term as the outer exception reason. Report it as an
+    // out-of-memory error so the result can still be encoded.
+    if (failed && term_is_invalid_term(ctx->exception_reason)) {
+        ctx->exception_reason = OUT_OF_MEMORY_ATOM;
     }
     // Registers are no longer live after an error or a call of a NIF
     ctx->x[0] = kind == 1 || func->type == NIFFunctionType ? term_nil() : ctx->x[argc];
