@@ -59,6 +59,8 @@
 #include "ets.h"
 #include "external_term.h"
 #include "float_utils.h"
+#include "generic_unix_sys.h"
+#include "socket_driver.h"
 #include "globalcontext.h"
 #include "iff.h"
 #include "interop.h"
@@ -5886,6 +5888,421 @@ bool avm_shim_port_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t 
     for (int i = 0; i < AVM_SHIM_PORT_SLOTS; i++) {
         if (s.ports[i] != NULL) {
             scheduler_terminate(s.ports[i]);
+        }
+    }
+    context_destroy(s.main);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Drives the generic unix socket port driver in
+// `src/platforms/generic_unix/lib/socket_driver.c`. Operations:
+//   0 open: slot
+//   1 call: slot, command name length u8 + bytes, argument count u8,
+//           count term descriptors
+//   2 run: slot (calls the native handler; writes 0 continue or 1 terminate)
+//   3 poll: timeout u32le (runs sys_poll_events)
+//   4 drain: writes count u8, then the term descriptors in the main mailbox
+//   5 capture: slot (stores a context whose pid is in an
+//               `{Ref, {ok, Pid}}` message of the main mailbox; writes 1 or 0)
+//   6 invalid: slot, kind (sends a malformed or special port message)
+//   7 close slot without reporting a reply (for cleanup or closing twice)
+#define AVM_SHIM_SOCKET_SLOTS 8
+#define AVM_SHIM_SOCKET_OP_OPEN 0
+#define AVM_SHIM_SOCKET_OP_CALL 1
+#define AVM_SHIM_SOCKET_OP_RUN 2
+#define AVM_SHIM_SOCKET_OP_POLL 3
+#define AVM_SHIM_SOCKET_OP_DRAIN 4
+#define AVM_SHIM_SOCKET_OP_CAPTURE 5
+#define AVM_SHIM_SOCKET_OP_INVALID 6
+
+struct AvmShimSocket
+{
+    GlobalContext *glb;
+    Context *main;
+    Context *ports[AVM_SHIM_SOCKET_SLOTS];
+    bool alive[AVM_SHIM_SOCKET_SLOTS];
+    uint64_t ref_ticks;
+};
+
+static bool avm_shim_socket_send_close_call(struct AvmShimSocket *s, Context *port)
+{
+    GlobalContext *glb = s->glb;
+    if (UNLIKELY(memory_ensure_free_opt(s->main, 64, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        return false;
+    }
+    Heap *heap = &s->main->heap;
+    term cmd = globalcontext_insert_atom_maybe_copy(
+        glb, (const uint8_t *) "close", 5, true);
+    if (UNLIKELY(term_is_invalid_term(cmd))) {
+        return false;
+    }
+    term req = term_alloc_tuple(1, heap);
+    term_put_tuple_element(req, 0, cmd);
+    term ref = term_from_ref_ticks(++s->ref_ticks, heap);
+    term from = term_alloc_tuple(2, heap);
+    term_put_tuple_element(from, 0, term_from_local_process_id(s->main->process_id));
+    term_put_tuple_element(from, 1, ref);
+    term msg = term_alloc_tuple(3, heap);
+    term_put_tuple_element(msg, 0, CALL_ATOM);
+    term_put_tuple_element(msg, 1, from);
+    term_put_tuple_element(msg, 2, req);
+    globalcontext_send_message(glb, port->process_id, msg);
+    return true;
+}
+
+static bool avm_shim_socket_invalid(struct AvmShimSocket *s, Context *port, uint8_t kind)
+{
+    GlobalContext *glb = s->glb;
+    if (UNLIKELY(memory_ensure_free_opt(s->main, 128, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        return false;
+    }
+    Heap *heap = &s->main->heap;
+    term bad_atom = globalcontext_insert_atom_maybe_copy(
+        glb, (const uint8_t *) "bad", 3, true);
+    term foo_atom = globalcontext_insert_atom_maybe_copy(
+        glb, (const uint8_t *) "foo", 3, true);
+    term pid = term_from_local_process_id(s->main->process_id);
+    term ref = term_from_ref_ticks(++s->ref_ticks, heap);
+    term good_from = term_alloc_tuple(2, heap);
+    term_put_tuple_element(good_from, 0, pid);
+    term_put_tuple_element(good_from, 1, ref);
+    term req_nil = term_alloc_tuple(0, heap);
+    term empty_tuple = term_alloc_tuple(0, heap);
+    term msg;
+    switch (kind) {
+        case 0:
+            msg = bad_atom;
+            break;
+        case 1: {
+            term from = term_alloc_tuple(2, heap);
+            term_put_tuple_element(from, 0, pid);
+            term_put_tuple_element(from, 1, ref);
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, foo_atom);
+            term_put_tuple_element(msg, 1, from);
+            term_put_tuple_element(msg, 2, req_nil);
+            break;
+        }
+        case 2:
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, pid);
+            term_put_tuple_element(msg, 2, req_nil);
+            break;
+        case 3: {
+            term from = term_alloc_tuple(1, heap);
+            term_put_tuple_element(from, 0, pid);
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, from);
+            term_put_tuple_element(msg, 2, req_nil);
+            break;
+        }
+        case 4: {
+            term from = term_alloc_tuple(2, heap);
+            term_put_tuple_element(from, 0, foo_atom);
+            term_put_tuple_element(from, 1, ref);
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, from);
+            term_put_tuple_element(msg, 2, req_nil);
+            break;
+        }
+        case 5: {
+            term from = term_alloc_tuple(2, heap);
+            term_put_tuple_element(from, 0, pid);
+            term_put_tuple_element(from, 1, foo_atom);
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, from);
+            term_put_tuple_element(msg, 2, req_nil);
+            break;
+        }
+        case 6:
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, good_from);
+            term_put_tuple_element(msg, 2, foo_atom);
+            break;
+        case 7:
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, good_from);
+            term_put_tuple_element(msg, 2, empty_tuple);
+            break;
+        case 8: {
+            term req = term_alloc_tuple(2, heap);
+            term_put_tuple_element(req, 0, foo_atom);
+            term_put_tuple_element(req, 1, term_from_int(1));
+            msg = term_alloc_tuple(3, heap);
+            term_put_tuple_element(msg, 0, CALL_ATOM);
+            term_put_tuple_element(msg, 1, good_from);
+            term_put_tuple_element(msg, 2, req);
+            break;
+        }
+        case 9:
+            msg = globalcontext_insert_atom_maybe_copy(glb,
+                (const uint8_t *) "$atomvm_socket_close", 20, true);
+            if (UNLIKELY(term_is_invalid_term(msg))) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+    }
+    globalcontext_send_message(glb, port->process_id, msg);
+    return true;
+}
+
+bool avm_shim_socket_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len == 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    struct AvmShimSocket s = { .glb = glb };
+    s.ref_ticks = 100;
+    s.main = context_new(glb);
+    if (IS_NULL_PTR(s.main)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    size_t op_count = 0;
+    while (ok && p < end) {
+        if (++op_count > 4096) {
+            ok = false;
+            break;
+        }
+        uint8_t opcode = *p++;
+        switch (opcode) {
+            case AVM_SHIM_SOCKET_OP_OPEN: {
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= AVM_SHIM_SOCKET_SLOTS
+                    || s.alive[slot]) {
+                    ok = false;
+                    break;
+                }
+                Context *port = socket_init(glb, term_nil());
+                if (IS_NULL_PTR(port)) {
+                    ok = false;
+                    break;
+                }
+                s.ports[slot] = port;
+                s.alive[slot] = true;
+                break;
+            }
+            case AVM_SHIM_SOCKET_OP_CALL: {
+                uint8_t slot;
+                uint8_t cmd_len;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= AVM_SHIM_SOCKET_SLOTS
+                    || !s.alive[slot] || !avm_shim_take_u8(&p, end, &cmd_len)
+                    || cmd_len == 0 || (size_t) (end - p) < cmd_len) {
+                    ok = false;
+                    break;
+                }
+                const uint8_t *cmd = p;
+                p += cmd_len;
+                uint8_t argc;
+                if (!avm_shim_take_u8(&p, end, &argc) || argc > 16) {
+                    ok = false;
+                    break;
+                }
+                const uint8_t *arg_starts[16];
+                const uint8_t *arg_ends[16];
+                size_t bound = 0;
+                for (uint8_t i = 0; i < argc; i++) {
+                    arg_starts[i] = p;
+                    if (!avm_shim_external_desc_heap_bound(
+                            &p, end, 0, &bound, true)) {
+                        ok = false;
+                        break;
+                    }
+                    arg_ends[i] = p;
+                }
+                if (!ok) {
+                    break;
+                }
+                if (UNLIKELY(memory_ensure_free_opt(s.main, bound + 256,
+                        MEMORY_CAN_SHRINK)
+                        != MEMORY_GC_OK)) {
+                    ok = false;
+                    break;
+                }
+                Heap *heap = &s.main->heap;
+                term cmd_atom = globalcontext_insert_atom_maybe_copy(
+                    glb, cmd, cmd_len, true);
+                if (UNLIKELY(term_is_invalid_term(cmd_atom))) {
+                    ok = false;
+                    break;
+                }
+                term req = term_alloc_tuple((int) argc + 1, heap);
+                term_put_tuple_element(req, 0, cmd_atom);
+                for (uint8_t i = 0; i < argc; i++) {
+                    const uint8_t *q = arg_starts[i];
+                    term arg = avm_shim_build_external_desc(
+                        &q, arg_ends[i], heap, glb, 0);
+                    if (UNLIKELY(term_is_invalid_term(arg) || q != arg_ends[i])) {
+                        ok = false;
+                        break;
+                    }
+                    term_put_tuple_element(req, i + 1, arg);
+                }
+                if (!ok) {
+                    break;
+                }
+                term ref = term_from_ref_ticks(++s.ref_ticks, heap);
+                term from = term_alloc_tuple(2, heap);
+                term_put_tuple_element(from, 0, term_from_local_process_id(s.main->process_id));
+                term_put_tuple_element(from, 1, ref);
+                term msg = term_alloc_tuple(3, heap);
+                term_put_tuple_element(msg, 0, CALL_ATOM);
+                term_put_tuple_element(msg, 1, from);
+                term_put_tuple_element(msg, 2, req);
+                globalcontext_send_message(glb, s.ports[slot]->process_id, msg);
+                break;
+            }
+            case AVM_SHIM_SOCKET_OP_RUN: {
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= AVM_SHIM_SOCKET_SLOTS
+                    || !s.alive[slot]) {
+                    ok = false;
+                    break;
+                }
+                if (mailbox_process_outer_list_native(&s.ports[slot]->mailbox) != NULL) {
+                    ok = false;
+                    break;
+                }
+                NativeHandlerResult result = s.ports[slot]->native_handler(s.ports[slot]);
+                if (!avm_shim_desc_write_u8(&writer,
+                        result == NativeTerminate ? 1 : 0)) {
+                    ok = false;
+                    break;
+                }
+                if (result == NativeTerminate) {
+                    scheduler_terminate(s.ports[slot]);
+                    s.ports[slot] = NULL;
+                    s.alive[slot] = false;
+                }
+                break;
+            }
+            case AVM_SHIM_SOCKET_OP_POLL: {
+                uint32_t timeout;
+                if (!avm_shim_take_u32le(&p, end, &timeout)) {
+                    ok = false;
+                    break;
+                }
+                sys_poll_events(glb, (int) timeout);
+                break;
+            }
+            case AVM_SHIM_SOCKET_OP_DRAIN: {
+                if (mailbox_process_outer_list_native(&s.main->mailbox) != NULL) {
+                    ok = false;
+                    break;
+                }
+                size_t count_pos = writer.pos;
+                uint8_t count = 0;
+                if (!avm_shim_desc_write_u8(&writer, 0)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_reset(&s.main->mailbox);
+                term message;
+                while (ok && mailbox_peek(s.main, &message)) {
+                    if (count == UINT8_MAX
+                        || !avm_shim_write_term_desc(&writer, message, glb, 0)) {
+                        ok = false;
+                        break;
+                    }
+                    count++;
+                    mailbox_remove_message(&s.main->mailbox, &s.main->heap);
+                }
+                writer.out[count_pos] = count;
+                break;
+            }
+            case AVM_SHIM_SOCKET_OP_CAPTURE: {
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= AVM_SHIM_SOCKET_SLOTS
+                    || s.alive[slot]) {
+                    ok = false;
+                    break;
+                }
+                if (mailbox_process_outer_list_native(&s.main->mailbox) != NULL) {
+                    ok = false;
+                    break;
+                }
+                bool found = false;
+                MailboxMessage *item = s.main->mailbox.inner_first;
+                while (item && !found) {
+                    if (item->type == NormalMessage) {
+                        Message *data_message = CONTAINER_OF(item, Message, base);
+                        term t = data_message->message;
+                        if (term_is_tuple(t) && term_get_tuple_arity(t) == 2) {
+                            term payload = term_get_tuple_element(t, 1);
+                            if (term_is_tuple(payload) && term_get_tuple_arity(payload) == 2
+                                && term_get_tuple_element(payload, 0) == OK_ATOM) {
+                                term pid_term = term_get_tuple_element(payload, 1);
+                                if (term_is_local_port(pid_term)) {
+                                    int32_t pid = term_to_local_process_id(pid_term);
+                                    Context *accepted = globalcontext_get_process_lock(glb, pid);
+                                    if (!IS_NULL_PTR(accepted)) {
+                                        globalcontext_get_process_unlock(glb, accepted);
+                                        s.ports[slot] = accepted;
+                                        s.alive[slot] = true;
+                                        found = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item = item->next;
+                }
+                if (!avm_shim_desc_write_u8(&writer, found ? 1 : 0)) {
+                    ok = false;
+                }
+                break;
+            }
+            case AVM_SHIM_SOCKET_OP_INVALID: {
+                uint8_t slot;
+                uint8_t kind;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= AVM_SHIM_SOCKET_SLOTS
+                    || !s.alive[slot] || !avm_shim_take_u8(&p, end, &kind)
+                    || !avm_shim_socket_invalid(&s, s.ports[slot], kind)) {
+                    ok = false;
+                }
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    // Close any context that the script left open, so listeners borrowed by
+    // the driver are released before the global context is destroyed.
+    for (int i = 0; i < AVM_SHIM_SOCKET_SLOTS; i++) {
+        if (s.alive[i] && !IS_NULL_PTR(s.ports[i])) {
+            if (avm_shim_socket_send_close_call(&s, s.ports[i])) {
+                mailbox_process_outer_list_native(&s.ports[i]->mailbox);
+                s.ports[i]->native_handler(s.ports[i]);
+            }
+            if (!IS_NULL_PTR(s.ports[i]->platform_data)) {
+                socket_driver_delete_data(s.ports[i]->platform_data);
+                s.ports[i]->platform_data = NULL;
+            }
+            scheduler_terminate(s.ports[i]);
+            s.ports[i] = NULL;
+            s.alive[i] = false;
         }
     }
     context_destroy(s.main);
