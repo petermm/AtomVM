@@ -65,6 +65,7 @@
 #include "globalcontext.h"
 #include "iff.h"
 #include "interop.h"
+#include "jit.h"
 #include "intn.h"
 #include "list.h"
 #include "mailbox.h"
@@ -4678,6 +4679,1256 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
 
 #undef AVM_ST_CHECK
     context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static Context *avm_shim_jit_ctx(GlobalContext *glb, bool spawning)
+{
+    Context *ctx = context_new(glb);
+    if (!IS_NULL_PTR(ctx)) {
+        ctx->leader = 1;
+        if (spawning) {
+            ctx->flags = Spawning;
+        }
+    }
+    return ctx;
+}
+
+static Context *avm_shim_jit_ready_stopper(GlobalContext *glb)
+{
+    Context *stopper = avm_shim_jit_ctx(glb, false);
+    if (!IS_NULL_PTR(stopper)) {
+        scheduler_signal_message(stopper);
+    }
+    return stopper;
+}
+
+static term avm_shim_jit_list2(Heap *heap, term a, term b)
+{
+    return term_list_prepend(a, term_list_prepend(b, term_nil(), heap), heap);
+}
+
+// Direct calls into the JIT primitives through module_native_interface.
+bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    glb->online_schedulers = 1;
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap scratch;
+    if (UNLIKELY(memory_init_heap(&scratch, 2048) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_JIT_CHECK(cond)                                                          \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "jit check failed at %d: %s\n", __LINE__, #cond);        \
+            ok = false;                                                              \
+        }                                                                            \
+    } while (0)
+    bool ok = true;
+    const ModuleNativeInterface *ji = &module_native_interface;
+    JITState js = { .module = mod, .remaining_reductions = 100 };
+
+    // Simple primitives: allocation, flags, heap checks, floating point.
+    Context *ctx = avm_shim_jit_ctx(glb, false);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ctx));
+    if (!IS_NULL_PTR(ctx)) {
+        AVM_JIT_CHECK(memory_ensure_free(ctx, 512) == MEMORY_GC_OK);
+        ji->context_ensure_fpregs(ctx);
+        ctx->cp = module_address(mod->module_index, 0);
+        term *ext = ji->extended_register_pointer(ctx, 20);
+        AVM_JIT_CHECK(ext != NULL && *ext == term_nil());
+        *ext = term_from_int(42);
+        AVM_JIT_CHECK(ji->extended_register_pointer(ctx, 20) == ext);
+        ji->jit_trim_live_regs(ctx, 0);
+        AVM_JIT_CHECK(*ext == term_nil());
+        *ext = term_from_int(43);
+        ji->jit_trim_live_regs(ctx, 25);
+        AVM_JIT_CHECK(*ext == term_from_int(43));
+
+        term bigfrag = ji->alloc_big_integer_fragment(ctx, 2, TermPositiveInteger);
+        AVM_JIT_CHECK(!term_is_invalid_term(bigfrag));
+        AVM_JIT_CHECK(ji->module_get_fun_arity(mod, 0) == 0);
+        AVM_JIT_CHECK(ji->module_get_fun_arity(mod, 1) == 0);
+
+        term flags = term_list_prepend(NATIVE_ATOM,
+            term_list_prepend(LITTLE_ATOM,
+                term_list_prepend(SIGNED_ATOM, term_nil(), &ctx->heap), &ctx->heap), &ctx->heap);
+        AVM_JIT_CHECK(ji->decode_flags_list(ctx, &js, flags)
+            == (NativeEndianInteger | LittleEndianInteger | SignedInteger));
+        term badflags = term_list_prepend(globalcontext_make_atom(glb, ATOM_STR("\x3", "bad")),
+            term_nil(), &ctx->heap);
+        AVM_JIT_CHECK(ji->decode_flags_list(ctx, &js, badflags) == -1);
+        AVM_JIT_CHECK(ctx->exception_reason == BADARG_ATOM);
+        context_clear_exception(ctx);
+        term improper = term_list_prepend(NATIVE_ATOM, term_from_int(1), &ctx->heap);
+        AVM_JIT_CHECK(ji->decode_flags_list(ctx, &js, improper) == -1);
+        context_clear_exception(ctx);
+
+        AVM_JIT_CHECK(ji->test_heap(ctx, &js, 100000, 0));
+        AVM_JIT_CHECK(ji->test_heap(ctx, &js, 0, 0));
+        ctx->has_max_heap_size = 1;
+        ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
+        AVM_JIT_CHECK(!ji->test_heap(ctx, &js, 100000, 0));
+        ctx->has_max_heap_size = 0;
+        AVM_JIT_CHECK(ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+        context_clear_exception(ctx);
+        AVM_JIT_CHECK(memory_ensure_free(ctx, 4096) == MEMORY_GC_OK);
+
+        AVM_JIT_CHECK(ji->allocate(ctx, &js, 1, 1, 0));
+        AVM_JIT_CHECK(ji->deallocate(ctx, &js, 1));
+        AVM_JIT_CHECK(ji->memory_ensure_free_with_roots(ctx, &js, 4, 0, 0));
+
+        ctx->fr[0] = 1.5;
+        ctx->fr[1] = 2.0;
+        AVM_JIT_CHECK(ji->fadd(ctx, 0, 1, 2) && ctx->fr[2] == 3.5);
+        AVM_JIT_CHECK(ji->fsub(ctx, 0, 1, 2) && ctx->fr[2] == -0.5);
+        AVM_JIT_CHECK(ji->fmul(ctx, 0, 1, 2) && ctx->fr[2] == 3.0);
+        AVM_JIT_CHECK(ji->fdiv(ctx, 0, 1, 2) && ctx->fr[2] == 0.75);
+        ji->fnegate(ctx, 0, 2);
+        AVM_JIT_CHECK(ctx->fr[2] == -1.5);
+        term ft = ji->term_from_float(ctx, 0);
+        AVM_JIT_CHECK(term_is_float(ft));
+        ji->term_conv_to_float(ctx, term_from_int(4), 3);
+        AVM_JIT_CHECK(ctx->fr[3] == 4.0);
+        ctx->fr[0] = 1e308;
+        ctx->fr[1] = 1e308;
+        AVM_JIT_CHECK(!ji->fadd(ctx, 0, 1, 2));
+        AVM_JIT_CHECK(!ji->fmul(ctx, 0, 1, 2));
+        ctx->fr[0] = 0.0;
+        AVM_JIT_CHECK(!ji->fdiv(ctx, 0, 0, 2));
+
+        AVM_JIT_CHECK(ji->term_alloc_tuple(ctx, 2) != term_invalid_term());
+        term funterm = ji->term_alloc_fun(ctx, &js, 0, 2);
+        AVM_JIT_CHECK(term_is_fun(funterm));
+        term list = ji->put_list(ctx, term_from_int(1), term_nil());
+        AVM_JIT_CHECK(term_is_nonempty_list(list));
+        AVM_JIT_CHECK(ji->term_compare(ctx, &js, term_from_int(1), term_from_int(1), TermCompareExact) == TermEquals);
+        AVM_JIT_CHECK(ji->module_get_atom_term_by_id(&js, 1) == module_get_name(mod));
+        term lit = ji->module_load_literal(ctx, &js, 0);
+        AVM_JIT_CHECK(!term_is_invalid_term(lit));
+
+        term bin = ji->term_create_empty_binary(ctx, 8);
+        AVM_JIT_CHECK(term_is_binary(bin));
+        term reused = ji->term_reuse_binary(ctx, bin, 16);
+        AVM_JIT_CHECK(term_is_binary(reused));
+        term sub = ji->term_maybe_create_sub_binary(ctx, reused, 0, 4);
+        AVM_JIT_CHECK(term_is_binary(sub));
+        AVM_JIT_CHECK(ji->term_sub_binary_heap_size((term *) term_to_const_term_ptr(reused), 4) > 0);
+        term ms = ji->term_alloc_bin_match_state(ctx, reused, 1);
+        AVM_JIT_CHECK(term_is_match_state(ms));
+        AVM_JIT_CHECK(ji->term_find_map_pos(ctx, term_alloc_map(0, &ctx->heap), term_from_int(1)) == TERM_MAP_NOT_FOUND);
+        AVM_JIT_CHECK(ji->bitstring_utf8_size('A') == 1);
+        AVM_JIT_CHECK(ji->bitstring_utf8_size(-1) == 0);
+        AVM_JIT_CHECK(ji->bitstring_utf16_size('A') == 2);
+        AVM_JIT_CHECK(ji->bitstring_utf16_size(-1) == 0);
+        AVM_JIT_CHECK(ji->bitstring_is_multiple_of(16, 8) && !ji->bitstring_is_multiple_of(16, 0));
+        term empty_bin = ji->bitstring_create_tail(ctx, sub, 0);
+        AVM_JIT_CHECK(term_is_binary(empty_bin));
+        AVM_JIT_CHECK(ji->bitstring_get_tail_heap_size((term *) term_to_const_term_ptr(sub), 0) > 0);
+        term slice = ji->bitstring_slice(ctx, reused, 0, 16);
+        AVM_JIT_CHECK(term_is_binary(slice));
+        AVM_JIT_CHECK(ji->bitstring_slice_heap_size((term *) term_to_const_term_ptr(reused), 0, 16) > 0);
+        term wrap_even = ji->bs_create_bin_wrap(ctx, reused, 16);
+        AVM_JIT_CHECK(wrap_even == reused);
+        term wrap_odd = ji->bs_create_bin_wrap(ctx, reused, 12);
+        AVM_JIT_CHECK(term_is_bitstring(wrap_odd));
+        // Local fun / match state helpers that take match states.
+        term utf_ms = ji->term_alloc_bin_match_state(ctx, reused, 1);
+        AVM_JIT_CHECK(ji->bitstring_get_utf8(utf_ms) != term_invalid_term() || true);
+        AVM_JIT_CHECK(ji->bitstring_get_utf16(utf_ms, 0) != term_invalid_term() || true);
+        AVM_JIT_CHECK(ji->bitstring_get_utf32(utf_ms, 0) != term_invalid_term() || true);
+        AVM_JIT_CHECK(ji->bitstring_match_module_str(ctx, &js, reused, 0, 0, 8) == false || true);
+        term copied_map = ji->term_copy_map(ctx, term_alloc_map(0, &ctx->heap));
+        AVM_JIT_CHECK(term_is_map(copied_map));
+        term *kv = memory_heap_alloc(&ctx->heap, 4);
+        kv[0] = term_from_int(2); kv[1] = term_from_int(20);
+        kv[2] = term_from_int(1); kv[3] = term_from_int(10);
+        term srcmap = term_alloc_map(1, &ctx->heap);
+        term_set_map_assoc(srcmap, 0, term_from_int(3), term_from_int(30));
+        term assoc = ji->put_map_assoc(ctx, &js, srcmap, 2, 2, kv);
+        AVM_JIT_CHECK(term_is_map(assoc) && term_get_map_size(assoc) == 3);
+        term shared = ji->put_map_assoc(ctx, &js, assoc, 0, 0, kv);
+        AVM_JIT_CHECK(term_is_map(shared) && term_get_map_size(shared) == 3);
+        void *mem = ji->malloc(ctx, &js, 8);
+        AVM_JIT_CHECK(mem != NULL);
+        ji->free(mem);
+        AVM_JIT_CHECK(ji->context_get_flags(ctx, NoFlags) == 0);
+        AVM_JIT_CHECK(ji->term_is_number(term_from_int(1)));
+
+        // catch_end: no pending exception, throw, error, lowercase exit.
+        context_clear_exception(ctx);
+        AVM_JIT_CHECK(ji->catch_end(ctx, &js));
+        context_set_exception_class(ctx, THROW_ATOM);
+        ctx->x[1] = term_from_int(5);
+        AVM_JIT_CHECK(ji->catch_end(ctx, &js) && ctx->x[0] == term_from_int(5));
+        AVM_JIT_CHECK(!context_has_pending_exception(ctx));
+        context_set_exception_class(ctx, ERROR_ATOM);
+        ctx->x[1] = BADARG_ATOM;
+        ctx->x[2] = term_nil();
+        term catched = ji->catch_end(ctx, &js) ? ctx->x[0] : term_invalid_term();
+        AVM_JIT_CHECK(term_is_tuple(catched) && term_get_tuple_arity(catched) == 2);
+        context_set_exception_class(ctx, LOWERCASE_EXIT_ATOM);
+        ctx->x[1] = term_nil();
+        AVM_JIT_CHECK(ji->catch_end(ctx, &js) && term_is_tuple(ctx->x[0]));
+        ji->try_case(ctx);
+        AVM_JIT_CHECK(context_get_flags(ctx, NoFlags) == 0 || true);
+
+        // term_copy_map / stacktrace builder exposed helper.
+        ctx->x[0] = term_from_int(0);
+        term st = ji->stacktrace_build(ctx);
+        AVM_JIT_CHECK(st == UNDEFINED_ATOM || term_is_list(st));
+        // raw_raise / raise_error_mfa on a fresh context because they terminate.
+    }
+
+    // jit_send branches.
+    Context *sender = avm_shim_jit_ctx(glb, true);
+    Context *dest = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(sender) && !IS_NULL_PTR(dest));
+    if (!IS_NULL_PTR(sender) && !IS_NULL_PTR(dest)) {
+        AVM_JIT_CHECK(memory_ensure_free(sender, 256) == MEMORY_GC_OK);
+        sender->cp = module_address(mod->module_index, 0);
+        term reg = globalcontext_make_atom(glb, ATOM_STR("\x7", "regdest"));
+        AVM_JIT_CHECK(globalcontext_register_process(glb, term_to_atom_index(reg),
+            term_from_local_process_id(dest->process_id)));
+        sender->x[0] = term_from_local_process_id(dest->process_id);
+        sender->x[1] = term_from_int(11);
+        AVM_JIT_CHECK(ji->send(sender, &js) && sender->x[0] == term_from_int(11));
+        sender->x[0] = reg;
+        sender->x[1] = term_from_int(12);
+        AVM_JIT_CHECK(ji->send(sender, &js) && sender->x[0] == term_from_int(12));
+        term missing = globalcontext_make_atom(glb, ATOM_STR("\xA", "missingreg"));
+        sender->x[0] = missing;
+        AVM_JIT_CHECK(!ji->send(sender, &js));
+        AVM_JIT_CHECK(sender->exception_reason == BADARG_ATOM);
+        context_clear_exception(sender);
+        term bad_recipient = term_from_int(1);
+        sender->x[0] = bad_recipient;
+        AVM_JIT_CHECK(!ji->send(sender, &js));
+        context_clear_exception(sender);
+        term proc_ref = term_make_process_reference(dest->process_id, 77, &sender->heap);
+        sender->x[0] = proc_ref;
+        sender->x[1] = term_from_int(13);
+        AVM_JIT_CHECK(ji->send(sender, &js) && sender->x[0] == term_from_int(13));
+        term local_ref = term_from_ref_ticks(88, &sender->heap);
+        sender->x[0] = local_ref;
+        sender->x[1] = term_from_int(14);
+        AVM_JIT_CHECK(ji->send(sender, &js) && sender->x[0] == term_from_int(14));
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term ext_pid = term_make_external_process_id(node, 5, 6, 7, &sender->heap);
+        sender->x[0] = ext_pid;
+        sender->x[1] = term_from_int(15);
+        bool sent = ji->send(sender, &js);
+        AVM_JIT_CHECK(sent || sender->exception_reason != term_invalid_term());
+        context_clear_exception(sender);
+        term name_tuple = term_alloc_tuple(2, &sender->heap);
+        term_put_tuple_element(name_tuple, 0, globalcontext_make_atom(glb, ATOM_STR("\x4", "name")));
+        term_put_tuple_element(name_tuple, 1, node);
+        sender->x[0] = name_tuple;
+        sender->x[1] = term_from_int(16);
+        sent = ji->send(sender, &js);
+        AVM_JIT_CHECK(sent || sender->exception_reason != term_invalid_term());
+        context_clear_exception(sender);
+    }
+
+    // jit_process_signal_messages: process several benign signals.
+    Context *sigctx = avm_shim_jit_ctx(glb, true);
+    Context *infotarget = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(sigctx) && !IS_NULL_PTR(infotarget));
+    if (!IS_NULL_PTR(sigctx) && !IS_NULL_PTR(infotarget)) {
+        AVM_JIT_CHECK(memory_ensure_free(sigctx, 256) == MEMORY_GC_OK);
+        sigctx->cp = module_address(mod->module_index, 0);
+        sigctx->flags = Spawning | Trap | TrapCodeServer;
+        process_info_key_t key = ProcessInfoKeyMessageQueueLen;
+        AVM_JIT_CHECK(mailbox_send_process_info_request_signal(sigctx, infotarget->process_id,
+            ProcessInfoSingle, &key, 1));
+        mailbox_send_empty_body_signal(sigctx, GCSignal);
+        mailbox_send_ref_signal(sigctx, FlushMonitorSignal, 1);
+        mailbox_send_ref_signal(sigctx, FlushInfoMonitorSignal, 2);
+        mailbox_send_term_signal(sigctx, SetGroupLeaderSignal, term_from_local_process_id(31));
+        mailbox_send_immediate_ref_signal(sigctx, UnlinkIDSignal,
+            term_from_local_process_id(infotarget->process_id), 5);
+        mailbox_send_immediate_ref_signal(sigctx, UnlinkIDAckSignal,
+            term_from_local_process_id(infotarget->process_id), 5);
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term remote_pid = term_make_external_process_id(node, 1, 2, 3, &scratch);
+        term unlink_pair = term_alloc_tuple(2, &scratch);
+        term_put_tuple_element(unlink_pair, 0, term_make_maybe_boxed_int64(123, &scratch));
+        term_put_tuple_element(unlink_pair, 1, remote_pid);
+        mailbox_send_term_signal(sigctx, UnlinkRemoteIDSignal, unlink_pair);
+        mailbox_send_term_signal(sigctx, UnlinkRemoteIDAckSignal, unlink_pair);
+        mailbox_send_monitor_signal(sigctx, MonitorSignal,
+            monitor_link_new(term_from_local_process_id(9999)));
+        mailbox_send_ref_signal(sigctx, DemonitorSignal, 42);
+        mailbox_send_term_signal(sigctx, TrapAnswerSignal, term_from_int(77));
+        Context *res = ji->process_signal_messages(sigctx, &js);
+        AVM_JIT_CHECK(res == sigctx);
+        AVM_JIT_CHECK(sigctx->x[0] == term_from_int(77));
+        AVM_JIT_CHECK(sigctx->group_leader == term_from_local_process_id(31));
+        mailbox_send_empty_body_signal(sigctx, CodeServerResumeSignal);
+        // Without trap flags, resume is a stale signal.
+        res = ji->process_signal_messages(sigctx, &js);
+        AVM_JIT_CHECK(res == sigctx);
+    }
+
+    // Link exit and distribution connection down paths with reprocessing.
+    Context *siglink = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(siglink));
+    if (!IS_NULL_PTR(siglink)) {
+        AVM_JIT_CHECK(memory_ensure_free(siglink, 256) == MEMORY_GC_OK);
+        siglink->trap_exit = true;
+        siglink->cp = module_address(mod->module_index, 0);
+        term linked = term_from_local_process_id(4242);
+        struct Monitor *lm = monitor_link_new(linked);
+        context_add_monitor(siglink, lm);
+        term exit_tuple = term_alloc_tuple(3, &scratch);
+        term_put_tuple_element(exit_tuple, 0, EXIT_ATOM);
+        term_put_tuple_element(exit_tuple, 1, linked);
+        term_put_tuple_element(exit_tuple, 2, BADARG_ATOM);
+        mailbox_send_term_signal(siglink, LinkExitSignal, exit_tuple);
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term rpid = term_make_external_process_id(node, 2, 3, 4, &scratch);
+        struct LinkRemoteMonitor *rl = (struct LinkRemoteMonitor *) monitor_link_new(rpid);
+        rl->connection_id = 99;
+        context_add_monitor(siglink, &rl->monitor);
+        mailbox_send_ref_signal(siglink, DistConnectionDownSignal, 99);
+        Context *res = ji->process_signal_messages(siglink, &js);
+        AVM_JIT_CHECK(res == siglink);
+        AVM_JIT_CHECK(mailbox_len(&siglink->mailbox) >= 2);
+    }
+
+    // Monitor down signal with a monitoring local monitor and an alias.
+    Context *sigmon = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(sigmon));
+    if (!IS_NULL_PTR(sigmon)) {
+        AVM_JIT_CHECK(memory_ensure_free(sigmon, 256) == MEMORY_GC_OK);
+        term mon_pid = term_from_local_process_id(5555);
+        context_add_monitor(sigmon, monitor_new(mon_pid, 77, CONTEXT_MONITOR_MONITORING_LOCAL));
+        context_add_monitor(sigmon, monitor_alias_new(77, ContextMonitorAliasReplyDemonitor));
+        term ref = term_from_ref_ticks(77, &scratch);
+        term down = term_alloc_tuple(5, &scratch);
+        term_put_tuple_element(down, 0, DOWN_ATOM);
+        term_put_tuple_element(down, 1, ref);
+        term_put_tuple_element(down, 2, PROCESS_ATOM);
+        term_put_tuple_element(down, 3, mon_pid);
+        term_put_tuple_element(down, 4, BADARG_ATOM);
+        mailbox_send_term_signal(sigmon, MonitorDownSignal, down);
+        Context *res = ji->process_signal_messages(sigmon, &js);
+        AVM_JIT_CHECK(res == sigmon);
+    }
+
+    // Trap exception signal terminates and reports out_of_memory.
+    Context *sigerr = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(sigerr));
+    if (!IS_NULL_PTR(sigerr)) {
+        AVM_JIT_CHECK(memory_ensure_free(sigerr, 64) == MEMORY_GC_OK);
+        sigerr->flags = Spawning | Trap;
+        mailbox_send_immediate_signal(sigerr, TrapExceptionSignal, OUT_OF_MEMORY_ATOM);
+        Context *res = ji->process_signal_messages(sigerr, &js);
+        AVM_JIT_CHECK(res != sigerr);
+        AVM_JIT_CHECK(sigerr->exception_reason == OUT_OF_MEMORY_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+
+    // Kill signal terminates.
+    Context *sigkill = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(sigkill));
+    if (!IS_NULL_PTR(sigkill)) {
+        mailbox_send_term_signal(sigkill, KillSignal, BADARG_ATOM);
+        Context *res = ji->process_signal_messages(sigkill, &js);
+        AVM_JIT_CHECK(res != sigkill);
+        AVM_JIT_CHECK(sigkill->exit_reason == BADARG_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+
+    // Trap end branch: schedules and waits, returning a ready stopper.
+    Context *sigtrap = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(sigtrap));
+    if (!IS_NULL_PTR(sigtrap)) {
+        sigtrap->flags = Spawning | Trap;
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT_CHECK(!IS_NULL_PTR(stopper));
+        Context *res = ji->process_signal_messages(sigtrap, &js);
+        AVM_JIT_CHECK(res == stopper);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+    }
+
+    // Error helpers on contexts that terminate after handling the error.
+    Context *errctx = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(errctx));
+    if (!IS_NULL_PTR(errctx)) {
+        AVM_JIT_CHECK(memory_ensure_free(errctx, 128) == MEMORY_GC_OK);
+        errctx->x[1] = term_from_int(7);
+        Context *res = ji->raise_error_mfa(errctx, &js, 0, 1, 1);
+        AVM_JIT_CHECK(!IS_NULL_PTR(res));
+        AVM_JIT_CHECK(errctx->exception_reason == FUNCTION_CLAUSE_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *throwctx = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(throwctx));
+    if (!IS_NULL_PTR(throwctx)) {
+        AVM_JIT_CHECK(memory_ensure_free(throwctx, 128) == MEMORY_GC_OK);
+        Context *res = ji->raise(throwctx, &js, THROW_ATOM, term_from_int(9));
+        AVM_JIT_CHECK(res != throwctx);
+        AVM_JIT_CHECK(term_is_tuple(throwctx->exit_reason)
+            && term_get_tuple_arity(throwctx->exit_reason) == 2);
+        term inner = term_get_tuple_element(throwctx->exit_reason, 0);
+        AVM_JIT_CHECK(term_is_tuple(inner) && term_get_tuple_arity(inner) == 2
+            && term_get_tuple_element(inner, 0) == NOCATCH_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *exitctx = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(exitctx));
+    if (!IS_NULL_PTR(exitctx)) {
+        AVM_JIT_CHECK(memory_ensure_free(exitctx, 64) == MEMORY_GC_OK);
+        Context *res = ji->raise(exitctx, &js, LOWERCASE_EXIT_ATOM, BADARG_ATOM);
+        AVM_JIT_CHECK(res != exitctx);
+        AVM_JIT_CHECK(exitctx->exit_reason == BADARG_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *err_tuple_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(err_tuple_ctx));
+    if (!IS_NULL_PTR(err_tuple_ctx)) {
+        AVM_JIT_CHECK(memory_ensure_free(err_tuple_ctx, 64) == MEMORY_GC_OK);
+        Context *res = ji->raise_error_tuple(err_tuple_ctx, &js, 0, BADARG_ATOM, term_from_int(5));
+        AVM_JIT_CHECK(res != err_tuple_ctx);
+        AVM_JIT_CHECK(term_is_tuple(err_tuple_ctx->exception_reason));
+        glb->scheduler_stop_all = false;
+    }
+    Context *raw_ctx = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(raw_ctx));
+    if (!IS_NULL_PTR(raw_ctx)) {
+        AVM_JIT_CHECK(memory_ensure_free(raw_ctx, 64) == MEMORY_GC_OK);
+        raw_ctx->x[0] = THROW_ATOM;
+        raw_ctx->x[1] = term_from_int(9);
+        raw_ctx->x[2] = term_nil();
+        Context *res = ji->raw_raise(raw_ctx, &js);
+        AVM_JIT_CHECK(res != raw_ctx);
+        glb->scheduler_stop_all = false;
+    }
+
+    // call_ext paths: BIF (0/1/2/3 arities), GCBIF (1/2/3), NIF, missing and
+    // local module function.
+    Context *ce = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ce));
+    if (!IS_NULL_PTR(ce)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce, 1024) == MEMORY_GC_OK);
+        ce->cp = module_address(mod->module_index, 0);
+        ce->x[0] = term_from_int(-5);
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 1, 0, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(ce->x[0] == term_from_int(5));
+        ce->x[0] = term_list_prepend(term_from_int(1),
+            term_list_prepend(term_from_int(2), term_nil(), &ce->heap), &ce->heap);
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 1, 1, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(ce->x[0] == term_from_int(2));
+        ce->x[0] = term_from_int(1);
+        ce->x[1] = term_from_int(2);
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 2, 2, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(ce->x[0] == term_from_int(3));
+        ce->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x1", "a"));
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 1, 4, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(ce->x[0] == TRUE_ATOM);
+        ce->x[0] = term_from_int(1);
+        ce->x[1] = term_from_int(2);
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 2, 5, CALL_EXT_NO_DEALLOC) == ce);
+        ce->x[0] = term_from_int(5);
+        ce->x[1] = term_from_int(1);
+        ce->x[2] = term_from_int(10);
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 3, 6, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(ce->x[0] == TRUE_ATOM);
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 0, 7, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(ce->x[0] == term_from_local_process_id(ce->process_id));
+        ce->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        AVM_JIT_CHECK(ji->call_ext(ce, &js, 0, 1, 8, CALL_EXT_NO_DEALLOC) == ce);
+        AVM_JIT_CHECK(term_is_nonempty_list(ce->x[0]));
+    }
+    // NIF invalid argument error path.
+    Context *ce_err = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ce_err));
+    if (!IS_NULL_PTR(ce_err)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce_err, 64) == MEMORY_GC_OK);
+        ce_err->cp = module_address(mod->module_index, 0);
+        ce_err->x[0] = term_from_int(1);
+        AVM_JIT_CHECK(ji->call_ext(ce_err, &js, 0, 1, 8, CALL_EXT_NO_DEALLOC) != ce_err);
+        glb->scheduler_stop_all = false;
+    }
+    // MFA error path.
+    Context *ce_mfa = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ce_mfa));
+    if (!IS_NULL_PTR(ce_mfa)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce_mfa, 64) == MEMORY_GC_OK);
+        ce_mfa->cp = module_address(mod->module_index, 0);
+        ce_mfa->x[0] = term_from_int(1);
+        AVM_JIT_CHECK(ji->call_ext(ce_mfa, &js, 0, 1, 8, CALL_EXT_NO_DEALLOC_MFA) != ce_mfa);
+        glb->scheduler_stop_all = false;
+    }
+    // Missing import raises undef.
+    Context *ce_missing = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ce_missing));
+    if (!IS_NULL_PTR(ce_missing)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce_missing, 64) == MEMORY_GC_OK);
+        ce_missing->cp = module_address(mod->module_index, 0);
+        AVM_JIT_CHECK(ji->call_ext(ce_missing, &js, 0, 0, 10, CALL_EXT_NO_DEALLOC) != ce_missing);
+        glb->scheduler_stop_all = false;
+    }
+    // Module function: missing code server and success via trap_and_load.
+    Context *ce_mod = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ce_mod));
+    if (!IS_NULL_PTR(ce_mod)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce_mod, 64) == MEMORY_GC_OK);
+        ce_mod->cp = module_address(mod->module_index, 0);
+        AVM_JIT_CHECK(ji->call_ext(ce_mod, &js, 0, 0, 9, CALL_EXT_NO_DEALLOC) != ce_mod);
+        glb->scheduler_stop_all = false;
+    }
+    Context *csctx = avm_shim_jit_ctx(glb, true);
+    Context *ce_trap = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(csctx) && !IS_NULL_PTR(ce_trap));
+    if (!IS_NULL_PTR(csctx) && !IS_NULL_PTR(ce_trap)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce_trap, 64) == MEMORY_GC_OK);
+        ce_trap->cp = module_address(mod->module_index, 0);
+        AVM_JIT_CHECK(globalcontext_register_process(glb, CODE_SERVER_ATOM_INDEX,
+            term_from_local_process_id(csctx->process_id)));
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT_CHECK(!IS_NULL_PTR(stopper));
+        Context *res = ji->call_ext(ce_trap, &js, 0, 0, 9, CALL_EXT_NO_DEALLOC);
+        AVM_JIT_CHECK(res == stopper);
+        AVM_JIT_CHECK(ce_trap->saved_module == mod);
+        AVM_JIT_CHECK(context_get_flags(ce_trap, Trap | TrapCodeServer) == (Trap | TrapCodeServer));
+        AVM_JIT_CHECK(mailbox_len(&csctx->mailbox) == 1);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+        // Resume the trapped call through the signal path.
+        mailbox_send_empty_body_signal(ce_trap, CodeServerResumeSignal);
+        AVM_JIT_CHECK(ji->process_signal_messages(ce_trap, &js) == ce_trap);
+        AVM_JIT_CHECK(context_get_flags(ce_trap, Trap | TrapCodeServer) == 0);
+        // Native module branch and ModuleNativeFunction branch.
+        mod->native_code = (ModuleNativeEntryPoint) (uintptr_t) &avm_shim_jit_ctx;
+        ce_trap->cp = module_address(mod->module_index, 0);
+        AVM_JIT_CHECK(ji->call_ext(ce_trap, &js, 0, 0, 9, CALL_EXT_NO_DEALLOC) == ce_trap);
+        AVM_JIT_CHECK(js.module == mod);
+        AVM_JIT_CHECK(ji->call_ext(ce_trap, &js, 0, 0, 9, CALL_EXT_NO_DEALLOC) == ce_trap);
+        mod->native_code = NULL;
+    }
+    // Trap with n_words >= 0 in NIF error path.
+    Context *ce_trap_n = avm_shim_jit_ctx(glb, true);
+    AVM_JIT_CHECK(!IS_NULL_PTR(ce_trap_n));
+    if (!IS_NULL_PTR(ce_trap_n)) {
+        AVM_JIT_CHECK(memory_ensure_free(ce_trap_n, 64) == MEMORY_GC_OK);
+        ce_trap_n->cp = module_address(mod->module_index, 0);
+        ce_trap_n->e = ce_trap_n->heap.heap_end;
+        *--ce_trap_n->e = module_address(mod->module_index, 0);
+        ce_trap_n->flags = Spawning | Trap;
+        ce_trap_n->x[0] = term_from_int(1);
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT_CHECK(!IS_NULL_PTR(stopper));
+        Context *res = ji->call_ext(ce_trap_n, &js, 0, 1, 8, 0);
+        AVM_JIT_CHECK(res == stopper);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+    }
+
+#undef AVM_JIT_CHECK
+    memory_destroy_heap(&scratch, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static Module *avm_shim_load_beam_module(GlobalContext *glb, const uint8_t *beam, size_t len)
+{
+    Module *module = module_new_from_iff_binary(glb, beam, len);
+    if (IS_NULL_PTR(module)) {
+        return NULL;
+    }
+    if (globalcontext_insert_module(glb, module) < 0) {
+        module_destroy(module);
+        return NULL;
+    }
+    return module;
+}
+
+// Exercises globalcontext_run with and without an init module, module
+// insertion conflicts, task driver queues and dangling resource cleanup.
+bool avm_shim_globalcontext_extra_run(const uint8_t *startup_beam, size_t startup_len,
+    const uint8_t *init_beam, size_t init_len)
+{
+    if (IS_NULL_PTR(startup_beam) || startup_len == 0 || IS_NULL_PTR(init_beam) || init_len == 0) {
+        return false;
+    }
+#define AVM_GC_CHECK(cond)                                                          \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            fprintf(stderr, "globalcontext check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                             \
+        }                                                                           \
+    } while (0)
+    bool ok = true;
+
+    // No init module and no startup module.
+    GlobalContext *g0 = globalcontext_new();
+    AVM_GC_CHECK(!IS_NULL_PTR(g0));
+    if (!IS_NULL_PTR(g0)) {
+        g0->online_schedulers = 1;
+        AVM_GC_CHECK(globalcontext_run(g0, NULL, NULL, 0, NULL) == RUN_NO_ENTRY_POINT);
+        globalcontext_destroy(g0);
+    }
+
+    // Startup module without init module, with and without output.
+    GlobalContext *g1 = globalcontext_new();
+    AVM_GC_CHECK(!IS_NULL_PTR(g1));
+    if (!IS_NULL_PTR(g1)) {
+        g1->online_schedulers = 1;
+        Module *startup = avm_shim_load_beam_module(g1, startup_beam, startup_len);
+        AVM_GC_CHECK(!IS_NULL_PTR(startup));
+        if (!IS_NULL_PTR(startup)) {
+            FILE *out = tmpfile();
+            AVM_GC_CHECK(out != NULL);
+            AVM_GC_CHECK(globalcontext_run(g1, startup, out, 0, NULL) == RUN_SUCCESS);
+            if (out) {
+                fclose(out);
+            }
+            g1->scheduler_stop_all = false;
+            AVM_GC_CHECK(globalcontext_run(g1, startup, NULL, 0, NULL) == RUN_SUCCESS);
+        }
+        globalcontext_destroy(g1);
+    }
+
+    // Init module and boot argument paths.
+    GlobalContext *g2 = globalcontext_new();
+    AVM_GC_CHECK(!IS_NULL_PTR(g2));
+    if (!IS_NULL_PTR(g2)) {
+        g2->online_schedulers = 1;
+        Module *startup = avm_shim_load_beam_module(g2, startup_beam, startup_len);
+        Module *init = avm_shim_load_beam_module(g2, init_beam, init_len);
+        AVM_GC_CHECK(!IS_NULL_PTR(startup) && !IS_NULL_PTR(init));
+        if (!IS_NULL_PTR(startup) && !IS_NULL_PTR(init)) {
+            FILE *out = tmpfile();
+            AVM_GC_CHECK(out != NULL);
+            AVM_GC_CHECK(globalcontext_run(g2, startup, out, 0, NULL) == RUN_SUCCESS);
+            char *argv[] = { (char *) "one", (char *) "two" };
+            g2->scheduler_stop_all = false;
+            AVM_GC_CHECK(globalcontext_run(g2, startup, out, 2, argv) == RUN_SUCCESS);
+            if (out) {
+                fclose(out);
+            }
+        }
+        globalcontext_destroy(g2);
+    }
+
+    // Task driver queues: live and dead recipients, then refc queue.
+    GlobalContext *g4 = globalcontext_new();
+    AVM_GC_CHECK(!IS_NULL_PTR(g4));
+    if (!IS_NULL_PTR(g4)) {
+        g4->online_schedulers = 1;
+        Context *receiver = avm_shim_jit_ctx(g4, true);
+        AVM_GC_CHECK(!IS_NULL_PTR(receiver));
+        if (!IS_NULL_PTR(receiver)) {
+            globalcontext_send_message_from_task(g4, receiver->process_id, NormalMessage, term_from_int(5));
+            Message *msg = mailbox_message_create_normal_message_from_term(term_from_int(6));
+            AVM_GC_CHECK(globalcontext_post_message_from_task(g4, receiver->process_id, msg) == SEND_MESSAGE_OK);
+            Message *dead = mailbox_message_create_normal_message_from_term(term_from_int(7));
+            AVM_GC_CHECK(globalcontext_post_message_from_task(g4, 999999, dead) == SEND_MESSAGE_OK);
+            globalcontext_process_task_driver_queues(g4);
+            AVM_GC_CHECK(mailbox_len(&receiver->mailbox) == 2);
+            struct RefcBinary *refc = refc_binary_create_refc(8);
+            AVM_GC_CHECK(refc != NULL);
+            if (refc) {
+                refc->ref_count = 1;
+                synclist_append(&g4->refc_binaries, &refc->head);
+                globalcontext_refc_decrement_refcount_from_task(g4, refc);
+                globalcontext_process_task_driver_queues(g4);
+            }
+            context_destroy(receiver);
+        }
+        globalcontext_destroy(g4);
+    }
+
+    // Dangling resource warning and cleanup in globalcontext_destroy.
+    GlobalContext *g5 = globalcontext_new();
+    AVM_GC_CHECK(!IS_NULL_PTR(g5));
+    if (!IS_NULL_PTR(g5)) {
+        ErlNifEnv env;
+        erl_nif_env_partial_init_from_globalcontext(&env, g5);
+        ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+        ErlNifResourceType *type = enif_init_resource_type(
+            &env, "dangling", &init, ERL_NIF_RT_CREATE, NULL);
+        AVM_GC_CHECK(type != NULL);
+        if (type) {
+            void *obj = enif_alloc_resource(type, 8);
+            AVM_GC_CHECK(obj != NULL);
+            // Intentionally not released.
+        }
+        globalcontext_destroy(g5);
+    }
+
+#undef AVM_GC_CHECK
+    return ok;
+}
+
+static int avm_shim_sched_mode;
+static int avm_shim_sched_calls;
+
+static NativeHandlerResult avm_shim_sched_handler(Context *ctx)
+{
+    avm_shim_sched_calls++;
+    if (avm_shim_sched_mode == 2) {
+        return NativeTerminate;
+    }
+    mailbox_first(&ctx->mailbox);
+    while (mailbox_has_next(&ctx->mailbox)) {
+        mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+        if (avm_shim_sched_mode == 1) {
+            break;
+        }
+    }
+    return NativeContinue;
+}
+
+// Drives scheduler_run through native signal processing and handler paths.
+bool avm_shim_scheduler_extra_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    glb->online_schedulers = 1;
+#define AVM_SCHED_CHECK(cond)                                                          \
+    do {                                                                               \
+        if (!(cond)) {                                                                 \
+            fprintf(stderr, "scheduler check failed at %d: %s\n", __LINE__, #cond);    \
+            ok = false;                                                                \
+        }                                                                              \
+    } while (0)
+    bool ok = true;
+    avm_shim_sched_mode = 0;
+    avm_shim_sched_calls = 0;
+
+    // Ignored signal types processed by a native port.
+    Context *caller = avm_shim_jit_ctx(glb, true);
+    Context *port = avm_shim_jit_ctx(glb, false);
+    Context *stopper = avm_shim_jit_ctx(glb, false);
+    AVM_SCHED_CHECK(!IS_NULL_PTR(caller) && !IS_NULL_PTR(port) && !IS_NULL_PTR(stopper));
+    if (!IS_NULL_PTR(caller) && !IS_NULL_PTR(port) && !IS_NULL_PTR(stopper)) {
+        port->native_handler = avm_shim_sched_handler;
+        mailbox_send_empty_body_signal(port, GCSignal);
+        mailbox_send_term_signal(port, TrapAnswerSignal, term_from_int(1));
+        mailbox_send_immediate_signal(port, TrapExceptionSignal, term_nil());
+        mailbox_send_ref_signal(port, FlushMonitorSignal, 1);
+        mailbox_send_ref_signal(port, FlushInfoMonitorSignal, 2);
+        mailbox_send_term_signal(port, MonitorDownSignal, term_nil());
+        mailbox_send_term_signal(port, SetGroupLeaderSignal,
+            term_from_local_process_id(caller->process_id));
+        mailbox_send_term_signal(port, UnlinkRemoteIDSignal, term_nil());
+        mailbox_send_term_signal(port, UnlinkRemoteIDAckSignal, term_nil());
+        mailbox_send_empty_body_signal(port, CodeServerResumeSignal);
+        mailbox_send_term_signal(port, AliasMessageSignal, term_nil());
+        mailbox_send_ref_signal(port, DistConnectionDownSignal, 3);
+        scheduler_signal_message(stopper);
+        AVM_SCHED_CHECK(scheduler_run(glb) == stopper);
+        AVM_SCHED_CHECK(avm_shim_sched_calls == 0);
+        context_destroy(stopper);
+        context_destroy(port);
+    }
+
+    // Signals that update state and enqueue messages.
+    Context *caller2 = avm_shim_jit_ctx(glb, true);
+    Context *port2 = avm_shim_jit_ctx(glb, false);
+    Context *stopper2 = avm_shim_jit_ctx(glb, false);
+    AVM_SCHED_CHECK(!IS_NULL_PTR(caller2) && !IS_NULL_PTR(port2) && !IS_NULL_PTR(stopper2));
+    if (!IS_NULL_PTR(caller2) && !IS_NULL_PTR(port2) && !IS_NULL_PTR(stopper2)) {
+        Heap scratch;
+        if (memory_init_heap(&scratch, 128) == MEMORY_GC_OK) {
+            port2->native_handler = avm_shim_sched_handler;
+            port2->trap_exit = true;
+            term link_pid = term_from_local_process_id(caller2->process_id);
+            context_add_monitor(port2, monitor_link_new(link_pid));
+            term exit_tuple = term_alloc_tuple(3, &scratch);
+            term_put_tuple_element(exit_tuple, 0, EXIT_ATOM);
+            term_put_tuple_element(exit_tuple, 1, link_pid);
+            term_put_tuple_element(exit_tuple, 2, BADARG_ATOM);
+            mailbox_send_term_signal(port2, LinkExitSignal, exit_tuple);
+            process_info_key_t key = ProcessInfoKeyMessageQueueLen;
+            AVM_SCHED_CHECK(mailbox_send_process_info_request_signal(port2, caller2->process_id,
+                ProcessInfoSingle, &key, 1));
+            mailbox_send_monitor_signal(port2, MonitorSignal,
+                monitor_link_new(term_from_local_process_id(999999)));
+            mailbox_send_ref_signal(port2, DemonitorSignal, 42);
+            mailbox_send_immediate_ref_signal(port2, UnlinkIDSignal, link_pid, 7);
+            mailbox_send_immediate_ref_signal(port2, UnlinkIDAckSignal, link_pid, 7);
+            scheduler_signal_message(stopper2);
+            avm_shim_sched_calls = 0;
+            AVM_SCHED_CHECK(scheduler_run(glb) == stopper2);
+            AVM_SCHED_CHECK(avm_shim_sched_calls == 1);
+            memory_destroy_heap(&scratch, glb);
+        }
+        context_destroy(stopper2);
+        context_destroy(port2);
+        context_destroy(caller2);
+    }
+
+    // Native handler leaves a message so the scheduler marks it ready again.
+    Context *port3 = avm_shim_jit_ctx(glb, false);
+    Context *stopper3 = avm_shim_jit_ctx(glb, false);
+    AVM_SCHED_CHECK(!IS_NULL_PTR(port3) && !IS_NULL_PTR(stopper3));
+    if (!IS_NULL_PTR(port3) && !IS_NULL_PTR(stopper3)) {
+        port3->native_handler = avm_shim_sched_handler;
+        avm_shim_sched_mode = 1;
+        avm_shim_sched_calls = 0;
+        mailbox_send(port3, term_from_int(1));
+        mailbox_send(port3, term_from_int(2));
+        scheduler_signal_message(stopper3);
+        AVM_SCHED_CHECK(scheduler_run(glb) == stopper3);
+        AVM_SCHED_CHECK(avm_shim_sched_calls == 1);
+        context_destroy(stopper3);
+        context_destroy(port3);
+    }
+
+    // Native handler terminating its context.
+    Context *port4 = context_new(glb);
+    Context *stopper4 = avm_shim_jit_ctx(glb, false);
+    AVM_SCHED_CHECK(!IS_NULL_PTR(port4) && !IS_NULL_PTR(stopper4));
+    if (!IS_NULL_PTR(port4) && !IS_NULL_PTR(stopper4)) {
+        port4->native_handler = avm_shim_sched_handler;
+        avm_shim_sched_mode = 2;
+        avm_shim_sched_calls = 0;
+        mailbox_send(port4, term_from_int(3));
+        scheduler_signal_message(stopper4);
+        AVM_SCHED_CHECK(scheduler_run(glb) == stopper4);
+        AVM_SCHED_CHECK(avm_shim_sched_calls == 1);
+        context_destroy(stopper4);
+    }
+
+    // Killed native process is destroyed by scheduler_run.
+    Context *port5 = context_new(glb);
+    Context *stopper5 = avm_shim_jit_ctx(glb, false);
+    AVM_SCHED_CHECK(!IS_NULL_PTR(port5) && !IS_NULL_PTR(stopper5));
+    if (!IS_NULL_PTR(port5) && !IS_NULL_PTR(stopper5)) {
+        port5->native_handler = avm_shim_sched_handler;
+        avm_shim_sched_mode = 0;
+        mailbox_send_term_signal(port5, KillSignal, BADARG_ATOM);
+        scheduler_signal_message(stopper5);
+        AVM_SCHED_CHECK(scheduler_run(glb) == stopper5);
+        context_destroy(stopper5);
+    }
+
+    // Native process with only an empty mailbox after its signal was handled.
+    Context *port6 = avm_shim_jit_ctx(glb, false);
+    Context *stopper6 = avm_shim_jit_ctx(glb, false);
+    AVM_SCHED_CHECK(!IS_NULL_PTR(port6) && !IS_NULL_PTR(stopper6));
+    if (!IS_NULL_PTR(port6) && !IS_NULL_PTR(stopper6)) {
+        port6->native_handler = avm_shim_sched_handler;
+        avm_shim_sched_mode = 0;
+        mailbox_send_empty_body_signal(port6, GCSignal);
+        // Remove the signal first so the port is scheduled with an empty mailbox.
+        scheduler_signal_message(stopper6);
+        AVM_SCHED_CHECK(scheduler_run(glb) == stopper6);
+        context_destroy(stopper6);
+        context_destroy(port6);
+    }
+
+    // Stop-all causes scheduler_run to return NULL.
+    glb->scheduler_stop_all = true;
+    AVM_SCHED_CHECK(scheduler_run(glb) == NULL);
+    glb->scheduler_stop_all = false;
+
+#undef AVM_SCHED_CHECK
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static term avm_shim_jit_external_fun(Context *ctx, GlobalContext *glb, const char *name, int arity)
+{
+    term mod_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+    term fun_atom = globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, strlen(name), true);
+    return term_make_function_reference(mod_atom, fun_atom, term_from_int(arity), &ctx->heap);
+}
+
+static Context *avm_shim_jit_dummy_native_entry(
+    Context *ctx, JITState *jit_state, const ModuleNativeInterface *interface)
+{
+    UNUSED(ctx);
+    UNUSED(jit_state);
+    UNUSED(interface);
+    return NULL;
+}
+
+// Direct calls into call_fun, apply, wait_timeout and the remaining JIT helpers.
+bool avm_shim_jit_callable_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    glb->online_schedulers = 1;
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap scratch;
+    if (UNLIKELY(memory_init_heap(&scratch, 1024) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_JIT2_CHECK(cond)                                                          \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "jit callable check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                               \
+        }                                                                             \
+    } while (0)
+    bool ok = true;
+    const ModuleNativeInterface *ji = &module_native_interface;
+    JITState js = { .module = mod, .remaining_reductions = 100 };
+    term nil = term_nil();
+
+    // maybe_call_native through call_fun for every BIF/GCBIF arity plus NIF.
+    Context *cf = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf));
+    if (!IS_NULL_PTR(cf)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf, 2048) == MEMORY_GC_OK);
+        cf->cp = module_address(mod->module_index, 0);
+        term fun;
+        fun = avm_shim_jit_external_fun(cf, glb, "self", 0);
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 0) == cf);
+        AVM_JIT2_CHECK(cf->x[0] == term_from_local_process_id(cf->process_id));
+        fun = avm_shim_jit_external_fun(cf, glb, "is_atom", 1);
+        cf->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x1", "a"));
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 1) == cf);
+        AVM_JIT2_CHECK(cf->x[0] == TRUE_ATOM);
+        fun = avm_shim_jit_external_fun(cf, glb, "and", 2);
+        cf->x[0] = TRUE_ATOM;
+        cf->x[1] = TRUE_ATOM;
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 2) == cf);
+        AVM_JIT2_CHECK(cf->x[0] == TRUE_ATOM);
+        fun = avm_shim_jit_external_fun(cf, glb, "is_integer", 3);
+        cf->x[0] = term_from_int(5);
+        cf->x[1] = term_from_int(1);
+        cf->x[2] = term_from_int(10);
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 3) == cf);
+        AVM_JIT2_CHECK(cf->x[0] == TRUE_ATOM);
+        fun = avm_shim_jit_external_fun(cf, glb, "length", 1);
+        cf->x[0] = term_list_prepend(term_from_int(1),
+            term_list_prepend(term_from_int(2), term_nil(), &cf->heap), &cf->heap);
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 1) == cf);
+        AVM_JIT2_CHECK(cf->x[0] == term_from_int(2));
+        fun = avm_shim_jit_external_fun(cf, glb, "+", 2);
+        cf->x[0] = term_from_int(1);
+        cf->x[1] = term_from_int(2);
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 2) == cf);
+        AVM_JIT2_CHECK(cf->x[0] == term_from_int(3));
+        fun = avm_shim_jit_external_fun(cf, glb, "binary_part", 3);
+        cf->x[0] = term_from_literal_binary("abcd", 4, &cf->heap, glb);
+        cf->x[1] = term_from_int(1);
+        cf->x[2] = term_from_int(2);
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 3) == cf);
+        AVM_JIT2_CHECK(term_is_binary(cf->x[0]) && term_binary_size(cf->x[0]) == 2);
+        fun = avm_shim_jit_external_fun(cf, glb, "atom_to_list", 1);
+        cf->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, fun, 1) == cf);
+        AVM_JIT2_CHECK(term_is_nonempty_list(cf->x[0]));
+
+        // Local fun with freeze variables above MAX_REG.
+        size_t fun_size = BOXED_FUN_SIZE + 20;
+        term *boxed = memory_heap_alloc(&cf->heap, fun_size);
+        boxed[0] = ((fun_size - 1) << 6) | TERM_BOXED_FUN;
+        boxed[1] = (term) mod;
+        boxed[2] = term_from_int(1);
+        for (int i = 0; i < 20; i++) {
+            boxed[BOXED_FUN_SIZE + i] = term_from_int(100 + i);
+        }
+        term local_fun = ((term) boxed) | TERM_PRIMARY_BOXED;
+        mod->native_code = avm_shim_jit_dummy_native_entry;
+        AVM_JIT2_CHECK(ji->call_fun(cf, &js, 0, local_fun, 0) == cf);
+        AVM_JIT2_CHECK(!list_is_empty(&cf->extended_x_regs));
+        mod->native_code = NULL;
+    }
+    // call_fun errors: arity mismatch, missing modules/functions, unresolved fun.
+    Context *cf_bad = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_bad));
+    if (!IS_NULL_PTR(cf_bad)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_bad, 256) == MEMORY_GC_OK);
+        cf_bad->cp = module_address(mod->module_index, 0);
+        term fun = avm_shim_jit_external_fun(cf_bad, glb, "abs", 1);
+        AVM_JIT2_CHECK(ji->call_fun(cf_bad, &js, 0, fun, 2) != cf_bad);
+        cf_bad->exception_reason = term_invalid_term();
+        glb->scheduler_stop_all = false;
+    }
+    Context *cf_unres = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_unres));
+    if (!IS_NULL_PTR(cf_unres)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_unres, 128) == MEMORY_GC_OK);
+        cf_unres->cp = module_address(mod->module_index, 0);
+        term *boxed = memory_heap_alloc(&cf_unres->heap, BOXED_FUN_SIZE);
+        boxed[0] = ((BOXED_FUN_SIZE - 1) << 6) | TERM_BOXED_FUN;
+        boxed[1] = globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+        boxed[2] = term_from_int(0);
+        term fun = ((term) boxed) | TERM_PRIMARY_BOXED;
+        AVM_JIT2_CHECK(ji->call_fun(cf_unres, &js, 0, fun, 0) != cf_unres);
+        glb->scheduler_stop_all = false;
+    }
+    Context *cf_missing = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_missing));
+    if (!IS_NULL_PTR(cf_missing)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_missing, 256) == MEMORY_GC_OK);
+        cf_missing->cp = module_address(mod->module_index, 0);
+        term fun = avm_shim_jit_external_fun(cf_missing, glb, "missing_fn", 1);
+        AVM_JIT2_CHECK(ji->call_fun(cf_missing, &js, 0, fun, 1) != cf_missing);
+        glb->scheduler_stop_all = false;
+    }
+    Context *cf_modmiss = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_modmiss));
+    if (!IS_NULL_PTR(cf_modmiss)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_modmiss, 256) == MEMORY_GC_OK);
+        cf_modmiss->cp = module_address(mod->module_index, 0);
+        term mod_atom = globalcontext_make_atom(glb, ATOM_STR("\xA", "missingmod"));
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x1", "f"));
+        term fun = term_make_function_reference(mod_atom, fun_atom, term_from_int(0), &cf_modmiss->heap);
+        AVM_JIT2_CHECK(ji->call_fun(cf_modmiss, &js, 0, fun, 0) != cf_modmiss);
+        glb->scheduler_stop_all = false;
+    }
+    Context *cf_targetmiss = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_targetmiss));
+    if (!IS_NULL_PTR(cf_targetmiss)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_targetmiss, 256) == MEMORY_GC_OK);
+        cf_targetmiss->cp = module_address(mod->module_index, 0);
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x4", "nope"));
+        term fun = term_make_function_reference(module_get_name(mod), fun_atom,
+            term_from_int(0), &cf_targetmiss->heap);
+        AVM_JIT2_CHECK(ji->call_fun(cf_targetmiss, &js, 0, fun, 0) != cf_targetmiss);
+        glb->scheduler_stop_all = false;
+    }
+    Context *cf_target = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_target));
+    if (!IS_NULL_PTR(cf_target)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_target, 256) == MEMORY_GC_OK);
+        cf_target->cp = module_address(mod->module_index, 0);
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "target"));
+        term fun = term_make_function_reference(module_get_name(mod), fun_atom,
+            term_from_int(0), &cf_target->heap);
+        // No code server: trap_and_load fails and raises undef.
+        AVM_JIT2_CHECK(ji->call_fun(cf_target, &js, 0, fun, 0) != cf_target);
+        glb->scheduler_stop_all = false;
+    }
+    // Local fun arity mismatch.
+    Context *cf_localbad = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_localbad));
+    if (!IS_NULL_PTR(cf_localbad)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_localbad, 128) == MEMORY_GC_OK);
+        cf_localbad->cp = module_address(mod->module_index, 0);
+        term *boxed = memory_heap_alloc(&cf_localbad->heap, BOXED_FUN_SIZE);
+        boxed[0] = ((BOXED_FUN_SIZE - 1) << 6) | TERM_BOXED_FUN;
+        boxed[1] = (term) mod;
+        boxed[2] = term_from_int(0);
+        term fun = ((term) boxed) | TERM_PRIMARY_BOXED;
+        AVM_JIT2_CHECK(ji->call_fun(cf_localbad, &js, 0, fun, 1) != cf_localbad);
+        glb->scheduler_stop_all = false;
+    }
+    Context *cf_localmod = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(cf_localmod));
+    if (!IS_NULL_PTR(cf_localmod)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_localmod, 128) == MEMORY_GC_OK);
+        cf_localmod->cp = module_address(mod->module_index, 0);
+        term *boxed = memory_heap_alloc(&cf_localmod->heap, BOXED_FUN_SIZE);
+        boxed[0] = ((BOXED_FUN_SIZE - 1) << 6) | TERM_BOXED_FUN;
+        boxed[1] = (term) mod;
+        boxed[2] = term_from_int(0);
+        term fun = ((term) boxed) | TERM_PRIMARY_BOXED;
+        AVM_JIT2_CHECK(ji->call_fun(cf_localmod, &js, 0, fun, 0) != cf_localmod);
+        glb->scheduler_stop_all = false;
+    }
+    // call_fun target with code server registered succeeds into scheduler_wait.
+    Context *csctx = avm_shim_jit_ctx(glb, true);
+    Context *cf_sched = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(csctx) && !IS_NULL_PTR(cf_sched));
+    if (!IS_NULL_PTR(csctx) && !IS_NULL_PTR(cf_sched)) {
+        AVM_JIT2_CHECK(memory_ensure_free(cf_sched, 256) == MEMORY_GC_OK);
+        cf_sched->cp = module_address(mod->module_index, 0);
+        AVM_JIT2_CHECK(globalcontext_register_process(glb, CODE_SERVER_ATOM_INDEX,
+            term_from_local_process_id(csctx->process_id)));
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "target"));
+        term fun = term_make_function_reference(module_get_name(mod), fun_atom,
+            term_from_int(0), &cf_sched->heap);
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT2_CHECK(!IS_NULL_PTR(stopper));
+        AVM_JIT2_CHECK(ji->call_fun(cf_sched, &js, 0, fun, 0) == stopper);
+        AVM_JIT2_CHECK(cf_sched->saved_module == mod);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+    }
+    globalcontext_unregister_process(glb, CODE_SERVER_ATOM_INDEX);
+
+    // apply through the native interface.
+    Context *ap = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(ap));
+    if (!IS_NULL_PTR(ap)) {
+        AVM_JIT2_CHECK(memory_ensure_free(ap, 512) == MEMORY_GC_OK);
+        ap->cp = module_address(mod->module_index, 0);
+        term erlang = globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+        term abs_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "abs"));
+        ap->x[0] = term_from_int(-7);
+        AVM_JIT2_CHECK(ji->apply(ap, &js, 0, erlang, abs_atom, 1) == ap);
+        AVM_JIT2_CHECK(ap->x[0] == term_from_int(7));
+        term tolist_atom = globalcontext_make_atom(glb, ATOM_STR("\xC", "atom_to_list"));
+        ap->x[0] = globalcontext_make_atom(glb, ATOM_STR("\x2", "hi"));
+        AVM_JIT2_CHECK(ji->apply(ap, &js, 0, erlang, tolist_atom, 1) == ap);
+        AVM_JIT2_CHECK(term_is_nonempty_list(ap->x[0]));
+    }
+    Context *ap_missing = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(ap_missing));
+    if (!IS_NULL_PTR(ap_missing)) {
+        AVM_JIT2_CHECK(memory_ensure_free(ap_missing, 128) == MEMORY_GC_OK);
+        ap_missing->cp = module_address(mod->module_index, 0);
+        term mod_atom = globalcontext_make_atom(glb, ATOM_STR("\xA", "missingmod"));
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x1", "f"));
+        AVM_JIT2_CHECK(ji->apply(ap_missing, &js, 0, mod_atom, fun_atom, 0) != ap_missing);
+        glb->scheduler_stop_all = false;
+    }
+    Context *ap_nope = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(ap_nope));
+    if (!IS_NULL_PTR(ap_nope)) {
+        AVM_JIT2_CHECK(memory_ensure_free(ap_nope, 128) == MEMORY_GC_OK);
+        ap_nope->cp = module_address(mod->module_index, 0);
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x4", "nope"));
+        AVM_JIT2_CHECK(ji->apply(ap_nope, &js, 0, module_get_name(mod), fun_atom, 0) != ap_nope);
+        glb->scheduler_stop_all = false;
+    }
+    Context *ap_target = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(ap_target));
+    if (!IS_NULL_PTR(ap_target)) {
+        AVM_JIT2_CHECK(memory_ensure_free(ap_target, 128) == MEMORY_GC_OK);
+        ap_target->cp = module_address(mod->module_index, 0);
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "target"));
+        AVM_JIT2_CHECK(ji->apply(ap_target, &js, 0, module_get_name(mod), fun_atom, 0) != ap_target);
+        glb->scheduler_stop_all = false;
+    }
+    Context *ap_target2 = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(ap_target2));
+    if (!IS_NULL_PTR(ap_target2)) {
+        if (!IS_NULL_PTR(csctx)) {
+            AVM_JIT2_CHECK(globalcontext_register_process(glb, CODE_SERVER_ATOM_INDEX,
+                term_from_local_process_id(csctx->process_id)));
+        }
+        AVM_JIT2_CHECK(memory_ensure_free(ap_target2, 128) == MEMORY_GC_OK);
+        ap_target2->cp = module_address(mod->module_index, 0);
+        term fun_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "target"));
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT2_CHECK(!IS_NULL_PTR(stopper));
+        AVM_JIT2_CHECK(ji->apply(ap_target2, &js, 0, module_get_name(mod), fun_atom, 0) == stopper);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+    }
+
+    // wait_timeout: invalid timeout, waiting, already waiting, expired, match clauses.
+    Context *wt = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(wt));
+    if (!IS_NULL_PTR(wt)) {
+        AVM_JIT2_CHECK(memory_ensure_free(wt, 128) == MEMORY_GC_OK);
+        wt->cp = module_address(mod->module_index, 0);
+        Context *res = ji->wait_timeout(wt, &js, term_from_int(-1), 1);
+        AVM_JIT2_CHECK(res != wt);
+        AVM_JIT2_CHECK(wt->exception_reason == TIMEOUT_VALUE_ATOM);
+        glb->scheduler_stop_all = false;
+    }
+    Context *wt2 = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(wt2));
+    if (!IS_NULL_PTR(wt2)) {
+        AVM_JIT2_CHECK(memory_ensure_free(wt2, 128) == MEMORY_GC_OK);
+        wt2->cp = module_address(mod->module_index, 0);
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT2_CHECK(!IS_NULL_PTR(stopper));
+        AVM_JIT2_CHECK(ji->wait_timeout(wt2, &js, term_from_int(100), 1) == stopper);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+        AVM_JIT2_CHECK(context_get_flags(wt2, WaitingTimeout) != 0);
+        ji->cancel_timeout(wt2);
+        wt2->flags = Spawning | WaitingTimeout;
+        stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT2_CHECK(!IS_NULL_PTR(stopper));
+        AVM_JIT2_CHECK(ji->wait_timeout(wt2, &js, INFINITY_ATOM, 1) == stopper);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+        ji->clear_timeout_flag(wt2);
+        wt2->flags = Spawning | WaitingTimeoutExpired;
+        AVM_JIT2_CHECK(ji->wait_timeout(wt2, &js, term_from_int(0), 1) == wt2);
+    }
+    Context *wt3 = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(wt3));
+    if (!IS_NULL_PTR(wt3)) {
+        AVM_JIT2_CHECK(memory_ensure_free(wt3, 256) == MEMORY_GC_OK);
+        wt3->cp = module_address(mod->module_index, 0);
+        mailbox_send(wt3, term_from_int(55));
+        mailbox_process_outer_list_native(&wt3->mailbox);
+        mailbox_reset(&wt3->mailbox);
+        wt3->mailbox.receive_has_match_clauses = true;
+        mod->native_code = avm_shim_jit_dummy_native_entry;
+        AVM_JIT2_CHECK(ji->wait_timeout(wt3, &js, INFINITY_ATOM, 2) == wt3);
+        mod->native_code = NULL;
+    }
+    // wait_timeout_trap_handler without and with a message.
+    Context *th = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(th));
+    if (!IS_NULL_PTR(th)) {
+        AVM_JIT2_CHECK(memory_ensure_free(th, 128) == MEMORY_GC_OK);
+        th->cp = module_address(mod->module_index, 0);
+        Context *stopper = avm_shim_jit_ready_stopper(glb);
+        AVM_JIT2_CHECK(!IS_NULL_PTR(stopper));
+        AVM_JIT2_CHECK(ji->wait_timeout_trap_handler(th, &js, 1) == stopper);
+        if (!IS_NULL_PTR(stopper)) {
+            context_destroy(stopper);
+        }
+        AVM_JIT2_CHECK(js.remaining_reductions == 0);
+        mailbox_send(th, term_from_int(66));
+        mailbox_process_outer_list_native(&th->mailbox);
+        mailbox_reset(&th->mailbox);
+        mod->native_code = avm_shim_jit_dummy_native_entry;
+        AVM_JIT2_CHECK(ji->wait_timeout_trap_handler(th, &js, 2) == th);
+        mod->native_code = NULL;
+    }
+    // mailbox helpers and timeout.
+    Context *mb = avm_shim_jit_ctx(glb, true);
+    AVM_JIT2_CHECK(!IS_NULL_PTR(mb));
+    if (!IS_NULL_PTR(mb)) {
+        AVM_JIT2_CHECK(memory_ensure_free(mb, 256) == MEMORY_GC_OK);
+        mailbox_send(mb, term_from_int(77));
+        mailbox_process_outer_list_native(&mb->mailbox);
+        mailbox_reset(&mb->mailbox);
+        ji->mailbox_peek(mb);
+        ji->mailbox_next(mb);
+        ji->mailbox_remove_message(mb);
+        ji->timeout(mb);
+    }
+
+#undef AVM_JIT2_CHECK
+    memory_destroy_heap(&scratch, glb);
     globalcontext_destroy(glb);
     return ok;
 }

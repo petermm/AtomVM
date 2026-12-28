@@ -668,6 +668,15 @@ pub mod ffi {
         pub fn avm_shim_ets_multimap_extra_run() -> bool;
         pub fn avm_shim_resources_extra_run() -> bool;
         pub fn avm_shim_stacktrace_extra_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_jit_extra_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_jit_callable_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_globalcontext_extra_run(
+            startup_beam: *const u8,
+            startup_len: usize,
+            init_beam: *const u8,
+            init_len: usize,
+        ) -> bool;
+        pub fn avm_shim_scheduler_extra_run() -> bool;
         pub fn avm_shim_term_query_run(
             ops: *const u8,
             ops_len: usize,
