@@ -865,10 +865,13 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                                         other_len = 2;
                                     }
                                     if (len == other_len) {
+                                        // Local word images must outlive the
+                                        // branches that fill them.
+                                        uint32_t local_data[4];
+                                        uint32_t other_local_data[4];
                                         const uint32_t *data;
                                         const uint32_t *other_data;
                                         if (len == 2) {
-                                            uint32_t local_data[2];
                                             if (term_is_external(t)) {
                                                 data = term_get_external_reference_words(t);
                                             } else {
@@ -881,12 +884,11 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                                                 other_data = term_get_external_reference_words(other);
                                             } else {
                                                 int64_t ref_ticks = term_to_ref_ticks(other);
-                                                local_data[0] = ref_ticks >> 32;
-                                                local_data[1] = (uint32_t) ref_ticks;
-                                                other_data = local_data;
+                                                other_local_data[0] = ref_ticks >> 32;
+                                                other_local_data[1] = (uint32_t) ref_ticks;
+                                                other_data = other_local_data;
                                             }
                                         } else if (len == 3) {
-                                            uint32_t local_data[3];
                                             if (term_is_external(t)) {
                                                 data = term_get_external_reference_words(t);
                                             } else {
@@ -900,14 +902,13 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                                                 other_data = term_get_external_reference_words(other);
                                             } else {
                                                 int64_t ref_ticks = term_to_ref_ticks(other);
-                                                local_data[0] = ref_ticks >> 32;
-                                                local_data[1] = (uint32_t) ref_ticks;
-                                                local_data[2] = term_process_ref_to_process_id(other);
-                                                other_data = local_data;
+                                                other_local_data[0] = ref_ticks >> 32;
+                                                other_local_data[1] = (uint32_t) ref_ticks;
+                                                other_local_data[2] = term_process_ref_to_process_id(other);
+                                                other_data = other_local_data;
                                             }
                                         } else {
                                             // len == 4 (one is a resource)
-                                            uint32_t local_data[4];
                                             if (term_is_external(t)) {
                                                 data = term_get_external_reference_words(t);
                                             } else {
@@ -926,11 +927,11 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                                                 struct RefcBinary *refc = term_resource_refc_binary_ptr(other);
                                                 uint64_t resource_type = (uintptr_t) refc->resource_type;
                                                 uint64_t resource = (uintptr_t) refc->data;
-                                                local_data[0] = resource_type >> 32;
-                                                local_data[1] = (uint32_t) resource_type;
-                                                local_data[2] = resource >> 32;
-                                                local_data[3] = (uint32_t) resource;
-                                                other_data = local_data;
+                                                other_local_data[0] = resource_type >> 32;
+                                                other_local_data[1] = (uint32_t) resource_type;
+                                                other_local_data[2] = resource >> 32;
+                                                other_local_data[3] = (uint32_t) resource;
+                                                other_data = other_local_data;
                                             }
                                         }
                                         // Comparison is done in reverse order

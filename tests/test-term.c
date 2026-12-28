@@ -26,6 +26,7 @@
 
 #include "bif.h"
 #include "context.h"
+#include "defaultatoms.h"
 #include "external_term.h"
 #include "globalcontext.h"
 #include "intn.h"
@@ -294,6 +295,43 @@ static void test_external_size_over_int_max(void)
     context_destroy(ctx);
     globalcontext_destroy(glb);
 #endif
+}
+
+static void test_reference_compare(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(memory_ensure_free(ctx, TEST_HEAP_SIZE) == MEMORY_GC_OK);
+
+    const uint64_t ticks = UINT64_C(0x1122334455667788);
+    term local_ref = term_from_ref_ticks(ticks, &ctx->heap);
+    uint32_t words[2] = { (uint32_t) (ticks >> 32), (uint32_t) ticks };
+    term external_ref = term_make_external_reference(
+        NONODE_AT_NOHOST_ATOM, 2, words, 0, &ctx->heap);
+    assert(term_compare(local_ref, external_ref, TermCompareExact, glb) == TermEquals);
+    assert(term_compare(external_ref, local_ref, TermCompareExact, glb) == TermEquals);
+
+    words[1]++;
+    term external_ref_diff = term_make_external_reference(
+        NONODE_AT_NOHOST_ATOM, 2, words, 0, &ctx->heap);
+    assert(term_compare(local_ref, external_ref_diff, TermCompareExact, glb) == TermLessThan);
+    assert(term_compare(external_ref_diff, local_ref, TermCompareExact, glb) == TermGreaterThan);
+
+    RefData ref_data = { .ref_ticks = ticks, .process_id = 42 };
+    term process_ref = term_from_ref_data(&ref_data, &ctx->heap);
+    uint32_t process_words[3] = { (uint32_t) (ticks >> 32), (uint32_t) ticks, 42 };
+    term external_process_ref = term_make_external_reference(
+        NONODE_AT_NOHOST_ATOM, 3, process_words, 0, &ctx->heap);
+    assert(term_compare(process_ref, external_process_ref, TermCompareExact, glb) == TermEquals);
+    process_words[2]++;
+    term external_process_ref_diff = term_make_external_reference(
+        NONODE_AT_NOHOST_ATOM, 3, process_words, 0, &ctx->heap);
+    assert(term_compare(process_ref, external_process_ref_diff, TermCompareExact, glb)
+        == TermLessThan);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
 }
 
 static void write_be32(uint8_t *dst, uint32_t value)
@@ -629,6 +667,7 @@ int main(int argc, char **argv)
     test_int64_range_checks();
     test_bigint_range_checks();
     test_external_size_over_int_max();
+    test_reference_compare();
     test_module_type_chunk();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();
