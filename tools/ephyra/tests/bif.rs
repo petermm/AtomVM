@@ -10453,3 +10453,52 @@ fn code_load_binary_const_binary_reports_out_of_memory() {
         other => panic!("expected out_of_memory, got {other:?}"),
     }
 }
+
+#[test]
+fn term_to_binary_serializes_local_funs_and_resources() {
+    let beam = encode_module_table_case(&ModuleTableCase {
+        atoms: vec![b"nat_fun".to_vec(), b"f".to_vec()],
+        long_format: false,
+        imports: vec![[1, 2, 0]],
+        exports: vec![[2, 0, 1]],
+        locals: Some(vec![[2, 1, 2]]),
+        funs: Some(vec![[2, 0, 2, 0, 0, 42]]),
+        labels_count: 3,
+        code_labels: vec![1, 2],
+        corruption: None,
+    });
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"nat_fun"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            BifCall::new(
+                "erlang:term_to_binary/1",
+                vec![BifArg::LocalFun {
+                    module: b"nat_fun".to_vec(),
+                    index: 0,
+                    free: vec![CompareTerm::Int(7), CompareTerm::Int(9)],
+                }],
+            ),
+            BifCall::new(
+                "erlang:term_to_binary/1",
+                vec![BifArg::JitStream(64)],
+            ),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    for index in [1, 2] {
+        match &results[index].outcome {
+            Outcome::Value(bytes) => {
+                assert!(matches!(parse_compare_desc(bytes), Some(CompareTerm::Binary(data)) if !data.is_empty()), "call {index}");
+            }
+            other => panic!("call {index}: expected binary, got {other:?}"),
+        }
+    }
+}

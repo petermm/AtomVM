@@ -764,3 +764,107 @@ fn external_term_malformed_special_terms() {
         }
     }
 }
+
+fn wire_new_fun(len: u32, arity: u8, index: u32, num_free: u32, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![112];
+    out.extend_from_slice(&len.to_be_bytes());
+    out.push(arity);
+    out.extend_from_slice(&[0u8; 16]);
+    out.extend_from_slice(&index.to_be_bytes());
+    out.extend_from_slice(&num_free.to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn external_term_extra_malformed_and_decode_paths() {
+    // Byte-aligned bit binary and a bit string with trailing bits.
+    let aligned = vec![77, 0, 0, 0, 1, 8, 0xAA];
+    assert_eq!(validate_raw(&aligned).0, true);
+    let run = run_safe(&aligned, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(Some(CompareTerm::Binary(vec![0xAA]))));
+    let trailing = vec![77, 0, 0, 0, 1, 3, 0xAA];
+    assert_eq!(validate_raw(&trailing).0, true);
+    let run = run_safe(&trailing, false);
+    assert!(run.validate_ok);
+    assert!(matches!(
+        run.descriptor,
+        Some(Some(CompareTerm::Bitstring { .. }))
+    ));
+
+    // A nine-byte bigint whose value still fits in an int64.
+    let mut fit_big = vec![110, 9, 0];
+    fit_big.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(validate_raw(&fit_big).0, true);
+    let run = run_safe(&fit_big, false);
+    assert_eq!(run.descriptor, Some(Some(CompareTerm::Int(1))));
+
+    // Unsorted map keys exercise sorting while decoding.
+    let map = vec![
+        116, 0, 0, 0, 2, 97, 2, 97, 10, 97, 1, 97, 20,
+    ];
+    let run = run_safe(&map, false);
+    assert!(run.validate_ok);
+    match run.descriptor {
+        Some(Some(CompareTerm::Map(entries))) => {
+            assert_eq!(
+                entries,
+                vec![
+                    (CompareTerm::Int(1), CompareTerm::Int(20)),
+                    (CompareTerm::Int(2), CompareTerm::Int(10)),
+                ]
+            );
+        }
+        other => panic!("expected sorted map, got {other:?}"),
+    }
+
+    // A latin1 atom whose UTF-8 expansion exceeds 255 bytes validates but
+    // fails to decode, both when creating and in safe mode.
+    let mut long_latin1 = vec![100];
+    long_latin1.extend_from_slice(&200u16.to_be_bytes());
+    long_latin1.extend_from_slice(&[0xE9; 200]);
+    assert_eq!(validate_raw(&long_latin1).0, true);
+    let run = run_safe(&long_latin1, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    let run = run_safe(&long_latin1, true);
+    assert!(!run.validate_ok);
+    assert_eq!(run.descriptor, None);
+
+    // Safe export with an out-of-range arity.
+    let mut export = vec![113];
+    export.extend_from_slice(&[119, 3, b'f', b'o', b'o']);
+    export.extend_from_slice(&[119, 3, b'b', b'a', b'r']);
+    export.push(98);
+    export.extend_from_slice(&300i32.to_be_bytes());
+    assert_eq!(validate_raw(&export).0, true);
+    let run = run_safe(&export, true);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+
+    // A V4 port with an invalid UTF-8 node atom validates but cannot decode.
+    let mut v4_port = vec![120, 118, 0, 1, 0xFF];
+    v4_port.extend_from_slice(&0u64.to_be_bytes());
+    v4_port.extend_from_slice(&0u32.to_be_bytes());
+    assert_eq!(validate_raw(&v4_port).0, true);
+    let run = run_safe(&v4_port, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+
+    // NEW_FUN_EXT validation edge cases.
+    let too_many_free = wire_new_fun(0, 0, 0, u32::MAX - 10, &[97, 0]);
+    assert!(!validate_raw(&too_many_free).0);
+    let missing_old_index = wire_new_fun(0, 0, 0, 0, &[119, 0]);
+    assert!(!validate_raw(&missing_old_index).0);
+    let bad_module_tag = wire_new_fun(0, 0, 0, 0, &[97, 0]);
+    assert!(!validate_raw(&bad_module_tag).0);
+    let mut valid_prefix = vec![119, 0, 97, 0, 97, 0, 88];
+    valid_prefix.extend_from_slice(&[119, 13]);
+    valid_prefix.extend_from_slice(b"nonode@nohost");
+    valid_prefix.extend_from_slice(&0u32.to_be_bytes());
+    valid_prefix.extend_from_slice(&0u32.to_be_bytes());
+    valid_prefix.extend_from_slice(&0u32.to_be_bytes());
+    let missing_free = wire_new_fun(0, 0, 0, 40, &valid_prefix);
+    assert!(!validate_raw(&missing_free).0);
+}
