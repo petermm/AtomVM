@@ -233,6 +233,54 @@ fn known_grisu3_fallback_expected_failures() {
     }
 }
 
+#[test]
+fn short_format_fixes_single_digit_exponents_and_roundtrips() {
+    let fallback_bits = 0x3eec770d17c4dca7u64;
+    assert_eq!(
+        format_short(f64::from_bits(fallback_bits)),
+        "1.3573190465450349e-5"
+    );
+
+    let mut buf = [0u8; FORMAT_BUF_LEN];
+    let mut seed = 0x1234_5678_9abc_def0u64;
+    for _ in 0..150_000 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let exp = if seed & 1 == 0 {
+            (seed >> 52) & 0x7FF
+        } else {
+            ((seed >> 52) % 120) + 950
+        };
+        let bits = (exp << 52) | (seed & 0x000F_FFFF_FFFF_FFFF);
+        let value = f64::from_bits(bits);
+        if !value.is_finite() || value <= 0.0 {
+            continue;
+        }
+        let len = unsafe {
+            ffi::avm_shim_double_write_to_ascii_buf(
+                value,
+                FLOAT_FORMAT_SHORT as i32,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert!(len > 0, "short format failed for bits={bits:#018x}");
+        let text = std::str::from_utf8(&buf[..len as usize]).unwrap();
+        assert!(text.contains('.'), "short output {text:?} for bits={bits:#018x}");
+        assert!(
+            !text.contains('E') && !text.contains("e+"),
+            "short exponent format {text:?} for bits={bits:#018x}"
+        );
+        assert_eq!(
+            text.parse::<f64>().unwrap().to_bits(),
+            bits,
+            "short output {text:?} does not roundtrip bits={bits:#018x}"
+        );
+    }
+}
+
 fn reference_valid_bare_float(bytes: &[u8]) -> bool {
     let mut pos = 0usize;
     let len = bytes.len();

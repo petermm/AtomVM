@@ -675,6 +675,8 @@ pub mod ffi {
         pub fn avm_shim_context_dump_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_context_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_context_oom_cleanup() -> bool;
+        pub fn avm_shim_display_string_closed_stdout_run() -> bool;
+        pub fn avm_shim_mailbox_oom_run() -> bool;
         pub fn avm_shim_match_state_size_run() -> bool;
         pub fn avm_shim_memory_env_ensure_free_run() -> bool;
         pub fn avm_shim_term_extra_run(beam: *const u8, beam_len: usize) -> bool;

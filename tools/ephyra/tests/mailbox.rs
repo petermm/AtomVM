@@ -662,3 +662,8 @@ fn mailbox_refc_cleanup_on_disposal_and_gc() {
     // The term signal copy is swept immediately by unsent disposal.
     assert_eq!(results[12], MailboxResult::Refc(2, 2, 160));
 }
+
+#[test]
+fn mailbox_signal_allocation_failure() {
+    assert!(unsafe { ffi::avm_shim_mailbox_oom_run() });
+}

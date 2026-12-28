@@ -30,3 +30,8 @@ fn context_lifecycle_and_monitor_paths() {
 fn context_new_allocation_failure_cleanup() {
     assert!(unsafe { ffi::avm_shim_context_oom_cleanup() });
 }
+
+#[test]
+fn display_string_write_and_flush_failures() {
+    assert!(unsafe { ffi::avm_shim_display_string_closed_stdout_run() });
+}

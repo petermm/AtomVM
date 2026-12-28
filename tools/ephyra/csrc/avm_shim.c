@@ -2354,6 +2354,111 @@ bool avm_shim_context_oom_cleanup(void)
     return ok && saw_failure;
 }
 
+bool avm_shim_display_string_closed_stdout_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const struct Nif *nif = nifs_get("erlang:display_string/2");
+    if (IS_NULL_PTR(nif)
+        || memory_ensure_free(ctx, 2048 + TERM_BINARY_HEAP_SIZE(8192)) != MEMORY_GC_OK) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    uint8_t payload[8192];
+    memset(payload, 'x', sizeof(payload));
+    term big = term_from_literal_binary(payload, sizeof(payload), &ctx->heap, glb);
+    term small = term_from_literal_binary("x", 1, &ctx->heap, glb);
+    if (term_is_invalid_term(big) || term_is_invalid_term(small)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    if (saved < 0) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    close(STDOUT_FILENO);
+    bool ok = true;
+    // Large write only: fwrite fails while writing through the closed fd.
+    ctx->x[0] = STDOUT_ATOM;
+    ctx->x[1] = big;
+    context_clear_exception(ctx);
+    term result = nif->nif_ptr(ctx, 2, ctx->x);
+    if (!term_is_invalid_term(result) || ctx->exception_class == 0) {
+        ok = false;
+    }
+    // Small buffered write: fwrite succeeds, then fflush fails.
+    context_clear_exception(ctx);
+    ctx->x[0] = STDOUT_ATOM;
+    ctx->x[1] = small;
+    result = nif->nif_ptr(ctx, 2, ctx->x);
+    if (!term_is_invalid_term(result) || ctx->exception_class == 0) {
+        ok = false;
+    }
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    clearerr(stdout);
+    fflush(stdout);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+bool avm_shim_mailbox_oom_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+    process_info_key_t key = ProcessInfoKeyHeapSize;
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_immediate_signal(ctx, KillSignal, term_nil());
+    avm_shim_clear_malloc_fail();
+    if (mailbox_has_next(&ctx->mailbox)) {
+        ok = false;
+    }
+    avm_shim_set_malloc_fail_at(1);
+    if (mailbox_send_process_info_request_signal(ctx, 1, ProcessInfoSingle, &key, 1)) {
+        ok = false;
+    }
+    avm_shim_clear_malloc_fail();
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_ref_signal(ctx, DemonitorSignal, 1);
+    avm_shim_clear_malloc_fail();
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_immediate_ref_signal(ctx, UnlinkIDSignal, term_nil(), 1);
+    avm_shim_clear_malloc_fail();
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_monitor_signal(ctx, MonitorSignal, NULL);
+    avm_shim_clear_malloc_fail();
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_empty_body_signal(ctx, GCSignal);
+    avm_shim_clear_malloc_fail();
+    if (mailbox_has_next(&ctx->mailbox)) {
+        ok = false;
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
 bool avm_shim_match_state_size_run(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -8007,6 +8112,36 @@ bool avm_shim_interop_direct_run(void)
     char *list_str = interop_term_to_string(good_iolist, &ok_flag);
     AVM_INTEROP_CHECK(list_str != NULL && ok_flag == 1 && strcmp(list_str, "x") == 0);
     free(list_str);
+
+    // Allocation failures while converting lists and atoms to C strings.
+    avm_shim_set_malloc_fail_at(1);
+    ok_flag = 1;
+    char *list_fail = interop_term_to_string(good_iolist, &ok_flag);
+    avm_shim_clear_malloc_fail();
+    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 1);
+    avm_shim_set_malloc_fail_at(1);
+    ok_flag = 1;
+    list_fail = interop_list_to_string(good_iolist, &ok_flag);
+    avm_shim_clear_malloc_fail();
+    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 1);
+    avm_shim_set_malloc_fail_at(1);
+    char *atom_fail = interop_atom_to_string(ctx, atom);
+    avm_shim_clear_malloc_fail();
+    AVM_INTEROP_CHECK(atom_fail == NULL);
+
+    // Deep iolists use a temp stack in both size and write passes; failure
+    // during either pass is reported as out of memory.
+    term nested_iolist = term_list_prepend(term_from_int('x'), term_nil(), &heap);
+    for (int i = 0; i < 12; i++) {
+        nested_iolist = term_list_prepend(nested_iolist, term_nil(), &heap);
+    }
+    for (int fail_at = 1; fail_at <= 3; fail_at++) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        ok_flag = 1;
+        char *nested_str = interop_term_to_string(nested_iolist, &ok_flag);
+        avm_shim_clear_malloc_fail();
+        AVM_INTEROP_CHECK(nested_str == NULL);
+    }
 #undef AVM_INTEROP_CHECK
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);

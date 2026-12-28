@@ -13943,6 +13943,191 @@ fn ets_duplicate_names_and_lookup_allocation_failures() {
 }
 
 #[test]
+fn extra_nif_and_distribution_edge_paths() {
+    // erlang:memory/1 with a hard heap limit.
+    let mut memory_call = BifCall::new(
+        "erlang:memory/1",
+        vec![BifArg::atom(b"binary")],
+    );
+    memory_call.deny_any_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![memory_call],
+    });
+    assert!(
+        matches!(results[0].outcome, Outcome::Value(_) | Outcome::Raise { .. }),
+        "memory: {:?}",
+        results[0].outcome
+    );
+
+    // erlang:setnode/3 validates the creation tuple and handles allocation
+    // failures while creating and monitoring the connection resource.
+    let setnode3 = |creation: CompareTerm| {
+        BifCall::new(
+            "erlang:setnode/3",
+            vec![
+                BifArg::atom(b"node@host"),
+                BifArg::Term(CompareTerm::Pid(1)),
+                BifArg::Term(creation),
+            ],
+        )
+    };
+    let malformed = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![setnode3(CompareTerm::Tuple(vec![CompareTerm::Int(0)]))],
+    });
+    match &malformed[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+        }
+        other => panic!("expected badarg, got {other:?}"),
+    }
+
+    let mut limited = setnode3(CompareTerm::Tuple(vec![CompareTerm::Int(0), CompareTerm::Int(1)]));
+    limited.deny_any_growth = true;
+    let limited = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![limited],
+    });
+    expect_oom(&limited[0], "setnode3 heap limit");
+
+    for fail_at in 1..=3u16 {
+        let mut call = setnode3(CompareTerm::Tuple(vec![CompareTerm::Int(0), CompareTerm::Int(1)]));
+        call.malloc_fail_at = fail_at;
+        let result = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+        assert!(
+            matches!(result[0].outcome, Outcome::Value(_) | Outcome::Raise { .. }),
+            "setnode3 fail_at={fail_at}: {:?}",
+            result[0].outcome
+        );
+    }
+
+    // Distribution protocol operations with forced allocation failures.
+    let prelude = || {
+        vec![
+            BifCall::new(
+                "erlang:register/2",
+                vec![
+                    BifArg::atom(b"net_kernel"),
+                    BifArg::Term(CompareTerm::Pid(1)),
+                ],
+            ),
+            BifCall::new(
+                "erlang:setnode/2",
+                vec![BifArg::atom(b"dist@host"), int(5)],
+            ),
+        ]
+    };
+    let handle = || BifArg::Term(CompareTerm::DistHandle);
+    let local_pid = || ext_pid(b"dist@host", 1, 0, 5);
+    let remote_pid = || ext_pid(b"other@host", 17, 3, 7);
+    let put = |packet: BifArg| {
+        BifCall::new(
+            "erlang:dist_ctrl_put_data/2",
+            vec![handle(), packet],
+        )
+    };
+
+    // LINK monitor allocation failure.
+    let link_packet = || {
+        dist_packet(
+            ext_tuple(&[ext_small_int(1), remote_pid(), local_pid()]),
+            None,
+        )
+    };
+    let mut saw_oom = false;
+    for fail_at in 1..=8u16 {
+        let mut link_fail = put(link_packet());
+        link_fail.malloc_fail_at = fail_at;
+        let mut calls = prelude();
+        calls.push(link_fail);
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls,
+        });
+        assert!(matches!(results[0].outcome, Outcome::Value(_)));
+        assert!(matches!(results[1].outcome, Outcome::Value(_)));
+        if let Outcome::Raise { reason, .. } = &results[2].outcome {
+            if parse_compare_desc(reason) == Some(atom("out_of_memory")) {
+                saw_oom = true;
+            }
+        }
+    }
+    assert!(saw_oom, "no LINK allocation failure raised out_of_memory");
+
+    // SPAWN_REQUEST, PAYLOAD_EXIT, and UNLINK_ID heap failures.
+    let spawn_packet = || {
+        dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                local_pid(),
+                local_pid(),
+                ext_tuple(&[
+                    ext_small_atom(b"erlang"),
+                    ext_small_atom(b"self"),
+                    ext_small_int(0),
+                ]),
+                ext_nil(),
+            ]),
+            Some(ext_nil()),
+        )
+    };
+    let exit_packet = || {
+        dist_packet(
+            ext_tuple(&[ext_small_int(24), remote_pid(), local_pid()]),
+            Some(ext_small_atom(b"normal")),
+        )
+    };
+    let unlink_packet = || {
+        dist_packet(
+            ext_tuple(&[ext_small_int(35), ext_small_int(1), remote_pid(), local_pid()]),
+            None,
+        )
+    };
+    for (label, packet) in [
+        ("dist spawn request", spawn_packet()),
+        ("dist payload exit", exit_packet()),
+        ("dist unlink id", unlink_packet()),
+    ] {
+        let mut target = put(packet);
+        target.deny_any_growth = true;
+        let mut calls = prelude();
+        calls.push(target);
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls,
+        });
+        assert!(matches!(results[2].outcome, Outcome::Raise { .. }), "{label}: {:?}", results[2].outcome);
+    }
+
+    // Incomplete UTF-8 followed by empty chardata exercises the rest checks.
+    let unicode = BifCall::new(
+        "unicode:characters_to_binary/3",
+        vec![
+            BifArg::Term(CompareTerm::List(
+                vec![
+                    CompareTerm::Binary(vec![0xE2]),
+                    CompareTerm::Nil,
+                ],
+                Box::new(CompareTerm::Nil),
+            )),
+            BifArg::atom(b"utf8"),
+            BifArg::atom(b"utf8"),
+        ],
+    );
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![unicode],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_) | Outcome::Raise { .. }));
+}
+
+#[test]
 fn nifs_deep_temp_stack_and_update_counter_list_failures() {
     let nested_list = |depth: usize| {
         let mut t = CompareTerm::Binary(b"AAAA".to_vec());
