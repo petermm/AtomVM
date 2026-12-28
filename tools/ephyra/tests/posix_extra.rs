@@ -19,6 +19,7 @@ enum Arg {
     Desc(CompareTerm),
 }
 
+#[derive(Clone)]
 struct RawCall {
     name: String,
     flags: u8,
@@ -1905,4 +1906,226 @@ fn socket_linger_reset_recv_path_and_ssl_error_results() {
         "call 4: {:?}",
         outcomes[4]
     );
+}
+
+fn oom_or_value(outcome: &Outcome, label: &str) {
+    match outcome {
+        Outcome::Value(_) => {}
+        Outcome::Raise(reason) => {
+            assert!(
+                reason == &atom("out_of_memory")
+                    || reason == &atom("noproc")
+                    || reason == &atom("badarg"),
+                "{label}: {outcome:?}"
+            );
+        }
+        other => panic!("{label}: unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn posix_and_socket_malloc_failure_sweeps() {
+    for (target_name, max_fail) in [
+        ("socket:nif_recv/2", 5u16),
+        ("socket:nif_recvfrom/2", 5u16),
+    ] {
+        for fail_at in 1..=max_fail {
+            let udp_port = free_udp_port();
+            let calls = vec![
+                RawCall::new(
+                    "socket:open/3",
+                    0,
+                    vec![
+                        Arg::Desc(atom("inet")),
+                        Arg::Desc(atom("dgram")),
+                        Arg::Desc(atom("udp")),
+                    ],
+                ),
+                RawCall::new(
+                    "socket:open/3",
+                    1,
+                    vec![
+                        Arg::Desc(atom("inet")),
+                        Arg::Desc(atom("dgram")),
+                        Arg::Desc(atom("udp")),
+                    ],
+                ),
+                RawCall::new(
+                    "socket:bind/2",
+                    1,
+                    vec![Arg::Slot(1), Arg::Desc(inet_loopback(udp_port))],
+                ),
+                RawCall::new(
+                    "socket:nif_sendto/3",
+                    0,
+                    vec![
+                        Arg::Slot(0),
+                        Arg::Desc(binary(b"hi")),
+                        Arg::Desc(inet_loopback(udp_port)),
+                    ],
+                ),
+                RawCall::new(target_name, 1, vec![Arg::Slot(1), Arg::Desc(int(4))])
+                    .with_malloc_fail_at(fail_at),
+                RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+                RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+            ];
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left, "{target_name} fail_at={fail_at}");
+            assert_eq!(leaked, 0, "{target_name} fail_at={fail_at}");
+            assert_eq!(
+                outcomes[3],
+                Outcome::Value(atom("ok")),
+                "{target_name} fail_at={fail_at} sendto: {:?}",
+                outcomes
+            );
+            assert_eq!(
+                outcomes[2],
+                Outcome::Value(atom("ok")),
+                "{target_name} fail_at={fail_at} bind: {:?}",
+                outcomes
+            );
+            oom_or_value(
+                &outcomes[4],
+                &format!("{target_name} fail_at={fail_at}"),
+            );
+        }
+    }
+
+    for target_name in ["socket:nif_select_read/2", "socket:nif_select_write/2"] {
+        for fail_at in 1..=5u16 {
+            let port = free_udp_port();
+            let calls = vec![
+                RawCall::new(
+                    "socket:open/3",
+                    0,
+                    vec![
+                        Arg::Desc(atom("inet")),
+                        Arg::Desc(atom("dgram")),
+                        Arg::Desc(atom("udp")),
+                    ],
+                ),
+                RawCall::new(
+                    "socket:bind/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+                ),
+                RawCall::new(
+                    target_name,
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+                )
+                .with_malloc_fail_at(fail_at),
+                RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+            ];
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left, "{target_name} fail_at={fail_at}");
+            assert_eq!(leaked, 0, "{target_name} fail_at={fail_at}");
+            oom_or_value(
+                &outcomes[2],
+                &format!("{target_name} fail_at={fail_at}"),
+            );
+        }
+    }
+
+    let tcp_port = free_tcp_port();
+    let calls = vec![
+        socket_open(0, false),
+        RawCall::new(
+            "socket:bind/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(tcp_port))],
+        ),
+        RawCall::new("socket:listen/2", 0, vec![Arg::Slot(0), Arg::Desc(int(5))]),
+        socket_open(1, false),
+        RawCall::new(
+            "socket:nif_connect/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(inet_loopback(tcp_port))],
+        ),
+        RawCall::new("socket:peername/1", 1, vec![Arg::Slot(1)]).with_flags(4),
+        RawCall::new("socket:nif_accept/1", 2, vec![Arg::Slot(0)]).with_malloc_fail_at(1),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[6], Outcome::Raise(atom("out_of_memory")));
+
+    // Explicit select references exercise notification construction with both
+    // socket and select references present.
+    for target_name in ["socket:nif_select_read/2", "socket:nif_select_write/2"] {
+        let port = free_udp_port();
+        let calls = vec![
+            RawCall::new(
+                "socket:open/3",
+                0,
+                vec![
+                    Arg::Desc(atom("inet")),
+                    Arg::Desc(atom("dgram")),
+                    Arg::Desc(atom("udp")),
+                ],
+            ),
+            RawCall::new(
+                "socket:bind/2",
+                0,
+                vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+            ),
+            RawCall::new(
+                target_name,
+                0,
+                vec![Arg::Slot(0), Arg::Desc(CompareTerm::Ref(7))],
+            ),
+            RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        ];
+        let (outcomes, left, leaked) = run(&calls);
+        assert!(!left);
+        assert_eq!(leaked, 0);
+        assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+    }
+
+    // UDP connect completes immediately on BSD sockets.
+    let udp_port = free_udp_port();
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:nif_connect/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(udp_port))],
+        ),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+
+    assert_closed_connect();
+}
+
+fn assert_closed_connect() {
+    // A refused connection never has a peer. Wait only if connect is pending.
+    let closed_port = free_tcp_port();
+    let (outcomes, left, leaked) = run(&[
+        socket_open(0, false),
+        RawCall::new(
+            "socket:nif_connect/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(closed_port))],
+        )
+        .with_flags(4),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[1], Outcome::Value(error(atom("econnrefused"))));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
 }

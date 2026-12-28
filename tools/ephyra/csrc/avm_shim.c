@@ -12179,7 +12179,9 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
 // call. With AVM_SHIM_POSIX_REPEAT, the call is repeated until its result is
 // not {ok, _}, with the slot as its only argument. With AVM_SHIM_POSIX_WAIT,
 // retry timeouts, eagain, enotconn, TLS want_read/want_write and handshake
-// steps that return ok rather than done. With AVM_SHIM_POSIX_DRAIN, a u32le follows the arguments,
+// steps that return ok rather than done. For an in-progress connect, wait
+// for writability and return the connection result instead of retrying.
+// With AVM_SHIM_POSIX_DRAIN, a u32le follows the arguments,
 // and the call is repeated, waiting each time, until it has returned that many
 // bytes. A resource returned directly or as {ok, _} is kept in the
 // slot. Arguments are term descriptors, AVM_SHIM_POSIX_DESC_SLOT and a slot, or
@@ -12373,6 +12375,30 @@ static bool avm_shim_posix_step(
                 return false;
             }
             result = nif->nif_ptr(ctx, argc, args);
+        }
+        if ((flags & AVM_SHIM_POSIX_WAIT) && result == UNDEFINED_ATOM && strcmp(name, "socket:nif_connect/2") == 0) {
+            // Follow socket:connect/2. Only EINPROGRESS needs a write select.
+            // Reload the socket after each NIF as GC can move it.
+            term key = avm_shim_posix_slot_key(glb, first_slot);
+            if (dictionary_get(&ctx->dictionary, key, &args[0], glb) != DictionaryOk) {
+                return false;
+            }
+            args[1] = UNDEFINED_ATOM;
+            result = nifs_get("socket:nif_select_write/2")->nif_ptr(ctx, 2, args);
+            if (result == OK_ATOM) {
+                // The previous step drained the mailbox. Ignore monitor signals.
+                for (int waits = 0; mailbox_normal_message_len(&ctx->mailbox) == 0; waits++) {
+                    if (waits == AVM_SHIM_POSIX_MAX_WAITS) {
+                        return false;
+                    }
+                    sys_poll_events(glb, 1);
+                    globalcontext_process_task_driver_queues(glb);
+                }
+                if (dictionary_get(&ctx->dictionary, key, &args[0], glb) != DictionaryOk) {
+                    return false;
+                }
+                result = nifs_get("socket:nif_connect_result/1")->nif_ptr(ctx, 1, args);
+            }
         }
         bool failed = term_is_invalid_term(result);
         bool thrown = failed && context_exception_class(ctx) == THROW_ATOM;

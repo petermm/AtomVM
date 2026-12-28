@@ -12001,3 +12001,188 @@ fn crypto_malloc_failure_sweeps_cover_error_paths() {
     ];
     sweep_malloc_failures(cases);
 }
+
+#[test]
+fn socket_nifs_reject_fake_socket_resource() {
+    let fake_socket = || {
+        BifArg::Term(CompareTerm::Tuple(vec![
+            CompareTerm::DistHandle,
+            CompareTerm::Ref(1),
+        ]))
+    };
+    let address = || {
+        BifArg::Term(CompareTerm::Map(vec![
+            (atom("family"), atom("inet")),
+            (atom("addr"), atom("loopback")),
+            (atom("port"), CompareTerm::Int(0)),
+        ]))
+    };
+    let calls = vec![
+        BifCall::new("socket:close/1", vec![fake_socket()]),
+        BifCall::new(
+            "socket:getopt/2",
+            vec![
+                fake_socket(),
+                BifArg::Term(CompareTerm::Tuple(vec![
+                    atom("socket"),
+                    atom("type"),
+                ])),
+            ],
+        ),
+        BifCall::new(
+            "socket:setopt/3",
+            vec![
+                fake_socket(),
+                BifArg::Term(CompareTerm::Tuple(vec![
+                    atom("socket"),
+                    atom("reuseaddr"),
+                ])),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        BifCall::new(
+            "socket:bind/2",
+            vec![fake_socket(), address()],
+        ),
+        BifCall::new("socket:listen/2", vec![fake_socket(), int(5)]),
+        BifCall::new("socket:sockname/1", vec![fake_socket()]),
+        BifCall::new("socket:peername/1", vec![fake_socket()]),
+        BifCall::new(
+            "socket:nif_select_read/2",
+            vec![fake_socket(), BifArg::atom(b"undefined")],
+        ),
+        BifCall::new(
+            "socket:nif_select_write/2",
+            vec![fake_socket(), BifArg::atom(b"undefined")],
+        ),
+        BifCall::new("socket:nif_select_stop/1", vec![fake_socket()]),
+        BifCall::new("socket:nif_select_read_stop/1", vec![fake_socket()]),
+        BifCall::new("socket:nif_select_write_stop/1", vec![fake_socket()]),
+        BifCall::new("socket:nif_accept/1", vec![fake_socket()]),
+        BifCall::new("socket:nif_recv/2", vec![fake_socket(), int(0)]),
+        BifCall::new("socket:nif_recvfrom/2", vec![fake_socket(), int(0)]),
+        BifCall::new(
+            "socket:nif_send/2",
+            vec![fake_socket(), binary(b"ab")],
+        ),
+        BifCall::new(
+            "socket:nif_sendto/3",
+            vec![fake_socket(), binary(b"ab"), address()],
+        ),
+        BifCall::new("socket:nif_connect/2", vec![fake_socket(), address()]),
+        BifCall::new("socket:nif_connect_result/1", vec![fake_socket()]),
+        BifCall::new(
+            "socket:shutdown/2",
+            vec![fake_socket(), BifArg::atom(b"read")],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    for (index, result) in results.iter().enumerate() {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {index}");
+                assert_eq!(
+                    parse_compare_desc(reason),
+                    Some(atom("badarg")),
+                    "call {index}"
+                );
+            }
+            other => panic!("call {index}: expected badarg, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn ssl_and_socket_init_allocation_failures_raise_out_of_memory() {
+    let calls: Vec<(&str, BifCall)> = vec![
+        (
+            "ssl entropy init",
+            BifCall::new("ssl:nif_entropy_init/0", vec![]),
+        ),
+        (
+            "ssl ctr drbg init",
+            BifCall::new("ssl:nif_ctr_drbg_init/0", vec![]),
+        ),
+        ("ssl init", BifCall::new("ssl:nif_init/0", vec![])),
+        (
+            "ssl config init",
+            BifCall::new("ssl:nif_config_init/0", vec![]),
+        ),
+        (
+            "socket open",
+            BifCall::new(
+                "socket:open/3",
+                vec![
+                    BifArg::atom(b"inet"),
+                    BifArg::atom(b"stream"),
+                    BifArg::atom(b"tcp"),
+                ],
+            ),
+        ),
+    ];
+    for (label, mut call) in calls {
+        call.malloc_fail_at = 1;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+        expect_oom(&results[0], label);
+    }
+}
+
+#[test]
+fn code_load_binary_malloc_failure_sweep() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"module_oom_sweep".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let mut loaded = false;
+    for fail_at in 1..=12u16 {
+        // Allocation 2 is the module mutex and allocation 7 the module index
+        // array; the runtime aborts when either allocation fails.
+        if fail_at == 2 || fail_at == 7 {
+            continue;
+        }
+        let mut call = BifCall::new(
+            "code:load_binary/3",
+            vec![
+                BifArg::atom(b"module_oom_sweep"),
+                BifArg::Term(CompareTerm::Nil),
+                BifArg::ConstBinary(beam.clone()),
+            ],
+        );
+        call.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+        match &results[0].outcome {
+            Outcome::Value(value) => {
+                // Either loaded or an error atom when module insertion failed.
+                let term = parse_compare_desc(value).expect("value desc");
+                if term == atom("error") {
+                    continue;
+                }
+                assert!(
+                    matches!(&term, CompareTerm::Tuple(items) if items.len() == 2 && items[0] == atom("module")),
+                    "fail_at={fail_at}: unexpected value {term:?}"
+                );
+                loaded = true;
+                break;
+            }
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "fail_at={fail_at}");
+                assert_eq!(
+                    parse_compare_desc(reason),
+                    Some(atom("out_of_memory")),
+                    "fail_at={fail_at}: {:?}",
+                    results[0].outcome
+                );
+            }
+            other => panic!("fail_at={fail_at}: unexpected {other:?}"),
+        }
+    }
+    assert!(loaded, "module load must eventually succeed");
+}
