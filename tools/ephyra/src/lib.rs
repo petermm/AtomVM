@@ -660,6 +660,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_term_inline_helpers_run() -> bool;
         pub fn avm_shim_term_query_run(
             ops: *const u8,
             ops_len: usize,

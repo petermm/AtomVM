@@ -317,9 +317,30 @@ fn term_compare_external_pids_ports_and_references() {
         TERM_LESS_THAN
     );
 
+    // The same comparisons in the opposite direction use the local image of
+    // the second reference, including process references and resource refs.
+    assert_eq!(cmp(&ext_ref(true, 0, &local_words), &local_ref), TERM_EQUALS);
+    assert_eq!(cmp(&ext_ref(true, 0, &changed), &local_ref), TERM_GREATER_THAN);
+    assert_eq!(cmp(&ext_ref(true, 0, &process_words), &process_ref), TERM_EQUALS);
+    assert_eq!(
+        cmp(
+            &ext_ref(true, 0, &[local_words[0], local_words[1], 43]),
+            &process_ref
+        ),
+        TERM_GREATER_THAN
+    );
+    assert_eq!(
+        cmp(
+            &ext_ref(true, 0, &[process_words[0], process_words[1], 41]),
+            &process_ref
+        ),
+        TERM_LESS_THAN
+    );
+
     let resource_a = encode_resource_ref_desc(8, 1);
     let resource_b = encode_resource_ref_desc(8, 2);
     assert_ne!(cmp(&resource_a, &resource_b), TERM_EQUALS);
+    assert_ne!(cmp(&resource_b, &resource_a), TERM_EQUALS);
     let external_local = encode_external_ref_desc(true, 0, &[0, 0, 0, 0]);
     assert_ne!(cmp(&resource_a, &external_local), TERM_EQUALS);
     assert_ne!(cmp(&external_local, &resource_a), TERM_EQUALS);

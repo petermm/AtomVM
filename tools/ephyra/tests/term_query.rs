@@ -293,3 +293,8 @@ fn structural_predicates_and_list_length() {
     assert_eq!(results[6], QueryResult::Arity(0));
     assert_eq!(results[7], QueryResult::Arity(3));
 }
+
+#[test]
+fn term_inline_helpers() {
+    assert!(unsafe { ffi::avm_shim_term_inline_helpers_run() });
+}

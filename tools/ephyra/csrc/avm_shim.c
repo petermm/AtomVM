@@ -74,6 +74,7 @@
 #include "port.h"
 #include "posix_nifs.h"
 #include "refc_binary.h"
+#include "resources.h"
 #include "scheduler.h"
 #include "smp.h"
 #include "sys.h"
@@ -4403,6 +4404,87 @@ bool avm_shim_map_run(const uint8_t *input, size_t input_len, uint8_t *out,
     if (ok) {
         *out_len = writer.pos;
     }
+    return ok;
+}
+
+// Exercises small term.h helpers directly on heap fragments and resources.
+bool avm_shim_term_inline_helpers_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 2048) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+    // term_from_string with an empty string
+    ok = ok && term_is_nil(term_from_string((const uint8_t *) "", 0, &heap));
+    term str = term_from_string((const uint8_t *) "ab", 2, &heap);
+    ok = ok && term_is_nonempty_list(str) && term_is_string(str);
+    ok = ok && !term_is_string(term_list_prepend(term_from_int(300), term_nil(), &heap));
+    ok = ok && !term_is_string(term_list_prepend(term_from_int(97), term_from_int(1), &heap));
+    term pos = term_from_int(5);
+    term neg = term_from_int(-5);
+    ok = ok && term_is_any_pos_integer(pos) && !term_is_any_pos_integer(neg)
+        && term_is_any_neg_integer(neg) && !term_is_any_neg_integer(pos);
+    term boxed = term_make_boxed_int(5, &heap);
+    ok = ok && term_is_boxed(boxed) && term_to_uint32(boxed) == 5;
+    ok = ok && term_to_uint64(term_from_int(7)) == 7;
+    // A bigint that fits in uint64 uses the bigint conversion branch.
+    const uint8_t big_desc[] = { 2, 8, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+    const uint8_t *bp = big_desc;
+    term big = avm_shim_build_external_desc(&bp, big_desc + sizeof(big_desc), &heap, glb, 0);
+    ok = ok && !term_is_invalid_term(big) && term_is_uint64(big)
+        && term_to_uint64(big) == UINT64_MAX;
+    term bin = term_from_literal_binary((const uint8_t *) "abc", 3, &heap, glb);
+    term sub = term_alloc_sub_binary_bits(bin, 0, 1, 3, &heap);
+    ok = ok && term_get_sub_binary_num_trailing_bits(sub) == 3;
+    term ms = term_alloc_bin_match_state(bin, 2, &heap);
+    term nested = term_alloc_bin_match_state(ms, 2, &heap);
+    ok = ok && term_is_match_state(nested);
+
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+    ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *type = enif_init_resource_type(
+        &env, "ephyra_term_helper", &init, ERL_NIF_RT_CREATE, NULL);
+    ok = ok && !IS_NULL_PTR(type);
+    if (ok) {
+        void *obj = enif_alloc_resource(type, 8);
+        ok = ok && !IS_NULL_PTR(obj);
+        if (ok) {
+            uint64_t key = resource_serialize(obj, type);
+            term res = term_from_resource_type_and_serialize_ref(
+                (uint64_t) (uintptr_t) type, key, &heap, glb);
+            ok = ok && term_is_resource_reference(res);
+            resource_unmark_serialized(obj, type);
+            enif_release_resource(obj);
+        }
+    }
+    if (ok) {
+        void *managed = enif_alloc_resource(type, 8);
+        ok = ok && !IS_NULL_PTR(managed);
+        if (ok) {
+            static const uint8_t data[] = "data";
+            term resource_bin = term_from_resource_binary(managed, data, 4, &heap, glb);
+            ok = ok && term_is_binary(resource_bin)
+                && term_binary_size(resource_bin) == 4
+                && memcmp(term_binary_data(resource_bin), "data", 4) == 0;
+            enif_release_resource(managed);
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
     return ok;
 }
 

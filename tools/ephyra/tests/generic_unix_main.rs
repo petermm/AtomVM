@@ -1,6 +1,7 @@
 //! Files given at startup to the generic_unix VM: its `main` must fail with an
 //! exit status when a file is missing, empty or corrupt.
 
+use atomvm_ephyra::bytecode::{Arg, Module};
 use atomvm_ephyra::{encode_module_table_case, ffi, module_table_cases, ModuleTableCase};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -57,4 +58,19 @@ fn generic_unix_startup_rejects_invalid_beam() {
 fn generic_unix_startup_rejects_missing_or_empty_avm() {
     assert_eq!(run_main(None, "avm"), EXIT_FAILURE);
     assert_eq!(run_main(Some(b""), "avm"), EXIT_FAILURE);
+}
+
+fn module_returning(value: Arg) -> Vec<u8> {
+    let mut m = Module::new("startup_probe");
+    m.function("start", 0);
+    m.op(64, &[value, Arg::X(0)]); // move value, x0
+    m.op(19, &[]); // return
+    m.encode()
+}
+
+#[test]
+fn generic_unix_main_runs_start_module() {
+    assert_eq!(run_main(Some(&module_returning(Arg::Atom("ok"))), "beam"), 0);
+    assert_eq!(run_main(Some(&module_returning(Arg::Int(0))), "beam"), 0);
+    assert_eq!(run_main(Some(&module_returning(Arg::Atom("error"))), "beam"), EXIT_FAILURE);
 }

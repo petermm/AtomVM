@@ -600,3 +600,167 @@ fn external_term_roundtrips_funs_and_reference_kinds() {
         assert_eq!(bytes_read, serialized.len());
     }
 }
+
+fn wire_small_atom(name: &[u8]) -> Vec<u8> {
+    let mut out = vec![119, name.len() as u8];
+    out.extend_from_slice(name);
+    out
+}
+
+fn wire_atom_latin1(name: &[u8]) -> Vec<u8> {
+    let mut out = vec![100];
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name);
+    out
+}
+
+fn wire_newer_reference(len: u16, node: &[u8], creation: u32, words: &[u32]) -> Vec<u8> {
+    let mut out = vec![90];
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(node);
+    out.extend_from_slice(&creation.to_be_bytes());
+    for word in words {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn wire_pid(node: &[u8], number: u32, serial: u32, creation: u32) -> Vec<u8> {
+    let mut out = vec![88];
+    out.extend_from_slice(node);
+    out.extend_from_slice(&number.to_be_bytes());
+    out.extend_from_slice(&serial.to_be_bytes());
+    out.extend_from_slice(&creation.to_be_bytes());
+    out
+}
+
+fn wire_port(node: &[u8], number: u64, creation: u32) -> Vec<u8> {
+    let mut out = vec![120];
+    out.extend_from_slice(node);
+    out.extend_from_slice(&number.to_be_bytes());
+    out.extend_from_slice(&creation.to_be_bytes());
+    out
+}
+
+#[test]
+fn external_term_malformed_special_terms() {
+    // ATOM_EXT with more than 255 bytes passes sizing but fails decoding.
+    let mut long_latin1 = wire_atom_latin1(&[b'a'; 256]);
+    let run = run_safe(&long_latin1, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    // Invalid UTF-8 in both atom encodings.
+    for mut body in [vec![118, 0, 1, 0xFF], vec![119, 1, 0xFF]] {
+        let run = run_safe(&body, false);
+        assert!(run.validate_ok, "body={body:?}");
+        assert_eq!(run.descriptor, Some(None));
+        body.clear();
+    }
+    // A valid UTF-8 atom with more than 255 characters expands past the limit.
+    let mut long_utf8 = vec![118];
+    let name = "é".repeat(260).into_bytes();
+    long_utf8.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    long_utf8.extend_from_slice(&name);
+    let run = run_safe(&long_utf8, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+
+    // EXPORT_EXT with an invalid atom in the module or function position.
+    for bad_atom_pos in [0usize, 1] {
+        let mut body = vec![113];
+        for i in 0..3 {
+            if i == bad_atom_pos {
+                body.extend_from_slice(&[119, 1, 0xFF]);
+            } else if i == 2 {
+                body.extend_from_slice(&[97, 0]);
+            } else {
+                body.extend_from_slice(&wire_small_atom(b"mod"));
+            }
+        }
+        let run = run_safe(&body, false);
+        assert!(run.validate_ok, "pos={bad_atom_pos} body={body:?}");
+        assert_eq!(run.descriptor, Some(None));
+    }
+
+    // Non-local pid and port with the nonode@nohost node reject serial or
+    // creation, or a port number that does not fit a local id.
+    let nonode = wire_small_atom(b"nonode@nohost");
+    let body = wire_pid(&nonode, 5, 1, 0);
+    let run = run_safe(&body, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    let body = wire_pid(&nonode, 5, 0, 1);
+    let run = run_safe(&body, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    let body = wire_port(&nonode, 1 << 28, 0);
+    let run = run_safe(&body, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    let body = wire_port(&nonode, 5, 1);
+    let run = run_safe(&body, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    // Nice local pid and port values decode.
+    let run = run_safe(&wire_pid(&nonode, 5, 0, 0), false);
+    assert_eq!(run.descriptor, Some(Some(CompareTerm::Pid(5))));
+    let run = run_safe(&wire_port(&nonode, 5, 0), false);
+    assert_eq!(run.descriptor, Some(Some(CompareTerm::Port(5))));
+
+    // Invalid reference node tags and invalid node atoms.
+    let bad = wire_newer_reference(2, &[97, 0], 0, &[0, 0]);
+    assert!(!validate_raw(&bad).0);
+    let invalid_node = wire_newer_reference(2, &[119, 1, 0xFF], 0, &[0, 0]);
+    let run = run_safe(&invalid_node, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+    let huge_pid = wire_newer_reference(3, &nonode, 0, &[0, 1, 0]);
+    let run = run_safe(&huge_pid, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+
+    // A resource reference with no matching resource type becomes a plain
+    // local reference.
+    let resource_ref = wire_newer_reference(4, &nonode, 0, &[0, 0, 0, 1]);
+    let run = run_safe(&resource_ref, false);
+    assert!(run.validate_ok);
+    match run.descriptor {
+        Some(Some(CompareTerm::Ref(_))) => {}
+        other => panic!("expected local reference, got {other:?}"),
+    }
+
+    // A NEW_FUN_EXT with invalid module atom bytes and a valid header.
+    let local_fun = encode_unresolved_fun_desc(b"mod", 0, 1, 0, 0, &[]);
+    let serialized = roundtrip_desc(&local_fun);
+    let mut bad_module = serialized.clone();
+    let mod_pos = bad_module
+        .windows(3)
+        .position(|window| window == b"mod")
+        .expect("module bytes");
+    bad_module[mod_pos] = 0xFF;
+    let run = run_safe(&bad_module, false);
+    assert!(run.validate_ok, "serialized={serialized:?}");
+    assert_eq!(run.descriptor, Some(None));
+    // Invalid node bytes in the skipped pid.
+    let mut bad_pid = serialized;
+    let nonode_pos = bad_pid
+        .windows(b"nonode@nohost".len())
+        .position(|window| window == b"nonode@nohost")
+        .expect("nonode bytes");
+    bad_pid[nonode_pos] = 0xFF;
+    let run = run_safe(&bad_pid, false);
+    assert!(run.validate_ok);
+    assert_eq!(run.descriptor, Some(None));
+
+    // Prefixes of special reference and fun encodings are all rejected.
+    for desc in [
+        encode_unresolved_fun_desc(b"mod", 5, 2, 7, 9, &[]),
+        encode_external_ref_desc(false, 7, &[1, 2, 3]),
+        encode_external_port_desc(false, 0x1234, 7),
+    ] {
+        let serialized = roundtrip_desc(&desc);
+        for cut in 0..serialized.len() {
+            assert!(!validate_raw(&serialized[..cut]).0, "cut={cut}");
+        }
+    }
+}
