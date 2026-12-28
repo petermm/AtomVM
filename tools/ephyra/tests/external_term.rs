@@ -1,10 +1,12 @@
 //! Properties for `src/libAtomVM/external_term.c` serialization and validation.
 
 use atomvm_ephyra::{
-    external_binary_roots_cases, external_const_literal_cases, external_safe_cases,
-    external_term_cases, ffi, parse_compare_desc, parse_compare_desc_prefix, raw_external_cases,
-    CompareTerm, ExternalBinaryRootsCase, ExternalConstLiteralCase, ExternalSafeCase,
-    ExternalTermCase, RawExternalCase,
+    encode_compare_desc, encode_external_port_desc, encode_external_ref_desc,
+    encode_process_ref_desc, encode_unresolved_fun_desc, external_binary_roots_cases,
+    external_const_literal_cases, external_safe_cases, external_term_cases, ffi,
+    parse_compare_desc, parse_compare_desc_prefix, raw_external_cases, CompareTerm,
+    ExternalBinaryRootsCase, ExternalConstLiteralCase, ExternalSafeCase, ExternalTermCase,
+    RawExternalCase,
 };
 
 const OUT_CAP: usize = 16384;
@@ -568,4 +570,33 @@ fn external_term_validation_rejects_malformed_buffers() {
     let (valid, bytes_read) = validate_raw(&[97, 0]);
     assert!(valid);
     assert_eq!(bytes_read, 2);
+}
+
+
+#[test]
+fn external_term_roundtrips_funs_and_reference_kinds() {
+    let external_pid = encode_compare_desc(&CompareTerm::ExternalPid);
+    let external_fun = encode_compare_desc(&CompareTerm::Fun(2));
+    let local_fun = encode_unresolved_fun_desc(b"mod", 5, 2, 7, 9, &[]);
+    let process_ref = encode_process_ref_desc(0x1122_3344_5566_7788, 42);
+    let external_port = encode_external_port_desc(false, 0x1234_5678_9abc, 7);
+    let local_node_port = encode_external_port_desc(true, 5, 0);
+    let external_ref = encode_external_ref_desc(false, 7, &[1, 2, 3]);
+    let external_ref4 = encode_external_ref_desc(false, 7, &[1, 2, 3, 4]);
+
+    for desc in [
+        external_pid,
+        external_fun,
+        local_fun,
+        process_ref,
+        external_port,
+        local_node_port,
+        external_ref,
+        external_ref4,
+    ] {
+        let serialized = roundtrip_desc(&desc);
+        let (valid, bytes_read) = validate_raw(&serialized);
+        assert!(valid, "desc={desc:?} serialized={serialized:?}");
+        assert_eq!(bytes_read, serialized.len());
+    }
 }
