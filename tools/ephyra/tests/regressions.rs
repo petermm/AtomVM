@@ -1265,3 +1265,46 @@ fn module_rejects_chunk_size_past_end_of_binary() {
     let out = run_module_literal_beam(&beam, &[0]);
     assert_eq!(out, vec![0]);
 }
+
+
+#[test]
+fn ssl_init_resource_cleanup_on_heap_limit_is_safe() {
+    // Releasing the freshly allocated resources used to run their deinit
+    // functions on uninitialized mbedTLS contexts when ensuring heap space
+    // failed.
+    for name in [
+        "ssl:nif_entropy_init/0",
+        "ssl:nif_ctr_drbg_init/0",
+        "ssl:nif_init/0",
+        "ssl:nif_config_init/0",
+    ] {
+        let mut ops = Vec::new();
+        ops.push(name.len() as u8);
+        ops.extend_from_slice(name.as_bytes());
+        ops.push(1); // heap growth limit
+        ops.push(0); // slot
+        ops.push(0); // argc
+        let mut out = vec![0u8; 4096];
+        let mut out_len = 0usize;
+        let ok = unsafe {
+            ffi::avm_shim_posix_run(
+                ops.as_ptr(),
+                ops.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        };
+        assert!(ok, "{name}: shim failed");
+        assert_eq!(out[0], 1, "{name}: expected a raised error");
+        let len = u16::from_le_bytes([out[1], out[2]]) as usize;
+        let (term, used) =
+            parse_compare_desc_prefix(&out[3..3 + len]).expect("invalid reason descriptor");
+        assert_eq!(used, len);
+        assert_eq!(
+            term,
+            CompareTerm::Atom(b"out_of_memory".to_vec()),
+            "{name}"
+        );
+    }
+}
