@@ -819,6 +819,12 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_posix_errno_term(
+            err: i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_posix_run(
             ops: *const u8,
             ops_len: usize,

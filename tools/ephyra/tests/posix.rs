@@ -494,3 +494,78 @@ fn check(case: &PosixCase) {
 fn posix_nifs_match_system_calls(case: PosixCase) {
     check(&case);
 }
+
+#[test]
+fn posix_errno_to_term_maps_known_and_unknown_errors() {
+    let cases: [(i32, &str); 48] = [
+        (libc::EACCES, "eacces"),
+        (libc::EAGAIN, "eagain"),
+        (libc::EBADF, "ebadf"),
+        (libc::EBUSY, "ebusy"),
+        (libc::EDQUOT, "edquot"),
+        (libc::EEXIST, "eexist"),
+        (libc::EFAULT, "efault"),
+        (libc::EFBIG, "efbig"),
+        (libc::EINTR, "eintr"),
+        (libc::EINVAL, "einval"),
+        (libc::EIO, "eio"),
+        (libc::EISDIR, "eisdir"),
+        (libc::ELOOP, "eloop"),
+        (libc::EMFILE, "emfile"),
+        (libc::EMLINK, "emlink"),
+        (libc::ENAMETOOLONG, "enametoolong"),
+        (libc::ENFILE, "enfile"),
+        (libc::ENODEV, "enodev"),
+        (libc::ENOENT, "enoent"),
+        (libc::ENOMEM, "enomem"),
+        (libc::ENOSPC, "enospc"),
+        (libc::ENOTDIR, "enotdir"),
+        (libc::ENXIO, "enxio"),
+        (libc::EPERM, "eperm"),
+        (libc::EPIPE, "epipe"),
+        (libc::EROFS, "erofs"),
+        (libc::ESPIPE, "espipe"),
+        (libc::ESRCH, "esrch"),
+        (libc::EXDEV, "exdev"),
+        (libc::EPROTOTYPE, "eprototype"),
+        (libc::ENOTCONN, "enotconn"),
+        (libc::EOPNOTSUPP, "eopnotsupp"),
+        (libc::ENOTEMPTY, "enotempty"),
+        (libc::ECONNREFUSED, "econnrefused"),
+        (libc::ECONNRESET, "econnreset"),
+        (libc::ECONNABORTED, "econnaborted"),
+        (libc::ETIMEDOUT, "etimedout"),
+        (libc::EHOSTUNREACH, "ehostunreach"),
+        (libc::ENETUNREACH, "enetunreach"),
+        (libc::ENETDOWN, "enetdown"),
+        (libc::EADDRNOTAVAIL, "eaddrnotavail"),
+        (libc::EALREADY, "ealready"),
+        (libc::EISCONN, "eisconn"),
+        (libc::EADDRINUSE, "eaddrinuse"),
+        (libc::EDESTADDRREQ, "edestaddrreq"),
+        (libc::EMSGSIZE, "emsgsize"),
+        (libc::EAFNOSUPPORT, "eafnosupport"),
+        (libc::ENOBUFS, "enobufs"),
+    ];
+    for (code, name) in cases {
+        let mut out = vec![0u8; 256];
+        let mut out_len = 0usize;
+        let ok = unsafe {
+            ffi::avm_shim_posix_errno_term(code, out.as_mut_ptr(), out.len(), &mut out_len)
+        };
+        assert!(ok, "errno shim failed for {name}");
+        let (term, used) =
+            parse_compare_desc_prefix(&out[..out_len]).expect("errno term descriptor");
+        assert_eq!(used, out_len);
+        assert_eq!(term, atom(name), "errno {code}");
+    }
+    let mut out = vec![0u8; 256];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_posix_errno_term(9999, out.as_mut_ptr(), out.len(), &mut out_len)
+    };
+    assert!(ok);
+    let (term, used) = parse_compare_desc_prefix(&out[..out_len]).expect("unknown errno");
+    assert_eq!(used, out_len);
+    assert_eq!(term, int(9999));
+}

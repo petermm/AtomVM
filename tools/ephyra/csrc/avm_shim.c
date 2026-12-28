@@ -72,6 +72,7 @@
 #include "nifs.h"
 #include "otp_crypto.h"
 #include "port.h"
+#include "posix_nifs.h"
 #include "refc_binary.h"
 #include "scheduler.h"
 #include "smp.h"
@@ -9220,7 +9221,7 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
 #define AVM_SHIM_POSIX_MAX_WAITS 5000
 #define AVM_SHIM_POSIX_DESC_SLOT 0xFE
 #define AVM_SHIM_POSIX_DESC_SELF 0xFD
-#define AVM_SHIM_POSIX_MAX_ARGS 3
+#define AVM_SHIM_POSIX_MAX_ARGS 4
 #define AVM_SHIM_POSIX_SLOTS 4
 #define AVM_SHIM_POSIX_MAX_FDS 1024
 
@@ -9393,6 +9394,19 @@ static bool avm_shim_posix_step(
         }
         bool ok = !failed && term_is_tuple(result) && term_get_tuple_arity(result) == 2
             && term_get_tuple_element(result, 0) == OK_ATOM;
+        if (!failed && term_is_tuple(result) && term_get_tuple_arity(result) == 3
+            && term_get_tuple_element(result, 0) == OK_ATOM
+            && term_is_resource_reference(term_get_tuple_element(result, 2))) {
+            term old;
+            term key = avm_shim_posix_slot_key(glb, slot);
+            if (dictionary_put(&ctx->dictionary, key,
+                    term_get_tuple_element(result, 2), &old, glb)
+                != DictionaryOk) {
+                return false;
+            }
+            term_put_tuple_element(result, 2,
+                globalcontext_make_atom(glb, ATOM_STR("\x8", "resource")));
+        }
         term returned = ok ? term_get_tuple_element(result, 1) : result;
         if (term_is_resource_reference(returned) || term_is_otp_socket(returned)) {
             term old;
@@ -9419,6 +9433,25 @@ static bool avm_shim_posix_step(
     // Sends the notifications, and destroys the events that were stopped
     sys_poll_events(glb, 0);
     return true;
+}
+
+bool avm_shim_posix_errno_term(int32_t err, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    term t = posix_errno_to_term((int) err, glb);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_write_term_desc(&writer, t, glb, 0);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
 }
 
 bool avm_shim_posix_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t out_cap, size_t *out_len)

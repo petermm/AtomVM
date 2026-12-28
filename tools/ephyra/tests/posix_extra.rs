@@ -1,0 +1,1105 @@
+//! Additional properties for the POSIX NIFs in `src/libAtomVM/posix_nifs.c`
+//! that are not in the generated file-system sequences: subprocesses,
+//! signals, clocks, terminal attributes and the working directory.
+
+use atomvm_ephyra::{encode_compare_desc, ffi, parse_compare_desc_prefix, CompareTerm};
+use std::sync::Mutex;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Outcome {
+    Value(CompareTerm),
+    Raise(CompareTerm),
+    Throw(CompareTerm),
+}
+
+#[derive(Clone)]
+enum Arg {
+    Slot(u8),
+    SelfPid,
+    Desc(CompareTerm),
+}
+
+struct RawCall {
+    name: String,
+    flags: u8,
+    slot: u8,
+    args: Vec<Arg>,
+}
+
+impl RawCall {
+    fn new(name: &str, slot: u8, args: Vec<Arg>) -> Self {
+        RawCall {
+            name: name.to_string(),
+            flags: 0,
+            slot,
+            args,
+        }
+    }
+
+    fn with_flags(mut self, flags: u8) -> Self {
+        self.flags = flags;
+        self
+    }
+}
+
+fn run(calls: &[RawCall]) -> (Vec<Outcome>, bool, i64) {
+    let mut ops = Vec::new();
+    for call in calls {
+        ops.push(call.name.len() as u8);
+        ops.extend_from_slice(call.name.as_bytes());
+        ops.push(call.flags);
+        ops.push(call.slot);
+        ops.push(call.args.len() as u8);
+        for arg in &call.args {
+            match arg {
+                Arg::Slot(index) => ops.extend_from_slice(&[0xFE, *index]),
+                Arg::SelfPid => ops.push(0xFD),
+                Arg::Desc(term) => ops.extend_from_slice(&encode_compare_desc(term)),
+            }
+        }
+    }
+    let mut out = vec![0u8; 1 << 19];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_posix_run(
+            ops.as_ptr(),
+            ops.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "POSIX shim failed");
+    let (rest, leaked) = out[..out_len].split_at(out_len - 8);
+    let (left, mut rest) = rest.split_last().unwrap();
+    let mut outcomes = Vec::new();
+    while !rest.is_empty() {
+        let kind = rest[0];
+        let len = u16::from_le_bytes([rest[1], rest[2]]) as usize;
+        let (term, used) =
+            parse_compare_desc_prefix(&rest[3..3 + len]).expect("invalid term descriptor");
+        assert_eq!(used, len);
+        rest = &rest[3 + len..];
+        outcomes.push(match kind {
+            1 => Outcome::Raise(term),
+            3 => Outcome::Throw(term),
+            _ => Outcome::Value(term),
+        });
+    }
+    (
+        outcomes,
+        *left != 0,
+        i64::from_le_bytes(leaked.try_into().unwrap()),
+    )
+}
+
+fn atom(name: &str) -> CompareTerm {
+    CompareTerm::Atom(name.as_bytes().to_vec())
+}
+
+fn int(value: i64) -> CompareTerm {
+    CompareTerm::Int(value)
+}
+
+fn tuple(items: Vec<CompareTerm>) -> CompareTerm {
+    CompareTerm::Tuple(items)
+}
+
+fn list(items: Vec<CompareTerm>) -> CompareTerm {
+    if items.is_empty() {
+        CompareTerm::Nil
+    } else {
+        CompareTerm::List(items, Box::new(CompareTerm::Nil))
+    }
+}
+
+fn binary(bytes: &[u8]) -> CompareTerm {
+    CompareTerm::Binary(bytes.to_vec())
+}
+
+fn map(entries: Vec<(&str, CompareTerm)>) -> CompareTerm {
+    CompareTerm::Map(
+        entries
+            .into_iter()
+            .map(|(key, value)| (atom(key), value))
+            .collect(),
+    )
+}
+
+fn error(reason: CompareTerm) -> CompareTerm {
+    tuple(vec![atom("error"), reason])
+}
+
+fn expect_error(outcome: &Outcome) -> CompareTerm {
+    match outcome {
+        Outcome::Value(CompareTerm::Tuple(items))
+            if items.len() == 2 && items[0] == atom("error") =>
+        {
+            items[1].clone()
+        }
+        other => panic!("expected error tuple, got {other:?}"),
+    }
+}
+
+static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+fn cwd_lock() -> std::sync::MutexGuard<'static, ()> {
+    CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn expect_raise(outcome: &Outcome, name: &str) {
+    match outcome {
+        Outcome::Raise(term) => assert_eq!(term, &atom(name)),
+        other => panic!("expected raise {name}, got {other:?}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    Ok,
+    Badarg,
+    AnyValue,
+    Error,
+    RaiseOutOfMemory,
+}
+
+fn add(calls: &mut Vec<RawCall>, expects: &mut Vec<Expect>, call: RawCall, expect: Expect) {
+    calls.push(call);
+    expects.push(expect);
+}
+
+fn verify(outcomes: &[Outcome], expects: &[Expect]) {
+    assert_eq!(outcomes.len(), expects.len());
+    for (index, (outcome, expect)) in outcomes.iter().zip(expects).enumerate() {
+        match expect {
+            Expect::Ok => assert_eq!(*outcome, Outcome::Value(atom("ok")), "call {index}"),
+            Expect::Badarg => match outcome {
+                Outcome::Raise(term) => {
+                    assert_eq!(term, &atom("badarg"), "call {index}: {outcome:?}");
+                }
+                other => panic!("call {index}: expected raise badarg, got {other:?}"),
+            },
+            Expect::AnyValue => assert!(
+                matches!(outcome, Outcome::Value(_)),
+                "call {index}: {outcome:?}"
+            ),
+            Expect::Error => {
+                let _ = expect_error(outcome);
+            }
+            Expect::RaiseOutOfMemory => match outcome {
+                Outcome::Raise(term) => {
+                    assert_eq!(term, &atom("out_of_memory"), "call {index}: {outcome:?}");
+                }
+                other => panic!("call {index}: expected raise out_of_memory, got {other:?}"),
+            },
+        }
+    }
+}
+
+fn open_call(pty: &Pty) -> RawCall {
+    RawCall::new(
+        "atomvm:posix_open/2",
+        0,
+        vec![
+            Arg::Desc(binary(&pty.path)),
+            Arg::Desc(list(vec![atom("o_rdwr"), atom("o_noctty")])),
+        ],
+    )
+}
+
+#[test]
+fn posix_subprocess_kill_clock_and_getcwd() {
+    let _lock = cwd_lock();
+    let pid = std::process::id() as i64;
+    let calls = vec![
+        // Subprocess argument validation.
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(atom("bad")),
+                Arg::Desc(list(vec![binary(b"/bin/echo")])),
+                Arg::Desc(atom("undefined")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(atom("bad")),
+                Arg::Desc(atom("undefined")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(CompareTerm::List(
+                    vec![binary(b"/bin/echo")],
+                    Box::new(int(1)),
+                )),
+                Arg::Desc(atom("undefined")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(list(vec![int(1)])),
+                Arg::Desc(atom("undefined")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(list(vec![binary(b"/bin/echo")])),
+                Arg::Desc(atom("bad")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(list(vec![binary(b"/bin/echo")])),
+                Arg::Desc(list(vec![int(1)])),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        // Subprocess not found.
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/no/such/ephyra-program")),
+                Arg::Desc(list(vec![binary(b"/no/such/ephyra-program")])),
+                Arg::Desc(atom("undefined")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        // Successful subprocess with inherited environment, read output, close.
+        RawCall::new(
+            "atomvm:subprocess/4",
+            0,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(list(vec![binary(b"/bin/echo"), binary(b"hello")])),
+                Arg::Desc(atom("undefined")),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new(
+            "atomvm:posix_read/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(int(64))],
+        ),
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+        // Successful subprocess with an explicit environment.
+        RawCall::new(
+            "atomvm:subprocess/4",
+            1,
+            vec![
+                Arg::Desc(binary(b"/bin/echo")),
+                Arg::Desc(list(vec![binary(b"/bin/echo"), binary(b"env")])),
+                Arg::Desc(list(vec![binary(b"EPHYRA_TEST=1")])),
+            
+                Arg::Desc(atom("undefined")),],
+        ),
+        RawCall::new("atomvm:posix_close/1", 1, vec![Arg::Slot(1)]),
+        // Kill validation and calls.
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(int(0))],
+        ),
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(int(1 << 40)), Arg::Desc(int(0))],
+        ),
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(int(pid)), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(int(pid)), Arg::Desc(int(-1))],
+        ),
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(int(pid)), Arg::Desc(int(1 << 40))],
+        ),
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(int(pid)), Arg::Desc(int(0))],
+        ),
+        RawCall::new(
+            "atomvm:posix_kill/2",
+            0,
+            vec![Arg::Desc(int(999_999_999)), Arg::Desc(int(0))],
+        ),
+        // Clock validation and error (invalid nanoseconds cannot change time).
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![Arg::Desc(int(1)), Arg::Desc(tuple(vec![int(0), int(0)]))],
+        ),
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![
+                Arg::Desc(atom("monotonic")),
+                Arg::Desc(tuple(vec![int(0), int(0)])),
+            ],
+        ),
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![Arg::Desc(atom("realtime")), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![
+                Arg::Desc(atom("realtime")),
+                Arg::Desc(tuple(vec![int(0)])),
+            ],
+        ),
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![
+                Arg::Desc(atom("realtime")),
+                Arg::Desc(tuple(vec![atom("bad"), int(0)])),
+            ],
+        ),
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![
+                Arg::Desc(atom("realtime")),
+                Arg::Desc(tuple(vec![int(0), atom("bad")])),
+            ],
+        ),
+        RawCall::new(
+            "atomvm:posix_clock_settime/2",
+            0,
+            vec![
+                Arg::Desc(atom("realtime")),
+                Arg::Desc(tuple(vec![int(0), int(1_000_000_000)])),
+            ],
+        ),
+        // Working directory.
+        RawCall::new("file:get_cwd/0", 0, vec![]),
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert_eq!(outcomes.len(), calls.len());
+    assert!(!left);
+    // macOS opens one internal descriptor the first time clock_settime is called.
+    assert!(leaked <= 1, "leaked {leaked} descriptors");
+    for outcome in &outcomes[0..6] {
+        expect_raise(outcome, "badarg");
+    }
+    let reason = expect_error(&outcomes[6]);
+    assert!(matches!(reason, CompareTerm::Atom(_)), "{reason:?}");
+    match &outcomes[7] {
+        Outcome::Value(CompareTerm::Tuple(items)) => {
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0], atom("ok"));
+            assert!(matches!(items[1], CompareTerm::Int(pid) if pid > 0));
+            assert_eq!(items[2], atom("resource"));
+        }
+        other => panic!("unexpected subprocess result {other:?}"),
+    }
+    match &outcomes[8] {
+        Outcome::Value(CompareTerm::Tuple(items)) => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0], atom("ok"));
+            assert_eq!(items[1], binary(b"hello\n"));
+        }
+        other => panic!("unexpected read result {other:?}"),
+    }
+    assert_eq!(outcomes[9], Outcome::Value(atom("ok")));
+    match &outcomes[10] {
+        Outcome::Value(CompareTerm::Tuple(items)) => {
+            assert_eq!(items.len(), 3);
+            assert_eq!(items[0], atom("ok"));
+            assert_eq!(items[2], atom("resource"));
+        }
+        other => panic!("unexpected subprocess with env result {other:?}"),
+    }
+    assert_eq!(outcomes[11], Outcome::Value(atom("ok")));
+    for index in 12..=16 {
+        expect_raise(&outcomes[index], "badarg");
+    }
+    assert_eq!(outcomes[17], Outcome::Value(atom("ok")));
+    let reason = expect_error(&outcomes[18]);
+    assert_eq!(reason, atom("esrch"));
+    for index in 19..=24 {
+        expect_raise(&outcomes[index], "badarg");
+    }
+    let reason = expect_error(&outcomes[25]);
+    assert!(matches!(reason, CompareTerm::Atom(_)), "{reason:?}");
+    match &outcomes[26] {
+        Outcome::Value(CompareTerm::Tuple(items)) => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0], atom("ok"));
+            let path: Vec<u8> = match &items[1] {
+                CompareTerm::List(heads, tail) if **tail == CompareTerm::Nil => heads
+                    .iter()
+                    .map(|item| match item {
+                        CompareTerm::Int(value) => *value as u8,
+                        other => panic!("unexpected path item {other:?}"),
+                    })
+                    .collect(),
+                CompareTerm::Binary(bytes) => bytes.clone(),
+                other => panic!("unexpected path {other:?}"),
+            };
+            assert_eq!(
+                path,
+                std::env::current_dir()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .as_bytes()
+            );
+        }
+        other => panic!("unexpected getcwd result {other:?}"),
+    }
+}
+
+struct Pty {
+    master: i32,
+    slave: i32,
+    path: Vec<u8>,
+}
+
+impl Pty {
+    fn new() -> Self {
+        let mut master = -1;
+        let mut slave = -1;
+        let mut name = [0 as libc::c_char; 128];
+        let res = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                name.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(res, 0, "openpty failed");
+        let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+            .to_bytes()
+            .to_vec();
+        Pty {
+            master,
+            slave,
+            path,
+        }
+    }
+}
+
+impl Drop for Pty {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.master);
+            libc::close(self.slave);
+        }
+    }
+}
+
+#[test]
+fn posix_tty_attribute_nifs() {
+    let pty = Pty::new();
+    let _ = pty.slave;
+    let mut calls = Vec::new();
+    let mut expects = Vec::new();
+    add(&mut calls, &mut expects, open_call(&pty), Expect::AnyValue);
+    // tcgetattr returns the attribute map.
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
+        Expect::AnyValue,
+    );
+    // tcgetattr errors.
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_tcgetattr/1",
+            0,
+            vec![Arg::Desc(atom("bad"))],
+        ),
+        Expect::Badarg,
+    );
+    // tcflush valid queues and errors.
+    for queue in ["tciflush", "tcoflush", "tcioflush"] {
+        add(
+            &mut calls,
+            &mut expects,
+            RawCall::new(
+                "atomvm:posix_tcflush/2",
+                0,
+                vec![Arg::Slot(0), Arg::Desc(atom(queue))],
+            ),
+            Expect::Ok,
+        );
+    }
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_tcflush/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("bad"))],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_tcflush/2",
+            0,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(atom("tciflush"))],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+        Expect::Ok,
+    );
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(&outcomes, &expects);
+    // Verify the attribute map layout.
+    match &outcomes[1] {
+        Outcome::Value(CompareTerm::Tuple(items)) => {
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0], atom("ok"));
+            match &items[1] {
+                CompareTerm::Map(entries) => {
+                    let keys: Vec<&[u8]> = entries
+                        .iter()
+                        .map(|(key, _)| match key {
+                            CompareTerm::Atom(bytes) => bytes.as_slice(),
+                            other => panic!("unexpected map key {other:?}"),
+                        })
+                        .collect();
+                    for expected in [
+                        b"cflag".as_slice(),
+                        b"iflag",
+                        b"ispeed",
+                        b"lflag",
+                        b"oflag",
+                        b"ospeed",
+                    ] {
+                        assert!(keys.contains(&expected), "missing {expected:?}");
+                    }
+                }
+                other => panic!("expected attribute map, got {other:?}"),
+            }
+        }
+        other => panic!("unexpected tcgetattr result {other:?}"),
+    }
+}
+
+fn add_tcs(
+    calls: &mut Vec<RawCall>,
+    expects: &mut Vec<Expect>,
+    when: &str,
+    args: CompareTerm,
+    expect: Expect,
+) {
+    add(
+        calls,
+        expects,
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom(when)), Arg::Desc(args)],
+        ),
+        expect,
+    );
+}
+
+#[test]
+fn posix_tcsetattr_options() {
+    let pty = Pty::new();
+    let _ = pty.slave;
+    let mut calls = Vec::new();
+    let mut expects = Vec::new();
+    add(&mut calls, &mut expects, open_call(&pty), Expect::AnyValue);
+    add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![]), Expect::AnyValue);
+    add_tcs(&mut calls, &mut expects, 
+        "tcsadrain",
+        map(vec![("raw", atom("true"))]),
+        Expect::AnyValue,
+    );
+    add_tcs(&mut calls, &mut expects, 
+        "tcsaflush",
+        map(vec![
+            ("cflag", int(0)),
+            ("iflag", int(0)),
+            ("oflag", int(0)),
+            ("lflag", int(0)),
+            ("clocal", atom("true")),
+            ("ispeed", int(9600)),
+            ("ospeed", int(9600)),
+        ]),
+        Expect::AnyValue,
+    );
+    for bits in [5i64, 6, 7, 8] {
+        add_tcs(&mut calls, &mut expects, 
+            "tcsanow",
+            map(vec![("data_bits", int(bits))]),
+            Expect::AnyValue,
+        );
+    }
+    add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("data_bits", int(9))]), Expect::Badarg);
+    for bits in [1i64, 2] {
+        add_tcs(&mut calls, &mut expects, 
+            "tcsanow",
+            map(vec![("stop_bits", int(bits))]),
+            Expect::AnyValue,
+        );
+    }
+    add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("stop_bits", int(3))]), Expect::Badarg);
+    for parity in ["none", "even", "odd"] {
+        add_tcs(&mut calls, &mut expects, 
+            "tcsanow",
+            map(vec![("parity", atom(parity))]),
+            Expect::AnyValue,
+        );
+    }
+    add_tcs(&mut calls, &mut expects, 
+        "tcsanow",
+        map(vec![("parity", atom("bad"))]),
+        Expect::Badarg,
+    );
+    for flow in ["none", "hardware", "software"] {
+        add_tcs(&mut calls, &mut expects, 
+            "tcsanow",
+            map(vec![("flow_control", atom(flow))]),
+            Expect::AnyValue,
+        );
+    }
+    add_tcs(&mut calls, &mut expects, 
+        "tcsanow",
+        map(vec![("flow_control", atom("bad"))]),
+        Expect::Badarg,
+    );
+    add_tcs(&mut calls, &mut expects, 
+        "tcsanow",
+        map(vec![("cflag", atom("bad"))]),
+        Expect::Badarg,
+    );
+    add_tcs(&mut calls, &mut expects, 
+        "tcsanow",
+        map(vec![("ispeed", int(12345))]),
+        Expect::AnyValue,
+    );
+    add_tcs(&mut calls, &mut expects, 
+        "tcsanow",
+        map(vec![("ospeed", int(12345))]),
+        Expect::AnyValue,
+    );
+    add_tcs(&mut calls, &mut expects, "bad", map(vec![]), Expect::Badarg);
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(int(1)),
+                Arg::Desc(map(vec![])),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(atom("tcsanow")),
+                Arg::Desc(atom("bad")),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    // Every baud rate in the table; unsupported constants raise badarg.
+    for baud in [
+        0i64, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200,
+        38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000,
+    ] {
+        add_tcs(&mut calls, &mut expects, 
+            "tcsanow",
+            map(vec![("ispeed", int(baud))]),
+            Expect::AnyValue,
+        );
+        add(
+            &mut calls,
+            &mut expects,
+            RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
+            Expect::AnyValue,
+        );
+        add_tcs(&mut calls, &mut expects, 
+            "tcsanow",
+            map(vec![("ospeed", int(baud))]),
+            Expect::AnyValue,
+        );
+        add(
+            &mut calls,
+            &mut expects,
+            RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
+            Expect::AnyValue,
+        );
+    }
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+        Expect::Ok,
+    );
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(&outcomes, &expects);
+}
+
+
+
+#[test]
+fn posix_file_validation_directory_and_select_errors() {
+    let pty = Pty::new();
+    let _cwd_lock = cwd_lock();
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ephyra-posix-extra-{}-{}",
+        std::process::id(),
+        1
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let dir_path = temp_dir.to_str().unwrap().as_bytes().to_vec();
+    let file_path = temp_dir.join("f");
+    std::fs::write(&file_path, b"data").unwrap();
+    let file_bytes = file_path.to_str().unwrap().as_bytes().to_vec();
+
+    let mut calls = Vec::new();
+    let mut expects = Vec::new();
+    // Open flags not exercised by the generated tests.
+    for flag in ["o_exec", "o_search", "o_dsync"] {
+        add(
+            &mut calls,
+            &mut expects,
+            RawCall::new(
+                "atomvm:posix_open/2",
+                0,
+                vec![
+                    Arg::Desc(binary(b"/dev/null")),
+                    Arg::Desc(list(vec![atom(flag)])),
+                ],
+            ),
+            Expect::AnyValue,
+        );
+    }
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_open/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"/dev/null")),
+                Arg::Desc(list(vec![atom("o_bogus")])),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_open/2",
+            0,
+            vec![
+                Arg::Desc(atom("bad")),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_open/3",
+            0,
+            vec![
+                Arg::Desc(binary(b"/dev/null")),
+                Arg::Desc(list(vec![atom("o_creat")])),
+                Arg::Desc(atom("bad")),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    // Path and mode validation for file system operations.
+    for call in [
+        RawCall::new(
+            "atomvm:posix_mkfifo/2",
+            0,
+            vec![Arg::Desc(binary(b"/tmp/ephyra")), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "atomvm:posix_mkdir/2",
+            0,
+            vec![Arg::Desc(binary(b"/tmp/ephyra")), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new("atomvm:posix_unlink/1", 0, vec![Arg::Desc(atom("bad"))]),
+        RawCall::new("atomvm:posix_rmdir/1", 0, vec![Arg::Desc(atom("bad"))]),
+        RawCall::new(
+            "atomvm:posix_rename/2",
+            0,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(binary(b"/tmp/x"))],
+        ),
+        RawCall::new(
+            "atomvm:posix_rename/2",
+            0,
+            vec![Arg::Desc(binary(b"/tmp/x")), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new("atomvm:posix_stat/1", 0, vec![Arg::Desc(atom("bad"))]),
+        RawCall::new("atomvm:posix_opendir/1", 0, vec![Arg::Desc(atom("bad"))]),
+    ] {
+        add(&mut calls, &mut expects, call, Expect::Badarg);
+    }
+    // Open a real directory, read, close and read again.
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_opendir/1", 2, vec![Arg::Desc(binary(&dir_path))]),
+        Expect::AnyValue,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_readdir/1", 2, vec![Arg::Slot(2)]),
+        Expect::AnyValue,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_closedir/1", 2, vec![Arg::Slot(2)]),
+        Expect::Ok,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_readdir/1", 2, vec![Arg::Slot(2)]),
+        Expect::AnyValue,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_closedir/1", 2, vec![Arg::Slot(2)]),
+        Expect::Ok,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_closedir/1", 2, vec![Arg::Desc(atom("bad"))]),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_readdir/1", 2, vec![Arg::Desc(atom("bad"))]),
+        Expect::Badarg,
+    );
+    // tcgetattr/tcsetattr on a regular file fail with an errno tuple.
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_open/2",
+            3,
+            vec![
+                Arg::Desc(binary(&file_bytes)),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        ),
+        Expect::AnyValue,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_tcgetattr/1", 3, vec![Arg::Slot(3)]),
+        Expect::Error,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            3,
+            vec![
+                Arg::Slot(3),
+                Arg::Desc(atom("tcsanow")),
+                Arg::Desc(map(vec![])),
+            ],
+        ),
+        Expect::Error,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_close/1", 3, vec![Arg::Slot(3)]),
+        Expect::Ok,
+    );
+    // tcgetattr without heap growth reports out of memory.
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_open/2",
+            4,
+            vec![
+                Arg::Desc(binary(&pty.path)),
+                Arg::Desc(list(vec![atom("o_rdwr"), atom("o_noctty")])),
+            ],
+        ),
+        Expect::AnyValue,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_tcgetattr/1", 4, vec![Arg::Slot(4)]).with_flags(1),
+        Expect::RaiseOutOfMemory,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_close/1", 4, vec![Arg::Slot(4)]),
+        Expect::Ok,
+    );
+    // Select validation on a valid descriptor.
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_open/2",
+            5,
+            vec![
+                Arg::Desc(binary(b"/dev/null")),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        ),
+        Expect::AnyValue,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_select_read/3",
+            5,
+            vec![
+                Arg::Slot(5),
+                Arg::SelfPid,
+                Arg::Desc(atom("bad")),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_select_read/3",
+            5,
+            vec![
+                Arg::Slot(5),
+                Arg::Desc(CompareTerm::Pid(999_999)),
+                Arg::Desc(atom("undefined")),
+            ],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_select_read/3",
+            5,
+            vec![
+                Arg::Slot(5),
+                Arg::SelfPid,
+                Arg::Desc(atom("undefined")),
+            ],
+        ),
+        Expect::Ok,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_select_stop/1", 5, vec![Arg::Slot(5)]),
+        Expect::Ok,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new(
+            "atomvm:posix_select_stop/1",
+            5,
+            vec![Arg::Desc(atom("bad"))],
+        ),
+        Expect::Badarg,
+    );
+    add(
+        &mut calls,
+        &mut expects,
+        RawCall::new("atomvm:posix_close/1", 5, vec![Arg::Slot(5)]),
+        Expect::Ok,
+    );
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(&outcomes, &expects);
+
+    // getcwd reports an error when the current directory no longer exists.
+    let original = std::env::current_dir().unwrap();
+    let deleted = temp_dir.join("gone");
+    std::fs::create_dir(&deleted).unwrap();
+    std::env::set_current_dir(&deleted).unwrap();
+    std::fs::remove_dir(&deleted).unwrap();
+    let (outcomes, left, leaked) = run(&[RawCall::new("file:get_cwd/0", 0, vec![])]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    let reason = expect_error(&outcomes[0]);
+    assert_eq!(reason, atom("enoent"));
+    std::env::set_current_dir(&original).unwrap();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
