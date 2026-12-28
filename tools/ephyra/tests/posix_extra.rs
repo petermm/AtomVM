@@ -1103,3 +1103,792 @@ fn posix_file_validation_directory_and_select_errors() {
     std::env::set_current_dir(&original).unwrap();
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
+
+fn free_tcp_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind(("127.0.0.1", 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn inet_loopback(port: u16) -> CompareTerm {
+    map(vec![
+        ("family", atom("inet")),
+        ("addr", atom("loopback")),
+        ("port", int(port as i64)),
+    ])
+}
+
+fn socket_open(slot: u8, limit: bool) -> RawCall {
+    let call = RawCall::new(
+        "socket:open/3",
+        slot,
+        vec![
+            Arg::Desc(atom("inet")),
+            Arg::Desc(atom("stream")),
+            Arg::Desc(atom("tcp")),
+        ],
+    );
+    if limit {
+        call.with_flags(1)
+    } else {
+        call
+    }
+}
+
+#[test]
+fn socket_open_validation_and_limit_paths() {
+    let (_outcomes, _left, _leaked) = run(&[]);
+    let calls = vec![
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("unsupported")),
+                Arg::Desc(atom("stream")),
+                Arg::Desc(atom("tcp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("unsupported")),
+                Arg::Desc(atom("tcp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("stream")),
+                Arg::Desc(atom("unsupported")),
+            ],
+        ),
+        socket_open(0, false),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "socket:open/3",
+            1,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("ip")),
+            ],
+        ),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("stream")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("tcp")),
+            ],
+        ),
+        socket_open(0, true),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ];
+    let expects = vec![
+        Expect::Badarg,
+        Expect::Badarg,
+        Expect::Badarg,
+        Expect::AnyValue,
+        Expect::Ok,
+        Expect::AnyValue,
+        Expect::Ok,
+        Expect::AnyValue,
+        Expect::AnyValue,
+        Expect::RaiseOutOfMemory,
+        Expect::AnyValue,
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(&outcomes, &expects);
+}
+
+#[test]
+fn socket_options_select_and_closed_paths() {
+    let calls = vec![
+        socket_open(0, false),
+        RawCall::new(
+            "socket:getopt/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("bad"))],
+        ),
+        RawCall::new(
+            "socket:getopt/2",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(tuple(vec![atom("socket"), atom("foo")])),
+            ],
+        ),
+        RawCall::new(
+            "socket:getopt/2",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(tuple(vec![atom("otp"), atom("type")])),
+            ],
+        ),
+        RawCall::new(
+            "socket:setopt/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(tuple(vec![atom("ip"), atom("add_membership")])),
+                Arg::Desc(atom("bad")),
+            ],
+        ),
+        RawCall::new(
+            "socket:setopt/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(tuple(vec![atom("ip"), atom("add_membership")])),
+                Arg::Desc(map(vec![
+                    ("multiaddr", atom("loopback")),
+                    ("interface", atom("loopback")),
+                ])),
+            ],
+        ),
+        RawCall::new(
+            "socket:setopt/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(tuple(vec![atom("ip"), atom("add_membership")])),
+                Arg::Desc(map(vec![
+                    ("multiaddr", tuple(vec![int(224), int(0), int(0), int(1)])),
+                    ("interface", atom("loopback")),
+                ])),
+            ],
+        ),
+        RawCall::new(
+            "socket:shutdown/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("read_write"))],
+        ),
+        RawCall::new(
+            "socket:nif_select_read/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+        ),
+        RawCall::new(
+            "socket:nif_select_read_stop/1",
+            0,
+            vec![Arg::Slot(0)],
+        ),
+        RawCall::new(
+            "socket:nif_select_write/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+        ),
+        RawCall::new(
+            "socket:nif_select_write_stop/1",
+            0,
+            vec![Arg::Slot(0)],
+        ),
+        RawCall::new(
+            "socket:nif_select_read/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+        ),
+        RawCall::new(
+            "socket:nif_select_write/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+        ),
+        RawCall::new(
+            "socket:nif_select_read_stop/1",
+            0,
+            vec![Arg::Slot(0)],
+        ),
+        RawCall::new(
+            "socket:nif_select_write_stop/1",
+            0,
+            vec![Arg::Slot(0)],
+        ),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "socket:nif_select_read/2",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(CompareTerm::Ref(42)),
+            ],
+        ),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new("socket:nif_select_stop/1", 0, vec![Arg::Slot(0)]),
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes.len(), calls.len());
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert!(matches!(outcomes[1], Outcome::Throw(_)), "{:?}", outcomes[1]);
+    for index in [2, 3, 4, 5, 6] {
+        assert!(
+            matches!(&outcomes[index], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")),
+            "call {index}: {:?}",
+            outcomes[index]
+        );
+    }
+    assert!(matches!(outcomes[7], Outcome::Value(_)), "{:?}", outcomes[7]);
+    for index in 8..18 {
+        assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
+    }
+    assert!(matches!(
+        &outcomes[18],
+        Outcome::Value(CompareTerm::Tuple(items)) if items[0] == atom("error")
+    ));
+    assert_eq!(outcomes[19], Outcome::Value(atom("ok")));
+}
+
+#[test]
+fn socket_recv_accept_and_selected_close_paths() {
+    let udp_port = free_udp_port();
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:open/3",
+            1,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:bind/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(inet_loopback(udp_port))],
+        ),
+        RawCall::new(
+            "socket:nif_sendto/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(binary(b"hi")),
+                Arg::Desc(inet_loopback(udp_port)),
+            ],
+        ),
+        RawCall::new(
+            "socket:nif_recv/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(int(4))],
+        )
+        .with_flags(1),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(
+        &outcomes,
+        &[
+            Expect::AnyValue,
+            Expect::AnyValue,
+            Expect::Ok,
+            Expect::AnyValue,
+            Expect::RaiseOutOfMemory,
+            Expect::Ok,
+            Expect::Ok,
+        ],
+    );
+
+    let tcp_port = free_tcp_port();
+    let (outcomes, left, leaked) = run(&[
+        socket_open(0, false),
+        RawCall::new(
+            "socket:bind/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(tcp_port))],
+        ),
+        RawCall::new("socket:listen/2", 0, vec![Arg::Slot(0), Arg::Desc(int(5))]),
+        socket_open(1, false),
+        RawCall::new(
+            "socket:nif_connect/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(inet_loopback(tcp_port))],
+        ),
+        RawCall::new("socket:peername/1", 1, vec![Arg::Slot(1)]).with_flags(4),
+        RawCall::new("socket:nif_accept/1", 0, vec![Arg::Slot(0)]).with_flags(1),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(
+        &outcomes,
+        &[
+            Expect::AnyValue,
+            Expect::Ok,
+            Expect::Ok,
+            Expect::AnyValue,
+            Expect::AnyValue,
+            Expect::AnyValue,
+            Expect::RaiseOutOfMemory,
+            Expect::Ok,
+            Expect::Ok,
+        ],
+    );
+
+    let port = free_udp_port();
+    for write in [false, true] {
+        let select = if write {
+            "socket:nif_select_write/2"
+        } else {
+            "socket:nif_select_read/2"
+        };
+        let (outcomes, left, leaked) = run(&[
+            RawCall::new(
+                "socket:open/3",
+                0,
+                vec![
+                    Arg::Desc(atom("inet")),
+                    Arg::Desc(atom("dgram")),
+                    Arg::Desc(atom("udp")),
+                ],
+            ),
+            RawCall::new(
+                "socket:bind/2",
+                0,
+                vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+            ),
+            RawCall::new(
+                select,
+                0,
+                vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+            ),
+            RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        ]);
+        assert!(!left);
+        assert_eq!(leaked, 0);
+        verify(
+            &outcomes,
+            &[Expect::AnyValue, Expect::Ok, Expect::Ok, Expect::Ok],
+        );
+    }
+}
+
+#[test]
+fn socket_udp_listen_error_and_close_while_selected_down() {
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new("socket:listen/2", 0, vec![Arg::Slot(0), Arg::Desc(int(5))]),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(&outcomes, &[Expect::AnyValue, Expect::Error, Expect::Ok]);
+
+    let port = free_udp_port();
+    let (outcomes, _left, _leaked) = run(&[
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:bind/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+        ),
+        RawCall::new(
+            "socket:nif_select_read/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("undefined"))],
+        ),
+    ]);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+}
+
+#[test]
+fn ssl_init_and_validation_paths() {
+
+    let calls = vec![
+        RawCall::new("ssl:nif_entropy_init/0", 0, vec![]),
+        RawCall::new("ssl:nif_ctr_drbg_init/0", 1, vec![]),
+        RawCall::new("ssl:nif_init/0", 2, vec![]),
+        RawCall::new("ssl:nif_config_init/0", 3, vec![]),
+        RawCall::new(
+            "ssl:nif_ctr_drbg_seed/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Slot(1),
+                Arg::Desc(binary(b"")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_ctr_drbg_seed/3",
+            0,
+            vec![
+                Arg::Slot(1),
+                Arg::Slot(1),
+                Arg::Desc(binary(b"")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_ctr_drbg_seed/3",
+            0,
+            vec![
+                Arg::Slot(1),
+                Arg::Slot(0),
+                Arg::Desc(int(1)),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_ctr_drbg_seed/3",
+            1,
+            vec![
+                Arg::Slot(1),
+                Arg::Slot(0),
+                Arg::Desc(binary(b"")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_config_defaults/3",
+            3,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(atom("client")),
+                Arg::Desc(atom("stream")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_config_defaults/3",
+            3,
+            vec![
+                Arg::Slot(3),
+                Arg::Desc(atom("bad")),
+                Arg::Desc(atom("stream")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_config_defaults/3",
+            3,
+            vec![
+                Arg::Slot(3),
+                Arg::Desc(atom("client")),
+                Arg::Desc(atom("bad")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_config_defaults/3",
+            3,
+            vec![
+                Arg::Slot(3),
+                Arg::Desc(atom("client")),
+                Arg::Desc(atom("stream")),
+            ],
+        ),
+        RawCall::new(
+            "ssl:nif_conf_authmode/2",
+            3,
+            vec![Arg::Slot(0), Arg::Desc(atom("none"))],
+        ),
+        RawCall::new(
+            "ssl:nif_conf_rng/2",
+            3,
+            vec![Arg::Slot(0), Arg::Slot(1)],
+        ),
+        RawCall::new(
+            "ssl:nif_conf_rng/2",
+            3,
+            vec![Arg::Slot(3), Arg::Slot(0)],
+        ),
+        RawCall::new(
+            "ssl:nif_conf_rng/2",
+            3,
+            vec![Arg::Slot(3), Arg::Slot(1)],
+        ),
+        RawCall::new(
+            "ssl:nif_set_hostname/2",
+            2,
+            vec![Arg::Slot(0), Arg::Desc(binary(b"localhost"))],
+        ),
+        RawCall::new(
+            "ssl:nif_set_hostname/2",
+            2,
+            vec![Arg::Slot(2), Arg::Desc(int(1))],
+        ),
+        RawCall::new(
+            "ssl:nif_set_hostname/2",
+            2,
+            vec![Arg::Slot(2), Arg::Desc(binary(&[b'a'; 300]))],
+        ),
+        RawCall::new(
+            "ssl:nif_set_hostname/2",
+            2,
+            vec![Arg::Slot(2), Arg::Desc(binary(b""))],
+        ),
+        RawCall::new(
+            "ssl:nif_setup/2",
+            2,
+            vec![Arg::Slot(0), Arg::Slot(3)],
+        ),
+        RawCall::new(
+            "ssl:nif_setup/2",
+            2,
+            vec![Arg::Slot(2), Arg::Slot(0)],
+        ),
+        RawCall::new(
+            "ssl:nif_setup/2",
+            2,
+            vec![Arg::Slot(2), Arg::Slot(3)],
+        ),
+        RawCall::new(
+            "ssl:nif_conf_authmode/2",
+            3,
+            vec![Arg::Slot(3), Arg::Desc(atom("none"))],
+        ),
+        RawCall::new(
+            "ssl:nif_handshake_step/1",
+            2,
+            vec![Arg::Slot(0)],
+        ),
+        RawCall::new("ssl:nif_close_notify/1", 2, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "ssl:nif_write/2",
+            2,
+            vec![Arg::Slot(0), Arg::Desc(binary(b"x"))],
+        ),
+        RawCall::new("ssl:nif_read/2", 2, vec![Arg::Slot(0), Arg::Desc(int(1))]),
+        RawCall::new("ssl:nif_read/2", 2, vec![Arg::Slot(2), Arg::Desc(int(-1))]),
+        RawCall::new("ssl:nif_write/2", 2, vec![Arg::Slot(2), Arg::Desc(int(1))]),
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes.len(), calls.len());
+    for index in [0, 1, 2, 3] {
+        assert_eq!(outcomes[index], Outcome::Value(atom("resource")), "call {index}");
+    }
+    for index in [4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 17, 20, 21, 24, 25, 26, 27, 28, 29] {
+        match &outcomes[index] {
+            Outcome::Raise(term) => assert_eq!(term, &atom("badarg"), "call {index}"),
+            other => panic!("call {index}: expected badarg, got {other:?}"),
+        }
+    }
+    for index in [7, 11, 15, 22] {
+        assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
+    }
+    for index in [18, 19] {
+        assert!(
+            matches!(outcomes[index], Outcome::Value(_) | Outcome::Raise(_)),
+            "call {index}: {:?}",
+            outcomes[index]
+        );
+    }
+    assert_eq!(outcomes[23], Outcome::Value(atom("ok")));
+
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new("ssl:nif_init/0", 0, vec![]),
+        RawCall::new("ssl:nif_read/2", 0, vec![Arg::Slot(0), Arg::Desc(int(16))]).with_flags(1),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(&outcomes, &[Expect::AnyValue, Expect::RaiseOutOfMemory]);
+
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new("ssl:nif_init/0", 0, vec![]),
+        RawCall::new("socket:open/3", 1, vec![
+            Arg::Desc(atom("inet")),
+            Arg::Desc(atom("stream")),
+            Arg::Desc(atom("tcp")),
+        ]),
+        RawCall::new("ssl:nif_entropy_init/0", 2, vec![]),
+        RawCall::new("ssl:nif_set_bio/2", 0, vec![Arg::Slot(2), Arg::Slot(1)]),
+        RawCall::new("ssl:nif_set_bio/2", 0, vec![Arg::Slot(0), Arg::Desc(atom("bad"))]),
+        RawCall::new("ssl:nif_set_bio/2", 0, vec![Arg::Slot(0), Arg::Slot(1)]),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[2], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[3], Outcome::Raise(atom("badarg")));
+    assert_eq!(outcomes[4], Outcome::Raise(atom("badarg")));
+    assert_eq!(outcomes[5], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[6], Outcome::Value(atom("ok")));
+}
+
+#[test]
+fn socket_address_send_and_connect_error_paths() {
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new(
+            "socket:bind/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom("broadcast"))],
+        ),
+        RawCall::new(
+            "socket:nif_send/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(binary(b"hi"))],
+        ),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    verify(
+        &outcomes,
+        &[Expect::AnyValue, Expect::AnyValue, Expect::AnyValue, Expect::Ok],
+    );
+
+    let (outcomes, left, leaked) = run(&[
+        socket_open(0, false),
+        RawCall::new(
+            "socket:nif_connect/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(0))],
+        ),
+        RawCall::new("socket:nif_connect_result/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert!(matches!(outcomes[0], Outcome::Value(_)));
+    assert!(matches!(outcomes[1], Outcome::Value(_)));
+    assert!(matches!(outcomes[2], Outcome::Value(_)), "{:?}", outcomes[2]);
+    assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+}
+
+#[test]
+fn socket_linger_reset_recv_path_and_ssl_error_results() {
+    let port = free_tcp_port();
+    let (outcomes, left, leaked) = run(&[
+        socket_open(0, false),
+        RawCall::new(
+            "socket:bind/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+        ),
+        RawCall::new("socket:listen/2", 0, vec![Arg::Slot(0), Arg::Desc(int(5))]),
+        socket_open(1, false),
+        RawCall::new(
+            "socket:nif_connect/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(inet_loopback(port))],
+        ),
+        RawCall::new("socket:peername/1", 1, vec![Arg::Slot(1)]).with_flags(4),
+        RawCall::new("socket:nif_accept/1", 2, vec![Arg::Slot(0)]).with_flags(4),
+        RawCall::new(
+            "socket:setopt/3",
+            2,
+            vec![
+                Arg::Slot(2),
+                Arg::Desc(tuple(vec![atom("socket"), atom("linger")])),
+                Arg::Desc(map(vec![
+                    ("onoff", atom("true")),
+                    ("linger", int(0)),
+                ])),
+            ],
+        ),
+        RawCall::new("socket:close/1", 2, vec![Arg::Slot(2)]),
+        RawCall::new(
+            "socket:nif_recv/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(int(4))],
+        ),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    for index in [0, 3, 6] {
+        assert_eq!(outcomes[index], Outcome::Value(atom("resource")), "call {index}");
+    }
+    for index in [1, 2, 7, 8, 10, 11] {
+        assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
+    }
+    assert!(matches!(outcomes[4], Outcome::Value(_)));
+    assert!(matches!(outcomes[5], Outcome::Value(_)));
+    assert!(matches!(outcomes[9], Outcome::Value(_)), "{:?}", outcomes[9]);
+
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new("ssl:nif_init/0", 0, vec![]),
+        RawCall::new("ssl:nif_close_notify/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new("ssl:nif_handshake_step/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new("ssl:nif_init/0", 1, vec![]),
+        RawCall::new(
+            "ssl:nif_close_notify/1",
+            1,
+            vec![Arg::Slot(1)],
+        )
+        .with_flags(1),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes.len(), 5);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    for index in [1, 2] {
+        assert!(
+            matches!(outcomes[index], Outcome::Value(_) | Outcome::Raise(_)),
+            "call {index}: {:?}",
+            outcomes[index]
+        );
+    }
+    assert_eq!(outcomes[3], Outcome::Value(atom("resource")));
+    assert!(
+        matches!(&outcomes[4], Outcome::Raise(term) if term == &atom("out_of_memory"))
+            || matches!(outcomes[4], Outcome::Value(_)),
+        "call 4: {:?}",
+        outcomes[4]
+    );
+}
