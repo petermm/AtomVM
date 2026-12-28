@@ -11829,3 +11829,175 @@ fn malloc_failure_sweeps_cover_error_paths() {
     ];
     sweep_malloc_failures(cases);
 }
+
+#[test]
+fn crypto_malloc_failure_sweeps_cover_error_paths() {
+    let bin = |bytes: &[u8]| BifArg::Term(CompareTerm::Binary(bytes.to_vec()));
+    let key16 = || bin(&[0u8; 16]);
+    let iv16 = || bin(&[0u8; 16]);
+    let data16 = || bin(&[0u8; 16]);
+    let nested_zero_bytes = |len: usize| {
+        BifArg::Term(nested_list(12, CompareTerm::Binary(vec![0u8; len])))
+    };
+    let key_list = || {
+        BifArg::Term(CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![1u8; 32]),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ))
+    };
+    let p256_public = {
+        let bytes: Vec<u8> = [
+            "04",
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        ]
+        .concat()
+        .as_bytes()
+        .chunks(2)
+        .map(|chunk| u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap())
+        .collect();
+        BifArg::Term(CompareTerm::List(
+            vec![
+                CompareTerm::Binary(bytes),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ))
+    };
+    let cases: Vec<(&str, BifCall, u16)> = vec![
+        (
+            "crypto_one_time key list",
+            BifCall::new(
+                "crypto:crypto_one_time/4",
+                vec![
+                    BifArg::atom(b"aes_128_ecb"),
+                    nested_zero_bytes(16),
+                    data16(),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+            6,
+        ),
+        (
+            "crypto_one_time data list",
+            BifCall::new(
+                "crypto:crypto_one_time/4",
+                vec![
+                    BifArg::atom(b"aes_128_ecb"),
+                    key16(),
+                    nested_zero_bytes(16),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+            6,
+        ),
+        (
+            "crypto_one_time cbc",
+            BifCall::new(
+                "crypto:crypto_one_time/5",
+                vec![
+                    BifArg::atom(b"aes_128_cbc"),
+                    key16(),
+                    iv16(),
+                    data16(),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+            6,
+        ),
+        (
+            "generate_key ecdh",
+            BifCall::new(
+                "crypto:generate_key/2",
+                vec![BifArg::atom(b"ecdh"), BifArg::atom(b"secp256r1")],
+            ),
+            3,
+        ),
+        (
+            "sign ecdsa",
+            BifCall::new(
+                "crypto:sign/4",
+                vec![
+                    BifArg::atom(b"ecdsa"),
+                    BifArg::atom(b"sha256"),
+                    bin(b"data"),
+                    key_list(),
+                ],
+            ),
+            3,
+        ),
+        (
+            "verify ecdsa",
+            BifCall::new(
+                "crypto:verify/5",
+                vec![
+                    BifArg::atom(b"ecdsa"),
+                    BifArg::atom(b"sha256"),
+                    bin(b"data"),
+                    bin(&[1, 2, 3]),
+                    p256_public,
+                ],
+            ),
+            6,
+        ),
+        (
+            "mac hmac",
+            BifCall::new(
+                "crypto:mac/4",
+                vec![
+                    BifArg::atom(b"hmac"),
+                    BifArg::atom(b"sha256"),
+                    key16(),
+                    bin(b"data"),
+                ],
+            ),
+            5,
+        ),
+        (
+            "mac cmac",
+            BifCall::new(
+                "crypto:mac/4",
+                vec![
+                    BifArg::atom(b"cmac"),
+                    BifArg::atom(b"aes_128_cbc"),
+                    key16(),
+                    bin(b"data"),
+                ],
+            ),
+            5,
+        ),
+        (
+            "pbkdf2 hmac",
+            BifCall::new(
+                "crypto:pbkdf2_hmac/5",
+                vec![
+                    BifArg::atom(b"sha256"),
+                    bin(b"password"),
+                    bin(b"salt"),
+                    int(1),
+                    int(16),
+                ],
+            ),
+            6,
+        ),
+        (
+            "aead gcm",
+            BifCall::new(
+                "crypto:crypto_one_time_aead/6",
+                vec![
+                    BifArg::atom(b"aes_128_gcm"),
+                    key16(),
+                    bin(&[0u8; 12]),
+                    bin(b"data"),
+                    bin(b"aad"),
+                    BifArg::atom(b"true"),
+                ],
+            ),
+            8,
+        ),
+    ];
+    sweep_malloc_failures(cases);
+}

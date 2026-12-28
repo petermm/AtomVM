@@ -139,3 +139,11 @@ fn global_atom_defaults_and_limits() {
     assert_eq!(global.insert(&over, true), None);
     assert_eq!(global.existing(&over), None);
 }
+
+#[test]
+fn globalcontext_new_returns_null_when_first_allocation_fails() {
+    unsafe { ffi::avm_shim_set_malloc_fail_at(1) };
+    let ptr = unsafe { ffi::avm_shim_global_new() };
+    unsafe { ffi::avm_shim_clear_malloc_fail() };
+    assert!(ptr.is_null());
+}

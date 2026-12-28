@@ -12194,6 +12194,7 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
 #define AVM_SHIM_POSIX_REPEAT 2
 #define AVM_SHIM_POSIX_WAIT 4
 #define AVM_SHIM_POSIX_DRAIN 8
+#define AVM_SHIM_POSIX_MALLOC_FAIL 16
 // Of 1 ms each
 #define AVM_SHIM_POSIX_MAX_WAITS 5000
 #define AVM_SHIM_POSIX_DESC_SLOT 0xFE
@@ -12282,6 +12283,10 @@ static bool avm_shim_posix_step(
         || name[name_len - 1] != '0' + argc) {
         return false;
     }
+    uint16_t malloc_fail_at = 0;
+    if ((flags & AVM_SHIM_POSIX_MALLOC_FAIL) && !avm_shim_take_u16le(p, end, &malloc_fail_at)) {
+        return false;
+    }
 
     const uint8_t *scan = *p;
     size_t heap_words = 0;
@@ -12347,7 +12352,13 @@ static bool avm_shim_posix_step(
             ctx->has_max_heap_size = 1;
             ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
         }
+        if (malloc_fail_at != 0) {
+            avm_shim_set_malloc_fail_at((int) malloc_fail_at);
+        }
         term result = nif->nif_ptr(ctx, argc, args);
+        if (malloc_fail_at != 0) {
+            avm_shim_clear_malloc_fail();
+        }
         ctx->has_max_heap_size = 0;
         for (int waits = 0; (flags & (AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN))
             && (avm_shim_posix_would_block(result, glb)

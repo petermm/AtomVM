@@ -23,6 +23,7 @@ struct RawCall {
     name: String,
     flags: u8,
     slot: u8,
+    malloc_fail_at: u16,
     args: Vec<Arg>,
 }
 
@@ -32,12 +33,18 @@ impl RawCall {
             name: name.to_string(),
             flags: 0,
             slot,
+            malloc_fail_at: 0,
             args,
         }
     }
 
     fn with_flags(mut self, flags: u8) -> Self {
         self.flags = flags;
+        self
+    }
+
+    fn with_malloc_fail_at(mut self, fail_at: u16) -> Self {
+        self.malloc_fail_at = fail_at;
         self
     }
 }
@@ -47,9 +54,16 @@ fn run(calls: &[RawCall]) -> (Vec<Outcome>, bool, i64) {
     for call in calls {
         ops.push(call.name.len() as u8);
         ops.extend_from_slice(call.name.as_bytes());
-        ops.push(call.flags);
+        let mut flags = call.flags;
+        if call.malloc_fail_at != 0 {
+            flags |= 16;
+        }
+        ops.push(flags);
         ops.push(call.slot);
         ops.push(call.args.len() as u8);
+        if call.malloc_fail_at != 0 {
+            ops.extend_from_slice(&call.malloc_fail_at.to_le_bytes());
+        }
         for arg in &call.args {
             match arg {
                 Arg::Slot(index) => ops.extend_from_slice(&[0xFE, *index]),
