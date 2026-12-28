@@ -52,17 +52,21 @@
         return term_invalid_term();                   \
     } while (0);
 
-#define RAISE_ERROR_BIF(fail_label, error_type_atom)  \
-    if (fail_label == 0) {                            \
-        context_set_exception_class(ctx, ERROR_ATOM); \
-        ctx->exception_reason = (error_type_atom);    \
-    }                                                 \
-    return term_invalid_term();
+#define RAISE_ERROR_BIF(fail_label, error_type_atom)      \
+    do {                                                  \
+        if (fail_label == 0) {                            \
+            context_set_exception_class(ctx, ERROR_ATOM); \
+            ctx->exception_reason = (error_type_atom);    \
+        }                                                 \
+        return term_invalid_term();                       \
+    } while (0)
 
 #define VALIDATE_VALUE_BIF(fail_label, value, verify_function) \
-    if (UNLIKELY(!verify_function((value)))) {                 \
-        RAISE_ERROR_BIF(fail_label, BADARG_ATOM);              \
-    }
+    do {                                                       \
+        if (UNLIKELY(!verify_function((value)))) {             \
+            RAISE_ERROR_BIF(fail_label, BADARG_ATOM);          \
+        }                                                      \
+    } while (0)
 
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
 
