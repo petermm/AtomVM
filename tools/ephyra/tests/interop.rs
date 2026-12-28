@@ -681,3 +681,145 @@ fn chardata_conversion_semantics() {
         Result::ChardataBytes(0, expected_ucs4, CompareTerm::Nil)
     );
 }
+
+#[test]
+fn interop_direct_helpers() {
+    assert!(unsafe { ffi::avm_shim_interop_direct_run() });
+}
+
+#[test]
+fn chardata_error_and_rest_paths() {
+    // Invalid UTF-8 bytes in a binary: error with the offending suffix kept.
+    let invalid_utf8 = CompareTerm::Binary(vec![0xFF, 0x41]);
+    // Incomplete UTF-8 sequence: incomplete transform with the remainder.
+    let incomplete = CompareTerm::Binary(vec![0xC3]);
+    // A bad element inside a list is reported through the rest callback.
+    let bad_nested = proper_list(vec![
+        CompareTerm::Binary(vec![b'a']),
+        CompareTerm::Atom(b"bad".to_vec()),
+        CompareTerm::Int(98),
+    ]);
+    // A binary failure inside a list exercises the fold failure unwind.
+    let binary_failure = proper_list(vec![
+        CompareTerm::Binary(vec![0xFF]),
+        proper_list(vec![CompareTerm::Int(65)]),
+        CompareTerm::Int(98),
+    ]);
+    let incomplete_in_list = proper_list(vec![
+        CompareTerm::Binary(vec![0xC3]),
+        proper_list(vec![CompareTerm::Int(97)]),
+    ]);
+    let incomplete_empty_rest = proper_list(vec![
+        CompareTerm::Binary(vec![0xC3]),
+        proper_list(vec![CompareTerm::Binary(vec![])]),
+    ]);
+    let results = run_single(vec![
+        InteropOp::ChardataBytes {
+            term: invalid_utf8,
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+        InteropOp::ChardataBytes {
+            term: incomplete,
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataBytes {
+            term: bad_nested,
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+        InteropOp::ChardataBytes {
+            term: binary_failure,
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+        InteropOp::ChardataBytes {
+            term: incomplete_in_list,
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataBytes {
+            term: incomplete_empty_rest,
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataBytes {
+            term: CompareTerm::Atom(b"top".to_vec()),
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataSize {
+            term: proper_list(vec![CompareTerm::Int(-1)]),
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+        InteropOp::ChardataBytes {
+            term: proper_list(vec![CompareTerm::Int(0x110000)]),
+            in_encoding: 1,
+            out_encoding: 1,
+        },
+    ]);
+    match &results[0] {
+        Result::ChardataBytes(code, bytes, rest) => {
+            assert_eq!(*code, 3, "invalid UTF-8 is a UnicodeError");
+            assert!(bytes.is_empty());
+            assert_eq!(*rest, CompareTerm::Binary(vec![0xFF, 0x41]));
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[1] {
+        Result::ChardataBytes(code, bytes, rest) => {
+            assert_eq!(*code, 4, "incomplete UTF-8 is an IncompleteTransform");
+            assert!(bytes.is_empty());
+            assert_eq!(*rest, CompareTerm::Binary(vec![0xC3]));
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[2] {
+        Result::ChardataBytes(code, bytes, _) => {
+            assert_eq!(*code, 2, "atom in chardata is badarg");
+            assert!(bytes.is_empty());
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[3] {
+        Result::ChardataBytes(code, bytes, _) => {
+            assert_eq!(*code, 3);
+            assert!(bytes.is_empty());
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[4] {
+        Result::ChardataBytes(code, bytes, _) => {
+            assert_eq!(*code, 3, "non-empty rest clears incomplete transform");
+            assert!(bytes.is_empty());
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[5] {
+        Result::ChardataBytes(code, bytes, _) => {
+            assert_eq!(*code, 4);
+            assert!(bytes.is_empty());
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[6] {
+        Result::ChardataBytes(code, bytes, _) => {
+            assert_eq!(*code, 2);
+            assert!(bytes.is_empty());
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+    match &results[7] {
+        Result::ChardataSize(code, _, _) => assert_eq!(*code, 3),
+        other => panic!("expected ChardataSize, got {other:?}"),
+    }
+    match &results[8] {
+        Result::ChardataBytes(code, bytes, _) => {
+            assert_eq!(*code, 3);
+            assert!(bytes.is_empty());
+        }
+        other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+}

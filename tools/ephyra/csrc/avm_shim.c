@@ -57,6 +57,7 @@
 #include "erl_nif.h"
 #include "erl_nif_priv.h"
 #include "ets.h"
+#include "ets_multimap.h"
 #include "external_term.h"
 #include "float_utils.h"
 #include "generic_unix_sys.h"
@@ -77,6 +78,7 @@
 #include "resources.h"
 #include "scheduler.h"
 #include "smp.h"
+#include "stacktrace.h"
 #include "sys.h"
 #include "tempstack.h"
 #include "term.h"
@@ -4482,6 +4484,1568 @@ bool avm_shim_term_inline_helpers_run(void)
             enif_release_resource(managed);
         }
     }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+// Direct coverage for stacktrace.c with a line-info module and synthetic
+// raw stacktrace tuples.
+bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->leader = 1;
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_ST_CHECK(cond)                                                          \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            fprintf(stderr, "stacktrace check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                             \
+        }                                                                           \
+    } while (0)
+    bool ok = true;
+
+    size_t line_offset = 0;
+    bool found_line = false;
+    if (mod->line_refs_offsets_count > 0) {
+        line_offset = mod->line_refs_offsets[0];
+        found_line = true;
+    } else {
+        for (size_t i = 0; i < 64; i++) {
+            uint32_t line;
+            size_t flen;
+            const uint8_t *fname;
+            if (module_find_line(mod, i, &line, &flen, &fname)) {
+                line_offset = i;
+                found_line = true;
+                break;
+            }
+        }
+    }
+    AVM_ST_CHECK(module_has_line_chunk(mod));
+
+    // Raw stacktrace with live registers and stack frames with a line chunk.
+    context_set_exception_class_use_live_flag(ctx, ERROR_ATOM);
+    ctx->exception_reason = BADARG_ATOM;
+    for (int i = 0; i < MAX_REG; i++) {
+        ctx->x[i] = term_from_int(i);
+    }
+    AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+    ctx->e = ctx->heap.heap_end;
+    *--ctx->e = module_address(mod->module_index, line_offset);
+    *--ctx->e = term_from_catch_label(mod->module_index, 1);
+    *--ctx->e = module_address(mod->module_index, line_offset);
+    term raw_live = stacktrace_create_raw_mfa(ctx, mod, line_offset,
+        module_get_name(mod), globalcontext_make_atom(glb, ATOM_STR("\x6", "target")), 2);
+    AVM_ST_CHECK(term_is_tuple(raw_live) && term_get_tuple_arity(raw_live) == 6);
+    if (term_is_tuple(raw_live)) {
+        // Built from a stack trace tuple with live regs and args list.
+        AVM_ST_CHECK(stacktrace_exception_class(raw_live) == ERROR_ATOM);
+        ctx->x[2] = raw_live;
+        ctx->exception_stacktrace = raw_live;
+        term built = stacktrace_build(ctx, &ctx->x[2], 3);
+        AVM_ST_CHECK(term_is_list(built) || term_is_nil(built));
+    }
+    AVM_ST_CHECK(stacktrace_exception_class(ERROR_ATOM) == ERROR_ATOM);
+
+    // Arity above MAX_REG disables live registers.
+    ctx->e = ctx->heap.heap_end;
+    *--ctx->e = module_address(mod->module_index, line_offset);
+    term raw_high_arity = stacktrace_create_raw_mfa(ctx, mod, line_offset,
+        module_get_name(mod), globalcontext_make_atom(glb, ATOM_STR("\x6", "target")), 40);
+    AVM_ST_CHECK(term_is_tuple(raw_high_arity));
+
+    // Prebuilt stacktrace list branch.
+    AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+    term prebuilt = term_list_prepend(term_from_int(1), term_nil(), &ctx->heap);
+    ctx->exception_stacktrace = prebuilt;
+    ctx->exception_reason = BADARG_ATOM;
+    term raw_prebuilt = stacktrace_create_raw_mfa(ctx, mod, line_offset,
+        module_get_name(mod), UNDEFINED_ATOM, 0);
+    AVM_ST_CHECK(term_is_tuple(raw_prebuilt) && term_get_tuple_arity(raw_prebuilt) == 6);
+    if (term_is_tuple(raw_prebuilt)) {
+        AVM_ST_CHECK(term_to_int(term_get_tuple_element(raw_prebuilt, 0)) == 0);
+        ctx->x[2] = raw_prebuilt;
+        term built_prebuilt = stacktrace_build(ctx, &ctx->x[2], 3);
+        AVM_ST_CHECK(term_is_list(built_prebuilt));
+    }
+    ctx->exception_stacktrace = term_invalid_term();
+
+    // build with 5-tuple frames: matching module/function, BIF, NIF, args list
+    // and a frame with a non-matching module name.
+    if (found_line) {
+        AVM_ST_CHECK(memory_ensure_free(ctx, 128) == MEMORY_GC_OK);
+        term mod_atom = module_get_name(mod);
+        term abs_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "abs"));
+        term open_port_atom = globalcontext_make_atom(glb, ATOM_STR("\x9", "open_port"));
+        term missing_atom = globalcontext_make_atom(glb, ATOM_STR("\xA", "missing_fn"));
+        term other_atom = globalcontext_make_atom(glb, ATOM_STR("\x5", "other"));
+        term args_list = term_list_prepend(term_from_int(2),
+            term_list_prepend(term_from_int(1), term_nil(), &ctx->heap), &ctx->heap);
+
+        term frames = term_nil();
+        // 5-tuple frames are prepended; last built is head.
+        term f1 = term_alloc_tuple(5, &ctx->heap);
+        term_put_tuple_element(f1, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(f1, 1, term_from_int(line_offset));
+        term_put_tuple_element(f1, 2, mod_atom);
+        term_put_tuple_element(f1, 3, missing_atom);
+        term_put_tuple_element(f1, 4, term_from_int(0));
+        frames = term_list_prepend(f1, frames, &ctx->heap);
+
+        term f2 = term_alloc_tuple(5, &ctx->heap);
+        term_put_tuple_element(f2, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(f2, 1, term_from_int(line_offset));
+        term_put_tuple_element(f2, 2, mod_atom);
+        term_put_tuple_element(f2, 3, abs_atom);
+        term_put_tuple_element(f2, 4, term_from_int(1));
+        frames = term_list_prepend(f2, frames, &ctx->heap);
+
+        term f3 = term_alloc_tuple(5, &ctx->heap);
+        term_put_tuple_element(f3, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(f3, 1, term_from_int(line_offset));
+        term_put_tuple_element(f3, 2, mod_atom);
+        term_put_tuple_element(f3, 3, open_port_atom);
+        term_put_tuple_element(f3, 4, term_from_int(2));
+        frames = term_list_prepend(f3, frames, &ctx->heap);
+
+        term f4 = term_alloc_tuple(5, &ctx->heap);
+        term_put_tuple_element(f4, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(f4, 1, term_from_int(line_offset));
+        term_put_tuple_element(f4, 2, other_atom);
+        term_put_tuple_element(f4, 3, abs_atom);
+        term_put_tuple_element(f4, 4, args_list);
+        frames = term_list_prepend(f4, frames, &ctx->heap);
+
+        // Two 2-tuple frames reuse the cached module path key.
+        term f5 = term_alloc_tuple(2, &ctx->heap);
+        term_put_tuple_element(f5, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(f5, 1, term_from_int(line_offset));
+        frames = term_list_prepend(f5, frames, &ctx->heap);
+        term f6 = term_alloc_tuple(2, &ctx->heap);
+        term_put_tuple_element(f6, 0, term_from_int(mod->module_index));
+        term_put_tuple_element(f6, 1, term_from_int(line_offset));
+        frames = term_list_prepend(f6, frames, &ctx->heap);
+
+        term info = term_alloc_tuple(6, &ctx->heap);
+        term_put_tuple_element(info, 0, term_from_int(6));
+        term_put_tuple_element(info, 1, term_from_int(4));
+        term_put_tuple_element(info, 2, term_from_int(0));
+        term_put_tuple_element(info, 3, term_from_int(1));
+        term_put_tuple_element(info, 4, frames);
+        term_put_tuple_element(info, 5, ERROR_ATOM);
+        ctx->x[2] = info;
+        term built = stacktrace_build(ctx, &ctx->x[2], 3);
+        AVM_ST_CHECK(term_is_list(built));
+    }
+
+    // Early returns.
+    term far_var = OUT_OF_MEMORY_ATOM;
+    AVM_ST_CHECK(stacktrace_build(ctx, &far_var, 1) == OUT_OF_MEMORY_ATOM);
+    term not_tuple = term_from_int(3);
+    AVM_ST_CHECK(stacktrace_build(ctx, &not_tuple, 1) == UNDEFINED_ATOM);
+    AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+    term list_direct = term_list_prepend(term_from_int(1), term_nil(), &ctx->heap);
+    term prebuilt_info = term_alloc_tuple(6, &ctx->heap);
+    term_put_tuple_element(prebuilt_info, 0, term_from_int(0));
+    term_put_tuple_element(prebuilt_info, 1, term_from_int(0));
+    term_put_tuple_element(prebuilt_info, 2, term_from_int(0));
+    term_put_tuple_element(prebuilt_info, 3, term_from_int(0));
+    term_put_tuple_element(prebuilt_info, 4, list_direct);
+    term_put_tuple_element(prebuilt_info, 5, ERROR_ATOM);
+    term prebuilt_var = prebuilt_info;
+    AVM_ST_CHECK(stacktrace_build(ctx, &prebuilt_var, 1) == list_direct);
+
+#undef AVM_ST_CHECK
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static int avm_shim_res_dtor_count;
+static int avm_shim_res_stop_count;
+static int avm_shim_res_down_count;
+static int avm_shim_res_down_direct;
+
+static void avm_shim_res_dtor(ErlNifEnv *caller_env, void *obj)
+{
+    UNUSED(caller_env);
+    UNUSED(obj);
+    avm_shim_res_dtor_count++;
+}
+
+static void avm_shim_res_stop(ErlNifEnv *caller_env, void *obj, ErlNifEvent event, int is_direct_call)
+{
+    UNUSED(caller_env);
+    UNUSED(obj);
+    UNUSED(event);
+    if (is_direct_call) {
+        avm_shim_res_down_direct++;
+    } else {
+        avm_shim_res_down_direct += 100;
+    }
+    avm_shim_res_stop_count++;
+}
+
+static void avm_shim_res_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon)
+{
+    UNUSED(caller_env);
+    UNUSED(obj);
+    UNUSED(pid);
+    UNUSED(mon);
+    avm_shim_res_down_count++;
+}
+
+static void avm_shim_resources_ingest_monitor_signal(Context *ctx)
+{
+    MailboxMessage *message = mailbox_process_outer_list_native(&ctx->mailbox);
+    while (message) {
+        MailboxMessage *next = message->next;
+        if (message->type == MonitorSignal) {
+            struct MonitorPointerSignal *signal = (struct MonitorPointerSignal *) message;
+            context_add_monitor(ctx, signal->monitor);
+        }
+        mailbox_message_dispose(message, &ctx->heap);
+        message = next;
+    }
+}
+
+// Direct calls into resources.c: resource creation, resource binaries,
+// process monitors/demonitors, serialization marks, select events and stop.
+bool avm_shim_resources_extra_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap scratch;
+    if (UNLIKELY(memory_init_heap(&scratch, 2048) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_RES_CHECK(cond)                                                          \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "resources check failed at %d: %s\n", __LINE__, #cond);  \
+            ok = false;                                                              \
+        }                                                                            \
+    } while (0)
+    avm_shim_res_dtor_count = 0;
+    avm_shim_res_stop_count = 0;
+    avm_shim_res_down_count = 0;
+    avm_shim_res_down_direct = 0;
+    bool ok = true;
+    Context *ctx = context_new(glb);
+    Context *target = context_new(glb);
+    AVM_RES_CHECK(!IS_NULL_PTR(ctx) && !IS_NULL_PTR(target));
+    if (IS_NULL_PTR(ctx) || IS_NULL_PTR(target)) {
+        if (!IS_NULL_PTR(ctx)) {
+            context_destroy(ctx);
+        }
+        if (!IS_NULL_PTR(target)) {
+            context_destroy(target);
+        }
+        memory_destroy_heap(&scratch, glb);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->leader = 1;
+    target->leader = 1;
+    ErlNifEnv *env = erl_nif_env_from_context(ctx);
+
+    // Init with tried flags and all three callbacks.
+    ErlNifResourceFlags tried = 0;
+    ErlNifResourceTypeInit init = {
+        .members = 3,
+        .dtor = avm_shim_res_dtor,
+        .stop = avm_shim_res_stop,
+        .down = avm_shim_res_down,
+    };
+    ErlNifResourceType *rtype = enif_init_resource_type(
+        env, "extra_full", &init, ERL_NIF_RT_CREATE, &tried);
+    AVM_RES_CHECK(!IS_NULL_PTR(rtype) && tried == ERL_NIF_RT_CREATE);
+
+    // enif_make_resource and enif_make_resource_binary.
+    void *obj1 = enif_alloc_resource(rtype, 16);
+    AVM_RES_CHECK(!IS_NULL_PTR(obj1));
+    if (!IS_NULL_PTR(obj1)) {
+        memset(obj1, 0x5A, 16);
+        // Exercise the deprecated NIF entry points directly.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+        term rterm = enif_make_resource(env, obj1);
+        AVM_RES_CHECK(term_is_resource_reference(rterm));
+        void *got = NULL;
+        AVM_RES_CHECK(enif_get_resource(env, rterm, rtype, &got) && got == obj1);
+        AVM_RES_CHECK(!enif_get_resource(env, term_from_int(1), rtype, &got));
+        static const uint8_t payload[] = "resource-binary";
+        term rb = enif_make_resource_binary(env, obj1, payload, sizeof(payload) - 1);
+#pragma GCC diagnostic pop
+        AVM_RES_CHECK(term_is_binary(rb));
+        AVM_RES_CHECK(term_binary_size(rb) == sizeof(payload) - 1);
+        AVM_RES_CHECK(memcmp(term_binary_data(rb), payload, sizeof(payload) - 1) == 0);
+        enif_release_resource(obj1);
+    }
+
+    // Type without callbacks: monitoring/demonitoring returns -1.
+    ErlNifResourceTypeInit plain_init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *plain_type = enif_init_resource_type(
+        env, "extra_plain", &plain_init, ERL_NIF_RT_CREATE, NULL);
+    AVM_RES_CHECK(!IS_NULL_PTR(plain_type));
+    if (!IS_NULL_PTR(plain_type)) {
+        void *plain = enif_alloc_resource(plain_type, 8);
+        AVM_RES_CHECK(!IS_NULL_PTR(plain));
+        if (!IS_NULL_PTR(plain)) {
+            ErlNifPid pid = target->process_id;
+            ErlNifMonitor mon;
+            AVM_RES_CHECK(enif_monitor_process(env, plain, &pid, &mon) == -1);
+            ErlNifMonitor pmon = { .resource_type = plain_type, .ref_ticks = 1 };
+            AVM_RES_CHECK(enif_demonitor_process(env, plain, &pmon) == -1);
+            enif_release_resource(plain);
+        }
+    }
+
+    // Missing target process.
+    if (!IS_NULL_PTR(rtype)) {
+        void *obj_missing = enif_alloc_resource(rtype, 8);
+        AVM_RES_CHECK(!IS_NULL_PTR(obj_missing));
+        if (!IS_NULL_PTR(obj_missing)) {
+            ErlNifPid missing_pid = 999999;
+            ErlNifMonitor mon;
+            AVM_RES_CHECK(enif_monitor_process(env, obj_missing, &missing_pid, &mon) == 1);
+            enif_release_resource(obj_missing);
+        }
+    }
+
+    // Successful monitor: target termination fires down callback.
+    Context *mon_target = context_new(glb);
+    AVM_RES_CHECK(!IS_NULL_PTR(mon_target));
+    if (!IS_NULL_PTR(rtype) && !IS_NULL_PTR(mon_target)) {
+        mon_target->leader = 1;
+        void *obj_mon = enif_alloc_resource(rtype, 8);
+        AVM_RES_CHECK(!IS_NULL_PTR(obj_mon));
+        if (!IS_NULL_PTR(obj_mon)) {
+            ErlNifPid pid = mon_target->process_id;
+            ErlNifMonitor mon;
+            AVM_RES_CHECK(enif_monitor_process(env, obj_mon, &pid, &mon) == 0);
+            AVM_RES_CHECK(mon.resource_type == rtype && mon.ref_ticks != 0);
+            avm_shim_resources_ingest_monitor_signal(mon_target);
+            context_destroy(mon_target);
+            mon_target = NULL;
+            AVM_RES_CHECK(avm_shim_res_down_count == 1);
+            enif_release_resource(obj_mon);
+            AVM_RES_CHECK(avm_shim_res_dtor_count >= 1);
+        }
+    }
+
+    // Successful monitor then demonitor: mismatch and matching cases.
+    if (!IS_NULL_PTR(rtype)) {
+        ErlNifResourceType *other_type = enif_init_resource_type(
+            env, "extra_other", &init, ERL_NIF_RT_CREATE, NULL);
+        AVM_RES_CHECK(!IS_NULL_PTR(other_type));
+        Context *dem_target = context_new(glb);
+        AVM_RES_CHECK(!IS_NULL_PTR(dem_target));
+        if (!IS_NULL_PTR(dem_target) && !IS_NULL_PTR(other_type)) {
+            dem_target->leader = 1;
+            void *obj_dem = enif_alloc_resource(rtype, 8);
+            AVM_RES_CHECK(!IS_NULL_PTR(obj_dem));
+            if (!IS_NULL_PTR(obj_dem)) {
+                ErlNifPid pid = dem_target->process_id;
+                ErlNifMonitor mon;
+                AVM_RES_CHECK(enif_monitor_process(env, obj_dem, &pid, &mon) == 0);
+                avm_shim_resources_ingest_monitor_signal(dem_target);
+                ErlNifMonitor wrong = mon;
+                wrong.resource_type = other_type;
+                AVM_RES_CHECK(enif_demonitor_process(env, obj_dem, &wrong) == -1);
+                ErlNifMonitor missing_mon = { .resource_type = rtype, .ref_ticks = 999999 };
+                AVM_RES_CHECK(enif_demonitor_process(env, obj_dem, &missing_mon) == -1);
+                AVM_RES_CHECK(enif_demonitor_process(env, obj_dem, &mon) == 0);
+                enif_release_resource(obj_dem);
+            }
+            context_destroy(dem_target);
+        }
+    }
+
+    // Compare monitors ordering.
+    ErlNifMonitor a = { .resource_type = rtype, .ref_ticks = 10 };
+    ErlNifMonitor b = { .resource_type = rtype, .ref_ticks = 20 };
+    ErlNifMonitor c = { .resource_type = rtype, .ref_ticks = 10 };
+    AVM_RES_CHECK(enif_compare_monitors(&a, &b) < 0);
+    AVM_RES_CHECK(enif_compare_monitors(&b, &a) > 0);
+    AVM_RES_CHECK(enif_compare_monitors(&a, &c) == 0);
+
+    // Select events and notifications.
+    if (!IS_NULL_PTR(rtype)) {
+        int fds[2];
+        AVM_RES_CHECK(pipe(fds) == 0);
+        Context *sel_target = context_new(glb);
+        AVM_RES_CHECK(!IS_NULL_PTR(sel_target));
+        if (!IS_NULL_PTR(sel_target)) {
+            sel_target->leader = 1;
+            void *sel_obj = enif_alloc_resource(rtype, 16);
+            AVM_RES_CHECK(!IS_NULL_PTR(sel_obj));
+            if (!IS_NULL_PTR(sel_obj)) {
+                ErlNifPid pid = sel_target->process_id;
+                ErlNifEnv *sel_env = erl_nif_env_from_context(ctx);
+                term ref = term_from_ref_ticks(99, &scratch);
+                term proc_ref = term_make_process_reference(123, 55, &scratch);
+                ErlNifEnv dummy_env;
+                memset(&dummy_env, 0, sizeof(dummy_env));
+                // Badarg checks.
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], 0, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_CANCEL, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0],
+                                  ERL_NIF_SELECT_CANCEL | ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_READ, sel_obj, &pid,
+                                  term_from_int(5))
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_READ, sel_obj, &pid, proc_ref)
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select_read(sel_env, fds[0], sel_obj, &pid, term_from_int(1), &dummy_env)
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select_write(sel_env, fds[0], sel_obj, &pid, term_from_int(1), &dummy_env)
+                    == ERL_NIF_SELECT_BADARG);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_INVALID_EVENT);
+
+                // Read, then overwrite with both directions and cancel them.
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_READ, sel_obj, &pid, ref) == 0);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0],
+                                  ERL_NIF_SELECT_READ | ERL_NIF_SELECT_WRITE, sel_obj, &pid, UNDEFINED_ATOM)
+                    == 0);
+                AVM_RES_CHECK(enif_select_read(sel_env, fds[0], sel_obj, &pid, term_from_int(7), NULL) == 0);
+                AVM_RES_CHECK(enif_select_write(sel_env, fds[0], sel_obj, &pid, term_from_int(8), NULL) == 0);
+                int cancelled = enif_select(sel_env, fds[0],
+                    (enum ErlNifSelectFlags) (ERL_NIF_SELECT_READ | ERL_NIF_SELECT_WRITE | ERL_NIF_SELECT_CANCEL),
+                    sel_obj, &pid, UNDEFINED_ATOM);
+                AVM_RES_CHECK(cancelled == (ERL_NIF_SELECT_READ_CANCELLED | ERL_NIF_SELECT_WRITE_CANCELLED));
+                // Cancel again on an event with no pending directions returns 0.
+                AVM_RES_CHECK(enif_select(sel_env, fds[0],
+                                  ERL_NIF_SELECT_CANCEL | ERL_NIF_SELECT_READ, sel_obj, &pid, UNDEFINED_ATOM)
+                    == 0);
+                // Stop with no pending directions runs the stop callback directly.
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_STOP_CALLED);
+                AVM_RES_CHECK(avm_shim_res_stop_count == 1 && avm_shim_res_down_direct == 1);
+
+                // Armed read/write event stopped by flagging close.
+                AVM_RES_CHECK(enif_select(sel_env, fds[0],
+                                  ERL_NIF_SELECT_READ | ERL_NIF_SELECT_WRITE, sel_obj, &pid, ref)
+                    == 0);
+                AVM_RES_CHECK(enif_select(sel_env, fds[0], ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_STOP_SCHEDULED);
+                // Another armed event counts as ready select directions.
+                AVM_RES_CHECK(enif_select(sel_env, fds[1],
+                                  ERL_NIF_SELECT_READ | ERL_NIF_SELECT_WRITE, sel_obj, &pid, ref)
+                    == 0);
+                struct ListHead *events = synclist_wrlock(&glb->select_events);
+                size_t read_count = 0, write_count = 0, either_count = 0;
+                select_event_count_and_destroy_closed(
+                    events, &read_count, &write_count, &either_count, glb);
+                synclist_unlock(&glb->select_events);
+                AVM_RES_CHECK(read_count == 1 && write_count == 1 && either_count == 1);
+                AVM_RES_CHECK(avm_shim_res_stop_count == 2 && avm_shim_res_down_direct == 101);
+
+                // Notification of a no-message event (local ref and undefined).
+                AVM_RES_CHECK(select_event_notify(fds[1], true, false, glb));
+                AVM_RES_CHECK(!select_event_notify(fds[1], true, false, glb));
+                AVM_RES_CHECK(select_event_notify(fds[1], false, true, glb));
+                AVM_RES_CHECK(enif_select(sel_env, fds[1], ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_STOP_CALLED);
+
+                // Notification with a message-backed selection.
+                AVM_RES_CHECK(enif_select_read(sel_env, fds[1], sel_obj, &pid, term_from_int(31), NULL) == 0);
+                AVM_RES_CHECK(select_event_notify(fds[1], true, false, glb));
+                AVM_RES_CHECK(enif_select(sel_env, fds[1], ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_STOP_CALLED);
+                // Undefined-ref select (ref_ticks == 0 notification).
+                AVM_RES_CHECK(enif_select(sel_env, fds[1], ERL_NIF_SELECT_READ, sel_obj, &pid, UNDEFINED_ATOM) == 0);
+                AVM_RES_CHECK(select_event_notify(fds[1], true, false, glb));
+#ifdef AVM_TASK_DRIVER_ENABLED
+                globalcontext_process_task_driver_queues(glb);
+#endif
+                AVM_RES_CHECK(enif_select(sel_env, fds[1], ERL_NIF_SELECT_STOP, sel_obj, &pid, UNDEFINED_ATOM)
+                    == ERL_NIF_SELECT_STOP_CALLED);
+                enif_release_resource(sel_obj);
+            }
+            context_destroy(sel_target);
+        }
+        close(fds[0]);
+        close(fds[1]);
+    }
+
+#undef AVM_RES_CHECK
+    context_destroy(target);
+    context_destroy(ctx);
+    memory_destroy_heap(&scratch, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static term avm_shim_make_tuple2(Heap *heap, term a, term b)
+{
+    term tuple = term_alloc_tuple(2, heap);
+    term_put_tuple_element(tuple, 0, a);
+    term_put_tuple_element(tuple, 1, b);
+    return tuple;
+}
+
+// Direct calls into ets_multimap.c covering lookup, duplicates, removals,
+// batch rollback-adjacent paths and every key hash kind.
+bool avm_shim_ets_multimap_extra_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap scratch;
+    if (UNLIKELY(memory_init_heap(&scratch, 2048) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_MM_CHECK(cond)                                                          \
+    do {                                                                            \
+        if (!(cond)) {                                                              \
+            fprintf(stderr, "multimap check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                             \
+        }                                                                           \
+    } while (0)
+    bool ok = true;
+    ets_result_t res;
+    size_t count = 0;
+    term *tuples = NULL;
+
+    // List multimap: duplicates, count-only and tuple lookup, batch removal.
+    EtsMultimap *mm = ets_multimap_new(EtsMultimapTypeList, 0);
+    AVM_MM_CHECK(mm != NULL);
+    if (!IS_NULL_PTR(mm)) {
+        term pair = avm_shim_make_tuple2(&scratch, term_from_int(1), term_from_int(10));
+        term batch[12];
+        for (int i = 0; i < 12; i++) {
+            batch[i] = pair;
+        }
+        res = ets_multimap_insert(mm, batch, 12, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_lookup(mm, term_from_int(1), NULL, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 12);
+        tuples = NULL;
+        res = ets_multimap_lookup(mm, term_from_int(1), &tuples, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 12 && !IS_NULL_PTR(tuples));
+        free(tuples);
+        tuples = NULL;
+        res = ets_multimap_lookup(mm, term_from_int(999), &tuples, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 0 && IS_NULL_PTR(tuples));
+        // Matches more than the initial dynarray capacity (8).
+        res = ets_multimap_remove_tuple(mm, pair, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_lookup(mm, term_from_int(1), NULL, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 0);
+
+        // Empty insert is a no-op.
+        res = ets_multimap_insert(mm, NULL, 5, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_insert(mm, batch, 0, glb);
+        AVM_MM_CHECK(res == EtsOk);
+
+        // Many distinct keys fill buckets and chains; lookup/remove all.
+        term many[32];
+        for (int i = 0; i < 32; i++) {
+            many[i] = avm_shim_make_tuple2(&scratch, term_from_int(i + 100), term_from_int(i));
+        }
+        res = ets_multimap_insert(mm, many, 32, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        for (int i = 0; i < 32; i++) {
+            res = ets_multimap_lookup(mm, term_from_int(i + 100), &tuples, &count, glb);
+            AVM_MM_CHECK(res == EtsOk && count == 1);
+            free(tuples);
+            tuples = NULL;
+        }
+        // Remove one key, then remove all keys (missing key is Ok).
+        res = ets_multimap_remove(mm, term_from_int(105), glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_remove(mm, term_from_int(999), glb);
+        AVM_MM_CHECK(res == EtsOk);
+        for (int i = 0; i < 32; i++) {
+            res = ets_multimap_remove(mm, term_from_int(i + 100), glb);
+            AVM_MM_CHECK(res == EtsOk);
+        }
+        ets_multimap_delete(mm, glb);
+    }
+
+    // Set multimap: unique tuples per key, duplicate detection.
+    mm = ets_multimap_new(EtsMultimapTypeSet, 0);
+    AVM_MM_CHECK(mm != NULL);
+    if (!IS_NULL_PTR(mm)) {
+        term a = avm_shim_make_tuple2(&scratch, term_from_int(7), term_from_atom_index(1));
+        term b = avm_shim_make_tuple2(&scratch, term_from_int(7), term_from_atom_index(2));
+        term c = avm_shim_make_tuple2(&scratch, term_from_int(7), term_from_atom_index(3));
+        term batch[] = { a, b, a, c };
+        res = ets_multimap_insert(mm, batch, 4, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_lookup(mm, term_from_int(7), &tuples, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 3);
+        free(tuples);
+        tuples = NULL;
+        // Remove the oldest (prev != NULL) and newest (head) entries.
+        res = ets_multimap_remove_tuple(mm, a, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_remove_tuple(mm, c, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_lookup(mm, term_from_int(7), &tuples, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 1);
+        free(tuples);
+        tuples = NULL;
+        // Remove tuple not in node, and missing key.
+        res = ets_multimap_remove_tuple(mm, avm_shim_make_tuple2(&scratch, term_from_int(7), term_from_atom_index(9)), glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_remove_tuple(mm, avm_shim_make_tuple2(&scratch, term_from_int(8), term_from_atom_index(9)), glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_remove_tuple(mm, b, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        ets_multimap_delete(mm, glb);
+    }
+
+    // Single multimap: batch with duplicate keys collapses to one value.
+    mm = ets_multimap_new(EtsMultimapTypeSingle, 1);
+    AVM_MM_CHECK(mm != NULL);
+    if (!IS_NULL_PTR(mm)) {
+        term t1 = avm_shim_make_tuple2(&scratch, term_from_int(1), term_from_int(10));
+        term t2 = avm_shim_make_tuple2(&scratch, term_from_int(2), term_from_int(10));
+        term t3 = avm_shim_make_tuple2(&scratch, term_from_int(3), term_from_int(10));
+        term batch[] = { t1, t2, t3 };
+        res = ets_multimap_insert(mm, batch, 3, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        res = ets_multimap_lookup(mm, term_from_int(10), &tuples, &count, glb);
+        AVM_MM_CHECK(res == EtsOk && count == 1);
+        free(tuples);
+        tuples = NULL;
+        // Bad tuple arity for key_index 1.
+        term short_tuple = term_alloc_tuple(1, &scratch);
+        term_put_tuple_element(short_tuple, 0, term_from_int(5));
+        res = ets_multimap_remove_tuple(mm, short_tuple, glb);
+        AVM_MM_CHECK(res == EtsBadEntry);
+        ets_multimap_delete(mm, glb);
+    }
+
+    // Hash all supported key term kinds plus an unsupported fun key.
+    mm = ets_multimap_new(EtsMultimapTypeList, 0);
+    AVM_MM_CHECK(mm != NULL);
+    if (!IS_NULL_PTR(mm)) {
+        term node_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        uint32_t ext_ref_words[2] = { 0x12345678, 0x9ABCDEF0 };
+        term ext_ref = term_make_external_reference(node_atom, 2, ext_ref_words, 3, &scratch);
+        term ext_pid = term_make_external_process_id(node_atom, 5, 6, 7, &scratch);
+        term ext_port = term_make_external_port_number(node_atom, 9, 8, &scratch);
+        term bin = term_from_literal_binary("ab", 2, &scratch, glb);
+        term bitstr = term_alloc_sub_binary_bits(bin, 0, 2, 5, &scratch);
+        term list = term_list_prepend(term_from_int(1), term_nil(), &scratch);
+        term improper = term_list_prepend(term_from_int(2), term_from_int(3), &scratch);
+        term map = term_alloc_map(1, &scratch);
+        term_set_map_assoc(map, 0, term_from_int(1), term_from_int(2));
+        term keys[] = {
+            globalcontext_make_atom(glb, ATOM_STR("\x3", "key")),
+            term_from_int(42),
+            term_from_float(2.5, &scratch),
+            term_from_local_process_id(12),
+            ext_pid,
+            term_port_from_local_process_id(14),
+            ext_port,
+            term_from_ref_ticks(55, &scratch),
+            ext_ref,
+            bitstr,
+            list,
+            improper,
+            map,
+            avm_shim_make_tuple2(&scratch, term_from_int(4), term_from_int(5)),
+        };
+        int key_count = (int) (sizeof(keys) / sizeof(keys[0]));
+        for (int i = 0; i < key_count; i++) {
+            term tuple = avm_shim_make_tuple2(&scratch, keys[i], term_from_int(i));
+            res = ets_multimap_insert(mm, &tuple, 1, glb);
+            AVM_MM_CHECK(res == EtsOk);
+            res = ets_multimap_remove(mm, keys[i], glb);
+            AVM_MM_CHECK(res == EtsOk);
+        }
+        ets_multimap_delete(mm, glb);
+    }
+    // Unsupported term kind hits the fallback hash branch.
+    mm = ets_multimap_new(EtsMultimapTypeList, 0);
+    AVM_MM_CHECK(mm != NULL);
+    if (!IS_NULL_PTR(mm)) {
+        term *fun_box = memory_heap_alloc(&scratch, BOXED_FUN_SIZE);
+        fun_box[0] = ((BOXED_FUN_SIZE - 1) << 6) | TERM_BOXED_FUN;
+        fun_box[1] = globalcontext_make_atom(glb, ATOM_STR("\x1", "m"));
+        fun_box[2] = term_from_int(0);
+        term fun = ((term) fun_box) | TERM_PRIMARY_BOXED;
+        term tuple = avm_shim_make_tuple2(&scratch, fun, term_from_int(1));
+        res = ets_multimap_insert(mm, &tuple, 1, glb);
+        AVM_MM_CHECK(res == EtsOk);
+        ets_multimap_delete(mm, glb);
+    }
+
+#undef AVM_MM_CHECK
+    memory_destroy_heap(&scratch, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+// Direct coverage for term.c helpers that need a loaded module or heap.
+bool avm_shim_term_extra_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 1024) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        memory_destroy_heap(&heap, glb);
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_TERM_CHECK(cond)                                                          \
+    do {                                                                              \
+        if (!(cond)) {                                                                \
+            fprintf(stderr, "term extra check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                               \
+        }                                                                             \
+    } while (0)
+    bool ok = true;
+
+    // term_conv_to_float handles floats, small ints, boxed ints and bigints.
+    AVM_TERM_CHECK(term_conv_to_float(term_from_float(1.5, &heap)) == 1.5);
+    AVM_TERM_CHECK(term_conv_to_float(term_from_int(-7)) == -7.0);
+    term boxed_int = term_make_boxed_int((avm_int_t) (1LL << 60), &heap);
+    AVM_TERM_CHECK(term_conv_to_float(boxed_int) == (avm_float_t) (1LL << 60));
+    const uint8_t big_desc[] = { 2, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const uint8_t *bp = big_desc;
+    term big = avm_shim_build_external_desc(&bp, big_desc + sizeof(big_desc), &heap, glb, 0);
+    AVM_TERM_CHECK(!term_is_invalid_term(big));
+    AVM_TERM_CHECK(term_conv_to_float(big) > 1.0e19);
+
+    // Refc binary allocation, wrapping and reuse.
+    struct RefcBinary *refc = refc_binary_create_refc(4);
+    AVM_TERM_CHECK(!IS_NULL_PTR(refc));
+    if (!IS_NULL_PTR(refc)) {
+        memcpy((void *) refc_binary_get_data(refc), "abcd", 4);
+        term from_refc = term_from_refc_binary(refc, &heap, glb);
+        AVM_TERM_CHECK(term_is_binary(from_refc));
+        AVM_TERM_CHECK(term_binary_size(from_refc) == 4);
+        AVM_TERM_CHECK(memcmp(term_binary_data(from_refc), "abcd", 4) == 0);
+    }
+    term alloc_refc = term_alloc_refc_binary(3, false, &heap, glb);
+    AVM_TERM_CHECK(term_is_binary(alloc_refc) && term_binary_size(alloc_refc) == 3);
+    term alloc_const = term_alloc_refc_binary(5, true, &heap, glb);
+    AVM_TERM_CHECK(term_is_binary(alloc_const) && term_binary_size(alloc_const) == 5);
+    AVM_TERM_CHECK(term_is_invalid_term(term_alloc_refc_binary((size_t) -1, true, &heap, glb)));
+
+    term reuse = term_create_empty_binary(64, &heap, glb);
+    AVM_TERM_CHECK(term_is_binary(reuse));
+    for (int i = 0; i < 64; i++) {
+        ((uint8_t *) term_binary_data(reuse))[i] = (uint8_t) (0xA0 + i);
+    }
+    term grown = term_reuse_binary(reuse, 128, &heap, glb);
+    AVM_TERM_CHECK(grown == reuse);
+    AVM_TERM_CHECK(term_binary_size(grown) == 128);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(grown))[0] == 0xA0);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(grown))[63] == 0xDF);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(grown))[64] == 0);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(grown))[127] == 0);
+    term shrunk = term_reuse_binary(grown, 32, &heap, glb);
+    AVM_TERM_CHECK(shrunk == reuse && term_binary_size(shrunk) == 32);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(shrunk))[31] == (uint8_t) (0xA0 + 31));
+    static uint8_t const_data[64];
+    for (int i = 0; i < 64; i++) {
+        const_data[i] = (uint8_t) i;
+    }
+    term const_bin = term_from_const_binary(const_data, 64, &heap, glb);
+    term copied = term_reuse_binary(const_bin, 80, &heap, glb);
+    AVM_TERM_CHECK(copied != const_bin && term_binary_size(copied) == 80);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(copied))[0] == 0);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(copied))[63] == 63);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(copied))[64] == 0);
+    AVM_TERM_CHECK(((const uint8_t *) term_binary_data(copied))[79] == 0);
+    AVM_TERM_CHECK(term_is_invalid_term(term_reuse_binary(const_bin, (size_t) -1, &heap, glb)));
+
+    // find_binary traverses nested match states and sub-binaries.
+    term base = term_from_literal_binary("abcdef", 6, &heap, glb);
+    term sub = term_alloc_sub_binary(base, 1, 2, &heap);
+    term state = term_alloc_bin_match_state(sub, 1, &heap);
+    term nested_sub = term_alloc_sub_binary(state, 0, 1, &heap);
+    AVM_TERM_CHECK(term_is_sub_binary(nested_sub));
+    AVM_TERM_CHECK(term_get_sub_binary_ref(term_get_sub_binary_ref(nested_sub)) != term_invalid_term());
+
+    // Local fun metadata lookup.
+    if (module_get_funs_count(mod) > 0) {
+        term *fun_box = memory_heap_alloc(&heap, BOXED_FUN_SIZE);
+        fun_box[0] = ((BOXED_FUN_SIZE - 1) << 6) | TERM_BOXED_FUN;
+        fun_box[1] = (term) mod;
+        fun_box[2] = term_from_int(0);
+        term fun = ((term) fun_box) | TERM_PRIMARY_BOXED;
+        term fm = term_invalid_term();
+        term ff = term_invalid_term();
+        term fa = term_invalid_term();
+        term_get_function_mfa(fun, &fm, &ff, &fa);
+        AVM_TERM_CHECK(fm == module_get_name(mod));
+        AVM_TERM_CHECK(term_is_atom(ff));
+        AVM_TERM_CHECK(fa == term_from_int(0));
+        term_get_function_mfa(fun, NULL, NULL, NULL);
+        term_get_function_mfa(fun, &fm, NULL, NULL);
+        term_get_function_mfa(fun, NULL, &ff, NULL);
+        term_get_function_mfa(fun, NULL, NULL, &fa);
+    }
+
+#undef AVM_TERM_CHECK
+    memory_destroy_heap(&heap, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static NativeHandlerResult avm_shim_dummy_native_handler(Context *ctx)
+{
+    UNUSED(ctx);
+    return NativeContinue;
+}
+
+static void avm_shim_clear_monitors(Context *ctx)
+{
+    struct ListHead *item;
+    struct ListHead *tmp;
+    MUTABLE_LIST_FOR_EACH (item, tmp, &ctx->monitors_head) {
+        list_remove(item);
+        monitor_destroy(GET_LIST_ENTRY(item, struct Monitor, monitor_list_head));
+    }
+    ctx->active_alias_count = 0;
+}
+
+// Exercises context_dump with a valid cp, stack entries, every monitor kind,
+// a queued message/signal and the out-of-memory report section.
+bool avm_shim_context_dump_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Context *port = context_new(glb);
+    if (IS_NULL_PTR(port)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    port->native_handler = avm_shim_dummy_native_handler;
+    ctx->leader = 1;
+    port->leader = 1;
+
+    Heap temp_heap;
+    if (UNLIKELY(memory_init_heap(&temp_heap, 256) != MEMORY_GC_OK)) {
+        context_destroy(port);
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+    term remote_pid = term_make_external_process_id(node, 7, 8, 9, &temp_heap);
+
+    // All monitor shapes are printed by context_dump.
+    struct Monitor *m;
+    m = monitor_link_new(term_from_local_process_id(101));
+    context_add_monitor(ctx, m);
+    m = monitor_link_new(term_from_local_process_id(102));
+    ((struct LinkLocalMonitor *) m)->unlink_id = 42;
+    context_add_monitor(ctx, m);
+    m = monitor_link_new(remote_pid);
+    context_add_monitor(ctx, m);
+    m = monitor_link_new(remote_pid);
+    ((struct LinkRemoteMonitor *) m)->unlink_id = 43;
+    context_add_monitor(ctx, m);
+    m = monitor_new(term_from_local_process_id(103), 11, CONTEXT_MONITOR_MONITORING_LOCAL);
+    context_add_monitor(ctx, m);
+    m = monitor_new(term_from_local_process_id(104), 12, CONTEXT_MONITOR_MONITORED_LOCAL);
+    context_add_monitor(ctx, m);
+    m = monitor_new(term_from_local_process_id(105), 13, CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS);
+    context_add_monitor(ctx, m);
+    m = monitor_registeredname_monitor_new(106, globalcontext_make_atom(glb, ATOM_STR("\x4", "name")), 14);
+    context_add_monitor(ctx, m);
+    m = monitor_alias_new(15, ContextMonitorAliasReplyDemonitor);
+    context_add_monitor(ctx, m);
+
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+    ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *rtype = enif_init_resource_type(
+        &env, "ephyra_dump", &init, ERL_NIF_RT_CREATE, NULL);
+    void *resource = NULL;
+    if (!IS_NULL_PTR(rtype)) {
+        resource = enif_alloc_resource(rtype, 8);
+        if (!IS_NULL_PTR(resource)) {
+            m = monitor_resource_monitor_new(resource, 16);
+            context_add_monitor(ctx, m);
+        }
+    }
+
+    ctx->cp = module_address(mod->module_index, 0);
+    ctx->x[0] = ERROR_ATOM;
+    ctx->x[1] = OUT_OF_MEMORY_ATOM;
+    ctx->x[2] = term_nil();
+    ctx->e = ctx->heap.heap_end;
+    *--ctx->e = term_from_int(77);
+    *--ctx->e = ctx->cp;
+    *--ctx->e = term_from_catch_label(mod->module_index, 3);
+
+    mailbox_send(ctx, term_from_int(5));
+    mailbox_send_ref_signal(ctx, DemonitorSignal, 1);
+
+    context_dump(ctx);
+
+    avm_shim_clear_monitors(ctx);
+    ctx->e = ctx->heap.heap_end;
+    if (!IS_NULL_PTR(resource)) {
+        enif_release_resource(resource);
+    }
+    memory_destroy_heap(&temp_heap, glb);
+    context_destroy(port);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return true;
+}
+
+static void avm_shim_process_info_request(
+    Context *responder, int32_t sender, process_info_mode_t mode,
+    const process_info_key_t *keys, size_t count, bool locked)
+{
+    struct ProcessInfoRequestSignal *signal
+        = malloc(sizeof(struct ProcessInfoRequestSignal) + count * sizeof(process_info_key_t));
+    signal->base.type = ProcessInfoRequestSignal;
+    signal->sender_pid = sender;
+    signal->mode = mode;
+    signal->keys_len = count;
+    for (size_t i = 0; i < count; i++) {
+        signal->keys[i] = keys[i];
+    }
+    context_process_process_info_request_signal(responder, signal, locked);
+    free(signal);
+}
+
+static void avm_shim_drain_mailbox_signals(Context *ctx)
+{
+    MailboxMessage *message = mailbox_process_outer_list_native(&ctx->mailbox);
+    while (message) {
+        MailboxMessage *next = message->next;
+        mailbox_message_dispose(message, &ctx->heap);
+        message = next;
+    }
+}
+
+bool avm_shim_context_extra_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_CTX_CHECK(cond)                                                          \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "context extra check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                              \
+        }                                                                            \
+    } while (0)
+    bool ok = true;
+    Heap scratch;
+    if (UNLIKELY(memory_init_heap(&scratch, 2048) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+    ErlNifResourceTypeInit rinit = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *rtype = enif_init_resource_type(
+        &env, "ephyra_ctx_extra", &rinit, ERL_NIF_RT_CREATE, NULL);
+    AVM_CTX_CHECK(!IS_NULL_PTR(rtype));
+    void *resource = IS_NULL_PTR(rtype) ? NULL : enif_alloc_resource(rtype, 16);
+    if (!IS_NULL_PTR(resource)) {
+        memset(resource, 0, 16);
+    }
+
+    // Process info over every supported key, with all monitor kinds present.
+    Context *pi = context_new(glb);
+    Context *target = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(pi) && !IS_NULL_PTR(target));
+    if (!IS_NULL_PTR(pi) && !IS_NULL_PTR(target)) {
+        pi->leader = 1;
+        target->leader = 1;
+        term local_active = term_from_local_process_id(201);
+        term local_inactive = term_from_local_process_id(202);
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term remote_pid = term_make_external_process_id(node, 3, 4, 5, &scratch);
+        term atom = globalcontext_make_atom(glb, ATOM_STR("\x4", "name"));
+
+        struct Monitor *m;
+        m = monitor_link_new(local_active);
+        AVM_CTX_CHECK(context_add_monitor(pi, m));
+        m = monitor_link_new(local_inactive);
+        ((struct LinkLocalMonitor *) m)->unlink_id = 9;
+        AVM_CTX_CHECK(context_add_monitor(pi, m));
+        m = monitor_link_new(remote_pid);
+        AVM_CTX_CHECK(context_add_monitor(pi, m));
+        term remote_pid2 = term_make_external_process_id(node, 3, 6, 5, &scratch);
+        m = monitor_link_new(remote_pid2);
+        ((struct LinkRemoteMonitor *) m)->unlink_id = 8;
+        AVM_CTX_CHECK(context_add_monitor(pi, m));
+        AVM_CTX_CHECK(context_add_monitor(pi,
+            monitor_new(term_from_local_process_id(203), 21, CONTEXT_MONITOR_MONITORED_LOCAL)));
+        AVM_CTX_CHECK(context_add_monitor(pi,
+            monitor_new(term_from_local_process_id(204), 22, CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS)));
+        AVM_CTX_CHECK(context_add_monitor(pi,
+            monitor_registeredname_monitor_new(205, atom, 23)));
+        if (!IS_NULL_PTR(resource)) {
+            m = monitor_resource_monitor_new(resource, 24);
+            AVM_CTX_CHECK(context_add_monitor(pi, m));
+        }
+
+        for (int key = ProcessInfoKeyHeapSize; key <= ProcessInfoKeyCurrentStacktrace; key++) {
+            size_t size = context_get_process_info_size(pi, (process_info_key_t) key);
+            Heap heap;
+            AVM_CTX_CHECK(size > 0);
+            if (memory_init_heap(&heap, size + 64) != MEMORY_GC_OK) {
+                ok = false;
+                continue;
+            }
+            term info = context_get_process_info(pi, (process_info_key_t) key, &heap);
+            AVM_CTX_CHECK(term_is_tuple(info));
+            memory_destroy_heap(&heap, glb);
+        }
+        avm_shim_clear_monitors(pi);
+    }
+
+    // Mailbox size with outer and inner messages.
+    if (!IS_NULL_PTR(pi)) {
+        mailbox_send(pi, term_from_int(11));
+        AVM_CTX_CHECK(mailbox_size(&pi->mailbox) > 0);
+        mailbox_send_immediate_signal(pi, GCSignal, term_nil());
+        avm_shim_drain_mailbox_signals(pi);
+        (void) mailbox_size(&pi->mailbox);
+    }
+
+    // Process info requests: single, list, killed, missing sender, locked.
+    Context *requester = context_new(glb);
+    Context *responder = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(requester) && !IS_NULL_PTR(responder));
+    if (!IS_NULL_PTR(requester) && !IS_NULL_PTR(responder)) {
+        requester->leader = 1;
+        responder->leader = 1;
+        process_info_key_t keys_single[] = { ProcessInfoKeyRegisteredName };
+        avm_shim_process_info_request(responder, requester->process_id,
+            ProcessInfoSingle, keys_single, 1, false);
+        avm_shim_drain_mailbox_signals(requester);
+        keys_single[0] = ProcessInfoKeyLinks;
+        avm_shim_process_info_request(responder, requester->process_id,
+            ProcessInfoSingle, keys_single, 1, false);
+        avm_shim_drain_mailbox_signals(requester);
+        keys_single[0] = ProcessInfoKeyMonitoredBy;
+        avm_shim_process_info_request(responder, requester->process_id,
+            ProcessInfoSingle, keys_single, 1, false);
+        avm_shim_drain_mailbox_signals(requester);
+        process_info_key_t keys_list[] = {
+            ProcessInfoKeyHeapSize, ProcessInfoKeyTrapExit, ProcessInfoKeyLinks
+        };
+        avm_shim_process_info_request(responder, requester->process_id,
+            ProcessInfoList, keys_list, 3, false);
+        avm_shim_drain_mailbox_signals(requester);
+        // Missing sender returns immediately.
+        avm_shim_process_info_request(responder, 999999,
+            ProcessInfoSingle, keys_single, 1, false);
+        // Locked mode sends the undefined trap answer.
+        avm_shim_process_info_request(responder, requester->process_id,
+            ProcessInfoSingle, keys_single, 1, true);
+        avm_shim_drain_mailbox_signals(requester);
+        // Killed responder answers undefined.
+        context_update_flags(responder, ~NoFlags, Killed);
+        avm_shim_process_info_request(responder, requester->process_id,
+            ProcessInfoSingle, keys_single, 1, false);
+        context_update_flags(responder, Killed, NoFlags);
+        avm_shim_drain_mailbox_signals(requester);
+
+        // Trap answer updates registers and clears trap flags.
+        struct TermSignal trap_answer;
+        trap_answer.base.type = TrapAnswerSignal;
+        trap_answer.signal_term = term_from_int(321);
+        context_update_flags(responder, ~NoFlags, Trap | TrapCodeServer);
+        context_process_signal_trap_answer(responder, &trap_answer);
+        AVM_CTX_CHECK(responder->x[0] == term_from_int(321));
+        AVM_CTX_CHECK(context_get_flags(responder, Trap | TrapCodeServer) == 0);
+
+        // Group leader signal copies the term to the heap.
+        struct TermSignal leader_signal;
+        leader_signal.base.type = SetGroupLeaderSignal;
+        leader_signal.signal_term = term_from_local_process_id(77);
+        AVM_CTX_CHECK(context_process_signal_set_group_leader(responder, &leader_signal));
+        AVM_CTX_CHECK(responder->group_leader == term_from_local_process_id(77));
+    }
+
+    // Flush monitor: matching message after a non-matching one.
+    Context *flush_ctx = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(flush_ctx));
+    if (!IS_NULL_PTR(flush_ctx)) {
+        flush_ctx->leader = 1;
+        term ref55 = term_from_ref_ticks(55, &scratch);
+        term ref56 = term_from_ref_ticks(56, &scratch);
+        term m1 = term_alloc_tuple(5, &scratch);
+        term_put_tuple_element(m1, 0, term_nil());
+        term_put_tuple_element(m1, 1, ref56);
+        term_put_tuple_element(m1, 2, term_nil());
+        term_put_tuple_element(m1, 3, term_nil());
+        term_put_tuple_element(m1, 4, term_nil());
+        term m2 = term_alloc_tuple(5, &scratch);
+        term_put_tuple_element(m2, 0, term_nil());
+        term_put_tuple_element(m2, 1, ref55);
+        term_put_tuple_element(m2, 2, term_nil());
+        term_put_tuple_element(m2, 3, term_nil());
+        term_put_tuple_element(m2, 4, term_nil());
+        mailbox_send(flush_ctx, m1);
+        mailbox_send(flush_ctx, m2);
+        context_process_flush_monitor_signal(flush_ctx, 55, false);
+        AVM_CTX_CHECK(flush_ctx->x[0] == TRUE_ATOM);
+        context_process_flush_monitor_signal(flush_ctx, 55, true);
+        AVM_CTX_CHECK(flush_ctx->x[0] == FALSE_ATOM);
+    }
+
+    // Link exit and remote connection down signals.
+    Context *link_ctx = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(link_ctx));
+    if (!IS_NULL_PTR(link_ctx)) {
+        link_ctx->leader = 1;
+        term target_pid = term_from_local_process_id(301);
+        term exit_tuple = term_alloc_tuple(3, &scratch);
+        term_put_tuple_element(exit_tuple, 0, EXIT_ATOM);
+        term_put_tuple_element(exit_tuple, 1, target_pid);
+        term_put_tuple_element(exit_tuple, 2, BADARG_ATOM);
+        context_add_monitor(link_ctx, monitor_link_new(target_pid));
+        struct TermSignal sig;
+        sig.base.type = LinkExitSignal;
+        sig.signal_term = exit_tuple;
+        AVM_CTX_CHECK(!context_process_link_exit_signal(link_ctx, &sig));
+        AVM_CTX_CHECK(context_get_flags(link_ctx, Killed) != 0);
+        context_update_flags(link_ctx, Killed, NoFlags);
+        link_ctx->trap_exit = true;
+        context_add_monitor(link_ctx, monitor_link_new(target_pid));
+        AVM_CTX_CHECK(context_process_link_exit_signal(link_ctx, &sig));
+        // Inactive link: signal is ignored.
+        avm_shim_clear_monitors(link_ctx);
+        uint64_t unlink_id = 0;
+        context_add_monitor(link_ctx, monitor_link_new(target_pid));
+        AVM_CTX_CHECK(context_set_unlink_id(link_ctx, target_pid, &unlink_id));
+        AVM_CTX_CHECK(!context_process_link_exit_signal(link_ctx, &sig));
+        // No link left.
+        AVM_CTX_CHECK(!context_process_link_exit_signal(link_ctx, &sig));
+
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term remote_pid = term_make_external_process_id(node, 7, 8, 9, &scratch);
+        struct LinkRemoteMonitor *remote_link
+            = (struct LinkRemoteMonitor *) monitor_link_new(remote_pid);
+        remote_link->connection_id = 77;
+        context_add_monitor(link_ctx, &remote_link->monitor);
+        AVM_CTX_CHECK(context_process_dist_connection_down_signal(link_ctx, 77));
+        AVM_CTX_CHECK(!context_process_dist_connection_down_signal(link_ctx, 77));
+        remote_link = (struct LinkRemoteMonitor *) monitor_link_new(remote_pid);
+        remote_link->connection_id = 78;
+        remote_link->unlink_id = 5;
+        context_add_monitor(link_ctx, &remote_link->monitor);
+        AVM_CTX_CHECK(!context_process_dist_connection_down_signal(link_ctx, 78));
+    }
+
+    // Alias message signal handling.
+    Context *alias_ctx = context_new(glb);
+    Context *alias_target = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(alias_ctx) && !IS_NULL_PTR(alias_target));
+    if (!IS_NULL_PTR(alias_ctx) && !IS_NULL_PTR(alias_target)) {
+        alias_ctx->leader = 1;
+        alias_target->leader = 1;
+        term ref = term_from_ref_ticks(70, &scratch);
+        term payload = term_from_int(444);
+        term signal_term = term_alloc_tuple(2, &scratch);
+        term_put_tuple_element(signal_term, 0, ref);
+        term_put_tuple_element(signal_term, 1, payload);
+        struct TermSignal alias_signal;
+        alias_signal.base.type = AliasMessageSignal;
+        alias_signal.signal_term = signal_term;
+        AVM_CTX_CHECK(term_is_invalid_term(
+            context_process_alias_message_signal(alias_ctx, &alias_signal)));
+        // reply_demonitor alias: removes monitor and sends demonitor to target.
+        context_add_monitor(alias_ctx, monitor_alias_new(70, ContextMonitorAliasReplyDemonitor));
+        context_add_monitor(alias_ctx, monitor_new(
+            term_from_local_process_id(alias_target->process_id), 70,
+            CONTEXT_MONITOR_MONITORING_LOCAL));
+        AVM_CTX_CHECK(context_process_alias_message_signal(alias_ctx, &alias_signal) == payload);
+        avm_shim_drain_mailbox_signals(alias_target);
+        // reply_demonitor with a missing monitored target.
+        term ref71 = term_from_ref_ticks(71, &scratch);
+        term signal_term71 = term_alloc_tuple(2, &scratch);
+        term_put_tuple_element(signal_term71, 0, ref71);
+        term_put_tuple_element(signal_term71, 1, payload);
+        struct TermSignal alias_signal71 = { .base.type = AliasMessageSignal, .signal_term = signal_term71 };
+        context_add_monitor(alias_ctx, monitor_alias_new(71, ContextMonitorAliasReplyDemonitor));
+        context_add_monitor(alias_ctx, monitor_new(
+            term_from_local_process_id(999999), 71, CONTEXT_MONITOR_MONITORING_LOCAL));
+        AVM_CTX_CHECK(context_process_alias_message_signal(alias_ctx, &alias_signal71) == payload);
+        // Explicit unalias alias is left untouched by an alias message.
+        term ref72 = term_from_ref_ticks(72, &scratch);
+        term signal_term72 = term_alloc_tuple(2, &scratch);
+        term_put_tuple_element(signal_term72, 0, ref72);
+        term_put_tuple_element(signal_term72, 1, payload);
+        struct TermSignal alias_signal72 = { .base.type = AliasMessageSignal, .signal_term = signal_term72 };
+        context_add_monitor(alias_ctx, monitor_alias_new(72, ContextMonitorAliasExplicitUnalias));
+        AVM_CTX_CHECK(context_process_alias_message_signal(alias_ctx, &alias_signal72) == payload);
+        // Acknowledge unlink with matching and non-matching links.
+        term target_pid = term_from_local_process_id(alias_target->process_id);
+        context_add_monitor(alias_ctx, monitor_link_new(target_pid));
+        context_ack_unlink(alias_ctx, target_pid, 123, false);
+        context_unlink_ack(alias_ctx, target_pid, 123);
+        avm_shim_drain_mailbox_signals(alias_target);
+        // Local link ack now has an inactive/unmatched link.
+        context_unlink_ack(alias_ctx, target_pid, 999);
+    }
+
+    // Monitor deduplication and destruction paths.
+    Context *mon_ctx = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(mon_ctx));
+    if (!IS_NULL_PTR(mon_ctx)) {
+        mon_ctx->leader = 1;
+        term p50 = term_from_local_process_id(50);
+        term p51 = term_from_local_process_id(51);
+        term p52 = term_from_local_process_id(52);
+        term atom_a = globalcontext_make_atom(glb, ATOM_STR("\x1", "a"));
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term remote_pid = term_make_external_process_id(node, 1, 2, 3, &scratch);
+
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_link_new(p50)));
+        AVM_CTX_CHECK(!context_add_monitor(mon_ctx, monitor_link_new(p50)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_new(p51, 31, CONTEXT_MONITOR_MONITORING_LOCAL)));
+        AVM_CTX_CHECK(!context_add_monitor(mon_ctx, monitor_new(p51, 31, CONTEXT_MONITOR_MONITORING_LOCAL)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_new(p52, 32, CONTEXT_MONITOR_MONITORED_LOCAL)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_new(p52, 33, CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_registeredname_monitor_new(51, atom_a, 34)));
+        AVM_CTX_CHECK(!context_add_monitor(mon_ctx, monitor_registeredname_monitor_new(51, atom_a, 34)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_registeredname_monitor_new(53, atom_a, 35)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_alias_new(36, ContextMonitorAliasDemonitor)));
+        AVM_CTX_CHECK(!context_add_monitor(mon_ctx, monitor_alias_new(36, ContextMonitorAliasDemonitor)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_alias_new(36, ContextMonitorAliasReplyDemonitor)));
+        AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_link_new(remote_pid)));
+        AVM_CTX_CHECK(!context_add_monitor(mon_ctx, monitor_link_new(remote_pid)));
+        if (!IS_NULL_PTR(resource)) {
+            AVM_CTX_CHECK(context_add_monitor(mon_ctx, monitor_resource_monitor_new(resource, 37)));
+            AVM_CTX_CHECK(!context_add_monitor(mon_ctx, monitor_resource_monitor_new(resource, 37)));
+        }
+        // Remove one monitor of each kind by ref.
+        context_demonitor(mon_ctx, 31);
+        context_demonitor(mon_ctx, 32);
+        context_demonitor(mon_ctx, 33);
+        context_demonitor(mon_ctx, 34);
+        context_demonitor(mon_ctx, 35);
+        context_demonitor(mon_ctx, 36);
+        if (!IS_NULL_PTR(resource)) {
+            context_demonitor(mon_ctx, 37);
+        }
+        context_demonitor(mon_ctx, 999);
+        // Find monitor pid for existing and missing refs.
+        bool is_monitoring = false;
+        term pid = context_get_monitor_pid(mon_ctx, 31, &is_monitoring);
+        AVM_CTX_CHECK(term_is_invalid_term(pid) && !is_monitoring);
+        context_add_monitor(mon_ctx, monitor_new(p51, 38, CONTEXT_MONITOR_MONITORING_LOCAL));
+        pid = context_get_monitor_pid(mon_ctx, 38, &is_monitoring);
+        AVM_CTX_CHECK(pid == p51 && is_monitoring);
+        context_add_monitor(mon_ctx, monitor_new(p51, 39, CONTEXT_MONITOR_MONITORED_LOCAL));
+        pid = context_get_monitor_pid(mon_ctx, 39, &is_monitoring);
+        AVM_CTX_CHECK(pid == p51 && !is_monitoring);
+        context_add_monitor(mon_ctx, monitor_new(p51, 40, CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS));
+        pid = context_get_monitor_pid(mon_ctx, 40, &is_monitoring);
+        AVM_CTX_CHECK(pid == p51 && !is_monitoring);
+        avm_shim_clear_monitors(mon_ctx);
+    }
+
+    // Alias saturation and unalias.
+    Context *sat_ctx = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(sat_ctx));
+    if (!IS_NULL_PTR(sat_ctx)) {
+        sat_ctx->leader = 1;
+        struct Monitor *alias = monitor_alias_new(61, ContextMonitorAliasExplicitUnalias);
+        context_add_monitor(sat_ctx, alias);
+        sat_ctx->active_alias_count = 0xFF;
+        context_unalias(sat_ctx, (struct MonitorAlias *) alias);
+        AVM_CTX_CHECK(sat_ctx->active_alias_count == 0);
+        alias = monitor_alias_new(62, ContextMonitorAliasExplicitUnalias);
+        context_add_monitor(sat_ctx, alias);
+        sat_ctx->active_alias_count = 1;
+        context_unalias(sat_ctx, (struct MonitorAlias *) alias);
+        AVM_CTX_CHECK(sat_ctx->active_alias_count == 0);
+    }
+
+    // Code server resume signal for emulated code.
+    Context *cs_ctx = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(cs_ctx));
+    if (!IS_NULL_PTR(cs_ctx)) {
+        cs_ctx->leader = 1;
+        cs_ctx->saved_module = mod;
+        cs_ctx->saved_function_ptr = (NativeContinuation) (uintptr_t) 1;
+        cs_ctx->cp = module_address(mod->module_index, 0);
+        AVM_CTX_CHECK(!context_process_code_server_resume_signal(cs_ctx));
+        context_update_flags(cs_ctx, ~NoFlags, Trap | TrapCodeServer);
+        AVM_CTX_CHECK(context_process_code_server_resume_signal(cs_ctx));
+        AVM_CTX_CHECK(context_get_flags(cs_ctx, Trap | TrapCodeServer) == 0);
+        AVM_CTX_CHECK(!context_process_code_server_resume_signal(cs_ctx));
+    }
+
+    // context_destroy processes queued signals in its mailbox.
+    Context *dying = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(dying));
+    if (!IS_NULL_PTR(dying)) {
+        dying->leader = 1;
+        process_info_key_t key = ProcessInfoKeyMessageQueueLen;
+        AVM_CTX_CHECK(mailbox_send_process_info_request_signal(dying, 1,
+            ProcessInfoSingle, &key, 1));
+        mailbox_send_term_signal(dying, SetGroupLeaderSignal, term_from_local_process_id(88));
+        mailbox_send_monitor_signal(dying, MonitorSignal, monitor_link_new(term_from_local_process_id(89)));
+        mailbox_send_immediate_ref_signal(dying, UnlinkIDSignal, term_from_local_process_id(1), 12);
+        mailbox_send_immediate_ref_signal(dying, UnlinkIDAckSignal, term_from_local_process_id(1), 12);
+        mailbox_send_ref_signal(dying, DemonitorSignal, 33);
+        mailbox_send_ref_signal(dying, DistConnectionDownSignal, 55);
+        mailbox_send_immediate_signal(dying, TrapExceptionSignal, OUT_OF_MEMORY_ATOM);
+        mailbox_send_empty_body_signal(dying, CodeServerResumeSignal);
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term remote_pid = term_make_external_process_id(node, 1, 2, 3, &scratch);
+        term unlink_id_term = term_make_maybe_boxed_int64(123, &scratch);
+        term unlink_pair = term_alloc_tuple(2, &scratch);
+        term_put_tuple_element(unlink_pair, 0, unlink_id_term);
+        term_put_tuple_element(unlink_pair, 1, remote_pid);
+        mailbox_send_term_signal(dying, UnlinkRemoteIDSignal, unlink_pair);
+        mailbox_send_term_signal(dying, UnlinkRemoteIDAckSignal, unlink_pair);
+        context_destroy(dying);
+    }
+
+    // Monitor termination paths when a context with monitors is destroyed.
+    Context *term_target = context_new(glb);
+    AVM_CTX_CHECK(!IS_NULL_PTR(term_target));
+    if (!IS_NULL_PTR(term_target)) {
+        term_target->leader = 1;
+        term t_pid = term_from_local_process_id(term_target->process_id);
+        term node = globalcontext_make_atom(glb, ATOM_STR("\x6", "remote"));
+        term remote_pid = term_make_external_process_id(node, 1, 2, 3, &scratch);
+
+        Context *term_ctx = context_new(glb);
+        AVM_CTX_CHECK(!IS_NULL_PTR(term_ctx));
+        if (!IS_NULL_PTR(term_ctx)) {
+            term_ctx->leader = 1;
+            context_add_monitor(term_ctx, monitor_new(t_pid, 81, CONTEXT_MONITOR_MONITORING_LOCAL));
+            context_add_monitor(term_ctx, monitor_new(
+                term_from_local_process_id(999999), 82, CONTEXT_MONITOR_MONITORING_LOCAL));
+            context_add_monitor(term_ctx, monitor_registeredname_monitor_new(
+                term_target->process_id, globalcontext_make_atom(glb, ATOM_STR("\x4", "name")), 83));
+            context_add_monitor(term_ctx, monitor_registeredname_monitor_new(999999,
+                globalcontext_make_atom(glb, ATOM_STR("\x4", "name")), 84));
+            context_add_monitor(term_ctx, monitor_link_new(t_pid));
+            struct Monitor *inactive_link = monitor_link_new(t_pid);
+            ((struct LinkLocalMonitor *) inactive_link)->unlink_id = 55;
+            context_add_monitor(term_ctx, inactive_link);
+            context_add_monitor(term_ctx, monitor_link_new(term_from_local_process_id(999999)));
+            context_add_monitor(term_ctx, monitor_new(t_pid, 85, CONTEXT_MONITOR_MONITORED_LOCAL));
+            context_add_monitor(term_ctx, monitor_new(t_pid, 86, CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS));
+            // Remote links: first one initializes the remaining list.
+            struct LinkRemoteMonitor *remote_link
+                = (struct LinkRemoteMonitor *) monitor_link_new(remote_pid);
+            remote_link->unlink_id = 5;
+            context_add_monitor(term_ctx, &remote_link->monitor);
+            if (!IS_NULL_PTR(resource)) {
+                context_add_monitor(term_ctx, monitor_resource_monitor_new(resource, 87));
+                context_add_monitor(term_ctx, monitor_resource_monitor_new(resource, 88));
+            }
+            struct Monitor *alias = monitor_alias_new(89, ContextMonitorAliasExplicitUnalias);
+            context_add_monitor(term_ctx, alias);
+            term_ctx->active_alias_count = 0xFF;
+            context_destroy(term_ctx);
+        }
+        avm_shim_drain_mailbox_signals(term_target);
+
+        // Port variant covers term_pid_or_port_from_context and port DOWN tuple.
+        Context *port_ctx = context_new(glb);
+        AVM_CTX_CHECK(!IS_NULL_PTR(port_ctx));
+        if (!IS_NULL_PTR(port_ctx)) {
+            port_ctx->leader = 1;
+            port_ctx->native_handler = avm_shim_dummy_native_handler;
+            context_add_monitor(port_ctx, monitor_new(t_pid, 90, CONTEXT_MONITOR_MONITORED_LOCAL));
+            context_destroy(port_ctx);
+        }
+        avm_shim_drain_mailbox_signals(term_target);
+    }
+
+    if (!IS_NULL_PTR(requester)) {
+        avm_shim_drain_mailbox_signals(requester);
+        context_destroy(requester);
+    }
+    if (!IS_NULL_PTR(responder)) {
+        context_destroy(responder);
+    }
+    if (!IS_NULL_PTR(alias_target)) {
+        context_destroy(alias_target);
+    }
+    if (!IS_NULL_PTR(target)) {
+        avm_shim_drain_mailbox_signals(target);
+        context_destroy(target);
+    }
+    if (!IS_NULL_PTR(pi)) {
+        context_destroy(pi);
+    }
+    if (!IS_NULL_PTR(flush_ctx)) {
+        context_destroy(flush_ctx);
+    }
+    if (!IS_NULL_PTR(link_ctx)) {
+        avm_shim_drain_mailbox_signals(link_ctx);
+        context_destroy(link_ctx);
+    }
+    if (!IS_NULL_PTR(alias_ctx)) {
+        avm_shim_clear_monitors(alias_ctx);
+        context_destroy(alias_ctx);
+    }
+    if (!IS_NULL_PTR(mon_ctx)) {
+        context_destroy(mon_ctx);
+    }
+    if (!IS_NULL_PTR(sat_ctx)) {
+        context_destroy(sat_ctx);
+    }
+    if (!IS_NULL_PTR(cs_ctx)) {
+        context_destroy(cs_ctx);
+    }
+    if (!IS_NULL_PTR(resource)) {
+        enif_release_resource(resource);
+    }
+#undef AVM_CTX_CHECK
+    memory_destroy_heap(&scratch, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+// Direct calls to interop helpers that are not reached by the descriptor ops.
+bool avm_shim_interop_direct_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 1024) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+#define AVM_INTEROP_CHECK(cond)                                                          \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            fprintf(stderr, "interop direct check failed at %d: %s\n", __LINE__, #cond); \
+            ok = false;                                                                  \
+        }                                                                                \
+    } while (0)
+    bool ok = true;
+    term atom = globalcontext_make_atom(glb, ATOM_STR("\x5", "hello"));
+    char *atom_str = interop_atom_to_string(ctx, atom);
+    AVM_INTEROP_CHECK(atom_str != NULL && strcmp(atom_str, "hello") == 0);
+    free(atom_str);
+    term invalid_atom = term_from_atom_index((atom_index_t) (atom_table_count(glb->atom_table) + 5));
+    AVM_INTEROP_CHECK(interop_atom_to_string(ctx, invalid_atom) == NULL);
+
+    term chars = interop_chars_to_list("abc", 3, &heap);
+    AVM_INTEROP_CHECK(term_is_nonempty_list(chars) && term_to_int(term_get_list_head(chars)) == 'a');
+    AVM_INTEROP_CHECK(term_is_nil(interop_chars_to_list("", 0, &heap)));
+
+    term map = term_alloc_map(2, &heap);
+    term key = globalcontext_make_atom(glb, ATOM_STR("\x1", "k"));
+    term val = term_from_int(42);
+    term_set_map_assoc(map, 0, key, val);
+    term_set_map_assoc(map, 1, term_from_int(7), term_from_int(8));
+    AVM_INTEROP_CHECK(interop_map_get_value(glb, map, key) == val);
+    AVM_INTEROP_CHECK(interop_map_get_value(glb, map, term_from_int(99)) == term_nil());
+
+    static const AtomStringIntPair table[] = {
+        { ATOM_STR("\x1", "a"), 1 },
+        SELECT_INT_DEFAULT(7)
+    };
+    AVM_INTEROP_CHECK(!term_is_invalid_term(interop_atom_term_select_atom(table, 1, glb)));
+    AVM_INTEROP_CHECK(term_is_invalid_term(interop_atom_term_select_atom(table, 3, glb)));
+
+    // interop_term_to_string delegates lists to interop_iolist_to_string and
+    // reports invalid iodata through its ok flag.
+    term bad_iolist = term_list_prepend(term_from_int(300), term_nil(), &heap);
+    int ok_flag = 1;
+    AVM_INTEROP_CHECK(interop_term_to_string(bad_iolist, &ok_flag) == NULL && ok_flag == 0);
+    term good_iolist = term_list_prepend(term_from_int('x'), term_nil(), &heap);
+    char *list_str = interop_term_to_string(good_iolist, &ok_flag);
+    AVM_INTEROP_CHECK(list_str != NULL && ok_flag == 1 && strcmp(list_str, "x") == 0);
+    free(list_str);
+#undef AVM_INTEROP_CHECK
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);

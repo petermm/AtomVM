@@ -661,6 +661,13 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_term_inline_helpers_run() -> bool;
+        pub fn avm_shim_interop_direct_run() -> bool;
+        pub fn avm_shim_context_dump_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_context_extra_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_term_extra_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_ets_multimap_extra_run() -> bool;
+        pub fn avm_shim_resources_extra_run() -> bool;
+        pub fn avm_shim_stacktrace_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_term_query_run(
             ops: *const u8,
             ops_len: usize,
