@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+
+name: STM32F407 Discovery
+
+on:
+  push:
+    branches: [feature/stm32f407-discovery]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  discovery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: lwip-tcpip/lwip
+          ref: 77dcd25a72509eb83f72b033d219b1d40cd8eb95 # 2.2.1
+          path: build/lwip
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '28'
+          elixir-version: '1.19'
+          rebar3-version: '3.25.1'
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gperf meson libmbedtls-dev zlib1g-dev
+          cd "$RUNNER_TEMP"
+          toolchain=arm-gnu-toolchain-15.2.rel1-x86_64-arm-none-eabi
+          curl -fsSL --retry 3 -o "$toolchain.tar.xz" "https://developer.arm.com/-/media/Files/downloads/gnu/15.2.rel1/binrel/$toolchain.tar.xz"
+          echo "597893282ac8c6ab1a4073977f2362990184599643b4c5ee34870a8215783a16  $toolchain.tar.xz" | sha256sum -c -
+          tar -xf "$toolchain.tar.xz"
+          echo "$RUNNER_TEMP/$toolchain/bin" >> "$GITHUB_PATH"
+
+      - name: Build firmware with SDIO and Ethernet
+        run: |
+          cmake -S src/platforms/stm32 -B build/f407 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/arm-toolchain.cmake -DDEVICE=stm32f407vgt6 \
+            -DAVM_DISABLE_JIT=ON -DAVM_STM32_DISCOVERY=ON -DLWIP_DIR="$PWD/build/lwip" \
+            -DCMAKE_C_FLAGS=-Wno-error=array-bounds
+          cmake --build build/f407
+
+      - name: Build matching libraries, MultiBlink and probes
+        run: |
+          cmake -S . -B build/host -G Ninja -DAVM_DISABLE_JIT=ON
+          cmake --build build/host --target MultiBlink discovery_io discovery_sockets
+
+      - name: Package and check flash partitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=build/discovery
+          mkdir -p "$out/licenses"
+          cp build/f407/AtomVM-stm32f407vgt6.{bin,elf} "$out/"
+          cp build/host/libs/{avm_stm32/src/avm_stm32,estdlib/src/estdlib,eavmlib/src/eavmlib,exavmlib/lib/exavmlib}.avm "$out/"
+          cp build/host/examples/elixir/stm32/MultiBlink.avm "$out/"
+          cp build/host/src/platforms/stm32/tests/test_erl_sources/discovery_{io,sockets}.avm "$out/"
+          cp src/platforms/stm32/DISCOVERY.md "$out/"
+          cp LICENSE "$out/licenses/AtomVM.txt"
+          cp build/lwip/COPYING "$out/licenses/lwIP.txt"
+          deps=build/f407/_deps
+          cp "$deps/hal_driver-src/LICENSE.md" "$out/licenses/HAL.md"
+          cp "$deps/cmsis_device-src/LICENSE.md" "$out/licenses/CMSIS-device.md"
+          cp "$deps/mbedtls-src/LICENSE" "$out/licenses/MbedTLS.txt"
+          cp "$deps/picolibc/src/picolibc/COPYING.picolibc" "$out/licenses/picolibc.txt"
+          git rev-parse HEAD > "$out/REVISION"
+          cd "$out"
+          for image in AtomVM-stm32f407vgt6.bin MultiBlink.avm discovery_io.avm discovery_sockets.avm; do
+            bytes=$(wc -c < "$image")
+            echo "$image: $bytes / 524288 bytes"
+            if (( bytes == 0 || bytes > 524288 )); then
+              echo "::error::$image must fit in a 512 KiB flash partition"
+              exit 1
+            fi
+          done
+          sha256sum ./*.{bin,elf,avm,md} REVISION licenses/* > SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AtomVM-stm32f407-discovery-${{ github.sha }}
+          path: build/discovery/
+          if-no-files-found: error

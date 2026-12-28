@@ -4,6 +4,17 @@ The STM32F407VGT6 has SDIO and an Ethernet MAC. The Discovery board needs
 external hardware for both. These drivers use the fixed wiring below and are
 off by default. They have been tested with ESP Online Tester, not on hardware.
 
+## Download a build
+
+Pushes to `feature/stm32f407-discovery` run **STM32F407 Discovery** in GitHub
+Actions. Open a successful run and download `AtomVM-stm32f407-discovery-<commit>`
+under **Artifacts**. Extract the ZIP and run `sha256sum -c SHA256SUMS` there.
+Use `AtomVM-stm32f407vgt6.bin` at flash offset 0 and **one** application at
+`0x80000`. Start with `MultiBlink.avm` for the onboard LEDs. The `discovery_*`
+applications are probes, not general demos. The other AVMs are libraries for
+packing applications, and the ELF contains debug symbols. CI checks partition
+sizes but does not run the accessory probes.
+
 ## Build
 
 With the normal AtomVM host and STM32 build prerequisites installed, run
