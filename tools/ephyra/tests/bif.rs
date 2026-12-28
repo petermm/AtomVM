@@ -9796,3 +9796,322 @@ fn crypto_hash_init_reports_out_of_memory() {
         other => panic!("expected out_of_memory, got {other:?}"),
     }
 }
+
+#[test]
+fn crypto_operations_report_out_of_memory_when_heap_cannot_grow() {
+    let bin = |bytes: &[u8]| BifArg::Term(CompareTerm::Binary(bytes.to_vec()));
+    let key16 = || bin(&[0u8; 16]);
+    let data16 = || bin(&[0u8; 16]);
+    let iv16 = || bin(&[0u8; 16]);
+    let key_list = CompareTerm::List(
+        vec![
+            CompareTerm::Binary(vec![1u8; 32]),
+            CompareTerm::Atom(b"secp256r1".to_vec()),
+        ],
+        Box::new(CompareTerm::Nil),
+    );
+    let make = |name: &str, args: Vec<BifArg>| {
+        let mut call = BifCall::new(name, args);
+        call.deny_growth = true;
+        call
+    };
+    let calls = vec![
+        make("crypto:hash/2", vec![BifArg::atom(b"sha256"), bin(b"abc")]),
+        make(
+            "crypto:crypto_one_time_aead/6",
+            vec![
+                BifArg::atom(b"aes_128_gcm"),
+                key16(),
+                bin(&[0u8; 12]),
+                bin(b"data"),
+                bin(b"aad"),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        make(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"ecdh"), BifArg::atom(b"secp256r1")],
+        ),
+        make(
+            "crypto:sign/4",
+            vec![
+                BifArg::atom(b"ecdsa"),
+                BifArg::atom(b"sha256"),
+                bin(b"data"),
+                BifArg::Term(key_list),
+            ],
+        ),
+        make(
+            "crypto:mac/4",
+            vec![
+                BifArg::atom(b"hmac"),
+                BifArg::atom(b"sha256"),
+                key16(),
+                bin(b"data"),
+            ],
+        ),
+        make(
+            "crypto:mac_init/3",
+            vec![
+                BifArg::atom(b"hmac"),
+                BifArg::atom(b"sha256"),
+                key16(),
+            ],
+        ),
+        make("crypto:hash_init/1", vec![BifArg::atom(b"sha256")]),
+        make(
+            "crypto:crypto_init/4",
+            vec![
+                BifArg::atom(b"aes_128_cbc"),
+                key16(),
+                iv16(),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        make(
+            "crypto:pbkdf2_hmac/5",
+            vec![
+                BifArg::atom(b"sha256"),
+                bin(b"pass"),
+                bin(b"salt"),
+                int(1),
+                int(16),
+            ],
+        ),
+        make("crypto:strong_rand_bytes/1", vec![int(8)]),
+        make(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                key16(),
+                data16(),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        make(
+            "crypto:crypto_one_time/5",
+            vec![
+                BifArg::atom(b"aes_128_cbc"),
+                key16(),
+                iv16(),
+                data16(),
+                BifArg::atom(b"true"),
+            ],
+        ),
+    ];
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+    let mut problems = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                if parse_compare_desc(class) != Some(atom("error")) {
+                    problems.push(format!("call {index}: wrong class"));
+                }
+                let reason = parse_compare_desc(reason);
+                if !(matches!(&reason, Some(CompareTerm::Tuple(items)) if items.len() == 2 && items[1] == atom("out_of_memory"))
+                    || reason == Some(atom("out_of_memory")))
+                {
+                    problems.push(format!("call {index}: unexpected reason {reason:?}"));
+                }
+            }
+            other => problems.push(format!("call {index}: expected out_of_memory, got {other:?}")),
+        }
+        // The AEAD out-of-memory path may retain PSA allocations; the test
+        // asserts the OOM outcome rather than leak freedom here.
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn boxed_integer_and_float_edge_paths() {
+    let big = |exp| BifArg::Big(Big::power_of_two(exp, 0));
+    let big_neg = |exp| BifArg::Big(Big::power_of_two(exp, 0).negate());
+    let imin = || BifArg::Term(CompareTerm::Int(i64::MIN));
+    let boxed = || BifArg::Term(CompareTerm::Int(1i64 << 60));
+    let boxed_neg = || BifArg::Term(CompareTerm::Int(-(1i64 << 60)));
+    let f = |value: f64| BifArg::Term(CompareTerm::Float(value.to_bits()));
+    let inf = || f(f64::INFINITY);
+    let bad = || BifArg::atom(b"bad");
+    let calls = vec![
+        // Addition boxed / float / bigint / badarith.
+        BifCall::new("erlang:+/2", vec![boxed(), boxed()]),
+        BifCall::new("erlang:+/2", vec![boxed(), int(1)]),
+        BifCall::new("erlang:+/2", vec![imin(), int(-1)]),
+        BifCall::new("erlang:+/2", vec![big(64), big(64)]),
+        BifCall::new("erlang:+/2", vec![boxed(), f(1.5)]),
+        BifCall::new("erlang:+/2", vec![inf(), int(1)]),
+        BifCall::new("erlang:+/2", vec![bad(), int(1)]),
+        // Subtraction.
+        BifCall::new("erlang:-/2", vec![boxed(), boxed()]),
+        BifCall::new("erlang:-/2", vec![imin(), int(1)]),
+        BifCall::new("erlang:-/2", vec![big(64), int(1i64 << 32)]),
+        BifCall::new("erlang:-/2", vec![boxed(), f(1.5)]),
+        BifCall::new("erlang:-/2", vec![f(f64::NEG_INFINITY), int(1)]),
+        BifCall::new("erlang:-/2", vec![int(1), bad()]),
+        // Multiplication.
+        BifCall::new("erlang:*/2", vec![boxed(), int(8)]),
+        BifCall::new("erlang:*/2", vec![boxed(), boxed_neg()]),
+        BifCall::new("erlang:*/2", vec![big(64), big(64)]),
+        BifCall::new("erlang:*/2", vec![boxed(), f(1.5)]),
+        BifCall::new("erlang:*/2", vec![inf(), int(0)]),
+        BifCall::new("erlang:*/2", vec![int(1), bad()]),
+        // Division boxed / bigint / errors.
+        BifCall::new("erlang:div/2", vec![imin(), int(-1)]),
+        BifCall::new("erlang:div/2", vec![boxed(), int(0)]),
+        BifCall::new("erlang:div/2", vec![boxed(), boxed()]),
+        BifCall::new("erlang:div/2", vec![big_neg(64), big(64)]),
+        BifCall::new("erlang:div/2", vec![big(64), big(65)]),
+        BifCall::new("erlang:div/2", vec![big(70), int(3)]),
+        BifCall::new("erlang:div/2", vec![boxed(), f(1.0)]),
+        BifCall::new("erlang:div/2", vec![bad(), int(1)]),
+        // Remainder.
+        BifCall::new("erlang:rem/2", vec![boxed(), int(-1)]),
+        BifCall::new("erlang:rem/2", vec![boxed(), int(0)]),
+        BifCall::new("erlang:rem/2", vec![boxed(), boxed()]),
+        BifCall::new("erlang:rem/2", vec![big(64), big(64)]),
+        BifCall::new("erlang:rem/2", vec![big(64), big(70)]),
+        BifCall::new("erlang:rem/2", vec![big(70), int(3)]),
+        BifCall::new("erlang:rem/2", vec![bad(), int(1)]),
+        BifCall::new("erlang:rem/2", vec![int(1), bad()]),
+        // Unary negation.
+        BifCall::new("erlang:-/1", vec![boxed()]),
+        BifCall::new("erlang:-/1", vec![imin()]),
+        BifCall::new("erlang:-/1", vec![big(64)]),
+        BifCall::new("erlang:-/1", vec![f(1.5)]),
+        BifCall::new("erlang:-/1", vec![bad()]),
+        // Absolute value.
+        BifCall::new("erlang:abs/1", vec![boxed()]),
+        BifCall::new("erlang:abs/1", vec![boxed_neg()]),
+        BifCall::new("erlang:abs/1", vec![imin()]),
+        BifCall::new("erlang:abs/1", vec![big_neg(64)]),
+        BifCall::new("erlang:abs/1", vec![big(64)]),
+        BifCall::new("erlang:abs/1", vec![f(-1.5)]),
+        BifCall::new("erlang:abs/1", vec![bad()]),
+        // Bitwise operations on boxed and bigint values.
+        BifCall::new("erlang:bnot/1", vec![boxed()]),
+        BifCall::new("erlang:bnot/1", vec![imin()]),
+        BifCall::new("erlang:bnot/1", vec![big(64)]),
+        BifCall::new("erlang:bnot/1", vec![bad()]),
+        BifCall::new("erlang:band/2", vec![boxed(), int(1)]),
+        BifCall::new("erlang:bor/2", vec![boxed(), boxed()]),
+        BifCall::new("erlang:bxor/2", vec![big(64), int(1)]),
+        BifCall::new("erlang:bsl/2", vec![boxed(), int(1)]),
+        BifCall::new("erlang:bsl/2", vec![big(64), int(-1)]),
+        BifCall::new("erlang:bsr/2", vec![boxed(), int(1)]),
+        BifCall::new("erlang:bsr/2", vec![big_neg(64), int(1)]),
+        // Float conversions and float to integer helpers.
+        BifCall::new("erlang:float/1", vec![boxed()]),
+        BifCall::new("erlang:float/1", vec![big(200)]),
+        BifCall::new("erlang:float/1", vec![f(1.5)]),
+        BifCall::new("erlang:float/1", vec![bad()]),
+        BifCall::new("erlang:ceil/1", vec![f(1.5)]),
+        BifCall::new("erlang:ceil/1", vec![f(1e300)]),
+        BifCall::new("erlang:ceil/1", vec![bad()]),
+        BifCall::new("erlang:floor/1", vec![f(-1.5)]),
+        BifCall::new("erlang:floor/1", vec![f(-1e300)]),
+        BifCall::new("erlang:floor/1", vec![bad()]),
+        BifCall::new("erlang:round/1", vec![f(1.5)]),
+        BifCall::new("erlang:round/1", vec![f(f64::INFINITY)]),
+        BifCall::new("erlang:round/1", vec![bad()]),
+        BifCall::new("erlang:trunc/1", vec![f(-1.5)]),
+        BifCall::new("erlang:trunc/1", vec![f(f64::NAN)]),
+        BifCall::new("erlang:trunc/1", vec![bad()]),
+        // Float division errors.
+        BifCall::new("erlang://2", vec![int(1), int(0)]),
+        BifCall::new("erlang://2", vec![f(1.0), int(0)]),
+        BifCall::new("erlang://2", vec![f(f64::INFINITY), int(1)]),
+        BifCall::new("erlang://2", vec![bad(), int(1)]),
+        BifCall::new("erlang://2", vec![int(1), bad()]),
+        // Map badmap / badkey and is_function mismatches.
+        BifCall::new("erlang:is_map_key/2", vec![int(1), int(2)]),
+        BifCall::new("erlang:map_size/1", vec![int(2)]),
+        BifCall::new("erlang:map_get/2", vec![int(1), int(2)]),
+        BifCall::new(
+            "erlang:map_get/2",
+            vec![int(1), BifArg::Term(CompareTerm::Map(vec![]))],
+        ),
+        BifCall::new("erlang:is_function/2", vec![BifArg::Fun(2), int(2)]),
+        BifCall::new("erlang:is_function/2", vec![BifArg::Fun(2), int(3)]),
+        BifCall::new("erlang:is_function/2", vec![BifArg::Fun(1), int(-1)]),
+        BifCall::new("erlang:is_function/2", vec![BifArg::Fun(1), big(64)]),
+    ];
+    check(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+}
+
+#[test]
+fn bif_allocation_paths_report_out_of_memory() {
+    let boxed = || BifArg::Term(CompareTerm::Int(1i64 << 60));
+    let big = |exp| BifArg::Big(Big::power_of_two(exp, 0));
+    let big_neg = |exp| BifArg::Big(Big::power_of_two(exp, 0).negate());
+    let f = |value: f64| BifArg::Term(CompareTerm::Float(value.to_bits()));
+    let make = |name: &str, args: Vec<BifArg>| {
+        let mut call = BifCall::new(name, args);
+        call.deny_growth = true;
+        call
+    };
+    let calls = vec![
+        make("erlang:+/2", vec![boxed(), boxed()]),
+        make("erlang:*/2", vec![boxed(), int(8)]),
+        make("erlang:+/2", vec![f(1.5), f(2.5)]),
+        make("erlang:-/2", vec![f(1.5), f(1.0)]),
+        make("erlang:*/2", vec![f(1.5), f(2.0)]),
+        make("erlang://2", vec![f(1.5), f(2.0)]),
+        make("erlang:-/1", vec![f(1.5)]),
+        make("erlang:abs/1", vec![f(-1.5)]),
+        make("erlang:float/1", vec![int(1)]),
+        make(
+            "erlang:binary_part/3",
+            vec![BifArg::Term(CompareTerm::Binary(b"abcd".to_vec())), int(0), int(2)],
+        ),
+        make("erlang:is_map_key/2", vec![int(1), int(2)]),
+        make("erlang:map_size/1", vec![int(2)]),
+        make("erlang:map_get/2", vec![int(1), int(2)]),
+        make(
+            "erlang:map_get/2",
+            vec![int(1), BifArg::Term(CompareTerm::Map(vec![]))],
+        ),
+        make("erlang:bnot/1", vec![boxed()]),
+        make("erlang:-/1", vec![boxed()]),
+        make("erlang:abs/1", vec![BifArg::Term(CompareTerm::Int(-(1i64 << 60)))]),
+        make("erlang:bsl/2", vec![boxed(), int(1)]),
+        make("erlang:band/2", vec![boxed(), boxed()]),
+        make("erlang:bor/2", vec![boxed(), boxed()]),
+        make("erlang:bxor/2", vec![boxed(), int(1)]),
+        make("erlang:bnot/1", vec![big(64)]),
+        make("erlang:abs/1", vec![big_neg(64)]),
+        make("erlang:floor/1", vec![f(1e20)]),
+        make("erlang:round/1", vec![f(1e20)]),
+        make("erlang:trunc/1", vec![f(1e20)]),
+        make("erlang:ceil/1", vec![f(1e20)]),
+        make("erlang:bsl/2", vec![big(64), int(64)]),
+        make("erlang:bsr/2", vec![big(64), int(1)]),
+    ];
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+    let mut problems = Vec::new();
+    for (index, result) in results.iter().enumerate() {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                if parse_compare_desc(class) != Some(atom("error")) {
+                    problems.push(format!("call {index}: wrong class"));
+                }
+                let reason = parse_compare_desc(reason);
+                if !(matches!(&reason, Some(CompareTerm::Tuple(items)) if items.len() == 2 && items[1] == atom("out_of_memory"))
+                    || reason == Some(atom("out_of_memory")))
+                {
+                    problems.push(format!("call {index}: unexpected reason {reason:?}"));
+                }
+            }
+            other => problems.push(format!("call {index}: expected out_of_memory, got {other:?}")),
+        }
+    }
+    assert!(problems.is_empty(), "{problems:?}");
+}
