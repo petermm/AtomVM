@@ -12316,7 +12316,7 @@ pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
 pub const BIF_MAX_INT_LIMBS: usize = 8;
 
 /// `BIF_DESC_FUN` in the shim.
-const BIF_DESC_FUN: u8 = 13;
+const BIF_DESC_FUN: u8 = 27;
 /// `BIF_DESC_JIT_STREAM` in the shim.
 const BIF_DESC_JIT_STREAM: u8 = 16;
 /// `BIF_DESC_CONST_BINARY` in the shim.

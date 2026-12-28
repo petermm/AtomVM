@@ -11664,7 +11664,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 //   a tuple with the arguments, that must be unchanged after the call, or []
 //   if it raised or is a NIF
 // where terms are the length of a descriptor as u16le and the descriptor.
-#define AVM_SHIM_BIF_DESC_FUN 13
+#define AVM_SHIM_BIF_DESC_FUN 27
 #define AVM_SHIM_BIF_DESC_JIT_STREAM 16
 #define AVM_SHIM_BIF_DESC_CONST_BINARY 17
 #define AVM_SHIM_BIF_DESC_LOCAL_FUN 18

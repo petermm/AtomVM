@@ -10502,3 +10502,410 @@ fn term_to_binary_serializes_local_funs_and_resources() {
         }
     }
 }
+
+fn ext_small_int(value: u8) -> Vec<u8> {
+    vec![97, value]
+}
+
+fn ext_small_atom(name: &[u8]) -> Vec<u8> {
+    assert!(name.len() <= 255);
+    let mut out = vec![119, name.len() as u8];
+    out.extend_from_slice(name);
+    out
+}
+
+fn ext_nil() -> Vec<u8> {
+    vec![106]
+}
+
+fn ext_tuple(items: &[Vec<u8>]) -> Vec<u8> {
+    assert!(items.len() <= 255);
+    let mut out = vec![104, items.len() as u8];
+    for item in items {
+        out.extend_from_slice(item);
+    }
+    out
+}
+
+fn ext_pid(node: &[u8], number: u32, serial: u32, creation: u32) -> Vec<u8> {
+    let mut out = vec![88];
+    out.extend_from_slice(&ext_small_atom(node));
+    out.extend_from_slice(&number.to_be_bytes());
+    out.extend_from_slice(&serial.to_be_bytes());
+    out.extend_from_slice(&creation.to_be_bytes());
+    out
+}
+
+fn ext_ref(node: &[u8], creation: u32, words: &[u32]) -> Vec<u8> {
+    let mut out = vec![90];
+    out.extend_from_slice(&(words.len() as u16).to_be_bytes());
+    out.extend_from_slice(&ext_small_atom(node));
+    out.extend_from_slice(&creation.to_be_bytes());
+    for word in words {
+        out.extend_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn dist_packet(control: Vec<u8>, payload: Option<Vec<u8>>) -> BifArg {
+    let mut body = vec![112, 131];
+    body.extend_from_slice(&control);
+    if let Some(payload) = payload {
+        body.push(131);
+        body.extend_from_slice(&payload);
+    }
+    BifArg::Term(CompareTerm::Binary(body))
+}
+
+#[test]
+fn dist_ctrl_put_data_operations_and_validation() {
+    let handle = || BifArg::Term(CompareTerm::DistHandle);
+    let put = |packet: BifArg| BifCall::new("erlang:dist_ctrl_put_data/2", vec![handle(), packet]);
+    let local_pid = || ext_pid(b"dist@host", 1, 0, 5);
+    let previous_pid = || ext_pid(b"dist@host", 1, 0, 4);
+    let remote_pid = || ext_pid(b"other@host", 17, 3, 7);
+    let monitor_ref = || ext_ref(b"other@host", 7, &[11, 22, 33]);
+    let process_ref = || ext_ref(b"dist@host", 5, &[0, 42, 1]);
+    let mut calls = vec![
+        BifCall::new(
+            "erlang:register/2",
+            vec![BifArg::atom(b"net_kernel"), BifArg::Term(CompareTerm::Pid(1))],
+        ),
+        BifCall::new(
+            "erlang:setnode/2",
+            vec![BifArg::atom(b"dist@host"), int(5)],
+        ),
+        BifCall::new(
+            "erts_internal:abort_pending_connection/2",
+            vec![BifArg::atom(b"dist@host"), int(1)],
+        ),
+        BifCall::new(
+            "erts_internal:abort_pending_connection/2",
+            vec![BifArg::atom(b"other@node"), handle()],
+        ),
+        BifCall::new(
+            "erts_internal:abort_pending_connection/2",
+            vec![BifArg::atom(b"ephyra@nohost"), handle()],
+        ),
+        BifCall::new(
+            "erlang:dist_ctrl_get_data_notification/1",
+            vec![int(1)],
+        ),
+        BifCall::new("erlang:dist_ctrl_get_data/1", vec![int(1)]),
+        BifCall::new(
+            "erlang:dist_ctrl_get_data_notification/1",
+            vec![handle()],
+        ),
+        BifCall::new("erlang:dist_ctrl_put_data/2", vec![handle(), int(1)]),
+        BifCall::new(
+            "erlang:dist_ctrl_put_data/2",
+            vec![handle(), BifArg::Term(CompareTerm::Binary(vec![]))],
+        ),
+        BifCall::new(
+            "erlang:dist_ctrl_put_data/2",
+            vec![handle(), BifArg::Term(CompareTerm::Binary(vec![111]))],
+        ),
+        put(BifArg::Term(CompareTerm::Binary(vec![112]))),
+        put(BifArg::Term(CompareTerm::Binary(vec![112, 131, 97, 1]))),
+        put(BifArg::Term(CompareTerm::Binary(vec![112, 131, 104, 0]))),
+        put(BifArg::Term(CompareTerm::Binary(vec![
+            112, 131, 104, 1, 119, 3, b'f', b'o', b'o',
+        ]))),
+        BifCall::new(
+            "erlang:dist_ctrl_put_data/2",
+            vec![
+                BifArg::JitStream(64),
+                dist_packet(ext_tuple(&[ext_small_int(99)]), None),
+            ],
+        ),
+        put(dist_packet(ext_tuple(&[ext_small_int(99)]), None)),
+        // LINK invalid arity and non-local target.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(1), remote_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(1), remote_pid(), ext_small_atom(b"bad")]),
+            None,
+        )),
+        // LINK to a local process and to a previous instance pid.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(1), remote_pid(), local_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(1), remote_pid(), previous_pid()]),
+            None,
+        )),
+        BifCall::new("erlang:dist_ctrl_get_data/1", vec![handle()]),
+        BifCall::new("erlang:dist_ctrl_get_data/1", vec![handle()]),
+        // REG_SEND.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(6), ext_small_int(1), ext_nil()]),
+            Some(ext_small_int(7)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(6),
+                ext_small_int(1),
+                ext_nil(),
+                ext_small_atom(b"net_kernel"),
+            ]),
+            Some(ext_small_int(8)),
+        )),
+        // MONITOR_P / DEMONITOR_P.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(19), remote_pid(), local_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(19),
+                remote_pid(),
+                ext_small_atom(b"unregistered"),
+                monitor_ref(),
+            ]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(19), remote_pid(), ext_small_int(12), monitor_ref()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(19),
+                remote_pid(),
+                local_pid(),
+                monitor_ref(),
+            ]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(20), remote_pid(), local_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(20),
+                remote_pid(),
+                local_pid(),
+                ext_ref(b"other@host", 7, &[9, 9, 9]),
+            ]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(20),
+                remote_pid(),
+                local_pid(),
+                monitor_ref(),
+            ]),
+            None,
+        )),
+        // SEND_SENDER.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(22), remote_pid()]),
+            Some(ext_small_int(1)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(22), remote_pid(), remote_pid()]),
+            Some(ext_small_int(1)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(22), remote_pid(), local_pid()]),
+            Some(ext_small_int(9)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(22), remote_pid(), previous_pid()]),
+            Some(ext_small_int(9)),
+        )),
+        // ALIAS_SEND and ALIAS_SEND_TT.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(33), remote_pid(), process_ref()]),
+            Some(ext_small_int(5)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(34),
+                remote_pid(),
+                process_ref(),
+                ext_small_int(0),
+            ]),
+            Some(ext_small_int(6)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(33),
+                remote_pid(),
+                process_ref(),
+                ext_small_int(0),
+            ]),
+            Some(ext_small_int(6)),
+        )),
+        // SPAWN_REQUEST validation and valid request to an unknown module.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(29), ext_small_int(1)]),
+            Some(ext_nil()),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                local_pid(),
+                local_pid(),
+                ext_small_int(1),
+                ext_nil(),
+            ]),
+            Some(ext_nil()),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                local_pid(),
+                local_pid(),
+                ext_tuple(&[ext_small_atom(b"m"), ext_small_atom(b"f"), ext_small_int(0)]),
+                ext_nil(),
+            ]),
+            Some(ext_small_int(1)),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                local_pid(),
+                local_pid(),
+                ext_tuple(&[ext_small_atom(b"m"), ext_small_atom(b"f"), ext_small_int(0)]),
+                ext_nil(),
+            ]),
+            Some(ext_nil()),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                ext_small_int(2),
+                local_pid(),
+                ext_tuple(&[ext_small_atom(b"m"), ext_small_atom(b"f"), ext_small_int(0)]),
+                ext_nil(),
+            ]),
+            Some(ext_nil()),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                local_pid(),
+                ext_small_int(3),
+                ext_tuple(&[ext_small_atom(b"m"), ext_small_atom(b"f"), ext_small_int(0)]),
+                ext_nil(),
+            ]),
+            Some(ext_nil()),
+        )),
+        put(dist_packet(
+            ext_tuple(&[
+                ext_small_int(29),
+                ext_small_int(1),
+                local_pid(),
+                local_pid(),
+                ext_tuple(&[ext_small_atom(b"erlang"), ext_small_atom(b"self"), ext_small_int(0)]),
+                ext_nil(),
+            ]),
+            Some(ext_nil()),
+        )),
+        // PAYLOAD_EXIT and PAYLOAD_EXIT2.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(24), remote_pid(), local_pid()]),
+            Some(ext_small_atom(b"normal")),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(26), remote_pid(), local_pid()]),
+            Some(ext_small_atom(b"kill")),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(26), remote_pid(), local_pid()]),
+            Some(ext_small_atom(b"normal")),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(24), remote_pid(), remote_pid()]),
+            Some(ext_small_atom(b"normal")),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(24), remote_pid(), previous_pid()]),
+            Some(ext_small_atom(b"normal")),
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(24), remote_pid()]),
+            Some(ext_small_atom(b"normal")),
+        )),
+        // UNLINK_ID / UNLINK_ID_ACK.
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(35), ext_small_int(1)]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(35), ext_small_int(1), remote_pid(), remote_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(35), ext_small_int(1), remote_pid(), local_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(36), ext_small_int(2), remote_pid(), local_pid()]),
+            None,
+        )),
+        put(dist_packet(
+            ext_tuple(&[ext_small_int(35), ext_small_int(1), remote_pid(), previous_pid()]),
+            None,
+        )),
+    ];
+    calls.push(BifCall::new(
+        "erlang:unregister/1",
+        vec![BifArg::atom(b"net_kernel")],
+    ));
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert_eq!(results.len(), 58);
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    for index in [
+        2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 23, 25, 27, 29, 32, 33, 38,
+        39, 40, 41, 43, 44, 49, 51, 52, 53,
+    ] {
+        match &results[index].outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {index}");
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")), "call {index}");
+            }
+            other => panic!("call {index}: expected badarg, got {other:?}"),
+        }
+    }
+    match &results[4].outcome {
+        Outcome::Value(bytes) => {
+            assert_eq!(parse_compare_desc(bytes), Some(atom("false")));
+        }
+        other => panic!("call 4: expected false, got {other:?}"),
+    }
+    match &results[21].outcome {
+        Outcome::Value(bytes) => {
+            assert!(matches!(parse_compare_desc(bytes), Some(CompareTerm::Binary(data)) if !data.is_empty()));
+        }
+        other => panic!("call 21: expected packet binary, got {other:?}"),
+    }
+    match &results[22].outcome {
+        Outcome::Value(bytes) => {
+            assert_eq!(parse_compare_desc(bytes), Some(atom("none")));
+        }
+        other => panic!("call 22: expected none, got {other:?}"),
+    }
+    for index in [
+        7, 19, 20, 24, 26, 28, 30, 31, 34, 35, 36, 37, 42, 45, 46, 47, 48, 50, 54, 55, 56,
+        57,
+    ] {
+        assert!(
+            matches!(results[index].outcome, Outcome::Value(_)),
+            "call {index}: {:?}",
+            results[index].outcome
+        );
+    }
+}
