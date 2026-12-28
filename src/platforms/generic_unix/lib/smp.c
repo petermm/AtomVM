@@ -132,17 +132,21 @@ bool smp_is_main_thread(GlobalContext *glb)
 Mutex *smp_mutex_create(void)
 {
     Mutex *result = malloc(sizeof(Mutex));
-    if (UNLIKELY(result == NULL && sizeof(Mutex) > 0)) {
-        AVM_ABORT();
+    if (UNLIKELY(result == NULL)) {
+        return NULL;
     }
     if (UNLIKELY(pthread_mutex_init(&result->mutex, NULL))) {
-        AVM_ABORT();
+        free(result);
+        return NULL;
     }
     return result;
 }
 
 void smp_mutex_destroy(Mutex *mtx)
 {
+    if (IS_NULL_PTR(mtx)) {
+        return;
+    }
     if (UNLIKELY(pthread_mutex_destroy(&mtx->mutex))) {
         AVM_ABORT();
     }
@@ -172,17 +176,21 @@ void smp_mutex_unlock(Mutex *mtx)
 CondVar *smp_condvar_create(void)
 {
     CondVar *result = malloc(sizeof(CondVar));
-    if (UNLIKELY(result == NULL && sizeof(CondVar) > 0)) {
-        AVM_ABORT();
+    if (UNLIKELY(result == NULL)) {
+        return NULL;
     }
     if (UNLIKELY(pthread_cond_init(&result->condvar, NULL))) {
-        AVM_ABORT();
+        free(result);
+        return NULL;
     }
     return result;
 }
 
 void smp_condvar_destroy(CondVar *cv)
 {
+    if (IS_NULL_PTR(cv)) {
+        return;
+    }
     if (UNLIKELY(pthread_cond_destroy(&cv->condvar))) {
         AVM_ABORT();
     }
@@ -206,17 +214,21 @@ void smp_condvar_signal(CondVar *cv)
 RWLock *smp_rwlock_create(void)
 {
     RWLock *result = malloc(sizeof(RWLock));
-    if (UNLIKELY(result == NULL && sizeof(RWLock) > 0)) {
-        AVM_ABORT();
+    if (UNLIKELY(result == NULL)) {
+        return NULL;
     }
     if (UNLIKELY(pthread_rwlock_init(&result->lock, NULL))) {
-        AVM_ABORT();
+        free(result);
+        return NULL;
     }
     return result;
 }
 
 void smp_rwlock_destroy(RWLock *lock)
 {
+    if (IS_NULL_PTR(lock)) {
+        return;
+    }
     if (UNLIKELY(pthread_rwlock_destroy(&lock->lock))) {
         AVM_ABORT();
     }

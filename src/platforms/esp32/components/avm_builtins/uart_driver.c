@@ -557,6 +557,10 @@ Context *uart_driver_create_port(GlobalContext *global, term opts)
     uart_data->listener.sender = uart_data->rxqueue;
 #ifndef AVM_NO_SMP
     uart_data->reader_lock = smp_mutex_create();
+    if (IS_NULL_PTR(uart_data->reader_lock)) {
+        ESP_LOGE(TAG, "Failed to create reader lock");
+        AVM_ABORT();
+    }
 #endif
     sys_register_listener(global, &uart_data->listener);
 

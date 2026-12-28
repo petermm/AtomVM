@@ -61,6 +61,18 @@ struct RegisteredProcess
     term local_pid_or_port;
 };
 
+static void globalcontext_destroy_basic_locks(GlobalContext *glb)
+{
+    ets_destroy(&glb->ets, glb);
+    synclist_destroy(&glb->avmpack_data);
+    synclist_destroy(&glb->refc_binaries);
+    synclist_destroy(&glb->processes_table);
+    synclist_destroy(&glb->registered_processes);
+    synclist_destroy(&glb->listeners);
+    synclist_destroy(&glb->resource_types);
+    synclist_destroy(&glb->select_events);
+}
+
 GlobalContext *globalcontext_new(void)
 {
     GlobalContext *glb = malloc(sizeof(GlobalContext));
@@ -77,20 +89,38 @@ GlobalContext *globalcontext_new(void)
     glb->message_queue = NULL;
     glb->refc_queue = NULL;
 #endif
-    synclist_init(&glb->avmpack_data);
-    synclist_init(&glb->refc_binaries);
-    synclist_init(&glb->processes_table);
-    synclist_init(&glb->registered_processes);
-    synclist_init(&glb->listeners);
-    synclist_init(&glb->resource_types);
-    synclist_init(&glb->select_events);
+    struct SyncList *basic_sync_lists[] = {
+        &glb->avmpack_data,
+        &glb->refc_binaries,
+        &glb->processes_table,
+        &glb->registered_processes,
+        &glb->listeners,
+        &glb->resource_types,
+        &glb->select_events,
+    };
+    for (size_t i = 0; i < sizeof(basic_sync_lists) / sizeof(basic_sync_lists[0]); i++) {
+        if (UNLIKELY(!synclist_init(basic_sync_lists[i]))) {
+            for (size_t j = 0; j < i; j++) {
+                synclist_destroy(basic_sync_lists[j]);
+            }
+            free(glb);
+            return NULL;
+        }
+    }
 
-    ets_init(&glb->ets);
+    if (UNLIKELY(!ets_init(&glb->ets))) {
+        for (size_t i = 0; i < sizeof(basic_sync_lists) / sizeof(basic_sync_lists[0]); i++) {
+            synclist_destroy(basic_sync_lists[i]);
+        }
+        free(glb);
+        return NULL;
+    }
 
     glb->last_process_id = 0;
 
     glb->atom_table = atom_table_new();
     if (IS_NULL_PTR(glb->atom_table)) {
+        globalcontext_destroy_basic_locks(glb);
         free(glb);
         return NULL;
     }
@@ -102,6 +132,7 @@ GlobalContext *globalcontext_new(void)
     glb->modules_table = valueshashtable_new();
     if (IS_NULL_PTR(glb->modules_table)) {
         atom_table_destroy(glb->atom_table);
+        globalcontext_destroy_basic_locks(glb);
         free(glb);
         return NULL;
     }
@@ -110,6 +141,7 @@ GlobalContext *globalcontext_new(void)
     if (IS_NULL_PTR(glb->modules_lock)) {
         valueshashtable_destroy(glb->modules_table);
         atom_table_destroy(glb->atom_table);
+        globalcontext_destroy_basic_locks(glb);
         free(glb);
         return NULL;
     }
@@ -127,7 +159,16 @@ GlobalContext *globalcontext_new(void)
 
     glb->node_name = NONODE_AT_NOHOST_ATOM;
     glb->creation = 0;
-    synclist_init(&glb->dist_connections);
+    if (UNLIKELY(!synclist_init(&glb->dist_connections))) {
+#ifndef AVM_NO_SMP
+        smp_rwlock_destroy(glb->modules_lock);
+#endif
+        valueshashtable_destroy(glb->modules_table);
+        atom_table_destroy(glb->atom_table);
+        globalcontext_destroy_basic_locks(glb);
+        free(glb);
+        return NULL;
+    }
 
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, glb);

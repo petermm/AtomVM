@@ -115,24 +115,30 @@ static void dist_connection_dtor(ErlNifEnv *caller_env, void *obj)
 {
     struct DistConnection *conn_obj = (struct DistConnection *) obj;
     // It was already removed from the list, that has a reference to its connections
-    struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
-    struct ListHead *item;
-    struct ListHead *tmp;
-    MUTABLE_LIST_FOR_EACH (item, tmp, remote_monitors) {
-        struct RemoteMonitor *remote_monitor = GET_LIST_ENTRY(item, struct RemoteMonitor, head);
-        enif_demonitor_process(caller_env, conn_obj, &remote_monitor->process_monitor);
-        list_remove(item);
-        free(item);
+    if (synclist_is_initialized(&conn_obj->remote_monitors)) {
+        struct ListHead *remote_monitors = synclist_wrlock(&conn_obj->remote_monitors);
+        struct ListHead *item;
+        struct ListHead *tmp;
+        MUTABLE_LIST_FOR_EACH (item, tmp, remote_monitors) {
+            struct RemoteMonitor *remote_monitor = GET_LIST_ENTRY(item, struct RemoteMonitor, head);
+            enif_demonitor_process(caller_env, conn_obj, &remote_monitor->process_monitor);
+            list_remove(item);
+            free(item);
+        }
+        synclist_unlock(&conn_obj->remote_monitors);
+        synclist_destroy(&conn_obj->remote_monitors);
     }
-    synclist_unlock(&conn_obj->remote_monitors);
-    synclist_destroy(&conn_obj->remote_monitors);
-    struct ListHead *pending_packets = synclist_wrlock(&conn_obj->pending_packets);
-    MUTABLE_LIST_FOR_EACH (item, tmp, pending_packets) {
-        list_remove(item);
-        free(item);
+    if (synclist_is_initialized(&conn_obj->pending_packets)) {
+        struct ListHead *pending_packets = synclist_wrlock(&conn_obj->pending_packets);
+        struct ListHead *item;
+        struct ListHead *tmp;
+        MUTABLE_LIST_FOR_EACH (item, tmp, pending_packets) {
+            list_remove(item);
+            free(item);
+        }
+        synclist_unlock(&conn_obj->pending_packets);
+        synclist_destroy(&conn_obj->pending_packets);
     }
-    synclist_unlock(&conn_obj->pending_packets);
-    synclist_destroy(&conn_obj->pending_packets);
 }
 
 // Returns a pending connection that is not in the list yet and does not monitor a process
@@ -142,6 +148,8 @@ static struct DistConnection *dist_connection_new(int node_atom_index, GlobalCon
     if (IS_NULL_PTR(conn_obj)) {
         return NULL;
     }
+    // The destructor also runs if one of the lists cannot be initialized
+    memset(conn_obj, 0, sizeof(struct DistConnection));
     list_init(&conn_obj->head);
     conn_obj->id = globalcontext_get_ref_ticks(global);
     conn_obj->node_atom_index = node_atom_index;
@@ -149,8 +157,11 @@ static struct DistConnection *dist_connection_new(int node_atom_index, GlobalCon
     conn_obj->selecting_process_id = INVALID_PROCESS_ID;
     conn_obj->connection_process_id = INVALID_PROCESS_ID;
     conn_obj->connection_process_monitor = (ErlNifMonitor){ 0 };
-    synclist_init(&conn_obj->remote_monitors);
-    synclist_init(&conn_obj->pending_packets);
+    if (UNLIKELY(!synclist_init(&conn_obj->remote_monitors))
+        || UNLIKELY(!synclist_init(&conn_obj->pending_packets))) {
+        enif_release_resource(conn_obj);
+        return NULL;
+    }
     return conn_obj;
 }
 

@@ -109,6 +109,12 @@ struct AtomTable *atom_table_new(void)
 
 #ifndef AVM_NO_SMP
     htable->lock = smp_rwlock_create();
+    if (IS_NULL_PTR(htable->lock)) {
+        free(htable->first_node_group);
+        free(htable->buckets);
+        free(htable);
+        return NULL;
+    }
 #endif
 
     return htable;

@@ -54,10 +54,23 @@ ErlNifResourceType *enif_init_resource_type(ErlNifEnv *env, const char *name, co
         return NULL;
     }
     result->name = strdup(name);
+    if (UNLIKELY(result->name == NULL)) {
+        free(result);
+        return NULL;
+    }
     result->global = env->global;
     list_init(&result->head);
-    synclist_init(&result->monitors);
-    synclist_init(&result->serialized);
+    if (UNLIKELY(!synclist_init(&result->monitors))) {
+        free((void *) result->name);
+        free(result);
+        return NULL;
+    }
+    if (UNLIKELY(!synclist_init(&result->serialized))) {
+        synclist_destroy(&result->monitors);
+        free((void *) result->name);
+        free(result);
+        return NULL;
+    }
     result->dtor = NULL;
     result->stop = NULL;
     result->down = NULL;

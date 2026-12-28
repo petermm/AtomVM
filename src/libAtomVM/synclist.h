@@ -44,15 +44,25 @@ struct SyncList
     struct ListHead head;
 };
 
-static inline void synclist_init(struct SyncList *synclist)
+static inline bool synclist_init(struct SyncList *synclist)
 {
-    synclist->lock = smp_rwlock_create();
     list_init(&synclist->head);
+    synclist->lock = smp_rwlock_create();
+    return synclist->lock != NULL;
 }
 
 static inline void synclist_destroy(struct SyncList *synclist)
 {
-    smp_rwlock_destroy(synclist->lock);
+    if (synclist->lock != NULL) {
+        smp_rwlock_destroy(synclist->lock);
+        synclist->lock = NULL;
+    }
+}
+
+// Whether synclist_init succeeded, for a list in memory that was zeroed before
+static inline bool synclist_is_initialized(const struct SyncList *synclist)
+{
+    return synclist->lock != NULL;
 }
 
 static inline struct ListHead *synclist_rdlock(struct SyncList *synclist)
@@ -122,7 +132,8 @@ static inline bool synclist_is_empty(struct SyncList *synclist)
 #else
 
 #define SyncList ListHead
-#define synclist_init(list) list_init(list)
+#define synclist_init(list) (list_init(list), true)
+#define synclist_is_initialized(list) ((list)->next != NULL)
 #define synclist_rdlock(list) list
 #define synclist_tryrdlock(list) list
 #define synclist_wrlock(list) list

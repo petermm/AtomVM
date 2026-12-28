@@ -60,6 +60,11 @@ struct ValuesHashTable *valueshashtable_new(void)
     htable->capacity = DEFAULT_SIZE;
 #ifndef AVM_NO_SMP
     htable->lock = smp_rwlock_create();
+    if (IS_NULL_PTR(htable->lock)) {
+        free(htable->buckets);
+        free(htable);
+        return NULL;
+    }
 #endif
 
     return htable;

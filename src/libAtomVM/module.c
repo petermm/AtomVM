@@ -1584,6 +1584,10 @@ enum ModuleLoadResult module_load_from_iff_binary(
 
 #ifndef AVM_NO_SMP
     mod->mutex = smp_mutex_create();
+    if (IS_NULL_PTR(mod->mutex)) {
+        free(mod);
+        return MODULE_ERROR_FAILED_ALLOCATION;
+    }
 #endif
 
     enum ModuleLoadResult result = module_populate_atoms_table(mod, beam_file + offsets[AT8U], global);

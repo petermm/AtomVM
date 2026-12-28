@@ -109,9 +109,9 @@ static ets_result_t lookup_or_default(
 static ets_result_t apply_spec(term tuple, term spec, size_t key_index);
 static ets_result_t apply_op(term tuple, term opt, avm_int_t *ret, size_t key_index);
 
-void ets_init(Ets *ets)
+bool ets_init(Ets *ets)
 {
-    synclist_init(&ets->ets_tables);
+    return synclist_init(&ets->ets_tables);
 }
 
 void ets_destroy(Ets *ets, GlobalContext *global)
@@ -175,6 +175,11 @@ ets_result_t ets_create_table_maybe_gc(
 
 #ifndef AVM_NO_SMP
     table->lock = smp_rwlock_create();
+    if (IS_NULL_PTR(table->lock)) {
+        ets_multimap_delete(multimap, ctx->global);
+        free(table);
+        return EtsAllocationError;
+    }
 #endif
 
     if (named) {

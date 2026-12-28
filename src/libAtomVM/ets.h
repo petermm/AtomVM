@@ -68,7 +68,7 @@ typedef struct Ets
     struct SyncList ets_tables;
 } Ets;
 
-void ets_init(Ets *ets);
+bool ets_init(Ets *ets);
 void ets_destroy(Ets *ets, GlobalContext *global);
 
 ets_result_t ets_create_table_maybe_gc(

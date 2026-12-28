@@ -344,7 +344,9 @@ void socket_driver_init(GlobalContext *glb)
     socket_listener->handler = socket_events_handler;
     sys_register_listener(glb, socket_listener);
 
-    synclist_init(&platform->sockets);
+    if (UNLIKELY(!synclist_init(&platform->sockets))) {
+        AVM_ABORT();
+    }
     list_init(&platform->ready_connections);
 
     TRACE("Socket driver init: done\n");

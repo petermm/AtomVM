@@ -540,6 +540,9 @@ void sys_init_platform(GlobalContext *global)
     list_init(&platform->listeners);
 #ifndef AVM_NO_SMP
     platform->listeners_mutex = smp_mutex_create();
+    if (IS_NULL_PTR(platform->listeners_mutex)) {
+        AVM_ABORT();
+    }
 #endif
 #ifdef HAVE_KQUEUE
     platform->kqueue_fd = kqueue();

@@ -84,8 +84,8 @@ bool smp_is_main_thread(GlobalContext *glb)
 Mutex *smp_mutex_create()
 {
     Mutex *result = malloc(sizeof(Mutex));
-    if (UNLIKELY(result == NULL && sizeof(Mutex) > 0)) {
-        AVM_ABORT();
+    if (UNLIKELY(result == NULL)) {
+        return NULL;
     }
     mutex_init(&result->mutex);
     return result;
@@ -114,8 +114,8 @@ void smp_mutex_unlock(Mutex *mtx)
 CondVar *smp_condvar_create()
 {
     CondVar *result = malloc(sizeof(CondVar));
-    if (UNLIKELY(result == NULL && sizeof(CondVar) > 0)) {
-        AVM_ABORT();
+    if (UNLIKELY(result == NULL)) {
+        return NULL;
     }
     cond_init(&result->condvar);
     return result;
@@ -139,8 +139,8 @@ void smp_condvar_signal(CondVar *cv)
 RWLock *smp_rwlock_create()
 {
     RWLock *result = malloc(sizeof(RWLock));
-    if (UNLIKELY(result == NULL && sizeof(RWLock) > 0)) {
-        AVM_ABORT();
+    if (UNLIKELY(result == NULL)) {
+        return NULL;
     }
     mutex_init(&result->lock);
     return result;
