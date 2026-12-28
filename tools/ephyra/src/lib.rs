@@ -896,6 +896,8 @@ pub mod ffi {
             item_count: u32,
         ) -> *mut core::ffi::c_void;
         pub fn avm_shim_timer_list_destroy(handle: *mut core::ffi::c_void);
+        pub fn avm_shim_set_malloc_fail_at(fail_at: i32);
+        pub fn avm_shim_clear_malloc_fail();
         pub fn avm_shim_timer_insert(handle: *mut core::ffi::c_void, item: u32);
         pub fn avm_shim_timer_remove(handle: *mut core::ffi::c_void, item: u32);
         pub fn avm_shim_timer_next(handle: *mut core::ffi::c_void, now: u64);
@@ -12444,6 +12446,8 @@ pub struct BifCall {
     pub fail_label: bool,
     /// The heap of the process may not grow during the call.
     pub deny_growth: bool,
+    /// Fail the N-th product malloc family call with `ENOMEM`; zero disables.
+    pub malloc_fail_at: u16,
     pub args: Vec<BifArg>,
 }
 
@@ -12453,6 +12457,7 @@ impl BifCall {
             name: name.to_string(),
             fail_label: false,
             deny_growth: false,
+            malloc_fail_at: 0,
             args,
         }
     }
@@ -12471,7 +12476,14 @@ pub fn encode_bif_calls(case: &BifCase) -> Vec<u8> {
     for call in &case.calls {
         out.push(call.name.len() as u8);
         out.extend_from_slice(call.name.as_bytes());
-        out.push(u8::from(call.fail_label) | (u8::from(call.deny_growth) << 1));
+        let mut flags = u8::from(call.fail_label) | (u8::from(call.deny_growth) << 1);
+        if call.malloc_fail_at != 0 {
+            flags |= 4;
+        }
+        out.push(flags);
+        if call.malloc_fail_at != 0 {
+            out.extend_from_slice(&call.malloc_fail_at.to_le_bytes());
+        }
         out.push(call.args.len() as u8);
         for arg in &call.args {
             arg.encode(&mut out);
@@ -12922,6 +12934,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
                     name: name.clone(),
                     fail_label: g.bool_with(0.3),
                     deny_growth: false,
+                    malloc_fail_at: 0,
                     args,
                 }
             })

@@ -192,6 +192,12 @@ fn main() {
             "-fcoverage-mapping".to_string(),
         ]);
     }
+    cflags.extend([
+        "-Dmalloc=avm_shim_malloc".to_string(),
+        "-Dcalloc=avm_shim_calloc".to_string(),
+        "-Drealloc=avm_shim_realloc".to_string(),
+        "-Dstrdup=avm_shim_strdup".to_string(),
+    ]);
     cflags.push("-g".to_string());
 
     let mut configure = Command::new("cmake");
@@ -440,7 +446,9 @@ fn main() {
             .include(build_dir.join("src/platforms/generic_unix/libAtomVM"))
             .include(build_dir.join("src/libAtomVM"));
         for define in &defines {
-            shim.flag(define);
+            if !define.contains("=avm_shim_") {
+                shim.flag(define);
+            }
         }
         if sanitize {
             shim.flag("-fsanitize=address,undefined")

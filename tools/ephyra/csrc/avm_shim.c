@@ -89,6 +89,74 @@
 #include "utils.h"
 #include "valueshashtable.h"
 
+// Optional deterministic allocator failure injection for OOM tests.
+// Product sources are compiled with these malloc family names redirected to
+// the wrappers below, while this shim keeps calling libc directly.
+static _Thread_local int avm_shim_malloc_fail_at;
+static _Thread_local int avm_shim_malloc_calls;
+
+void avm_shim_set_malloc_fail_at(int fail_at)
+{
+    avm_shim_malloc_calls = 0;
+    avm_shim_malloc_fail_at = fail_at;
+}
+
+void avm_shim_clear_malloc_fail(void)
+{
+    avm_shim_malloc_fail_at = 0;
+    avm_shim_malloc_calls = 0;
+}
+
+static bool avm_shim_malloc_should_fail(void)
+{
+    if (avm_shim_malloc_fail_at <= 0) {
+        return false;
+    }
+    avm_shim_malloc_calls++;
+    if (avm_shim_malloc_calls == avm_shim_malloc_fail_at) {
+        avm_shim_malloc_fail_at = 0;
+        return true;
+    }
+    return false;
+}
+
+void *avm_shim_malloc(size_t size)
+{
+    if (avm_shim_malloc_should_fail()) {
+        return NULL;
+    }
+    return malloc(size);
+}
+
+void *avm_shim_calloc(size_t count, size_t size)
+{
+    if (avm_shim_malloc_should_fail()) {
+        return NULL;
+    }
+    return calloc(count, size);
+}
+
+void *avm_shim_realloc(void *ptr, size_t size)
+{
+    if (avm_shim_malloc_should_fail()) {
+        return NULL;
+    }
+    return realloc(ptr, size);
+}
+
+char *avm_shim_strdup(const char *str)
+{
+    if (avm_shim_malloc_should_fail()) {
+        return NULL;
+    }
+    size_t len = strlen(str) + 1;
+    char *copy = malloc(len);
+    if (copy != NULL) {
+        memcpy(copy, str, len);
+    }
+    return copy;
+}
+
 void avm_shim_bitstring_copy_bits(
     uint8_t *dst, size_t bits_offset, const uint8_t *src, size_t bits_count)
 {
@@ -11814,8 +11882,14 @@ static bool avm_shim_bif_step(
         const struct Nif *nif = nifs_get(name);
         func = IS_NULL_PTR(nif) ? NULL : &nif->base;
     }
-    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &flags) || flags > 3
-        || !avm_shim_take_u8(p, end, &argc) || argc > AVM_SHIM_BIF_MAX_ARGS
+    if (IS_NULL_PTR(func) || !avm_shim_take_u8(p, end, &flags) || flags > 7) {
+        return false;
+    }
+    uint16_t malloc_fail_at = 0;
+    if ((flags & 4) && !avm_shim_take_u16le(p, end, &malloc_fail_at)) {
+        return false;
+    }
+    if (!avm_shim_take_u8(p, end, &argc) || argc > AVM_SHIM_BIF_MAX_ARGS
         || name[name_len - 1] != '0' + argc) {
         return false;
     }
@@ -12026,7 +12100,13 @@ static bool avm_shim_bif_step(
         ctx->has_max_heap_size = 1;
         ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
     }
+    if (malloc_fail_at != 0) {
+        avm_shim_set_malloc_fail_at((int) malloc_fail_at);
+    }
     term result = avm_shim_bif_call(ctx, func, fail_label, argc, live);
+    if (malloc_fail_at != 0) {
+        avm_shim_clear_malloc_fail();
+    }
     ctx->has_max_heap_size = 0;
     bool failed = term_is_invalid_term(result);
     bool raised = ctx->exception_class != 0;

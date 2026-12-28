@@ -10909,3 +10909,923 @@ fn dist_ctrl_put_data_operations_and_validation() {
         );
     }
 }
+
+fn nested_list(depth: usize, leaf: CompareTerm) -> CompareTerm {
+    let mut term = leaf;
+    for _ in 0..depth {
+        term = CompareTerm::List(vec![term], Box::new(CompareTerm::Nil));
+    }
+    term
+}
+
+fn nested_branch_list(depth: usize, leaf: CompareTerm) -> CompareTerm {
+    let mut term = CompareTerm::List(vec![leaf], Box::new(CompareTerm::Nil));
+    for _ in 0..depth {
+        term = CompareTerm::List(vec![term, CompareTerm::Int(1)], Box::new(CompareTerm::Nil));
+    }
+    term
+}
+
+#[test]
+fn nifs_allocation_failures_cover_error_paths() {
+    let data = || BifArg::Term(CompareTerm::Binary(vec![1, 2, 3]));
+    let nested = |depth| BifArg::Term(nested_list(depth, CompareTerm::Binary(vec![b'A'; 4])));
+    let simple_list = |items: Vec<BifArg>| -> BifArg {
+        BifArg::Term(CompareTerm::List(
+            items
+                .into_iter()
+                .map(|arg| match arg {
+                    BifArg::Term(term) => term,
+                    other => panic!("unexpected non-term arg in list: {other:?}"),
+                })
+                .collect(),
+            Box::new(CompareTerm::Nil),
+        ))
+    };
+    let c = |name: &str, args: Vec<BifArg>, malloc_fail_at: u16| {
+        let mut call = BifCall::new(name, args);
+        call.malloc_fail_at = malloc_fail_at;
+        call
+    };
+    let calls = vec![
+        c("erlang:iolist_size/1", vec![nested(12)], 1),
+        c("erlang:iolist_to_binary/1", vec![nested(12)], 1),
+        c("erlang:list_to_binary/1", vec![simple_list(vec![int(65)])], 1),
+        c(
+            "os:getenv/1",
+            vec![BifArg::Term(byte_list(b"PATH"))],
+            1,
+        ),
+        c(
+            "os:getenv/1",
+            vec![BifArg::Term(byte_list(b"PATH"))],
+            2,
+        ),
+        c(
+            "erlang:atom_to_list/1",
+            vec![BifArg::Term(CompareTerm::Atom(vec![0xC3, 0xA9]))],
+            1,
+        ),
+        c(
+            "erlang:display_string/1",
+            vec![BifArg::Term(byte_list(b"hello"))],
+            1,
+        ),
+        c(
+            "binary:split/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(b"a,b".to_vec())),
+                BifArg::Term(CompareTerm::Binary(b",".to_vec())),
+            ],
+            1,
+        ),
+        c("base64:encode/1", vec![nested(12)], 1),
+        c("base64:encode/1", vec![nested(12)], 2),
+        c("base64:encode/1", vec![nested(12)], 3),
+        c("base64:encode_to_string/1", vec![simple_list(vec![int(1), int(2), int(3)])], 1),
+        c("base64:encode_to_string/1", vec![simple_list(vec![int(1), int(2), int(3)])], 2),
+        c("base64:decode/1", vec![nested(12)], 1),
+        c("base64:decode/1", vec![nested(12)], 2),
+        c("base64:decode/1", vec![nested(12)], 3),
+        c("base64:decode_to_string/1", vec![simple_list(vec![int(b'A' as i64); 4])], 1),
+        c("base64:decode_to_string/1", vec![simple_list(vec![int(b'A' as i64); 4])], 2),
+        c("unicode:characters_to_list/1", vec![nested(12)], 1),
+        c("unicode:characters_to_list/1", vec![data()], 1),
+        c("unicode:characters_to_list/1", vec![nested(12)], 3),
+        c("unicode:characters_to_binary/1", vec![nested(12)], 1),
+        c("unicode:characters_to_binary/1", vec![nested(12)], 2),
+        c(
+            "erlang:--/2",
+            vec![simple_list(vec![int(1), int(2), int(3)]), simple_list(vec![int(2)])],
+            1,
+        ),
+        c(
+            "erlang:--/2",
+            vec![
+                simple_list(vec![BifArg::Term(nested_list(12, CompareTerm::Int(1)))]),
+                simple_list(vec![BifArg::Term(nested_list(12, CompareTerm::Int(2)))]),
+            ],
+            2,
+        ),
+        c(
+            "lists:member/2",
+            vec![
+                BifArg::Term(nested_list(12, CompareTerm::Int(1))),
+                simple_list(vec![BifArg::Term(nested_list(12, CompareTerm::Int(2)))]),
+            ],
+            1,
+        ),
+        c(
+            "lists:keyfind/3",
+            vec![
+                BifArg::Term(nested_list(12, CompareTerm::Int(1))),
+                int(1),
+                simple_list(vec![BifArg::Term(CompareTerm::Tuple(vec![
+                    nested_list(12, CompareTerm::Int(2)),
+                    CompareTerm::Int(3),
+                ]))]),
+            ],
+            1,
+        ),
+        c(
+            "maps:from_keys/2",
+            vec![
+                BifArg::Term(CompareTerm::List(
+                    vec![
+                        nested_list(12, CompareTerm::Int(1)),
+                        nested_list(12, CompareTerm::Int(2)),
+                    ],
+                    Box::new(CompareTerm::Nil),
+                )),
+                int(7),
+            ],
+            1,
+        ),
+        c(
+            "maps:next/1",
+            vec![BifArg::Term(CompareTerm::List(
+                vec![CompareTerm::List(
+                    vec![nested_list(12, CompareTerm::Int(1))],
+                    Box::new(CompareTerm::Nil),
+                )],
+                Box::new(CompareTerm::Map(vec![(
+                    nested_list(12, CompareTerm::Int(1)),
+                    CompareTerm::Int(2),
+                )])),
+            ))],
+            1,
+        ),
+        c(
+            "erts_internal:cmp_term/2",
+            vec![
+                BifArg::Term(nested_list(12, CompareTerm::Int(1))),
+                BifArg::Term(nested_list(12, CompareTerm::Int(2))),
+            ],
+            1,
+        ),
+        c("erlang:fun_to_list/1", vec![BifArg::Fun(0)], 1),
+        c("erlang:put/2", vec![BifArg::atom(b"k"), int(1)], 1),
+        BifCall::new(
+            "erlang:put/2",
+            vec![
+                BifArg::Term(nested_list(12, CompareTerm::Int(1))),
+                int(1),
+            ],
+        ),
+        c(
+            "erlang:erase/1",
+            vec![BifArg::Term(nested_list(12, CompareTerm::Int(1)))],
+            1,
+        ),
+        c("erlang:alias/0", vec![], 1),
+        c(
+            "zlib:compress/1",
+            vec![BifArg::Term(CompareTerm::Binary(b"hello".to_vec()))],
+            1,
+        ),
+        c(
+            "lists:flatten/1",
+            vec![BifArg::Term(nested_branch_list(12, CompareTerm::Int(2)))],
+            1,
+        ),
+        c("erlang:list_to_bitstring/1", vec![nested(12)], 1),
+        c("erlang:list_to_bitstring/1", vec![nested(12)], 2),
+        c(
+            "code:get_object_code/1",
+            vec![BifArg::atom(b"no_such_module")],
+            1,
+        ),
+    ];
+    let names = [
+        "iolist_size nested",
+        "iolist_to_binary nested",
+        "list_to_binary malloc",
+        "os_getenv list utf8 malloc",
+        "os_getenv strdup malloc",
+        "atom_to_list utf8 malloc",
+        "display_string utf8 malloc",
+        "binary_split patterns malloc",
+        "base64 encode nested size",
+        "base64 encode nested srcbuf",
+        "base64 encode nested write",
+        "base64 encode_to_string srcbuf",
+        "base64 encode_to_string dst",
+        "base64 decode nested size",
+        "base64 decode nested srcbuf",
+        "base64 decode nested write",
+        "base64 decode_to_string srcbuf",
+        "base64 decode_to_string dst",
+        "unicode to_list size",
+        "unicode to_list chars",
+        "unicode to_list second pass",
+        "unicode to_binary size",
+        "unicode to_binary second pass",
+        "lists subtract cons",
+        "lists subtract compare",
+        "lists member compare",
+        "lists keyfind compare",
+        "maps from_keys compare",
+        "maps next compare",
+        "cmp_term compare",
+        "fun_to_list malloc",
+        "put dictionary malloc",
+        "setup put complex key",
+        "erase dictionary compare malloc",
+        "alias monitor malloc",
+        "zlib compress buffer malloc",
+        "lists flatten temp_stack",
+        "list_to_bitstring first fold",
+        "list_to_bitstring second fold",
+        "code get_object_code malloc",
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    for (index, (name, result)) in names.iter().zip(&results).enumerate() {
+        if name == &"code get_object_code malloc" {
+            match &result.outcome {
+                Outcome::Value(value) => {
+                    assert_eq!(parse_compare_desc(value), Some(atom("error")), "call {index} {name}");
+                }
+                other => panic!("call {index} {name}: expected error atom, got {other:?}"),
+            }
+        } else if name == &"setup put complex key" {
+            match &result.outcome {
+                Outcome::Value(value) => {
+                    assert_eq!(parse_compare_desc(value), Some(atom("undefined")), "call {index} {name}");
+                }
+                other => panic!("call {index} {name}: expected success, got {other:?}"),
+            }
+        } else {
+            match &result.outcome {
+                Outcome::Raise { class, reason, .. } => {
+                    assert_eq!(
+                        parse_compare_desc(class),
+                        Some(atom("error")),
+                        "call {index} {name}"
+                    );
+                    assert_eq!(
+                        parse_compare_desc(reason),
+                        Some(atom("out_of_memory")),
+                        "call {index} {name}: {other:?}",
+                        other = result.outcome
+                    );
+                }
+                other => panic!("call {index} {name}: expected out_of_memory, got {other:?}"),
+            }
+        }
+    }
+}
+
+fn expect_oom(result: &CallResult, label: &str) {
+    match &result.outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{label}");
+            assert_eq!(
+                parse_compare_desc(reason),
+                Some(atom("out_of_memory")),
+                "{label}: {:?}",
+                result.outcome
+            );
+        }
+        other => panic!("{label}: expected out_of_memory, got {other:?}"),
+    }
+}
+
+#[test]
+fn nifs_more_allocation_and_validation_edges() {
+    let pack_options = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![atom("name"), atom("pack2")])],
+            CompareTerm::Nil,
+        ))
+    };
+    let pack = atomvm_ephyra::nif_probe_pack(false);
+    assert!(pack.len() > 96);
+    let sub_pack = || {
+        let mut base = vec![0xAA];
+        base.extend_from_slice(&pack);
+        BifArg::SubBinary {
+            bytes: base,
+            offset: 1,
+            len: pack.len() as u16,
+        }
+    };
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"oom_beam".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let mut abort_oid_sub = vec![0xAA];
+    abort_oid_sub.extend_from_slice(&beam);
+    let sub_beam = BifArg::SubBinary {
+        bytes: abort_oid_sub,
+        offset: 1,
+        len: beam.len() as u16,
+    };
+    let alias_opts = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("alias"),
+                atom("explicit_unalias"),
+            ])],
+            CompareTerm::Nil,
+        ))
+    };
+    let calls = vec![
+        {
+            let mut call = BifCall::new(
+                "erlang:process_info/2",
+                vec![
+                    BifArg::Term(CompareTerm::Pid(1)),
+                    BifArg::Term(list(
+                        vec![atom("registered_name")],
+                        CompareTerm::Nil,
+                    )),
+                ],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "erlang:monitor/3",
+                vec![
+                    BifArg::atom(b"process"),
+                    BifArg::Term(CompareTerm::Pid(999)),
+                    alias_opts(),
+                ],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "erlang:link/1",
+                vec![BifArg::Term(CompareTerm::ExternalPid)],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![
+                    BifArg::ConstBinary(pack.clone()),
+                    pack_options(),
+                ],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(pack.clone())),
+                    pack_options(),
+                ],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![sub_pack(), pack_options()],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "atomvm:add_avm_pack_binary/2",
+                vec![sub_pack(), pack_options()],
+            );
+            call.malloc_fail_at = 2;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "code:load_abs/1",
+                vec![BifArg::Term(byte_list(b"ephyra_no_such_beam"))],
+            );
+            call.malloc_fail_at = 2;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"oom_beam_const"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::ConstBinary(beam.clone()),
+                ],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"oom_beam_sub"),
+                    BifArg::Term(CompareTerm::Nil),
+                    sub_beam,
+                ],
+            );
+            call.malloc_fail_at = 1;
+            call
+        },
+    ];
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: calls.clone(),
+    });
+    for (idx, result) in results.iter().enumerate() {
+        expect_oom(result, &format!("call {idx} {}", calls[idx].name));
+    }
+}
+
+#[test]
+fn ets_malloc_failures_cover_allocation_error_paths() {
+    let table = || BifArg::atom(b"t1");
+    let key = nested_list(12, CompareTerm::Int(1));
+    let entry = || {
+        BifArg::Term(CompareTerm::Tuple(vec![
+            key.clone(),
+            CompareTerm::Int(1),
+            CompareTerm::Int(2),
+        ]))
+    };
+    let with_fail = |call: BifCall, fail_at: u16| {
+        let mut call = call;
+        call.malloc_fail_at = fail_at;
+        call
+    };
+    let calls = vec![
+        BifCall::new(
+            "ets:new/2",
+            vec![
+                table(),
+                BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil)),
+            ],
+        ),
+        BifCall::new("ets:insert/2", vec![table(), entry()]),
+        with_fail(
+            BifCall::new(
+                "ets:insert/2",
+                vec![
+                    table(),
+                    BifArg::Term(CompareTerm::Tuple(vec![
+                        atom("a"),
+                        CompareTerm::Int(1),
+                    ])),
+                ],
+            ),
+            1,
+        ),
+        with_fail(
+            BifCall::new(
+                "ets:insert_new/2",
+                vec![
+                    table(),
+                    BifArg::Term(CompareTerm::Tuple(vec![
+                        atom("b"),
+                        CompareTerm::Int(2),
+                    ])),
+                ],
+            ),
+            1,
+        ),
+        with_fail(
+            BifCall::new("ets:member/2", vec![table(), BifArg::Term(key.clone())]),
+            1,
+        ),
+        with_fail(
+            BifCall::new("ets:delete/2", vec![table(), BifArg::Term(key.clone())]),
+            1,
+        ),
+        with_fail(
+            BifCall::new("ets:delete_object/2", vec![table(), entry()]),
+            1,
+        ),
+        with_fail(
+            BifCall::new(
+                "ets:update_element/3",
+                vec![
+                    table(),
+                    BifArg::Term(key.clone()),
+                    BifArg::Term(CompareTerm::Tuple(vec![
+                        CompareTerm::Int(3),
+                        CompareTerm::Int(99),
+                    ])),
+                ],
+            ),
+            1,
+        ),
+        BifCall::new("ets:delete/1", vec![table()]),
+    ];
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: calls.clone(),
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    for (idx, result) in results.iter().enumerate().skip(2).take(6) {
+        expect_oom(result, &format!("ets call {idx} {}", calls[idx].name));
+    }
+    assert!(matches!(results[8].outcome, Outcome::Value(_)));
+}
+
+#[test]
+fn avm_pack_file_allocation_failure_reports_out_of_memory() {
+    let valid = avm_pack_fixture_path(AvmPackFixtureKind::Valid, b"probe");
+    let mut call = BifCall::new(
+        "atomvm:add_avm_pack_file/2",
+        vec![
+            BifArg::Term(byte_list(&valid)),
+            BifArg::Term(list(
+                vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+                CompareTerm::Nil,
+            )),
+        ],
+    );
+    call.malloc_fail_at = 3;
+    let case = BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    };
+    let _fixtures = AvmPackFixtures::prepare(&case);
+    let results = run(&case);
+    expect_oom(&results[0], "add_avm_pack_file malloc failure");
+    assert!(!results[0].leaked);
+}
+
+#[test]
+fn nifs_malloc_failure_offsets_after_heap_growth() {
+    let nested = |depth| BifArg::Term(nested_list(depth, CompareTerm::Binary(vec![b'A'; 4])));
+    let simple = |items: Vec<i64>| {
+        BifArg::Term(CompareTerm::List(
+            items.into_iter().map(CompareTerm::Int).collect(),
+            Box::new(CompareTerm::Nil),
+        ))
+    };
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"oom_sub_beam".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let mut sub_base = vec![0xAA];
+    sub_base.extend_from_slice(&beam);
+    let sub_beam = BifArg::SubBinary {
+        bytes: sub_base,
+        offset: 1,
+        len: beam.len() as u16,
+    };
+    let alias_opts = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("alias"),
+                atom("explicit_unalias"),
+            ])],
+            CompareTerm::Nil,
+        ))
+    };
+    let calls = vec![
+        {
+            let mut call = BifCall::new(
+                "erlang:atom_to_list/1",
+                vec![BifArg::Term(CompareTerm::Atom(vec![0xC3, 0xA9]))],
+            );
+            call.malloc_fail_at = 2;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "base64:encode_to_string/1",
+                vec![simple(vec![1, 2, 3])],
+            );
+            call.malloc_fail_at = 3;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "base64:decode_to_string/1",
+                vec![simple(vec![b'A' as i64; 4])],
+            );
+            call.malloc_fail_at = 3;
+            call
+        },
+        {
+            let mut call = BifCall::new("unicode:characters_to_list/1", vec![nested(12)]);
+            call.malloc_fail_at = 4;
+            call
+        },
+        {
+            let mut call = BifCall::new("unicode:characters_to_binary/1", vec![nested(12)]);
+            call.malloc_fail_at = 3;
+            call
+        },
+        {
+            let mut call = BifCall::new("erlang:list_to_bitstring/1", vec![nested(12)]);
+            call.malloc_fail_at = 3;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "maps:from_keys/2",
+                vec![
+                    BifArg::Term(CompareTerm::List(
+                        vec![
+                            nested_list(12, CompareTerm::Int(1)),
+                            nested_list(12, CompareTerm::Int(2)),
+                        ],
+                        Box::new(CompareTerm::Nil),
+                    )),
+                    int(7),
+                ],
+            );
+            call.malloc_fail_at = 2;
+            call
+        },
+        {
+            let mut call = BifCall::new("erlang:alias/0", vec![]);
+            call.malloc_fail_at = 2;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"oom_beam_sub2"),
+                    BifArg::Term(CompareTerm::Nil),
+                    sub_beam,
+                ],
+            );
+            call.malloc_fail_at = 2;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "erlang:monitor/3",
+                vec![
+                    BifArg::atom(b"process"),
+                    BifArg::Term(CompareTerm::Pid(999)),
+                    alias_opts(),
+                ],
+            );
+            call.malloc_fail_at = 2;
+            call
+        },
+    ];
+    let names: Vec<&str> = vec![
+        "atom_to_list codepoints malloc",
+        "encode_to_string dst malloc",
+        "decode_to_string dst malloc",
+        "characters_to_list second pass",
+        "characters_to_binary second pass",
+        "list_to_bitstring second fold",
+        "maps from_keys compare",
+        "alias monitor malloc",
+        "load_binary sub refc malloc",
+        "monitor noproc heap growth",
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    for (idx, (name, result)) in names.iter().zip(&results).enumerate() {
+        expect_oom(result, &format!("call {idx} {name}"));
+    }
+}
+
+fn sweep_malloc_failures(cases: Vec<(&str, BifCall, u16)>) {
+    for (label, template, max_fail) in cases {
+        for fail_at in 1..=max_fail {
+            let mut call = template.clone();
+            call.malloc_fail_at = fail_at;
+            let results = run(&BifCase {
+                ref_ticks: 0,
+                calls: vec![call],
+            });
+            match &results[0].outcome {
+                Outcome::Value(_) => {}
+                Outcome::Raise { class, reason, .. } => {
+                    let reason = parse_compare_desc(reason);
+                    let oom = reason == Some(atom("out_of_memory"))
+                        || matches!(
+                            &reason,
+                            Some(CompareTerm::Tuple(items))
+                                if items.iter().any(|item| *item == atom("out_of_memory"))
+                        );
+                    assert!(
+                        parse_compare_desc(class) == Some(atom("error")) && oom,
+                        "{label} fail_at={fail_at}: unexpected outcome {:?}",
+                        results[0].outcome
+                    );
+                }
+                other => panic!("{label} fail_at={fail_at}: unexpected {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn malloc_failure_sweeps_cover_error_paths() {
+    let nested = |depth| BifArg::Term(nested_list(depth, CompareTerm::Binary(vec![b'A'; 4])));
+    let simple = |items: Vec<i64>| {
+        BifArg::Term(CompareTerm::List(
+            items.into_iter().map(CompareTerm::Int).collect(),
+            Box::new(CompareTerm::Nil),
+        ))
+    };
+    let sub_base = |bytes: &[u8]| {
+        let mut base = vec![0xAA];
+        base.extend_from_slice(bytes);
+        (base, bytes.len() as u16)
+    };
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"sweep_beam".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let (beam_base, beam_len) = sub_base(&beam);
+    let alias_opts = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("alias"),
+                atom("explicit_unalias"),
+            ])],
+            CompareTerm::Nil,
+        ))
+    };
+    let deep_key = || nested_list(12, CompareTerm::Int(1));
+    let cases: Vec<(&str, BifCall, u16)> = vec![
+        (
+            "atom_to_list utf8",
+            BifCall::new(
+                "erlang:atom_to_list/1",
+                vec![BifArg::Term(CompareTerm::Atom(vec![0xC3, 0xA9]))],
+            ),
+            4,
+        ),
+        (
+            "base64 encode_to_string",
+            BifCall::new(
+                "base64:encode_to_string/1",
+                vec![simple(vec![1, 2, 3])],
+            ),
+            6,
+        ),
+        (
+            "base64 decode_to_string",
+            BifCall::new(
+                "base64:decode_to_string/1",
+                vec![simple(vec![b'A' as i64; 4])],
+            ),
+            6,
+        ),
+        (
+            "unicode characters_to_list",
+            BifCall::new("unicode:characters_to_list/1", vec![nested(12)]),
+            6,
+        ),
+        (
+            "unicode characters_to_binary",
+            BifCall::new("unicode:characters_to_binary/1", vec![nested(12)]),
+            6,
+        ),
+        (
+            "list_to_bitstring",
+            BifCall::new("erlang:list_to_bitstring/1", vec![nested(12)]),
+            6,
+        ),
+        (
+            "maps from_keys",
+            BifCall::new(
+                "maps:from_keys/2",
+                vec![
+                    BifArg::Term(CompareTerm::List(
+                        vec![
+                            nested_list(12, CompareTerm::Int(1)),
+                            nested_list(12, CompareTerm::Int(2)),
+                        ],
+                        Box::new(CompareTerm::Nil),
+                    )),
+                    int(7),
+                ],
+            ),
+            6,
+        ),
+        ("alias", BifCall::new("erlang:alias/0", vec![]), 5),
+        (
+            "monitor noproc alias",
+            BifCall::new(
+                "erlang:monitor/3",
+                vec![
+                    BifArg::atom(b"process"),
+                    BifArg::Term(CompareTerm::Pid(999)),
+                    alias_opts(),
+                ],
+            ),
+            3,
+        ),
+        (
+            "os getenv",
+            BifCall::new(
+                "os:getenv/1",
+                vec![BifArg::Term(byte_list(b"PATH"))],
+            ),
+            5,
+        ),
+        (
+            "lists subtract",
+            BifCall::new(
+                "erlang:--/2",
+                vec![
+                    BifArg::Term(CompareTerm::List(
+                        vec![deep_key()],
+                        Box::new(CompareTerm::Nil),
+                    )),
+                    BifArg::Term(CompareTerm::List(
+                        vec![nested_list(12, CompareTerm::Int(2))],
+                        Box::new(CompareTerm::Nil),
+                    )),
+                ],
+            ),
+            5,
+        ),
+        (
+            "lists member",
+            BifCall::new(
+                "lists:member/2",
+                vec![
+                    BifArg::Term(deep_key()),
+                    BifArg::Term(CompareTerm::List(
+                        vec![nested_list(12, CompareTerm::Int(2))],
+                        Box::new(CompareTerm::Nil),
+                    )),
+                ],
+            ),
+            5,
+        ),
+        (
+            "lists keyfind",
+            BifCall::new(
+                "lists:keyfind/3",
+                vec![
+                    BifArg::Term(deep_key()),
+                    int(1),
+                    BifArg::Term(CompareTerm::List(
+                        vec![CompareTerm::Tuple(vec![
+                            nested_list(12, CompareTerm::Int(2)),
+                            CompareTerm::Int(3),
+                        ])],
+                        Box::new(CompareTerm::Nil),
+                    )),
+                ],
+            ),
+            5,
+        ),
+        (
+            "binary split",
+            BifCall::new(
+                "binary:split/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(b"a,b".to_vec())),
+                    BifArg::Term(CompareTerm::Binary(b",".to_vec())),
+                ],
+            ),
+            4,
+        ),
+        (
+            "fun_to_list",
+            BifCall::new("erlang:fun_to_list/1", vec![BifArg::Fun(0)]),
+            4,
+        ),
+        (
+            "zlib compress",
+            BifCall::new(
+                "zlib:compress/1",
+                vec![BifArg::Term(CompareTerm::Binary(b"hello".to_vec()))],
+            ),
+            5,
+        ),
+        (
+            "load_binary sub",
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"sweep_sub"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::SubBinary {
+                        bytes: beam_base,
+                        offset: 1,
+                        len: beam_len,
+                    },
+                ],
+            ),
+            4,
+        ),
+    ];
+    sweep_malloc_failures(cases);
+}
