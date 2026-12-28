@@ -186,6 +186,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed the ESP32 UART driver blocking the scheduler, until the task watchdog reset the chip,
   when a read had already taken the bytes of a pending data event, or when `uart:read/2` counted
   bytes that the other scheduler then took
+- Fixed the ESP32 socket driver blocking the scheduler, so that the VM hung, when a socket was opened
+  right after another one was closed and took a pending event of the closed one for received data
 - Fixed `min/2` and `max/2` returning the second argument instead of the first when they compare
   equal, such as `min(1, 1.0)`
 - Fixed ESP32 SPI pin typespecs to allow `-1` for unused pins.
