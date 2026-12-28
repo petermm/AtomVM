@@ -254,6 +254,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such as a message from another node that requested the spawn
 - Fixed instructions that may collect garbage writing their result to freed memory when its register
   is the 17th or a later one
+- Fixed a JIT crash when a function with more than 16 live variables matched a binary and also used
+  the whole binary, as in `<<X, Rest/binary>> = Bin`
 - Fixed a failed `proc_lib:start_monitor/3,4,5` consuming the `DOWN` message of the monitor it
   returns, which callers waiting on that monitor never received
 - Fixed loading modules with no labels or imports on targets where `calloc(0)` returns `NULL`
