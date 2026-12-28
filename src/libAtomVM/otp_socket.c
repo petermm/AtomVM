@@ -130,7 +130,11 @@ enum SocketState
 struct TCPAcceptedItem
 {
     struct ListHead list_head;
+#ifndef AVM_LWIP_POLL
     struct tcp_pcb *newpcb;
+#else /* AVM_LWIP_POLL */
+    struct SocketResource *connection;
+#endif /* AVM_LWIP_POLL */
 };
 
 struct TCPReceivedItem
@@ -348,6 +352,30 @@ static void socket_tcp_detach_callbacks(struct tcp_pcb *pcb, enum SocketState so
 }
 #endif
 
+#ifdef AVM_LWIP_POLL
+static void discard_pending(struct SocketResource *socket)
+{
+    if (socket->socket_state == SocketStateClosed) {
+        return;
+    }
+    struct ListHead *item, *tmp;
+    MUTABLE_LIST_FOR_EACH (item, tmp, &socket->received_list) {
+        list_remove(item);
+        if (socket->socket_state & SocketStateListening) {
+            enif_release_resource(GET_LIST_ENTRY(item, struct TCPAcceptedItem, list_head)->connection);
+        } else {
+            struct pbuf *buf = socket->socket_state & SocketStateUDP
+                ? GET_LIST_ENTRY(item, struct UDPReceivedItem, list_head)->buf
+                : GET_LIST_ENTRY(item, struct TCPReceivedItem, list_head)->buf;
+            if (buf) {
+                pbuf_free(buf);
+            }
+        }
+        free(item);
+    }
+}
+#endif /* AVM_LWIP_POLL */
+
 static void socket_dtor(ErlNifEnv *caller_env, void *obj)
 {
     UNUSED(caller_env);
@@ -363,6 +391,9 @@ static void socket_dtor(ErlNifEnv *caller_env, void *obj)
 #elif OTP_SOCKET_LWIP
     LWIP_BEGIN();
     list_remove(&rsrc_obj->lwip_sockets_head);
+#ifdef AVM_LWIP_POLL
+    discard_pending(rsrc_obj);
+#endif /* AVM_LWIP_POLL */
     if (rsrc_obj->socket_state & SocketStateUDP) {
         udp_remove(rsrc_obj->udp_pcb);
         rsrc_obj->udp_pcb = NULL;
@@ -1021,6 +1052,9 @@ static term nif_socket_close(Context *ctx, int argc, term argv[])
     if (rsrc_obj->socket_state == SocketStateClosed) {
         TRACE("Double close on pcb\n");
     } else {
+#ifdef AVM_LWIP_POLL
+        discard_pending(rsrc_obj);
+#endif /* AVM_LWIP_POLL */
         if (rsrc_obj->socket_state & SocketStateTCP) {
             err_t err = ERR_OK;
             LWIP_BEGIN();
@@ -1104,21 +1138,45 @@ static struct SocketResource *make_accepted_socket_resource(struct tcp_pcb *newp
     return conn_rsrc_obj;
 }
 
-static void tcp_accept_handler(struct LWIPEvent *event)
+static void queue_accepted_socket(struct SocketResource *rsrc_obj, struct TCPAcceptedItem *new_item)
 {
-    struct SocketResource *rsrc_obj = event->tcp_accept.rsrc_obj;
-    struct TCPAcceptedItem *new_item = malloc(sizeof(struct TCPAcceptedItem));
     list_append(&rsrc_obj->received_list, &new_item->list_head);
-    new_item->newpcb = event->tcp_accept.newpcb;
-
-    // Send notification if we are selecting.
     if (rsrc_obj->socket_state & SocketStateSelectingRead) {
-        // Clear flag to avoid sending a message again.
         rsrc_obj->socket_state &= ~SocketStateSelectingRead;
         if (rsrc_obj->read_select.process_id != INVALID_PROCESS_ID) {
             select_event_send_notification_from_handler(rsrc_obj, rsrc_obj->read_select.process_id, ERL_NIF_SELECT_READ);
-        } // otherwise, selecting process died but we can just wait for monitor to handle it
+        }
     }
+}
+
+#ifdef AVM_LWIP_POLL
+// Discovery polls in scheduler context. Allocate the resource at handshake
+// completion, even if accept has not run yet, so early data has an owner.
+static err_t tcp_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err)
+{
+    struct SocketResource *rsrc_obj = arg;
+    if (!newpcb) {
+        return err;
+    }
+    struct TCPAcceptedItem *new_item = malloc(sizeof(struct TCPAcceptedItem));
+    if (!new_item) {
+        return ERR_MEM;
+    }
+    new_item->connection = make_accepted_socket_resource(newpcb);
+    if (!new_item->connection) {
+        free(new_item);
+        return ERR_MEM;
+    }
+    tcp_backlog_delayed(newpcb);
+    queue_accepted_socket(rsrc_obj, new_item);
+    return ERR_OK;
+}
+#else
+static void tcp_accept_handler(struct LWIPEvent *event)
+{
+    struct TCPAcceptedItem *new_item = malloc(sizeof(struct TCPAcceptedItem));
+    new_item->newpcb = event->tcp_accept.newpcb;
+    queue_accepted_socket(event->tcp_accept.rsrc_obj, new_item);
 }
 
 static err_t tcp_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err)
@@ -1161,6 +1219,7 @@ static err_t tcp_accept_cb(void *arg, struct tcp_pcb *newpcb, err_t err)
     }
 }
 
+#endif /* AVM_LWIP_POLL */
 static void tcp_recv_handler(struct LWIPEvent *event)
 {
     struct tcp_pcb *tpcb = event->tcp_recv.tpcb;
@@ -1170,6 +1229,12 @@ static void tcp_recv_handler(struct LWIPEvent *event)
         TRACE("Unexpected null resource in tcp_recv_handler -- buf = %p\n", (void *) event->tcp_recv.buf);
     } else {
         struct TCPReceivedItem *new_item = malloc(sizeof(struct TCPReceivedItem));
+#ifdef AVM_LWIP_POLL
+        if (!new_item) {
+            event->tcp_recv.err = ERR_MEM;
+            return;
+        }
+#endif /* AVM_LWIP_POLL */
         list_append(&rsrc_obj->received_list, &new_item->list_head);
         new_item->buf = event->tcp_recv.buf;
         new_item->err = event->tcp_recv.err;
@@ -1197,7 +1262,11 @@ static err_t tcp_recv_cb(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
     event.tcp_recv.buf = p;
     event.tcp_recv.err = err;
     otp_socket_lwip_enqueue(&event);
+#ifndef AVM_LWIP_POLL
     return ERR_OK;
+#else /* AVM_LWIP_POLL */
+    return event.tcp_recv.err;
+#endif /* AVM_LWIP_POLL */
 }
 
 // Returns true if the lwIP TCP send buffer has room for more data, i.e. a
@@ -1310,6 +1379,12 @@ static void udp_recv_handler(struct LWIPEvent *event)
 {
     struct SocketResource *rsrc_obj = event->udp_recv.rsrc_obj;
     struct UDPReceivedItem *new_item = malloc(sizeof(struct UDPReceivedItem));
+#ifdef AVM_LWIP_POLL
+    if (!new_item) {
+        pbuf_free(event->udp_recv.buf);
+        return;
+    }
+#endif /* AVM_LWIP_POLL */
     list_append(&rsrc_obj->received_list, &new_item->list_head);
     new_item->buf = event->udp_recv.buf;
     new_item->addr = event->udp_recv.addr;
@@ -1923,7 +1998,6 @@ static term nif_socket_setopt(Context *ctx, int argc, term argv[])
                     TRACE("socket:setopt: Unsupported ip option (LWIP_IGMP is not enabled)\n");
                     SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
                     RAISE_ERROR(BADARG_ATOM);
-                    make_lwip_err_tuple
 #endif
 #else
                 TRACE("socket:setopt: Unsupported ip option");
@@ -2418,6 +2492,7 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
     LWIP_BEGIN();
     if (!list_is_empty(&rsrc_obj->received_list)) {
         struct TCPAcceptedItem *first_item = CONTAINER_OF(list_first(&rsrc_obj->received_list), struct TCPAcceptedItem, list_head);
+#ifndef AVM_LWIP_POLL
         struct SocketResource *new_resource = make_accepted_socket_resource(first_item->newpcb);
         if (IS_NULL_PTR(new_resource)) {
             AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
@@ -2425,16 +2500,27 @@ static term nif_socket_accept(Context *ctx, int argc, term argv[])
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
+#else /* AVM_LWIP_POLL */
+        struct SocketResource *new_resource = first_item->connection;
+#endif /* AVM_LWIP_POLL */
         size_t requested_size = TERM_BOXED_REFERENCE_RESOURCE_SIZE + TUPLE_SIZE(2) + TUPLE_SIZE(2) + TERM_BOXED_REFERENCE_SHORT_SIZE;
         if (UNLIKELY(memory_ensure_free_with_roots(ctx, requested_size, 1, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
             AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
             LWIP_END();
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
+#ifndef AVM_LWIP_POLL
             enif_release_resource(new_resource);
+#endif /* AVM_LWIP_POLL */
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
 
+#ifndef AVM_LWIP_POLL
         tcp_backlog_accepted(first_item->newpcb);
+#else /* AVM_LWIP_POLL */
+        if (new_resource->tcp_pcb) {
+            tcp_backlog_accepted(new_resource->tcp_pcb);
+        }
+#endif /* AVM_LWIP_POLL */
         list_remove(&first_item->list_head);
         free(first_item);
 
@@ -2952,7 +3038,7 @@ static ssize_t do_socket_send(struct SocketResource *rsrc_obj, const uint8_t *bu
 #elif OTP_SOCKET_LWIP
     err_t err;
     ip_addr_t ip_addr;
-    uint16_t port_u16;
+    uint16_t port_u16 = 0;
     if (!term_is_invalid_term(dest)) {
         struct RefcBinary *rsrc_refc = refc_binary_from_data(rsrc_obj);
         GlobalContext *global = rsrc_refc->resource_type->global;
@@ -2974,7 +3060,19 @@ static ssize_t do_socket_send(struct SocketResource *rsrc_obj, const uint8_t *bu
 
     LWIP_BEGIN();
     if (rsrc_obj->socket_state & SocketStateUDP) {
+#ifdef AVM_LWIP_POLL
+        if (len > 1472) {
+            LWIP_END();
+            *error_code = ERR_VAL;
+            return SocketOtherError;
+        }
+#endif /* AVM_LWIP_POLL */
         struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, len, PBUF_RAM);
+        if (!p) {
+            LWIP_END();
+            *error_code = ERR_MEM;
+            return SocketOtherError;
+        }
         uint8_t *bytes = (uint8_t *) p->payload;
         memcpy(bytes, buf, len);
         if (!term_is_invalid_term(dest)) {

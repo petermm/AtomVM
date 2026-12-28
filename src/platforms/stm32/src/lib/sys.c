@@ -265,6 +265,10 @@ void sys_poll_events(GlobalContext *glb, int timeout_ms)
 {
     UNUSED(glb);
     UNUSED(timeout_ms);
+#ifdef AVM_LWIP_POLL
+    extern void discovery_poll(void);
+    discovery_poll();
+#endif
 #ifdef AVM_USB_CDC_PORT_DRIVER_ENABLED
     if (tud_inited()) {
         usb_cdc_driver_poll();

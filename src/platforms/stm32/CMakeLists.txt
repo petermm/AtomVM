@@ -100,6 +100,17 @@ if (NOT DEVICE)
     set(DEVICE stm32f407vgt6)
 endif ()
 
+option(AVM_STM32_DISCOVERY "Enable STM32F407 Discovery SDIO and RMII with lwIP" OFF)
+if (AVM_STM32_DISCOVERY)
+    if (NOT DEVICE STREQUAL "stm32f407vgt6")
+        message(FATAL_ERROR "Discovery drivers require DEVICE=stm32f407vgt6")
+    endif()
+    set(LWIP_DIR "" CACHE PATH "Path to lwIP 2.2.1")
+    if (NOT EXISTS "${LWIP_DIR}/src/core/init.c")
+        message(FATAL_ERROR "Set LWIP_DIR to the lwIP 2.2.1 checkout")
+    endif()
+endif()
+
 # Bare-metal: nosys.specs provides stubs that make check_function_exists pass,
 # but these functions are not actually available. Force-disable all of them.
 set(HAVE_MKFIFO "" CACHE INTERNAL "Have symbol mkfifo" FORCE)

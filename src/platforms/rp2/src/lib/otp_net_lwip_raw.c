@@ -18,14 +18,18 @@
  * SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
  */
 
-#ifdef LIB_PICO_CYW43_ARCH
+#if defined(LIB_PICO_CYW43_ARCH) || defined(AVM_LWIP_POLL)
 
+#include "otp_net_lwip_raw.h"
 #include <defaultatoms.h>
 #include <inet.h>
 #include <nifs.h>
-#include <otp_net_lwip_raw.h>
 #include <otp_socket.h>
+#ifdef LIB_PICO_CYW43_ARCH
 #include <rp2_sys.h>
+#else
+#include <stm_sys.h>
+#endif
 
 #include <lwip/dns.h>
 
@@ -174,9 +178,14 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
     // We need to allocate a callback struct here because we need Global
     // in the handler.
     struct DNSCallbackArg *callback_arg = malloc(sizeof(struct DNSCallbackArg));
+    if (!callback_arg) {
+        free(host_str);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     callback_arg->global = ctx->global;
     callback_arg->process_id = ctx->process_id;
     err_t err = dns_gethostbyname(host_str, &cached_result, dns_found_callback_cb, callback_arg);
+    free(host_str);
     if (err == ERR_OK) {
         free(callback_arg);
         if (UNLIKELY(memory_ensure_free(ctx, GETADDRINFO_RESULT_SIZE) != MEMORY_GC_OK)) {
@@ -185,7 +194,7 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
         return make_getaddrinfo_result(ntohl(ip_addr_get_ip4_u32(&cached_result)), ctx->global, &ctx->heap);
     }
 
-    if (err == ERR_ARG) {
+    if (err != ERR_INPROGRESS) {
         free(callback_arg);
         if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -223,6 +232,7 @@ const struct Nif *otp_net_nif_get_nif(const char *nifname)
     return NULL;
 }
 
+#ifdef LIB_PICO_CYW43_ARCH
 static void otp_net_nif_init(GlobalContext *global)
 {
     UNUSED(global);
@@ -230,5 +240,9 @@ static void otp_net_nif_init(GlobalContext *global)
 }
 
 REGISTER_NIF_COLLECTION(otp_net, otp_net_nif_init, NULL, otp_net_nif_get_nif)
+#else
+// The polled driver initializes DNS as part of lwip_init().
+REGISTER_NIF_COLLECTION(otp_net, NULL, NULL, otp_net_nif_get_nif)
+#endif
 
 #endif

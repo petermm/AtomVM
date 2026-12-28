@@ -26,6 +26,8 @@ set(ERLANG_MODULES
     gpio
     i2c
     spi
+    stm32_eth
+    stm32_sd
     uart
     usb_cdc
 )

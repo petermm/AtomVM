@@ -34,7 +34,7 @@ set(C_WARN_FLAGS "${COMMON_WARN_FLAGS}")
 set(CXX_WARN_FLAGS "${COMMON_WARN_FLAGS}")
 
 # Use C and C++ compiler optimizations for size and speed.
-if (${CMAKE_FLASH_SIZE} STREQUAL "ROM_512K")
+if (AVM_STM32_DISCOVERY OR ${CMAKE_FLASH_SIZE} STREQUAL "ROM_512K")
     set(OPTIMIZE_FLAG "-Os")
 else()
     set(OPTIMIZE_FLAG "-O2")

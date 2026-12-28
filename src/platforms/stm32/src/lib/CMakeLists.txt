@@ -80,6 +80,20 @@ set(
 )
 
 add_library(libAtomVM${PLATFORM_LIB_SUFFIX} ${SOURCE_FILES} ${HEADER_FILES})
+if (AVM_STM32_DISCOVERY)
+    target_compile_definitions(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE HAVE_LWIP_RAW=1 AVM_LWIP_POLL=1)
+    target_include_directories(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${LWIP_DIR}/src/include)
+    target_sources(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE
+        discovery_driver.c
+        ../../../../libAtomVM/inet.c
+        ../../../../libAtomVM/otp_socket.c
+        ../../../rp2/src/lib/otp_net_lwip_raw.c
+        ${LWIP_DIR}/src/netif/ethernet.c)
+    foreach(unit init def dns inet_chksum ip mem memp netif pbuf tcp tcp_in tcp_out timeouts udp
+                 ipv4/etharp ipv4/icmp ipv4/ip4 ipv4/ip4_addr)
+        target_sources(libAtomVM${PLATFORM_LIB_SUFFIX} PRIVATE ${LWIP_DIR}/src/core/${unit}.c)
+    endforeach()
+endif()
 target_compile_features(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC c_std_11)
 if(CMAKE_COMPILER_IS_GNUCC)
     target_compile_options(libAtomVM${PLATFORM_LIB_SUFFIX} PUBLIC -Wall -pedantic -Wextra -ggdb)
