@@ -7675,6 +7675,32 @@ fn binary_split_rejects_pattern_list_with_non_binary_element() {
 }
 
 #[test]
+fn binary_split_rejects_improper_pattern_list() {
+    let pattern = CompareTerm::List(
+        vec![CompareTerm::Binary(b":".to_vec())],
+        Box::new(atom("foo")),
+    );
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "binary:split/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(b"a:b".to_vec())),
+                BifArg::Term(pattern),
+            ],
+        )],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+        }
+        other => panic!("expected badarg, got {other:?}"),
+    }
+    assert!(!results[0].leaked);
+}
+
+#[test]
 fn system_info_port_count_counts_native_ports() {
     let results = run(&BifCase {
         ref_ticks: 0,
