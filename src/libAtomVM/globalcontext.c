@@ -675,23 +675,24 @@ int globalcontext_insert_module(GlobalContext *global, Module *module)
 {
     term module_name = module_get_name(module);
     SMP_RWLOCK_WRLOCK(global->modules_lock);
-    if (!valueshashtable_insert(global->modules_table, term_to_atom_index(module_name), TO_VALUESHASHTABLE_VALUE(module))) {
-        SMP_RWLOCK_UNLOCK(global->modules_lock);
-        return -1;
-    }
-
     int module_index = global->loaded_modules_count;
-
     Module **new_modules_by_index = calloc(module_index + 1, sizeof(Module *));
     if (IS_NULL_PTR(new_modules_by_index)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         SMP_RWLOCK_UNLOCK(global->modules_lock);
-        AVM_ABORT();
+        return -1;
     }
     if (global->modules_by_index) {
         for (int i = 0; i < module_index; i++) {
             new_modules_by_index[i] = global->modules_by_index[i];
         }
+    }
+    if (!valueshashtable_insert(global->modules_table, term_to_atom_index(module_name), TO_VALUESHASHTABLE_VALUE(module))) {
+        free(new_modules_by_index);
+        SMP_RWLOCK_UNLOCK(global->modules_lock);
+        return -1;
+    }
+    if (global->modules_by_index) {
         free(global->modules_by_index);
     }
 

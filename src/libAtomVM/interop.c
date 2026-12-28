@@ -78,6 +78,7 @@ char *interop_iolist_to_string(term list, int *ok)
 
     char *str = malloc(len + 1);
     if (IS_NULL_PTR(str)) {
+        *ok = 0;
         return NULL;
     }
 
@@ -111,6 +112,7 @@ char *interop_list_to_string(term list, int *ok)
 
     char *str = malloc(len + 1);
     if (IS_NULL_PTR(str)) {
+        *ok = 0;
         return NULL;
     }
 

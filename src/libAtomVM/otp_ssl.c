@@ -509,10 +509,14 @@ static term nif_ssl_setup(Context *ctx, int argc, term argv[])
     struct SSLConfigResource *config_rsrc = (struct SSLConfigResource *) rsrc_obj_ptr;
 
     int err = mbedtls_ssl_setup(&context_rsrc->context, &config_rsrc->config);
-    if (UNLIKELY(err == MBEDTLS_ERR_SSL_ALLOC_FAILED)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-    if (UNLIKELY(err)) { // Any undocumented error
+    if (UNLIKELY(err)) {
+        // mbedtls_ssl_setup stores the config pointer before validating it and
+        // leaves it set when validation fails. The context destructor would
+        // then drop a config reference this NIF never took.
+        context_rsrc->context.MBEDTLS_PRIVATE(conf) = NULL;
+        if (err == MBEDTLS_ERR_SSL_ALLOC_FAILED) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         RAISE_ERROR(BADARG_ATOM);
     }
 
