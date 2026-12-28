@@ -366,3 +366,34 @@ fn aes_modes_deterministic() {
     });
     assert_eq!(ctr_encrypted[0], expected(&ctr_op));
 }
+
+#[test]
+fn crypto_one_time_with_iv_rejects_bad_iv_iodata() {
+    let mut ops = Vec::new();
+    let cipher = b"aes_128_cbc";
+    ops.extend_from_slice(&(cipher.len() as u16).to_le_bytes());
+    ops.extend_from_slice(cipher);
+    ops.push(1);
+    ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Binary(vec![0; 16])));
+    ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Atom(b"bad".to_vec())));
+    ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Binary(vec![0; 16])));
+    ops.push(1);
+    ops.push(0);
+    let mut out = vec![0u8; 1 << 12];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_crypto_one_time_run(
+            ops.as_ptr(),
+            ops.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "one time shim failed");
+    assert_eq!(out[0], 0);
+    let (term, used) =
+        parse_compare_desc_prefix(&out[1..out_len]).expect("exception descriptor");
+    assert_eq!(used + 1, out_len);
+    assert_eq!(term, CompareTerm::Atom(b"badarg".to_vec()));
+}

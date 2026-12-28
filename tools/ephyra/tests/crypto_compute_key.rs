@@ -296,3 +296,47 @@ fn compute_key_symmetry_deterministic() {
         "eddh rejects Weierstrass curves"
     );
 }
+
+#[test]
+fn compute_key_rejects_curve_type_and_key_errors() {
+    let case = CryptoComputeCase {
+        ops: vec![
+            CryptoComputeOp::GenerateKey {
+                curve: b"x448".to_vec(),
+            },
+            CryptoComputeOp::GenerateKey {
+                curve: b"secp256r1".to_vec(),
+            },
+            CryptoComputeOp::Compute {
+                key_type: b"ecdh".to_vec(),
+                curve: b"ed25519".to_vec(),
+                priv_slot: 1,
+                pub_slot: 1,
+            },
+            CryptoComputeOp::Compute {
+                key_type: b"ecdh".to_vec(),
+                curve: b"bogus".to_vec(),
+                priv_slot: 1,
+                pub_slot: 1,
+            },
+            CryptoComputeOp::Compute {
+                key_type: b"ecdh".to_vec(),
+                curve: b"secp256r1".to_vec(),
+                priv_slot: 0,
+                pub_slot: 0,
+            },
+            CryptoComputeOp::Compute {
+                key_type: b"eddh".to_vec(),
+                curve: b"x25519".to_vec(),
+                priv_slot: 0,
+                pub_slot: 0,
+            },
+        ],
+    };
+    let results = run_ops(&case);
+    assert_eq!(results[0], ComputeResult::Ok);
+    assert_eq!(results[1], ComputeResult::Ok);
+    for index in 2..6 {
+        assert_eq!(results[index], ComputeResult::Fail, "op {index}");
+    }
+}

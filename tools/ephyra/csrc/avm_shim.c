@@ -7504,6 +7504,246 @@ bool avm_shim_crypto_one_time_run(const uint8_t *ops, size_t ops_len, uint8_t *o
     return ok;
 }
 
+// Streaming cipher operations (crypto:crypto_init/4, crypto_update/2,
+// crypto_final/1). The stream is a sequence of:
+//   0 init:   cipher atom (u16le length + bytes), key, IV and options descriptors
+//   1 update: slot u8, data descriptor
+//   2 final:  slot u8
+//   3 bad update: data descriptor (passes a non-resource term)
+//   4 bad final: no argument (passes a non-resource term)
+// Init results: a status byte, success stores the resource in the next slot.
+// Update and final results: status byte; on success u64le length + bytes,
+// on failure the exception term descriptor.
+#define AVM_SHIM_CRYPTO_CIPHER_STREAM_INIT 0
+#define AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE 1
+#define AVM_SHIM_CRYPTO_CIPHER_STREAM_FINAL 2
+#define AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE_BAD 3
+#define AVM_SHIM_CRYPTO_CIPHER_STREAM_FINAL_BAD 4
+
+static term avm_shim_crypto_cipher_slot_key(GlobalContext *glb, size_t slot)
+{
+    char name[32];
+    int len = snprintf(name, sizeof(name), "$ephyra_cipher_%zu", slot);
+    return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
+}
+
+static bool avm_shim_crypto_cipher_store_slot(Context *ctx, size_t slot, term slot_term)
+{
+    term key = avm_shim_crypto_cipher_slot_key(ctx->global, slot);
+    term old;
+    return !term_is_invalid_term(key)
+        && dictionary_put(&ctx->dictionary, key, slot_term, &old, ctx->global) == DictionaryOk;
+}
+
+static term avm_shim_crypto_cipher_load_slot(Context *ctx, size_t slot)
+{
+    term key = avm_shim_crypto_cipher_slot_key(ctx->global, slot);
+    term value = term_invalid_term();
+    if (term_is_invalid_term(key)
+        || dictionary_get(&ctx->dictionary, key, &value, ctx->global) != DictionaryOk) {
+        return term_invalid_term();
+    }
+    return value;
+}
+
+bool avm_shim_crypto_cipher_stream_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        uint8_t opcode = *scan++;
+        switch (opcode) {
+            case AVM_SHIM_CRYPTO_CIPHER_STREAM_INIT: {
+                uint16_t len;
+                if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                    || (size_t) (end - scan) < len) {
+                    return false;
+                }
+                scan += len;
+                for (int i = 0; i < 3; i++) {
+                    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                        return false;
+                    }
+                }
+                break;
+            }
+            case AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_CRYPTO_CIPHER_STREAM_FINAL:
+                if (end - scan < 1) {
+                    return false;
+                }
+                scan += 1;
+                break;
+            case AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE_BAD:
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_CRYPTO_CIPHER_STREAM_FINAL_BAD:
+                break;
+            default:
+                return false;
+        }
+        if (++op_count > 4096) {
+            return false;
+        }
+    }
+    if (heap_bound == 0) {
+        heap_bound = 1;
+    }
+    const struct Nif *init_nif = otp_crypto_nif_get_nif("crypto:crypto_init/4");
+    const struct Nif *update_nif = otp_crypto_nif_get_nif("crypto:crypto_update/2");
+    const struct Nif *final_nif = otp_crypto_nif_get_nif("crypto:crypto_final/1");
+    if (IS_NULL_PTR(init_nif) || IS_NULL_PTR(update_nif) || IS_NULL_PTR(final_nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 4096) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    size_t slot_count = 0;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode = *p++;
+        if (opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_INIT) {
+            uint16_t len;
+            if (!avm_shim_take_u16le(&p, end, &len) || len > 254
+                || (size_t) (end - p) < len) {
+                ok = false;
+                break;
+            }
+            term cipher = globalcontext_insert_atom_maybe_copy(glb, p, len, true);
+            p += len;
+            term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            term iv = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            term options = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(cipher) || term_is_invalid_term(key)
+                    || term_is_invalid_term(iv) || term_is_invalid_term(options))) {
+                ok = false;
+                break;
+            }
+            term argv[4] = { cipher, key, iv, options };
+            ctx->exception_reason = term_invalid_term();
+            term ret = init_nif->nif_ptr(ctx, 4, argv);
+            bool success = !term_is_invalid_term(ret);
+            if (success) {
+                if (slot_count >= 255
+                    || !avm_shim_crypto_cipher_store_slot(ctx, slot_count, ret)) {
+                    ok = false;
+                    break;
+                }
+                slot_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+            } else {
+                term reason = ctx->exception_reason;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            }
+        } else if (opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE
+            || opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE_BAD) {
+            term state;
+            if (opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE) {
+                uint8_t slot = *p++;
+                state = avm_shim_crypto_cipher_load_slot(ctx, slot);
+                if (slot >= slot_count || term_is_invalid_term(state)) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                state = globalcontext_insert_atom_maybe_copy(
+                    glb, (const uint8_t *) "bad", 3, true);
+            }
+            term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(state) || term_is_invalid_term(data))) {
+                ok = false;
+                break;
+            }
+            term argv[2] = { state, data };
+            ctx->exception_reason = term_invalid_term();
+            term ret = update_nif->nif_ptr(ctx, 2, argv);
+            if (term_is_invalid_term(ret)) {
+                term reason = ctx->exception_reason;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            } else {
+                ctx->exception_reason = term_invalid_term();
+                size_t out_len_bytes = term_binary_size(ret);
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) out_len_bytes)
+                    && avm_shim_desc_write(&writer, term_binary_data(ret), out_len_bytes);
+            }
+        } else {
+            term state;
+            if (opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_FINAL) {
+                uint8_t slot = *p++;
+                state = avm_shim_crypto_cipher_load_slot(ctx, slot);
+                if (slot >= slot_count || term_is_invalid_term(state)) {
+                    ok = false;
+                    break;
+                }
+            } else if (opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_FINAL_BAD) {
+                state = globalcontext_insert_atom_maybe_copy(
+                    glb, (const uint8_t *) "bad", 3, true);
+            } else {
+                ok = false;
+                break;
+            }
+            term argv[1] = { state };
+            ctx->exception_reason = term_invalid_term();
+            term ret = final_nif->nif_ptr(ctx, 1, argv);
+            if (term_is_invalid_term(ret)) {
+                term reason = ctx->exception_reason;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            } else {
+                ctx->exception_reason = term_invalid_term();
+                size_t out_len_bytes = term_binary_size(ret);
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) out_len_bytes)
+                    && avm_shim_desc_write(&writer, term_binary_data(ret), out_len_bytes);
+            }
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 // crypto:crypto_one_time_aead operations. Each operation is a cipher atom
 // (u16le length + bytes), key, IV, in-text and AAD descriptors, a mode byte
 // (0 = encrypt with default tag length, 1 = encrypt with u32le tag length,
@@ -7540,7 +7780,7 @@ bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 return false;
             }
             scan += 4;
-        } else if (mode == 2) {
+        } else if (mode == 2 || mode == 3 || mode == 4 || mode == 5) {
             if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
                 return false;
             }
@@ -7618,7 +7858,7 @@ bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             argv[5] = term_from_int((int) tag_len);
             argv[6] = TRUE_ATOM;
             argc = 7;
-        } else {
+        } else if (mode == 2) {
             term tag = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
             if (UNLIKELY(term_is_invalid_term(tag))) {
                 ok = false;
@@ -7627,6 +7867,19 @@ bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             argv[5] = tag;
             argv[6] = FALSE_ATOM;
             argc = 7;
+        } else {
+            term fifth = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(fifth))) {
+                ok = false;
+                break;
+            }
+            argv[5] = fifth;
+            if (mode == 3) {
+                argc = 6;
+            } else {
+                argv[6] = mode == 4 ? TRUE_ATOM : FALSE_ATOM;
+                argc = 7;
+            }
         }
         ctx->exception_reason = term_invalid_term();
         term ret = nif->nif_ptr(ctx, argc, argv);
@@ -8519,7 +8772,7 @@ bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 #define AVM_SHIM_BIF_DESC_LOCAL_FUN 18
 #define AVM_SHIM_BIF_DESC_UNRESOLVED_FUN 19
 #define AVM_SHIM_BIF_DESC_SUB_BINARY 20
-#define AVM_SHIM_BIF_MAX_ARGS 4
+#define AVM_SHIM_BIF_MAX_ARGS 7
 
 // Number of blocks allocated and not freed by the current thread during a call.
 // Tests run in several threads, so counters of the whole process do not work.

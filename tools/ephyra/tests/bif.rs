@@ -9438,3 +9438,361 @@ fn platform_nifs_report_out_of_memory_when_heap_cannot_grow() {
         assert!(!result.leaked);
     }
 }
+
+#[test]
+fn crypto_hash_equals_and_info_lib() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "crypto:hash_equals/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(vec![1, 2, 3])),
+                    BifArg::Term(CompareTerm::Binary(vec![1, 2, 3])),
+                ],
+            ),
+            BifCall::new(
+                "crypto:hash_equals/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(vec![1, 2, 3])),
+                    BifArg::Term(CompareTerm::Binary(vec![1, 2, 4])),
+                ],
+            ),
+            BifCall::new(
+                "crypto:hash_equals/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(vec![1, 2])),
+                    BifArg::Term(CompareTerm::Binary(vec![1, 2, 3])),
+                ],
+            ),
+            BifCall::new(
+                "crypto:hash_equals/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(vec![])),
+                    BifArg::Term(CompareTerm::Binary(vec![])),
+                ],
+            ),
+            BifCall::new(
+                "crypto:hash_equals/2",
+                vec![
+                    BifArg::atom(b"bad"),
+                    BifArg::Term(CompareTerm::Binary(vec![1])),
+                ],
+            ),
+            BifCall::new(
+                "crypto:hash_equals/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(vec![1])),
+                    BifArg::atom(b"bad"),
+                ],
+            ),
+            BifCall::new("crypto:info_lib/0", vec![]),
+        ],
+    });
+    for (index, expected) in [(0usize, true), (1, false), (3, true)] {
+        match &results[index].outcome {
+            Outcome::Value(value) => {
+                assert_eq!(
+                    parse_compare_desc(value),
+                    Some(atom(if expected { "true" } else { "false" }))
+                );
+            }
+            other => panic!("expected boolean, got {other:?}"),
+        }
+    }
+    for index in [2usize, 4, 5] {
+        match &results[index].outcome {
+            Outcome::Raise { class, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            }
+            other => panic!("expected raise, got {other:?}"),
+        }
+    }
+    match &results[6].outcome {
+        Outcome::Value(value) => match parse_compare_desc(value) {
+            Some(CompareTerm::List(entries, tail)) => {
+                assert_eq!(*tail, CompareTerm::Nil);
+                assert!(!entries.is_empty());
+                match &entries[0] {
+                    CompareTerm::Tuple(fields) if fields.len() == 3 => {
+                        assert_eq!(fields[0], CompareTerm::Binary(b"mbedtls".to_vec()));
+                        assert!(matches!(fields[1], CompareTerm::Int(_)));
+                        assert!(matches!(fields[2], CompareTerm::Binary(_)));
+                    }
+                    other => panic!("unexpected info_lib entry {other:?}"),
+                }
+            }
+            other => panic!("unexpected info_lib result {other:?}"),
+        },
+        other => panic!("expected info_lib list, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+
+    let mut info_lib = BifCall::new("crypto:info_lib/0", vec![]);
+    info_lib.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![info_lib],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+}
+
+#[test]
+fn crypto_one_time_rejects_bad_arguments() {
+    let key = || BifArg::Term(CompareTerm::Binary(vec![0u8; 16]));
+    let data = || BifArg::Term(CompareTerm::Binary(vec![0u8; 16]));
+    let calls = vec![
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"bogus"),
+                key(),
+                data(),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                BifArg::Term(CompareTerm::Int(1)),
+                data(),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                key(),
+                BifArg::atom(b"bad"),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                key(),
+                data(),
+                BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Tuple(vec![
+                        CompareTerm::Atom(b"padding".to_vec()),
+                        CompareTerm::Atom(b"none".to_vec()),
+                    ])],
+                    Box::new(CompareTerm::Nil),
+                )),
+            ],
+        ),
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                key(),
+                data(),
+                BifArg::Term(CompareTerm::List(
+                    vec![
+                        CompareTerm::Tuple(vec![
+                            CompareTerm::Atom(b"encrypt".to_vec()),
+                            CompareTerm::Atom(b"true".to_vec()),
+                        ]),
+                        CompareTerm::Tuple(vec![
+                            CompareTerm::Atom(b"padding".to_vec()),
+                            CompareTerm::Atom(b"bad".to_vec()),
+                        ]),
+                    ],
+                    Box::new(CompareTerm::Nil),
+                )),
+            ],
+        ),
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                key(),
+                data(),
+                BifArg::atom(b"bad"),
+            ],
+        ),
+        BifCall::new(
+            "crypto:crypto_one_time/4",
+            vec![
+                BifArg::atom(b"aes_128_ecb"),
+                BifArg::Term(CompareTerm::Binary(vec![0u8; 8])),
+                data(),
+                BifArg::atom(b"true"),
+            ],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    for (index, result) in results.iter().enumerate() {
+        match &result.outcome {
+            Outcome::Raise { class, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {index}");
+            }
+            other => panic!("expected raise for call {index}, got {other:?}"),
+        }
+        assert!(!result.leaked, "call {index}");
+    }
+}
+
+#[test]
+fn crypto_key_generation_signing_and_stream_errors() {
+    let key_pair_list = CompareTerm::List(
+        vec![
+            CompareTerm::Binary(vec![1; 32]),
+            CompareTerm::Atom(b"secp256r1".to_vec()),
+        ],
+        Box::new(CompareTerm::Nil),
+    );
+    let pub_pair_list = CompareTerm::List(
+        vec![
+            CompareTerm::Binary(vec![1; 65]),
+            CompareTerm::Atom(b"secp256r1".to_vec()),
+        ],
+        Box::new(CompareTerm::Nil),
+    );
+    let calls = vec![
+        BifCall::new(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"eddh"), BifArg::atom(b"secp256r1")],
+        ),
+        BifCall::new(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"eddsa"), BifArg::atom(b"secp256r1")],
+        ),
+        BifCall::new(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"ecdh"), BifArg::atom(b"ed25519")],
+        ),
+        BifCall::new(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"bogus"), BifArg::atom(b"secp256r1")],
+        ),
+        BifCall::new(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"eddh"), BifArg::atom(b"x25519")],
+        ),
+        BifCall::new(
+            "crypto:generate_key/2",
+            vec![BifArg::atom(b"eddsa"), BifArg::atom(b"ed25519")],
+        ),
+        BifCall::new(
+            "crypto:sign/4",
+            vec![
+                BifArg::atom(b"bogus"),
+                BifArg::atom(b"sha256"),
+                BifArg::Term(CompareTerm::Binary(vec![1, 2])),
+                BifArg::Term(key_pair_list),
+            ],
+        ),
+        BifCall::new(
+            "crypto:verify/5",
+            vec![
+                BifArg::atom(b"bogus"),
+                BifArg::atom(b"sha256"),
+                BifArg::Term(CompareTerm::Binary(vec![1, 2])),
+                BifArg::Term(CompareTerm::Binary(vec![0; 8])),
+                BifArg::Term(pub_pair_list),
+            ],
+        ),
+        BifCall::new(
+            "crypto:mac/4",
+            vec![
+                BifArg::atom(b"cmac"),
+                BifArg::atom(b"aes_128_cbc"),
+                BifArg::Term(CompareTerm::Binary(vec![0; 8])),
+                BifArg::Term(CompareTerm::Binary(vec![0; 16])),
+            ],
+        ),
+        BifCall::new(
+            "crypto:mac_update/2",
+            vec![
+                BifArg::atom(b"bad"),
+                BifArg::Term(CompareTerm::Binary(vec![1])),
+            ],
+        ),
+        BifCall::new("crypto:mac_final/1", vec![BifArg::atom(b"bad")]),
+        BifCall::new(
+            "crypto:mac_finalN/2",
+            vec![BifArg::atom(b"bad"), BifArg::Term(CompareTerm::Int(4))],
+        ),
+        BifCall::new(
+            "crypto:hash_update/2",
+            vec![
+                BifArg::atom(b"bad"),
+                BifArg::Term(CompareTerm::Binary(vec![1])),
+            ],
+        ),
+        BifCall::new("crypto:hash_final/1", vec![BifArg::atom(b"bad")]),
+        BifCall::new(
+            "crypto:strong_rand_bytes/1",
+            vec![BifArg::Term(CompareTerm::Int(4))],
+        ),
+        BifCall::new("crypto:strong_rand_bytes/1", vec![BifArg::atom(b"bad")]),
+        BifCall::new(
+            "crypto:crypto_one_time_aead/6",
+            vec![
+                BifArg::atom(b"bogus"),
+                BifArg::Term(CompareTerm::Binary(vec![0; 16])),
+                BifArg::Term(CompareTerm::Binary(vec![0; 12])),
+                BifArg::Term(CompareTerm::Binary(vec![])),
+                BifArg::Term(CompareTerm::Binary(vec![])),
+                BifArg::atom(b"true"),
+            ],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    let raises = [0usize, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16];
+    for index in raises {
+        match &results[index].outcome {
+            Outcome::Raise { class, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {index}");
+            }
+            other => panic!("expected raise for call {index}, got {other:?}"),
+        }
+    }
+    for index in [4usize, 5] {
+        assert!(
+            !matches!(results[index].outcome, Outcome::Fail),
+            "call {index} should return a value or raise: {:?}",
+            results[index].outcome
+        );
+    }
+    match &results[14].outcome {
+        Outcome::Value(value) => match parse_compare_desc(value) {
+            Some(CompareTerm::Binary(bytes)) => assert_eq!(bytes.len(), 4),
+            other => panic!("expected binary, got {other:?}"),
+        },
+        other => panic!("expected binary, got {other:?}"),
+    }
+    for index in raises.iter().chain([14usize].iter()) {
+        assert!(!results[*index].leaked, "call {index} leaked");
+    }
+}
+
+#[test]
+fn crypto_hash_init_reports_out_of_memory() {
+    let mut init = BifCall::new(
+        "crypto:hash_init/1",
+        vec![BifArg::atom(b"sha256")],
+    );
+    init.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![init],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+}

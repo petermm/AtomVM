@@ -660,3 +660,68 @@ fn ccm_and_chacha_known_vectors() {
         assert_eq!(run_ops(&case)[0], expected_term, "C cipher={:?}", op.cipher);
     }
 }
+
+#[test]
+fn aead_rejects_invalid_flag_tag_length_and_tag() {
+    fn op(out: &mut Vec<u8>, cipher: &str, mode: u8, fifth: &CompareTerm) {
+        out.extend_from_slice(&(cipher.len() as u16).to_le_bytes());
+        out.extend_from_slice(cipher.as_bytes());
+        let key = CompareTerm::Binary(vec![0u8; 16]);
+        let iv = CompareTerm::Binary(vec![0u8; 12]);
+        let data = CompareTerm::Binary(vec![1, 2, 3]);
+        for term in [&key, &iv, &data, &data] {
+            out.extend_from_slice(&atomvm_ephyra::encode_compare_desc(term));
+        }
+        out.push(mode);
+        out.extend_from_slice(&atomvm_ephyra::encode_compare_desc(fifth));
+    }
+    let mut ops = Vec::new();
+    op(&mut ops, "aes_128_gcm", 3, &CompareTerm::Atom(b"bad".to_vec()));
+    op(&mut ops, "aes_128_gcm", 4, &CompareTerm::Atom(b"bad".to_vec()));
+    op(&mut ops, "aes_128_gcm", 4, &CompareTerm::Int(-1));
+    op(&mut ops, "aes_128_gcm", 5, &CompareTerm::Int(4));
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_crypto_aead_run(
+            ops.as_ptr(),
+            ops.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "aead shim failed");
+    let bytes = &out[..out_len];
+    let mut pos = 0usize;
+    let expectations = [
+        "EncFlag must be a boolean",
+        "TagLength must be an integer",
+        "Bad tag length",
+        "Tag must be a binary",
+    ];
+    for expected in expectations {
+        assert_eq!(bytes[pos], 0);
+        pos += 1;
+        let (term, used) =
+            parse_compare_desc_prefix(&bytes[pos..]).expect("exception descriptor");
+        pos += used;
+        match term {
+            CompareTerm::Tuple(items) if items.len() == 3 => {
+                let message: Vec<u8> = match &items[2] {
+                    CompareTerm::List(heads, _) => heads
+                        .iter()
+                        .map(|head| match head {
+                            CompareTerm::Int(value) => *value as u8,
+                            _ => panic!("bad message {head:?}"),
+                        })
+                        .collect(),
+                    other => panic!("bad message {other:?}"),
+                };
+                assert_eq!(String::from_utf8(message).unwrap(), expected);
+            }
+            other => panic!("unexpected error term {other:?}"),
+        }
+    }
+    assert_eq!(pos, bytes.len());
+}

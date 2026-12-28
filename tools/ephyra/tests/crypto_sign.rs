@@ -446,3 +446,110 @@ impl Drop for Global {
         unsafe { ffi::avm_shim_global_destroy(self.0) };
     }
 }
+
+#[test]
+fn ecdsa_sign_verify_reject_malformed_keys() {
+    let sig = vec![0u8; 8];
+    let sign_cases = vec![
+        CompareTerm::Atom(b"bad".to_vec()),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Atom(b"bad".to_vec()),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![CompareTerm::Binary(vec![1; 32])],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![1; 31]),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![1; 32]),
+                CompareTerm::Atom(b"x25519".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![1; 32]),
+                CompareTerm::Atom(b"bogus".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![0; 32]),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+    ];
+    for key_list in sign_cases {
+        let case = CryptoSignCase {
+            ops: vec![CryptoSignOp::SignWithKey {
+                hash: b"sha256".to_vec(),
+                data: CompareTerm::Binary(b"hello".to_vec()),
+                key_list,
+            }],
+        };
+        assert_eq!(run_ops(&case)[0], SignResult::Fail);
+    }
+    let verify_cases = vec![
+        CompareTerm::Atom(b"bad".to_vec()),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Atom(b"bad".to_vec()),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![CompareTerm::Binary(vec![1; 65])],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![1; 65]),
+                CompareTerm::Atom(b"ed25519".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![1; 65]),
+                CompareTerm::Atom(b"bogus".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+        CompareTerm::List(
+            vec![
+                CompareTerm::Binary(vec![0; 65]),
+                CompareTerm::Atom(b"secp256r1".to_vec()),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
+    ];
+    for key_list in verify_cases {
+        let case = CryptoSignCase {
+            ops: vec![CryptoSignOp::VerifyWithKey {
+                hash: b"sha256".to_vec(),
+                data: CompareTerm::Binary(b"hello".to_vec()),
+                signature: sig.clone(),
+                key_list,
+            }],
+        };
+        match &run_ops(&case)[0] {
+            SignResult::Fail => {}
+            SignResult::Bytes(bytes) if bytes == b"false" => {}
+            other => panic!("unexpected verify result {other:?}"),
+        }
+    }
+}
