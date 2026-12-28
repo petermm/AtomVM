@@ -281,6 +281,11 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_term_format_fail(
+            desc: *const u8,
+            desc_len: usize,
+            fail_at: i32,
+        ) -> bool;
         pub fn avm_shim_avmpack_is_valid(buf: *const u8, size: u32) -> bool;
         pub fn avm_shim_avmpack_is_complete(buf: *const u8, size: usize) -> bool;
         pub fn avm_shim_avmpack_compute_size(
@@ -3172,6 +3177,13 @@ pub fn encode_external_port_desc(local_node: bool, number: u64, creation: u32) -
     let mut out = vec![25, u8::from(local_node)];
     out.extend_from_slice(&number.to_le_bytes());
     out.extend_from_slice(&creation.to_le_bytes());
+    out
+}
+
+pub fn encode_resource_ref_desc(size: u16, fill: u8) -> Vec<u8> {
+    let mut out = vec![26];
+    out.extend_from_slice(&size.to_le_bytes());
+    out.push(fill);
     out
 }
 
@@ -6866,13 +6878,34 @@ fn shrink_ets_case(case: &EtsCase) -> Vec<EtsCase> {
 }
 
 fn gen_ets_key(g: &mut Source) -> CompareTerm {
-    match g.index(7) {
+    match g.index(10) {
         0 => CompareTerm::Int(*g.pick(&[-1i64, 0, 1, 2, 3])),
         1 => CompareTerm::Int(g.int(0i64..=4)),
         2 => CompareTerm::Float(g.pick(&[0.0f64, -0.0, 1.0]).to_bits()),
         3 => CompareTerm::Atom(g.pick(&[&b"a"[..], &b"b"[..]]).to_vec()),
         4 => CompareTerm::Binary(vec![g.int(0u8..=3)]),
         5 => CompareTerm::Tuple(vec![CompareTerm::Int(1)]),
+        6 => CompareTerm::ExternalPid,
+        7 => CompareTerm::ExternalRef,
+        8 => {
+            let tail = if g.bool_with(0.7) {
+                CompareTerm::Nil
+            } else {
+                CompareTerm::Int(g.int(0i64..=2))
+            };
+            CompareTerm::List(
+                vec![CompareTerm::Int(g.int(0i64..=1)), CompareTerm::Atom(b"a".to_vec())],
+                Box::new(tail),
+            )
+        }
+        9 => {
+            let count = g.int(0usize..=2);
+            CompareTerm::Map(
+                (0..count)
+                    .map(|i| (CompareTerm::Int(i as i64), gen_compare_leaf(g)))
+                    .collect(),
+            )
+        }
         _ => gen_compare_leaf(g),
     }
 }

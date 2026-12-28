@@ -1507,6 +1507,7 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_EXTERNAL_PID_CUSTOM 23
 #define AVM_SHIM_DESC_EXTERNAL_REF_CUSTOM 24
 #define AVM_SHIM_DESC_EXTERNAL_PORT_CUSTOM 25
+#define AVM_SHIM_DESC_RESOURCE_REF 26
 #define AVM_SHIM_DESC_EXTERNAL_PID 14
 #define AVM_SHIM_DESC_EXTERNAL_REF 15
 #define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
@@ -1790,6 +1791,15 @@ static bool avm_shim_external_desc_heap_bound(
                 return false;
             }
             return avm_shim_add_heap_bound(bound, EXTERNAL_PORT_SIZE);
+        }
+        case AVM_SHIM_DESC_RESOURCE_REF: {
+            uint16_t size;
+            uint8_t fill;
+            if (!allow_special || !avm_shim_take_u16le(p, end, &size) || size > 4096
+                || !avm_shim_take_u8(p, end, &fill)) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, TERM_BOXED_REFERENCE_RESOURCE_SIZE);
         }
         default:
             return false;
@@ -2113,6 +2123,33 @@ static term avm_shim_build_external_desc(
                                    : globalcontext_make_atom(glb, ATOM_STR("\xD", "ephyra@nohost"));
             return term_make_external_port_number(node, number, creation, heap);
         }
+        case AVM_SHIM_DESC_RESOURCE_REF: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            uint16_t size;
+            uint8_t fill;
+            if (!avm_shim_take_u16le(p, end, &size) || size > 4096
+                || !avm_shim_take_u8(p, end, &fill)) {
+                return term_invalid_term();
+            }
+            static bool resource_type_ready = false;
+            if (!resource_type_ready) {
+                synclist_init(&avm_shim_fake_resource_type.monitors);
+                synclist_init(&avm_shim_fake_resource_type.serialized);
+                resource_type_ready = true;
+            }
+            struct RefcBinary *refc
+                = refc_binary_create_resource(size, &avm_shim_fake_resource_type);
+            if (IS_NULL_PTR(refc)) {
+                return term_invalid_term();
+            }
+            if (size > 0) {
+                memset((void *) refc_binary_get_data(refc), fill, size);
+            }
+            synclist_append(&glb->refc_binaries, &refc->head);
+            return term_from_resource((void *) refc_binary_get_data(refc), heap);
+        }
         default:
             return term_invalid_term();
     }
@@ -2372,6 +2409,65 @@ bool avm_shim_term_format(const uint8_t *desc, size_t desc_len, uint8_t *out,
                 context_destroy(ctx);
             }
         }
+    }
+    memory_destroy_heap(&heap, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+struct AvmShimFailPrinter
+{
+    PrinterFun base;
+    int calls;
+    int fail_at;
+};
+
+static int avm_shim_fail_printer(PrinterFun *fun, const char *fmt, ...)
+{
+    UNUSED(fmt);
+    struct AvmShimFailPrinter *printer = (struct AvmShimFailPrinter *) fun;
+    if (printer->fail_at >= 0 && printer->calls == printer->fail_at) {
+        printer->calls++;
+        return -1;
+    }
+    printer->calls++;
+    return 1;
+}
+
+// Formats a descriptor through a printer that fails at a chosen print call,
+// covering each error-return path in term_funprint.
+bool avm_shim_term_format_fail(const uint8_t *desc, size_t desc_len, int32_t fail_at)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096) {
+        return false;
+    }
+    const uint8_t *end = desc + desc_len;
+    const uint8_t *scan = desc;
+    size_t bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &bound, true) || scan != end
+        || bound > AVM_SHIM_MAX_TERM_HEAP_TERMS) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    size_t heap_words = bound == 0 ? 1 : bound;
+    if (UNLIKELY(memory_init_heap(&heap, heap_words) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const uint8_t *p = desc;
+    term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+    bool ok = !term_is_invalid_term(t) && p == end && heap.heap_ptr <= heap.heap_end;
+    if (ok) {
+        struct AvmShimFailPrinter printer = {
+            .base = { .print = avm_shim_fail_printer },
+            .calls = 0,
+            .fail_at = fail_at,
+        };
+        term_funprint(&printer.base, t, glb);
     }
     memory_destroy_heap(&heap, glb);
     globalcontext_destroy(glb);

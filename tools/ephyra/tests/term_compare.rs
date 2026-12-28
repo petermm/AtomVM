@@ -7,8 +7,9 @@
 
 use atomvm_ephyra::{
     compare_term_values, encode_compare_desc, encode_external_pid_desc, encode_external_port_desc,
-    encode_external_ref_desc, encode_process_ref_desc, encode_unresolved_fun_desc, ffi,
-    parse_compare_desc, term_compare_cases, CompareTerm, TermCompareCase,
+    encode_external_ref_desc, encode_process_ref_desc, encode_resource_ref_desc,
+    encode_unresolved_fun_desc, ffi, parse_compare_desc, term_compare_cases, CompareTerm,
+    TermCompareCase,
 };
 use std::cmp::Ordering;
 use std::ffi::c_void;
@@ -315,6 +316,13 @@ fn term_compare_external_pids_ports_and_references() {
         cmp(&process_ref, &ext_ref(true, 0, &[local_words[0], local_words[1], 43])),
         TERM_LESS_THAN
     );
+
+    let resource_a = encode_resource_ref_desc(8, 1);
+    let resource_b = encode_resource_ref_desc(8, 2);
+    assert_ne!(cmp(&resource_a, &resource_b), TERM_EQUALS);
+    let external_local = encode_external_ref_desc(true, 0, &[0, 0, 0, 0]);
+    assert_ne!(cmp(&resource_a, &external_local), TERM_EQUALS);
+    assert_ne!(cmp(&external_local, &resource_a), TERM_EQUALS);
 }
 
 #[test]

@@ -4,7 +4,10 @@
 //! with the text `term_funprint` produces for it. The same call also formats
 //! through the `FILE *` wrappers, covering all term branches.
 
-use atomvm_ephyra::{encode_compare_desc, encode_unresolved_fun_desc, ffi, CompareTerm};
+use atomvm_ephyra::{
+    encode_compare_desc, encode_external_port_desc, encode_process_ref_desc,
+    encode_resource_ref_desc, encode_unresolved_fun_desc, ffi, CompareTerm,
+};
 
 fn format_bytes(desc: &[u8], cap: usize) -> (usize, Vec<u8>) {
     let mut out = vec![0u8; cap];
@@ -24,11 +27,14 @@ fn format_bytes(desc: &[u8], cap: usize) -> (usize, Vec<u8>) {
     (written, out)
 }
 
-fn format(term: &CompareTerm) -> String {
-    let desc = encode_compare_desc(term);
-    let (written, bytes) = format_bytes(&desc, 4096);
+fn format_desc(desc: &[u8]) -> String {
+    let (written, bytes) = format_bytes(desc, 4096);
     assert_eq!(written, bytes.len());
     String::from_utf8(bytes).expect("formatted term is utf-8")
+}
+
+fn format(term: &CompareTerm) -> String {
+    format_desc(&encode_compare_desc(term))
 }
 
 fn atom(name: &str) -> CompareTerm {
@@ -123,7 +129,67 @@ fn snprint_truncates_and_reports_the_full_length() {
 #[test]
 fn prints_local_fun_metadata() {
     let desc = encode_unresolved_fun_desc(b"mod", 5, 2, 7, 9, &[CompareTerm::Int(1)]);
-    let (written, bytes) = format_bytes(&desc, 4096);
-    assert_eq!(written, bytes.len());
-    assert_eq!(String::from_utf8(bytes).unwrap(), "#Fun<mod.7.9>");
+    assert_eq!(format_desc(&desc), "#Fun<mod.7.9>");
+}
+
+#[test]
+fn prints_process_refs_bigints_and_external_ports() {
+    let process_ref = encode_process_ref_desc(0x1_0000_0002, 7);
+    assert_eq!(format_desc(&process_ref), "#Ref<7.1.2>");
+
+    // SMALL_BIG_EXT descriptor payload for 2^64. The term printer uses the
+    // decimal bigint formatter for boxed integers wider than one limb.
+    let mut bigint = vec![2u8, 9, 0];
+    bigint.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(format_desc(&bigint), "18446744073709551616");
+
+    let external_port = format_desc(&encode_external_port_desc(true, 12, 0));
+    assert!(external_port.starts_with("#Port<"));
+    assert!(external_port.ends_with('>'));
+
+    let resource = format_desc(&encode_resource_ref_desc(16, 0x5a));
+    assert!(resource.starts_with("#Ref<0."));
+    assert!(resource.ends_with('>'));
+}
+
+#[test]
+fn covers_printer_error_returns() {
+    let terms = [
+        CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"a".to_vec()),
+            CompareTerm::List(
+                vec![
+                    CompareTerm::Int(1),
+                    CompareTerm::Atom(b"b".to_vec()),
+                    CompareTerm::Int(2),
+                ],
+                Box::new(CompareTerm::Int(3)),
+            ),
+        ]),
+        CompareTerm::List(
+            vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+            Box::new(CompareTerm::Int(3)),
+        ),
+        CompareTerm::Map(vec![
+            (
+                CompareTerm::Atom(b"a".to_vec()),
+                CompareTerm::Atom(b"b".to_vec()),
+            ),
+            (CompareTerm::Int(1), CompareTerm::Int(2)),
+        ]),
+        CompareTerm::Binary(vec![1, 2, 3, 4, 5]),
+        CompareTerm::Bitstring {
+            bytes: vec![0xa5, 0xff],
+            bits: 13,
+        },
+    ];
+    for term in &terms {
+        let desc = encode_compare_desc(term);
+        for fail_at in 0..64 {
+            let ok = unsafe {
+                ffi::avm_shim_term_format_fail(desc.as_ptr(), desc.len(), fail_at)
+            };
+            assert!(ok, "fail_at={fail_at} term={term:?}");
+        }
+    }
 }

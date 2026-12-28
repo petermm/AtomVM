@@ -29,6 +29,31 @@ enum EtsResult {
     Code(u8),
 }
 
+fn normalize_external(term: CompareTerm) -> CompareTerm {
+    match term {
+        CompareTerm::Tuple(items) if items.first() == Some(&atom("ext_pid")) => {
+            CompareTerm::ExternalPid
+        }
+        CompareTerm::Tuple(items) if items.first() == Some(&atom("ext_ref")) => {
+            CompareTerm::ExternalRef
+        }
+        CompareTerm::Tuple(items) => {
+            CompareTerm::Tuple(items.into_iter().map(normalize_external).collect())
+        }
+        CompareTerm::List(heads, tail) => CompareTerm::List(
+            heads.into_iter().map(normalize_external).collect(),
+            Box::new(normalize_external(*tail)),
+        ),
+        CompareTerm::Map(entries) => CompareTerm::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (normalize_external(key), normalize_external(value)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
 fn run_ops(case: &EtsCase) -> Vec<EtsResult> {
     let ops = encode_ets_ops(case);
     let mut out = vec![0u8; 1 << 18];
@@ -55,6 +80,7 @@ fn run_ops(case: &EtsCase) -> Vec<EtsResult> {
                 let (term, consumed) =
                     parse_compare_desc_prefix(&out[pos..]).expect("result term must parse");
                 pos += consumed;
+                let term = normalize_external(term);
                 if code == 1 {
                     EtsResult::WithRet(ETS_OK, term)
                 } else {
@@ -70,7 +96,7 @@ fn run_ops(case: &EtsCase) -> Vec<EtsResult> {
                 let (ret, consumed) =
                     parse_compare_desc_prefix(&out[pos..]).expect("ret term must parse");
                 pos += consumed;
-                EtsResult::WithRet(code, ret)
+                EtsResult::WithRet(code, normalize_external(ret))
             }
             _ => EtsResult::Code(code),
         };
