@@ -156,3 +156,11 @@ fn refc_resource_count_masking() {
     assert_eq!(refc.get(), 7);
     assert_eq!(refc.raw(), desired + 2);
 }
+
+#[test]
+fn refc_global_info_covers_empty_and_populated_lists() {
+    let mut total_size = 0usize;
+    let ok = unsafe { ffi::avm_shim_refc_info_run(&mut total_size) };
+    assert!(ok);
+    assert_eq!(total_size, 0 + 1 + 4 + 17 + 33 + 64 + 100 + 7 + 40 + 20);
+}

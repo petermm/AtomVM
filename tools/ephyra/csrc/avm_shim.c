@@ -69,6 +69,7 @@
 #include "module.h"
 #include "nifs.h"
 #include "otp_crypto.h"
+#include "port.h"
 #include "refc_binary.h"
 #include "scheduler.h"
 #include "smp.h"
@@ -1301,6 +1302,53 @@ bool avm_shim_refc_data_roundtrip(void *handle)
     return true;
 }
 
+// Exercises the global refc binary info paths: empty and populated dumps of
+// the largest binaries and the binary info tuple list.
+bool avm_shim_refc_info_run(size_t *total_size_out)
+{
+    if (IS_NULL_PTR(total_size_out)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+    refc_binary_dump_info(ctx);
+    if (memory_ensure_free_opt(ctx, 512, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
+        ok = false;
+    }
+    static const size_t sizes[] = { 0, 1, 4, 17, 33, 64, 100, 7, 40, 20 };
+    for (size_t i = 0; ok && i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        term refc_term = term_alloc_refc_binary(sizes[i], false, &ctx->heap, glb);
+        if (term_is_invalid_term(refc_term)) {
+            ok = false;
+            break;
+        }
+        if (sizes[i] > 0) {
+            memset((void *) term_binary_data(refc_term), (int) (0x10 + i),
+                sizes[i] < 40 ? sizes[i] : 40);
+        }
+    }
+    if (ok) {
+        refc_binary_dump_info(ctx);
+        term info = refc_binary_create_binary_info(ctx);
+        if (term_is_invalid_term(info)) {
+            ok = false;
+        } else {
+            *total_size_out = refc_binary_total_size(ctx);
+        }
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
 bool avm_shim_atom_table_get_atom_string(struct AtomTable *table, uint32_t index,
     uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -1453,6 +1501,12 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_PORT 12
 #define AVM_SHIM_DESC_DIST_HANDLE 13
 #define AVM_SHIM_DESC_NESTED_FUN 18
+// Test-only descriptors for reference and local fun comparison paths.
+#define AVM_SHIM_DESC_UNRESOLVED_FUN 21
+#define AVM_SHIM_DESC_PROCESS_REF 22
+#define AVM_SHIM_DESC_EXTERNAL_PID_CUSTOM 23
+#define AVM_SHIM_DESC_EXTERNAL_REF_CUSTOM 24
+#define AVM_SHIM_DESC_EXTERNAL_PORT_CUSTOM 25
 #define AVM_SHIM_DESC_EXTERNAL_PID 14
 #define AVM_SHIM_DESC_EXTERNAL_REF 15
 #define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
@@ -1667,6 +1721,76 @@ static bool avm_shim_external_desc_heap_bound(
                 return false;
             }
             return avm_shim_add_heap_bound(bound, EXTERNAL_REF_SIZE(3));
+        case AVM_SHIM_DESC_UNRESOLVED_FUN: {
+            uint16_t module_len;
+            uint8_t index, arity;
+            uint32_t old_index, old_uniq;
+            uint16_t n_free;
+            if (!avm_shim_take_u16le(p, end, &module_len) || module_len > AVM_SHIM_DESC_MAX_ATOM_LEN
+                || *p > end || (size_t) (end - *p) < module_len) {
+                return false;
+            }
+            *p += module_len;
+            if (!avm_shim_take_u8(p, end, &index) || !avm_shim_take_u8(p, end, &arity)
+                || !avm_shim_take_u32le(p, end, &old_index)
+                || !avm_shim_take_u32le(p, end, &old_uniq)
+                || !avm_shim_take_u16le(p, end, &n_free) || n_free > 8
+                || !avm_shim_add_heap_bound(bound, BOXED_FUN_SIZE + 3 + n_free)) {
+                return false;
+            }
+            for (uint16_t i = 0; i < n_free; i++) {
+                if (!avm_shim_external_desc_heap_bound(p, end, depth + 1, bound, allow_special)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case AVM_SHIM_DESC_PROCESS_REF: {
+            uint64_t ticks;
+            uint32_t pid;
+            if (!avm_shim_take_u64le(p, end, &ticks) || !avm_shim_take_u32le(p, end, &pid)) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, TERM_BOXED_REFERENCE_PROCESS_SIZE);
+        }
+        case AVM_SHIM_DESC_EXTERNAL_PID_CUSTOM: {
+            uint8_t local_node;
+            uint32_t pid, serial, creation;
+            if (!avm_shim_take_u8(p, end, &local_node) || local_node > 1
+                || !avm_shim_take_u32le(p, end, &pid) || !avm_shim_take_u32le(p, end, &serial)
+                || !avm_shim_take_u32le(p, end, &creation)) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, EXTERNAL_PID_SIZE);
+        }
+        case AVM_SHIM_DESC_EXTERNAL_REF_CUSTOM: {
+            uint8_t local_node, len;
+            uint32_t creation;
+            if (!avm_shim_take_u8(p, end, &local_node) || local_node > 1
+                || !avm_shim_take_u8(p, end, &len) || len == 0 || len > 4
+                || !avm_shim_take_u32le(p, end, &creation)
+                || !avm_shim_add_heap_bound(bound, EXTERNAL_REF_SIZE(4))) {
+                return false;
+            }
+            for (uint8_t i = 0; i < len; i++) {
+                uint32_t word;
+                if (!avm_shim_take_u32le(p, end, &word)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case AVM_SHIM_DESC_EXTERNAL_PORT_CUSTOM: {
+            uint8_t local_node;
+            uint64_t number;
+            uint32_t creation;
+            if (!avm_shim_take_u8(p, end, &local_node) || local_node > 1
+                || !avm_shim_take_u64le(p, end, &number)
+                || !avm_shim_take_u32le(p, end, &creation)) {
+                return false;
+            }
+            return avm_shim_add_heap_bound(bound, EXTERNAL_PORT_SIZE);
+        }
         default:
             return false;
     }
@@ -1881,6 +2005,114 @@ static term avm_shim_build_external_desc(
             const uint32_t words[3] = { 1, 2, 3 };
             return term_make_external_reference(node, 3, words, 7, heap);
         }
+        case AVM_SHIM_DESC_UNRESOLVED_FUN: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            uint16_t module_len;
+            uint8_t index, arity;
+            uint32_t old_index, old_uniq;
+            uint16_t n_free;
+            if (!avm_shim_take_u16le(p, end, &module_len) || module_len > AVM_SHIM_DESC_MAX_ATOM_LEN
+                || *p > end || (size_t) (end - *p) < module_len) {
+                return term_invalid_term();
+            }
+            const uint8_t *module_name = *p;
+            *p += module_len;
+            if (!avm_shim_take_u8(p, end, &index) || !avm_shim_take_u8(p, end, &arity)
+                || !avm_shim_take_u32le(p, end, &old_index)
+                || !avm_shim_take_u32le(p, end, &old_uniq)
+                || !avm_shim_take_u16le(p, end, &n_free) || n_free > 8) {
+                return term_invalid_term();
+            }
+            term module_atom = globalcontext_insert_atom_maybe_copy(glb, module_name, module_len, true);
+            if (term_is_invalid_term(module_atom)) {
+                return term_invalid_term();
+            }
+            term free_terms[8];
+            for (uint16_t i = 0; i < n_free; i++) {
+                free_terms[i] = avm_shim_build_external_desc(p, end, heap, glb, depth + 1);
+                if (term_is_invalid_term(free_terms[i])) {
+                    return term_invalid_term();
+                }
+            }
+            size_t size = BOXED_FUN_SIZE + 3 + n_free;
+            term *boxed_value = memory_heap_alloc(heap, size);
+            boxed_value[0] = ((size - 1) << 6) | TERM_BOXED_FUN;
+            boxed_value[1] = module_atom;
+            boxed_value[2] = term_from_int(index);
+            boxed_value[3] = term_from_int(arity);
+            boxed_value[4] = term_from_int(old_index);
+            boxed_value[5] = term_from_int(old_uniq);
+            for (uint16_t i = 0; i < n_free; i++) {
+                boxed_value[6 + i] = free_terms[i];
+            }
+            return ((term) boxed_value) | TERM_PRIMARY_BOXED;
+        }
+        case AVM_SHIM_DESC_PROCESS_REF: {
+            uint64_t ticks;
+            uint32_t pid;
+            if (!avm_shim_take_u64le(p, end, &ticks) || !avm_shim_take_u32le(p, end, &pid)) {
+                return term_invalid_term();
+            }
+            RefData ref_data = {
+                .ref_ticks = ticks,
+                .process_id = (int32_t) pid,
+            };
+            return term_from_ref_data(&ref_data, heap);
+        }
+        case AVM_SHIM_DESC_EXTERNAL_PID_CUSTOM: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            uint8_t local_node;
+            uint32_t pid, serial, creation;
+            if (!avm_shim_take_u8(p, end, &local_node) || local_node > 1
+                || !avm_shim_take_u32le(p, end, &pid) || !avm_shim_take_u32le(p, end, &serial)
+                || !avm_shim_take_u32le(p, end, &creation)) {
+                return term_invalid_term();
+            }
+            term node = local_node ? NONODE_AT_NOHOST_ATOM
+                                   : globalcontext_make_atom(glb, ATOM_STR("\xD", "ephyra@nohost"));
+            return term_make_external_process_id(node, pid, serial, creation, heap);
+        }
+        case AVM_SHIM_DESC_EXTERNAL_REF_CUSTOM: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            uint8_t local_node, len;
+            uint32_t creation;
+            if (!avm_shim_take_u8(p, end, &local_node) || local_node > 1
+                || !avm_shim_take_u8(p, end, &len) || len == 0 || len > 4
+                || !avm_shim_take_u32le(p, end, &creation)) {
+                return term_invalid_term();
+            }
+            uint32_t words[4] = { 0 };
+            for (uint8_t i = 0; i < len; i++) {
+                if (!avm_shim_take_u32le(p, end, &words[i])) {
+                    return term_invalid_term();
+                }
+            }
+            term node = local_node ? NONODE_AT_NOHOST_ATOM
+                                   : globalcontext_make_atom(glb, ATOM_STR("\xD", "ephyra@nohost"));
+            return term_make_external_reference(node, len, words, creation, heap);
+        }
+        case AVM_SHIM_DESC_EXTERNAL_PORT_CUSTOM: {
+            if (IS_NULL_PTR(glb)) {
+                return term_invalid_term();
+            }
+            uint8_t local_node;
+            uint64_t number;
+            uint32_t creation;
+            if (!avm_shim_take_u8(p, end, &local_node) || local_node > 1
+                || !avm_shim_take_u64le(p, end, &number)
+                || !avm_shim_take_u32le(p, end, &creation)) {
+                return term_invalid_term();
+            }
+            term node = local_node ? NONODE_AT_NOHOST_ATOM
+                                   : globalcontext_make_atom(glb, ATOM_STR("\xD", "ephyra@nohost"));
+            return term_make_external_port_number(node, number, creation, heap);
+        }
         default:
             return term_invalid_term();
     }
@@ -2082,6 +2314,67 @@ bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
         }
     }
     memory_destroy_heap(&heap, glb);
+    return ok;
+}
+
+// Builds a term from a descriptor, formats it with term_snprint, and also
+// exercises the term_fprint/term_display wrappers into a temporary FILE.
+bool avm_shim_term_format(const uint8_t *desc, size_t desc_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = desc + desc_len;
+    const uint8_t *scan = desc;
+    size_t bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &bound, true) || scan != end
+        || bound > AVM_SHIM_MAX_TERM_HEAP_TERMS) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    size_t heap_words = bound == 0 ? 1 : bound;
+    if (UNLIKELY(memory_init_heap(&heap, heap_words) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const uint8_t *p = desc;
+    term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+    bool ok = !term_is_invalid_term(t) && p == end && heap.heap_ptr <= heap.heap_end;
+    if (ok) {
+        if (term_is_fun(t)) {
+            term m, f, a;
+            term_get_function_mfa(t, &m, &f, &a);
+            UNUSED(m);
+            UNUSED(f);
+            UNUSED(a);
+        }
+        int needed = term_snprint(NULL, 0, t, glb);
+        int written = term_snprint((char *) out, out_cap, t, glb);
+        ok = needed >= 0 && written == needed;
+        if (ok) {
+            *out_len = (size_t) written;
+            Context *ctx = context_new(glb);
+            FILE *stream = fopen("/dev/null", "w");
+            if (!IS_NULL_PTR(ctx) && !IS_NULL_PTR(stream)) {
+                term_fprint(stream, t, glb);
+                term_display(stream, t, ctx);
+            }
+            if (!IS_NULL_PTR(stream)) {
+                fclose(stream);
+            }
+            if (!IS_NULL_PTR(ctx)) {
+                context_destroy(ctx);
+            }
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    globalcontext_destroy(glb);
     return ok;
 }
 
@@ -5294,6 +5587,70 @@ static term avm_shim_port_message(struct AvmShimPort *s, uint8_t kind, uint8_t v
         default:
             return term_invalid_term();
     }
+}
+
+static bool avm_shim_port_received(Context *ctx, term expected)
+{
+    mailbox_process_outer_list_native(&ctx->mailbox);
+    term message = term_invalid_term();
+    if (!mailbox_peek(ctx, &message) || message != expected) {
+        return false;
+    }
+    mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+    return true;
+}
+
+bool avm_shim_port_helpers_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *sender = context_new(glb);
+    Context *receiver = context_new(glb);
+    bool ok = !IS_NULL_PTR(sender) && !IS_NULL_PTR(receiver);
+    if (ok) {
+        ok = memory_ensure_free_opt(sender, 64, MEMORY_CAN_SHRINK) == MEMORY_GC_OK;
+        term tuple3 = port_heap_create_tuple3(
+            &sender->heap, term_from_int(1), term_from_int(2), term_from_int(3));
+        ok = ok && term_is_tuple(tuple3) && term_get_tuple_arity(tuple3) == 3
+            && term_get_tuple_element(tuple3, 0) == term_from_int(1)
+            && term_get_tuple_element(tuple3, 1) == term_from_int(2)
+            && term_get_tuple_element(tuple3, 2) == term_from_int(3);
+        term error = port_heap_create_sys_error_tuple(&sender->heap, term_from_int(9), 22);
+        ok = ok && term_is_tuple(error) && term_get_tuple_arity(error) == 2
+            && term_get_tuple_element(error, 0) == ERROR_ATOM;
+        if (ok) {
+            term reason = term_get_tuple_element(error, 1);
+            ok = term_is_tuple(reason) && term_get_tuple_arity(reason) == 2
+                && term_get_tuple_element(reason, 0) == term_from_int(9)
+                && term_get_tuple_element(reason, 1) == term_from_int(22);
+        }
+
+        term expected = term_from_int(77);
+        port_send_message_nolock(
+            glb, term_from_local_process_id(receiver->process_id), expected);
+        ok = ok && avm_shim_port_received(receiver, expected);
+
+#ifdef AVM_TASK_DRIVER_ENABLED
+        term task_expected = term_from_int(88);
+        port_send_message_from_task(
+            glb, term_from_local_process_id(receiver->process_id), task_expected);
+        globalcontext_process_task_driver_queues(glb);
+        ok = ok && avm_shim_port_received(receiver, task_expected);
+#endif
+
+        size_t available = context_avail_free_memory(sender);
+        port_ensure_available(sender, available + 16);
+    }
+    if (!IS_NULL_PTR(receiver)) {
+        context_destroy(receiver);
+    }
+    if (!IS_NULL_PTR(sender)) {
+        context_destroy(sender);
+    }
+    globalcontext_destroy(glb);
+    return ok;
 }
 
 bool avm_shim_port_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t out_cap,

@@ -6,8 +6,9 @@
 //! model in `atomvm_ephyra`.
 
 use atomvm_ephyra::{
-    compare_term_values, encode_compare_desc, ffi, parse_compare_desc, term_compare_cases,
-    CompareTerm, TermCompareCase,
+    compare_term_values, encode_compare_desc, encode_external_pid_desc, encode_external_port_desc,
+    encode_external_ref_desc, encode_process_ref_desc, encode_unresolved_fun_desc, ffi,
+    parse_compare_desc, term_compare_cases, CompareTerm, TermCompareCase,
 };
 use std::cmp::Ordering;
 use std::ffi::c_void;
@@ -248,4 +249,109 @@ fn term_compare_known_orderings() {
     let map_float = CompareTerm::Map(vec![(one_float.clone(), CompareTerm::Nil)]);
     assert_eq!(cmp(&map_int, &map_float, false), TERM_LESS_THAN);
     assert_eq!(cmp(&map_float, &map_int, false), TERM_GREATER_THAN);
+}
+
+
+#[test]
+fn term_compare_external_pids_ports_and_references() {
+    let global = Global::new();
+    let cmp = |a: &[u8], b: &[u8]| compare(&global, a, b, false);
+
+    let local_pid = encode_compare_desc(&CompareTerm::Pid(5));
+    let ext_pid = |local_node, pid, serial, creation| {
+        encode_external_pid_desc(local_node, pid, serial, creation)
+    };
+    assert_eq!(cmp(&ext_pid(true, 5, 0, 0), &local_pid), TERM_EQUALS);
+    assert_eq!(cmp(&local_pid, &ext_pid(true, 5, 0, 0)), TERM_EQUALS);
+    assert_eq!(cmp(&ext_pid(true, 5, 1, 0), &local_pid), TERM_GREATER_THAN);
+    assert_eq!(cmp(&local_pid, &ext_pid(true, 5, 1, 0)), TERM_LESS_THAN);
+    assert_eq!(cmp(&ext_pid(true, 6, 0, 0), &local_pid), TERM_GREATER_THAN);
+    assert_eq!(cmp(&ext_pid(true, 4, 0, 0), &local_pid), TERM_LESS_THAN);
+    assert_eq!(cmp(&ext_pid(true, 5, 0, 2), &local_pid), TERM_GREATER_THAN);
+    assert_eq!(cmp(&ext_pid(true, 5, 0, 0), &ext_pid(true, 5, 0, 0)), TERM_EQUALS);
+    assert_eq!(cmp(&ext_pid(true, 5, 0, 0), &ext_pid(true, 5, 1, 0)), TERM_LESS_THAN);
+    assert_eq!(cmp(&ext_pid(false, 5, 0, 0), &local_pid), TERM_LESS_THAN);
+    assert_eq!(
+        cmp(&ext_pid(true, 5, 0, 0), &ext_pid(false, 5, 0, 0)),
+        TERM_GREATER_THAN
+    );
+
+    let local_port = encode_compare_desc(&CompareTerm::Port(5));
+    let ext_port = |local_node, number, creation| {
+        encode_external_port_desc(local_node, number, creation)
+    };
+    assert_eq!(cmp(&ext_port(true, 5, 0), &local_port), TERM_EQUALS);
+    assert_eq!(cmp(&ext_port(true, 6, 0), &local_port), TERM_GREATER_THAN);
+    assert_eq!(cmp(&ext_port(true, 5, 2), &local_port), TERM_GREATER_THAN);
+    assert_eq!(cmp(&ext_port(false, 5, 0), &local_port), TERM_LESS_THAN);
+    assert_eq!(cmp(&ext_port(true, 5, 0), &ext_port(true, 5, 2)), TERM_LESS_THAN);
+
+    let ticks = 0x1122_3344_5566_7788u64;
+    let local_ref = encode_compare_desc(&CompareTerm::Ref(ticks));
+    let ext_ref = |local_node, creation, words: &[u32]| {
+        encode_external_ref_desc(local_node, creation, words)
+    };
+    let local_words = [(ticks >> 32) as u32, ticks as u32];
+    assert_eq!(cmp(&local_ref, &ext_ref(true, 0, &local_words)), TERM_EQUALS);
+    let mut changed = local_words;
+    changed[1] += 1;
+    assert_eq!(cmp(&local_ref, &ext_ref(true, 0, &changed)), TERM_LESS_THAN);
+    assert_eq!(cmp(&local_ref, &ext_ref(true, 1, &local_words)), TERM_LESS_THAN);
+    assert_eq!(cmp(&local_ref, &ext_ref(true, 0, &[0, 0, 0])), TERM_LESS_THAN);
+    assert_eq!(cmp(&local_ref, &ext_ref(false, 0, &local_words)), TERM_GREATER_THAN);
+    assert_eq!(cmp(&local_ref, &local_ref), TERM_EQUALS);
+    assert_eq!(cmp(&local_ref, &ext_ref(true, 0, &local_words)), TERM_EQUALS);
+
+    let process_ref = encode_process_ref_desc(ticks, 42);
+    let same_ticks = encode_process_ref_desc(ticks, 43);
+    let other_ticks = encode_process_ref_desc(ticks + 1, 42);
+    assert_eq!(cmp(&process_ref, &encode_process_ref_desc(ticks, 42)), TERM_EQUALS);
+    assert_eq!(cmp(&process_ref, &same_ticks), TERM_LESS_THAN);
+    assert_eq!(cmp(&process_ref, &other_ticks), TERM_LESS_THAN);
+    assert_eq!(cmp(&process_ref, &local_ref), TERM_GREATER_THAN);
+    let process_words = [(ticks >> 32) as u32, ticks as u32, 42];
+    assert_eq!(cmp(&process_ref, &ext_ref(true, 0, &process_words)), TERM_EQUALS);
+    assert_eq!(
+        cmp(&process_ref, &ext_ref(true, 0, &[local_words[0], local_words[1], 43])),
+        TERM_LESS_THAN
+    );
+}
+
+#[test]
+fn term_compare_external_and_local_funs() {
+    let global = Global::new();
+    let cmp_term = |a: &CompareTerm, b: &CompareTerm| {
+        let a = encode_compare_desc(a);
+        let b = encode_compare_desc(b);
+        compare(&global, &a, &b, false)
+    };
+    let fun1 = CompareTerm::Fun(1);
+    let fun2 = CompareTerm::Fun(2);
+    assert_eq!(cmp_term(&fun1, &CompareTerm::Fun(1)), TERM_EQUALS);
+    assert_eq!(cmp_term(&fun1, &fun2), TERM_LESS_THAN);
+    assert_eq!(cmp_term(&fun2, &fun1), TERM_GREATER_THAN);
+
+    let local = |module: &[u8], index, old_index, old_uniq, free: &[CompareTerm]| {
+        encode_unresolved_fun_desc(module, index, 2, old_index, old_uniq, free)
+    };
+    let cmp_raw = |a: &[u8], b: &[u8]| compare(&global, a, b, false);
+    let base = local(b"mod", 5, 7, 9, &[]);
+    assert_eq!(cmp_raw(&base, &local(b"mod", 5, 7, 9, &[])), TERM_EQUALS);
+    assert_eq!(cmp_raw(&base, &local(b"mod2", 5, 7, 9, &[])), TERM_LESS_THAN);
+    assert_eq!(cmp_raw(&base, &local(b"mod", 6, 7, 9, &[])), TERM_LESS_THAN);
+    assert_eq!(cmp_raw(&base, &local(b"mod", 5, 8, 9, &[])), TERM_EQUALS);
+    assert_eq!(cmp_raw(&base, &local(b"mod", 5, 7, 10, &[])), TERM_LESS_THAN);
+    assert_eq!(
+        cmp_raw(&base, &local(b"mod", 5, 7, 9, &[CompareTerm::Int(1)])),
+        TERM_LESS_THAN
+    );
+    let one_freeze = local(b"mod", 5, 7, 9, &[CompareTerm::Int(1)]);
+    let two_freeze_a = local(b"mod", 5, 7, 9, &[CompareTerm::Int(1), CompareTerm::Int(2)]);
+    let two_freeze_b = local(b"mod", 5, 7, 9, &[CompareTerm::Int(1), CompareTerm::Int(3)]);
+    assert_eq!(cmp_raw(&two_freeze_a, &two_freeze_b), TERM_LESS_THAN);
+    assert_eq!(cmp_raw(&one_freeze, &two_freeze_a), TERM_LESS_THAN);
+
+    let fun1_desc = encode_compare_desc(&fun1);
+    assert_eq!(cmp_raw(&fun1_desc, &base), TERM_GREATER_THAN);
+    assert_eq!(cmp_raw(&base, &fun1_desc), TERM_LESS_THAN);
 }

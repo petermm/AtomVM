@@ -243,6 +243,11 @@ fn port_drivers_match_model(case: PortCase) {
 }
 
 #[test]
+fn port_helpers_build_tuples_and_deliver_messages() {
+    assert!(unsafe { ffi::avm_shim_port_helpers_run() });
+}
+
+#[test]
 fn echo_round_trip_and_close() {
     use PortOp::*;
     check_ops(&[

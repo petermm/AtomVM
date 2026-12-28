@@ -274,6 +274,13 @@ pub mod ffi {
             exact: bool,
             result: *mut i32,
         ) -> bool;
+        pub fn avm_shim_term_format(
+            desc: *const u8,
+            desc_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_avmpack_is_valid(buf: *const u8, size: u32) -> bool;
         pub fn avm_shim_avmpack_is_complete(buf: *const u8, size: usize) -> bool;
         pub fn avm_shim_avmpack_compute_size(
@@ -578,6 +585,7 @@ pub mod ffi {
         pub fn avm_shim_refc_increment(handle: *mut core::ffi::c_void);
         pub fn avm_shim_refc_decrement(handle: *mut core::ffi::c_void) -> bool;
         pub fn avm_shim_refc_data_roundtrip(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_refc_info_run(total_size_out: *mut usize) -> bool;
         pub fn avm_shim_list_new(node_count: u32) -> *mut core::ffi::c_void;
         pub fn avm_shim_list_destroy(handle: *mut core::ffi::c_void);
         pub fn avm_shim_list_prepend(handle: *mut core::ffi::c_void, index: u32) -> bool;
@@ -668,6 +676,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_port_helpers_run() -> bool;
         pub fn avm_shim_port_run(
             ops: *const u8,
             ops_len: usize,
@@ -3104,6 +3113,66 @@ pub fn parse_compare_desc_prefix(bytes: &[u8]) -> Option<(CompareTerm, usize)> {
     let mut pos = 0;
     let term = parse_compare_term_at(bytes, &mut pos, 0)?;
     Some((term, pos))
+}
+
+/// Encodes a local fun of an unloaded module for comparison and printing paths
+/// that only need the fun metadata, without a loaded BEAM module.
+pub fn encode_unresolved_fun_desc(
+    module: &[u8],
+    index: u8,
+    arity: u8,
+    old_index: u32,
+    old_uniq: u32,
+    free: &[CompareTerm],
+) -> Vec<u8> {
+    let mut out = vec![21];
+    out.extend_from_slice(&(module.len() as u16).to_le_bytes());
+    out.extend_from_slice(module);
+    out.push(index);
+    out.push(arity);
+    out.extend_from_slice(&old_index.to_le_bytes());
+    out.extend_from_slice(&old_uniq.to_le_bytes());
+    out.extend_from_slice(&(free.len() as u16).to_le_bytes());
+    for term in free {
+        out.extend_from_slice(&encode_compare_desc(term));
+    }
+    out
+}
+
+pub fn encode_process_ref_desc(ticks: u64, pid: i32) -> Vec<u8> {
+    let mut out = vec![22];
+    out.extend_from_slice(&ticks.to_le_bytes());
+    out.extend_from_slice(&(pid as u32).to_le_bytes());
+    out
+}
+
+pub fn encode_external_pid_desc(
+    local_node: bool,
+    pid: u32,
+    serial: u32,
+    creation: u32,
+) -> Vec<u8> {
+    let mut out = vec![23, u8::from(local_node)];
+    out.extend_from_slice(&pid.to_le_bytes());
+    out.extend_from_slice(&serial.to_le_bytes());
+    out.extend_from_slice(&creation.to_le_bytes());
+    out
+}
+
+pub fn encode_external_ref_desc(local_node: bool, creation: u32, words: &[u32]) -> Vec<u8> {
+    let mut out = vec![24, u8::from(local_node), words.len() as u8];
+    out.extend_from_slice(&creation.to_le_bytes());
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+pub fn encode_external_port_desc(local_node: bool, number: u64, creation: u32) -> Vec<u8> {
+    let mut out = vec![25, u8::from(local_node)];
+    out.extend_from_slice(&number.to_le_bytes());
+    out.extend_from_slice(&creation.to_le_bytes());
+    out
 }
 
 /// Encodes a term in the descriptor format consumed by the comparison shim.

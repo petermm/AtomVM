@@ -9367,3 +9367,74 @@ fn group_leader_updates_another_process_by_signal() {
     }
     assert!(results.iter().all(|result| !result.leaked));
 }
+
+#[test]
+fn platform_nifs_resolve_and_run() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("atomvm:platform/0", vec![]),
+            BifCall::new("atomvm:rand_bytes/1", vec![int(0)]),
+            BifCall::new("atomvm:rand_bytes/1", vec![int(4)]),
+            BifCall::new("atomvm:rand_bytes/1", vec![int(-1)]),
+            BifCall::new("atomvm:rand_bytes/1", vec![BifArg::atom(b"bad")]),
+            BifCall::new("atomvm:random/0", vec![]),
+        ],
+    });
+    match &results[0].outcome {
+        Outcome::Value(value) => {
+            assert_eq!(parse_compare_desc(value), Some(atom("generic_unix")));
+        }
+        other => panic!("expected platform atom, got {other:?}"),
+    }
+    for (index, expected_len) in [(1usize, 0usize), (2, 4)] {
+        match &results[index].outcome {
+            Outcome::Value(value) => match parse_compare_desc(value) {
+                Some(CompareTerm::Binary(bytes)) => assert_eq!(bytes.len(), expected_len),
+                other => panic!("expected random binary, got {other:?}"),
+            },
+            other => panic!("expected random binary, got {other:?}"),
+        }
+    }
+    for index in [3usize, 4] {
+        match &results[index].outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+    }
+    match &results[5].outcome {
+        Outcome::Value(value) => match parse_compare_desc(value) {
+            Some(CompareTerm::Int(value)) => {
+                assert!((0..=u32::MAX as i64).contains(&value));
+            }
+            other => panic!("expected random integer, got {other:?}"),
+        },
+        other => panic!("expected random integer, got {other:?}"),
+    }
+    assert!(results.iter().all(|result| !result.leaked));
+}
+
+#[test]
+fn platform_nifs_report_out_of_memory_when_heap_cannot_grow() {
+    let mut rand_bytes = BifCall::new("atomvm:rand_bytes/1", vec![int(8)]);
+    rand_bytes.deny_growth = true;
+    let mut random = BifCall::new("atomvm:random/0", vec![]);
+    random.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![rand_bytes, random],
+    });
+    for result in &results {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("expected out_of_memory, got {other:?}"),
+        }
+        assert!(!result.leaked);
+    }
+}
