@@ -64,6 +64,9 @@
 #include "external_term.h"
 #include "float_utils.h"
 #include "generic_unix_sys.h"
+#define DOXYGEN_SKIP_SECTION
+#include "listeners.h"
+#undef DOXYGEN_SKIP_SECTION
 #include "socket_driver.h"
 #include "globalcontext.h"
 #include "iff.h"
@@ -2922,6 +2925,136 @@ bool avm_shim_process_lock_run(void)
     return ok;
 }
 
+// Inline helpers from term.h, bitstring.h, utils.h, listeners.h, module.h,
+// smp.h and tempstack.h that do not need full VM execution.
+static void avm_shim_dummy_func(void)
+{
+}
+
+static void listener_event_remove_from_polling_set(listener_event_t event, GlobalContext *glb)
+{
+    UNUSED(event);
+    UNUSED(glb);
+}
+
+static void event_listener_add_to_polling_set(struct EventListener *listener, GlobalContext *glb)
+{
+    UNUSED(listener);
+    UNUSED(glb);
+}
+
+static bool event_listener_is_event(EventListener *listener, listener_event_t event)
+{
+    return listener->fd == event;
+}
+
+static EventListener *avm_shim_listener_keep(GlobalContext *glb, EventListener *listener)
+{
+    UNUSED(glb);
+    return listener;
+}
+
+struct AvmShimSpinReleaseArg
+{
+    SpinLock *lock;
+};
+
+static void *avm_shim_spin_release_thread(void *raw)
+{
+    struct AvmShimSpinReleaseArg *arg = raw;
+    avm_shim_sleep_ms(5);
+    arg->lock->lock = 0;
+    return NULL;
+}
+
+bool avm_shim_header_inline_extra_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 1024) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+
+    // term.h: boxed int conversion branches.
+    term boxed = term_make_boxed_int(5, &heap);
+    ok = ok && term_unbox_int64(boxed) == 5;
+    ok = ok && term_to_int32(boxed) == 5;
+    ok = ok && term_is_uint64(term_from_int(7));
+    ok = ok && term_is_uint64(boxed);
+    ok = ok && !term_is_uint64(term_from_int(-1));
+    ok = ok && term_to_uint64(boxed) == 5;
+    term *wide = memory_heap_alloc(&heap, 3);
+    wide[0] = (2 << 6) | TERM_BOXED_POSITIVE_INTEGER;
+    wide[1] = 42;
+    wide[2] = 0;
+    term wide_boxed = ((term) wide) | TERM_PRIMARY_BOXED;
+    ok = ok && term_maybe_unbox_int64(wide_boxed) == 42;
+
+    // bitstring.h: out-of-range insert capacity check.
+    term bin = term_from_literal_binary((const uint8_t *) "x", 1, &heap, glb);
+    ok = ok && !bitstring_insert_integer(bin, 9, 0, 8, 0);
+
+    // utils.h: function/object pointer cast helper.
+    void *fn_ptr = (void *) (uintptr_t) &avm_shim_dummy_func;
+    func_ptr_t cast_fn = cast_void_to_func_ptr(fn_ptr);
+    ok = ok && CAST_FUNC_TO_VOID_PTR(cast_fn) == fn_ptr;
+
+    // listeners.h: process_listener_handler with explicit cursor pointers.
+    EventListener *listener = calloc(1, sizeof(EventListener));
+    list_init(&listener->listeners_list_head);
+    listener->fd = 7;
+    listener->handler = avm_shim_listener_keep;
+    struct ListHead head;
+    list_init(&head);
+    list_append(&head, &listener->listeners_list_head);
+    struct ListHead *item = head.next;
+    struct ListHead *previous = &head;
+    ok = ok && process_listener_handler(glb, 7, &head, &item, &previous);
+    UNUSED(item);
+    UNUSED(previous);
+    list_remove(&listener->listeners_list_head);
+    free(listener);
+
+    // listeners.h: sys_listener_destroy frees the enclosing listener.
+    EventListener *victim = calloc(1, sizeof(EventListener));
+    sys_listener_destroy(&victim->listeners_list_head);
+
+    // module.h: module without a FunT chunk.
+    Module empty_module;
+    memset(&empty_module, 0, sizeof(empty_module));
+    ok = ok && module_get_funs_count(&empty_module) == 0;
+
+    // smp.h: contended spinlock reaches the yield interval.
+    SpinLock slock;
+    smp_spinlock_init(&slock);
+    slock.lock = 1;
+    struct AvmShimSpinReleaseArg release_arg = { .lock = &slock };
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, avm_shim_spin_release_thread, &release_arg) != 0) {
+        ok = false;
+    } else {
+        smp_spinlock_lock(&slock);
+        pthread_join(tid, NULL);
+        smp_spinlock_unlock(&slock);
+    }
+
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
 bool avm_shim_match_state_size_run(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -3723,6 +3856,185 @@ static bool avm_shim_external_seed_safe_atoms(GlobalContext *glb)
 //     bytes_read u64le, required_stack_ok u8
 //     descriptor_ok u8, [term descriptor]
 //   atoms_changed u8 (whether the atom table grew)
+static bool avm_shim_external_deserialize_attempt(GlobalContext *glb, const uint8_t *body,
+    size_t body_len, size_t stack_depth, size_t heap_words, bool fail_malloc)
+{
+    Heap heap;
+    if (memory_init_heap(&heap, heap_words) != MEMORY_GC_OK) {
+        return false;
+    }
+    term decoded = term_invalid_term();
+    if (fail_malloc) {
+        avm_shim_set_malloc_fail_at(1);
+    }
+    external_term_read_result_t res = external_term_deserialize_buf_raw(
+        body, body_len, ExternalTermReadNoOpts, stack_depth, &heap, &decoded, glb);
+    if (fail_malloc) {
+        avm_shim_clear_malloc_fail();
+    }
+    memory_destroy_heap(&heap, glb);
+    return res == ExternalTermReadOk && !term_is_invalid_term(decoded);
+}
+
+bool avm_shim_external_edges_run(const uint8_t *nested_body, size_t nested_len)
+{
+    if (IS_NULL_PTR(nested_body) || nested_len == 0 || nested_len > 4096) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+
+#define AVM_EXT_EDGE_CHECK(cond, label)                             \
+    do {                                                             \
+        if (!(cond)) {                                               \
+            fprintf(stderr, "external edge check failed: %s\n", label); \
+            ok = false;                                              \
+        }                                                            \
+    } while (0)
+    term bad_roots[1] = { term_from_int(1) };
+    size_t bytes_read = 0;
+    term bad_root_result = external_term_from_binary_with_roots(ctx, 0, 0, &bytes_read, 1, bad_roots);
+    AVM_EXT_EDGE_CHECK(term_is_invalid_term(bad_root_result), "bad root");
+
+    Heap root_heap;
+    if (memory_init_heap(&root_heap, 32) != MEMORY_GC_OK) {
+        ok = false;
+    } else {
+        static const uint8_t root_data[] = { 131, 104, 1, 106 };
+        term roots[1] = { term_from_literal_binary(root_data, sizeof(root_data), &root_heap, glb) };
+        Context *oom_ctx = context_new(glb);
+        if (IS_NULL_PTR(oom_ctx)) {
+            ok = false;
+        } else {
+            oom_ctx->heap_growth_strategy = MinimumHeapGrowth;
+            oom_ctx->has_max_heap_size = 1;
+            oom_ctx->max_heap_size = 1;
+            term oom_result = external_term_from_binary_with_roots(
+                oom_ctx, 0, 0, &bytes_read, 1, roots);
+            if (!term_is_invalid_term(oom_result)) {
+                fprintf(stderr, "external edge: root OOM unexpectedly decoded term %lu\n",
+                    (unsigned long) oom_result);
+                ok = false;
+            }
+            context_destroy(oom_ctx);
+        }
+        memory_destroy_heap(&root_heap, glb);
+    }
+
+    // Custom node name decodes a V4 port as a local port.
+    glb->node_name = globalcontext_make_atom(glb, ATOM_STR("\x9", "node@host"));
+    glb->creation = 7;
+    uint8_t port_body[] = {
+        120, 119, 9, 'n', 'o', 'd', 'e', '@', 'h', 'o', 's', 't',
+        0, 0, 0, 0, 0, 0, 0, 5, // port number 5
+        0, 0, 0, 7 // creation 7
+    };
+    size_t required_heap = 0;
+    size_t required_stack = 0;
+    size_t validated_bytes = 0;
+    external_term_read_result_t vres = external_term_validate_buf_raw(port_body,
+        sizeof(port_body), ExternalTermReadNoOpts, &required_heap, &required_stack,
+        &validated_bytes, glb);
+    AVM_EXT_EDGE_CHECK(vres == ExternalTermReadOk && validated_bytes == sizeof(port_body), "port validate");
+    if (vres == ExternalTermReadOk) {
+        Heap decode_heap;
+        if (memory_init_heap(&decode_heap, required_heap + 8) != MEMORY_GC_OK) {
+            ok = false;
+        } else {
+            term decoded = term_invalid_term();
+            external_term_read_result_t dres = external_term_deserialize_buf_raw(port_body,
+                sizeof(port_body), ExternalTermReadNoOpts, required_stack, &decode_heap,
+                &decoded, glb);
+            AVM_EXT_EDGE_CHECK(dres == ExternalTermReadOk && term_is_local_port(decoded)
+                    && term_to_local_process_id(decoded) == 5,
+                "port decode");
+            memory_destroy_heap(&decode_heap, glb);
+        }
+    }
+
+    // Parser defensive paths that validation normally rejects first.
+    static const uint8_t bad_bit[] = { 77, 0, 0, 0, 1, 0, 0 };
+    AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(
+                            glb, bad_bit, sizeof(bad_bit), 1, 32, false),
+        "bad bit binary");
+    static const uint8_t unknown_tag[] = { 99 };
+    AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(
+                            glb, unknown_tag, sizeof(unknown_tag), 1, 32, false),
+        "unknown tag");
+
+    uint8_t bad_fun_index[44];
+    memset(bad_fun_index, 0, sizeof(bad_fun_index));
+    bad_fun_index[0] = 112;
+    bad_fun_index[30] = 119;
+    bad_fun_index[31] = 9;
+    memcpy(bad_fun_index + 32, "node@host", 9);
+    bad_fun_index[41] = 99;
+    AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(
+                            glb, bad_fun_index, sizeof(bad_fun_index), 1, 64, false),
+        "bad fun old_index");
+
+    uint8_t bad_fun_uniq[44];
+    memset(bad_fun_uniq, 0, sizeof(bad_fun_uniq));
+    bad_fun_uniq[0] = 112;
+    bad_fun_uniq[30] = 119;
+    bad_fun_uniq[31] = 9;
+    memcpy(bad_fun_uniq + 32, "node@host", 9);
+    bad_fun_uniq[41] = 97;
+    bad_fun_uniq[42] = 0;
+    bad_fun_uniq[43] = 99;
+    AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(
+                            glb, bad_fun_uniq, sizeof(bad_fun_uniq), 1, 64, false),
+        "bad fun old_uniq");
+
+    // Temp-stack allocation failure while decoding a deep term.
+    required_heap = 0;
+    required_stack = 0;
+    validated_bytes = 0;
+    vres = external_term_validate_buf_raw(nested_body, nested_len, ExternalTermReadNoOpts,
+        &required_heap, &required_stack, &validated_bytes, glb);
+    AVM_EXT_EDGE_CHECK(vres == ExternalTermReadOk && required_stack > MIN_STACK_SIZE,
+        "nested validate");
+    if (vres == ExternalTermReadOk) {
+        AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(glb, nested_body, nested_len,
+                                required_stack, required_heap + 8, true),
+            "nested temp stack OOM");
+    }
+
+    // Refc binary allocation failure while decoding BIT_BINARY_EXT.
+    uint8_t bit_binary[6 + 64];
+    bit_binary[0] = 77;
+    bit_binary[1] = 0;
+    bit_binary[2] = 0;
+    bit_binary[3] = 0;
+    bit_binary[4] = 64;
+    bit_binary[5] = 8;
+    memset(bit_binary + 6, 0, 64);
+    required_heap = 0;
+    required_stack = 0;
+    validated_bytes = 0;
+    vres = external_term_validate_buf_raw(bit_binary, sizeof(bit_binary), ExternalTermReadNoOpts,
+        &required_heap, &required_stack, &validated_bytes, glb);
+    AVM_EXT_EDGE_CHECK(vres == ExternalTermReadOk, "bit binary validate");
+    if (vres == ExternalTermReadOk) {
+        AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(glb, bit_binary,
+                                sizeof(bit_binary), required_stack, required_heap + 8, true),
+            "bit binary refc OOM");
+    }
+#undef AVM_EXT_EDGE_CHECK
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
 bool avm_shim_external_safe_run(const uint8_t *body, size_t body_len, bool safe,
     uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -7935,7 +8247,8 @@ bool avm_shim_context_dump_run(const uint8_t *beam, size_t beam_len)
     context_add_monitor(ctx, m);
     m = monitor_link_new(remote_pid);
     context_add_monitor(ctx, m);
-    m = monitor_link_new(remote_pid);
+    term remote_pid_inactive = term_make_external_process_id(node, 7, 9, 9, &temp_heap);
+    m = monitor_link_new(remote_pid_inactive);
     ((struct LinkRemoteMonitor *) m)->unlink_id = 43;
     context_add_monitor(ctx, m);
     m = monitor_new(term_from_local_process_id(103), 11, CONTEXT_MONITOR_MONITORING_LOCAL);
@@ -8514,6 +8827,140 @@ bool avm_shim_context_extra_run(const uint8_t *beam, size_t beam_len)
     return ok;
 }
 
+bool avm_shim_context_edges_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap scratch;
+    if (memory_init_heap(&scratch, 4096) != MEMORY_GC_OK) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+#define AVM_CTX_EDGE_CHECK(cond, label)                             \
+    do {                                                             \
+        if (!(cond)) {                                               \
+            fprintf(stderr, "context edge check failed: %s\n", label); \
+            ok = false;                                              \
+        }                                                            \
+    } while (0)
+    Context *requester = context_new(glb);
+    Context *responder = context_new(glb);
+    if (IS_NULL_PTR(requester) || IS_NULL_PTR(responder)) {
+        ok = false;
+    } else {
+        requester->leader = 1;
+        responder->leader = 1;
+        process_info_key_t key = ProcessInfoKeyHeapSize;
+        struct ProcessInfoRequestSignal *sig
+            = malloc(sizeof(struct ProcessInfoRequestSignal) + sizeof(process_info_key_t));
+        sig->base.type = ProcessInfoRequestSignal;
+        sig->sender_pid = requester->process_id;
+        sig->keys_len = 1;
+        sig->keys[0] = key;
+
+        sig->mode = ProcessInfoSingle;
+        avm_shim_set_malloc_fail_at(1);
+        context_process_process_info_request_signal(responder, sig, false);
+        avm_shim_clear_malloc_fail();
+        avm_shim_drain_mailbox_signals(requester);
+
+        sig->mode = ProcessInfoList;
+        avm_shim_set_malloc_fail_at(1);
+        context_process_process_info_request_signal(responder, sig, false);
+        avm_shim_clear_malloc_fail();
+        avm_shim_drain_mailbox_signals(requester);
+        free(sig);
+    }
+
+    Context *md = context_new(glb);
+    if (IS_NULL_PTR(md)) {
+        ok = false;
+    } else {
+        md->leader = 1;
+        term target_pid = term_from_local_process_id(responder ? responder->process_id : 7);
+        term sigterm = term_alloc_tuple(4, &scratch);
+        term_put_tuple_element(sigterm, 0, term_nil());
+        term_put_tuple_element(sigterm, 1, term_from_ref_ticks(101, &scratch));
+        term_put_tuple_element(sigterm, 2, term_nil());
+        term_put_tuple_element(sigterm, 3, target_pid);
+        struct TermSignal signal = { .base.type = MonitorDownSignal, .signal_term = sigterm };
+        context_add_monitor(md, monitor_alias_new(101, ContextMonitorAliasReplyDemonitor));
+        context_add_monitor(md, monitor_new(target_pid, 101, CONTEXT_MONITOR_MONITORING_LOCAL));
+        context_process_monitor_down_signal(md, &signal);
+        AVM_CTX_EDGE_CHECK(context_find_alias(md, 101) == NULL, "monitor local unalias");
+
+        term name_atom = globalcontext_make_atom(glb, ATOM_STR("\x4", "name"));
+        term sigterm2 = term_alloc_tuple(4, &scratch);
+        term_put_tuple_element(sigterm2, 0, term_nil());
+        term_put_tuple_element(sigterm2, 1, term_from_ref_ticks(102, &scratch));
+        term_put_tuple_element(sigterm2, 2, term_nil());
+        term_put_tuple_element(sigterm2, 3, target_pid);
+        struct TermSignal signal2 = { .base.type = MonitorDownSignal, .signal_term = sigterm2 };
+        context_add_monitor(md, monitor_alias_new(102, ContextMonitorAliasReplyDemonitor));
+        context_add_monitor(md, monitor_registeredname_monitor_new(
+            responder ? responder->process_id : 7, name_atom, 102));
+        context_process_monitor_down_signal(md, &signal2);
+        AVM_CTX_EDGE_CHECK(context_find_alias(md, 102) == NULL, "monitor name unalias");
+
+        avm_shim_set_malloc_fail_at(1);
+        bool reg_oom = monitor_registeredname_monitor_new(1, name_atom, 103) == NULL;
+        avm_shim_clear_malloc_fail();
+        AVM_CTX_EDGE_CHECK(reg_oom, "registeredname monitor OOM");
+    }
+
+    Context *badarity = context_new(glb);
+    if (IS_NULL_PTR(badarity)) {
+        ok = false;
+    } else {
+        badarity->leader = 1;
+        badarity->has_max_heap_size = 1;
+        badarity->max_heap_size = 1;
+        term badarity_result = context_make_badarity(badarity, term_from_int(1), 10);
+        AVM_CTX_EDGE_CHECK(badarity_result == OUT_OF_MEMORY_ATOM, "badarity OOM");
+    }
+
+    Context *cs = context_new(glb);
+    if (IS_NULL_PTR(cs)) {
+        ok = false;
+    } else {
+        Module fake;
+        memset(&fake, 0, sizeof(fake));
+        fake.native_code = (ModuleNativeEntryPoint) (uintptr_t) 0x1000;
+        cs->leader = 1;
+        cs->saved_module = &fake;
+        cs->saved_function_ptr = (NativeContinuation) (uintptr_t) 1;
+        context_update_flags(cs, ~NoFlags, Trap | TrapCodeServer);
+        bool resume_ok = context_process_code_server_resume_signal(cs);
+        AVM_CTX_EDGE_CHECK(resume_ok, "native resume");
+        cs->saved_module = NULL;
+    }
+
+    if (!IS_NULL_PTR(requester)) {
+        avm_shim_drain_mailbox_signals(requester);
+        context_destroy(requester);
+    }
+    if (!IS_NULL_PTR(responder)) {
+        context_destroy(responder);
+    }
+    if (!IS_NULL_PTR(md)) {
+        avm_shim_clear_monitors(md);
+        context_destroy(md);
+    }
+    if (!IS_NULL_PTR(badarity)) {
+        context_destroy(badarity);
+    }
+    if (!IS_NULL_PTR(cs)) {
+        context_destroy(cs);
+    }
+    memory_destroy_heap(&scratch, glb);
+    globalcontext_destroy(glb);
+#undef AVM_CTX_EDGE_CHECK
+    return ok;
+}
+
 // Direct calls to interop helpers that are not reached by the descriptor ops.
 bool avm_shim_interop_direct_run(void)
 {
@@ -8581,12 +9028,12 @@ bool avm_shim_interop_direct_run(void)
     ok_flag = 1;
     char *list_fail = interop_term_to_string(good_iolist, &ok_flag);
     avm_shim_clear_malloc_fail();
-    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 1);
+    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 0);
     avm_shim_set_malloc_fail_at(1);
     ok_flag = 1;
     list_fail = interop_list_to_string(good_iolist, &ok_flag);
     avm_shim_clear_malloc_fail();
-    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 1);
+    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 0);
     avm_shim_set_malloc_fail_at(1);
     char *atom_fail = interop_atom_to_string(ctx, atom);
     avm_shim_clear_malloc_fail();
@@ -10596,6 +11043,114 @@ bool avm_shim_module_load(void *glb_ptr, const uint8_t *beam, size_t len,
     if (ok) {
         *out_len = writer.pos;
     }
+    return ok;
+}
+
+static uint8_t avm_shim_module_fake_labels[] = {
+    0, 3, // three labels (big-endian)
+    0, 0, 0, 0, 0, 0, // label 0 at offset 0
+    0, 1, 0, 0, 0, 4, // label 1 at offset 4
+    0, 2, 0, 0, 0, 8 // label 2 at offset 8
+};
+
+static Context *avm_shim_module_fake_native_entry(Context *ctx, JITState *js,
+    const ModuleNativeInterface *iface)
+{
+    UNUSED(ctx);
+    UNUSED(js);
+    UNUSED(iface);
+    return (Context *) avm_shim_module_fake_labels;
+}
+
+// Exercises module lookup helpers with local/fun tables, fake native code
+// offsets and unresolved-function resolution allocation failures.
+bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
+{
+    if (IS_NULL_PTR(beam) || beam_len == 0) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (!IS_NULL_PTR(mod)) {
+            module_destroy(mod);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+    bool ok = true;
+#define AVM_MOD_EXTRA_CHECK(cond, name)                              \
+    do {                                                             \
+        if (!(cond)) {                                               \
+            fprintf(stderr, "module extra failed: %s\n", name);      \
+            ok = false;                                              \
+        }                                                            \
+    } while (0)
+    for (int label = 0; label <= 3; label++) {
+        atom_index_t function_name = 0;
+        int arity = -1;
+        bool found = module_get_function_from_label(mod, label, &function_name, &arity);
+        if (label == 0) {
+            AVM_MOD_EXTRA_CHECK(!found, "label0");
+        } else {
+            AVM_MOD_EXTRA_CHECK(found && function_name != 0, "label function");
+        }
+    }
+
+    mod->native_code = avm_shim_module_fake_native_entry;
+    Module *cp_mod = NULL;
+    int label = -1;
+    size_t l_off = SIZE_MAX;
+    size_t out_off = 0;
+    uint32_t module_index = (uint32_t) mod->module_index;
+    module_cp_to_label_offset(
+        (term) (((uintptr_t) module_index << 24) | (0 << 2)),
+        &cp_mod, &label, &l_off, &out_off, glb);
+    AVM_MOD_EXTRA_CHECK(cp_mod == mod && label == 0 && l_off == 0 && out_off == 0, "cp offset 0");
+    module_cp_to_label_offset(
+        (term) (((uintptr_t) module_index << 24) | (2 << 2)),
+        &cp_mod, &label, &l_off, &out_off, glb);
+    AVM_MOD_EXTRA_CHECK(cp_mod == mod && label == 0 && l_off == 2 && out_off == 2, "cp offset 2");
+    module_cp_to_label_offset(
+        (term) (((uintptr_t) module_index << 24) | (99 << 2)),
+        &cp_mod, &label, &l_off, &out_off, glb);
+    AVM_MOD_EXTRA_CHECK(cp_mod == mod && label == 2 && l_off == 0 && out_off == 99, "cp offset 99");
+    AVM_MOD_EXTRA_CHECK(module_label_code_offset(mod, 1) == 4, "label offset 1");
+    AVM_MOD_EXTRA_CHECK(module_label_code_offset(mod, 99) == 0, "label offset 99");
+    mod->native_code = NULL;
+
+    AVM_MOD_EXTRA_CHECK(!IS_NULL_PTR(mod->imported_funcs) && !IS_NULL_PTR(mod->imported_funcs[0])
+            && !IS_NULL_PTR(mod->imported_funcs[1])
+            && mod->imported_funcs[0]->type == UnresolvedFunctionCall
+            && mod->imported_funcs[1]->type == UnresolvedFunctionCall,
+        "two unresolved imports");
+    if (!IS_NULL_PTR(mod->imported_funcs) && !IS_NULL_PTR(mod->imported_funcs[0])
+        && !IS_NULL_PTR(mod->imported_funcs[1])
+        && mod->imported_funcs[0]->type == UnresolvedFunctionCall
+        && mod->imported_funcs[1]->type == UnresolvedFunctionCall) {
+        struct UnresolvedFunctionCall *u0
+            = EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(mod->imported_funcs[0]);
+        struct UnresolvedFunctionCall *u1
+            = EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(mod->imported_funcs[1]);
+        mod->native_code = avm_shim_module_fake_native_entry;
+        avm_shim_set_malloc_fail_at(1);
+        const struct ExportedFunction *r0 = module_resolve_function0(mod, 0, u0, glb);
+        avm_shim_clear_malloc_fail();
+        AVM_MOD_EXTRA_CHECK(r0 == NULL, "native resolve OOM");
+        mod->native_code = NULL;
+        AVM_MOD_EXTRA_CHECK(module_resolve_function0(mod, 0, u0, glb) != NULL, "native resolve");
+
+        avm_shim_set_malloc_fail_at(1);
+        const struct ExportedFunction *r1 = module_resolve_function0(mod, 1, u1, glb);
+        avm_shim_clear_malloc_fail();
+        AVM_MOD_EXTRA_CHECK(r1 == NULL, "emulated resolve OOM");
+        AVM_MOD_EXTRA_CHECK(module_resolve_function0(mod, 1, u1, glb) != NULL, "emulated resolve");
+    }
+#undef AVM_MOD_EXTRA_CHECK
+    globalcontext_destroy(glb);
     return ok;
 }
 

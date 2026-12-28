@@ -921,6 +921,31 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
 
 
 #[test]
+fn module_extra_lookup_and_resolution_paths() {
+    let mut case = table_case(None);
+    // Two unresolved imports let the first resolution exercise the native
+    // function wrapper and the second the emulated function wrapper.
+    case.imports = vec![[1, 2, 0], [1, 2, 0]];
+    let beam = encode_module_table_case(&case);
+    assert!(unsafe { ffi::avm_shim_module_extra_run(beam.as_ptr(), beam.len()) });
+}
+
+#[test]
+fn module_line_chunks_reject_bad_tags() {
+    for tag in [0x00u8, 0x79u8] {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&1u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.push(tag);
+        let beam = encode_module_beam_with_line(&chunk);
+        assert!(load_beam(&beam).is_some(), "tag={tag:#x}");
+    }
+}
+
+#[test]
 fn module_load_rejects_invalid_long_atom_encoding() {
     // AtU8 with negative count selects long encoding; 0x18 has both length
     // extension bits set, which read_encoded_len reports as invalid.

@@ -35,3 +35,8 @@ fn context_new_allocation_failure_cleanup() {
 fn display_string_write_and_flush_failures() {
     assert!(unsafe { ffi::avm_shim_display_string_closed_stdout_run() });
 }
+
+#[test]
+fn context_oom_and_monitor_down_alias_edges() {
+    assert!(unsafe { ffi::avm_shim_context_edges_run() });
+}

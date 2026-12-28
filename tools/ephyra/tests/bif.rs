@@ -14128,6 +14128,71 @@ fn extra_nif_and_distribution_edge_paths() {
 }
 
 #[test]
+fn nifs_read_priv_and_load_abs_oom_edges() {
+    // read_priv converts a charlist path through interop_iolist_to_string;
+    // a malloc failure must clear ok and raise badarg rather than crashing.
+    let pack_opts = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    );
+    let add_pack = BifCall::new(
+        "atomvm:add_avm_pack_binary/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+            BifArg::Term(pack_opts),
+        ],
+    );
+    let mut read_priv = BifCall::new(
+        "atomvm:read_priv/2",
+        vec![
+            BifArg::atom(b"probe"),
+            BifArg::Term(byte_list(b"data")),
+        ],
+    );
+    read_priv.malloc_fail_at = 1;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![add_pack, read_priv],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    match &results[1].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+        }
+        other => panic!("expected badarg, got {other:?}"),
+    }
+    assert!(!results[1].leaked);
+
+    // Sweep allocation failures while loading a valid module through
+    // code:load_abs, including insert failure cleanup.
+    let path = load_abs_fixture_path(LoadAbsFixtureKind::Valid, b"nifs_load_oom");
+    let mut saw_insert_failure = false;
+    for fail_at in 1..=12u16 {
+        if fail_at == 6 {
+            continue; // module mutex allocation aborts inside smp_mutex_create
+        }
+        let mut call = BifCall::new(
+            "code:load_abs/1",
+            vec![BifArg::Term(byte_list(&path))],
+        );
+        call.malloc_fail_at = fail_at;
+        let case = BifCase { ref_ticks: 0, calls: vec![call] };
+        let _fixtures = LoadAbsFixtures::prepare(&case);
+        let results = run(&case);
+        assert!(!results[0].leaked, "fail_at={fail_at}");
+        match &results[0].outcome {
+            Outcome::Value(value) if parse_compare_desc(value) == Some(atom("error")) => {
+                saw_insert_failure = true;
+            }
+            Outcome::Value(_) | Outcome::Raise { .. } => {}
+            other => panic!("unexpected outcome at fail_at={fail_at}: {other:?}"),
+        }
+    }
+    assert!(saw_insert_failure, "expected a module insert allocation failure");
+}
+
+#[test]
 fn nifs_deep_temp_stack_and_update_counter_list_failures() {
     let nested_list = |depth: usize| {
         let mut t = CompareTerm::Binary(b"AAAA".to_vec());

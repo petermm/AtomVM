@@ -17,6 +17,7 @@ enum Arg {
     Slot(u8),
     SelfPid,
     Desc(CompareTerm),
+    Raw(Vec<u8>),
 }
 
 #[derive(Clone)]
@@ -70,6 +71,7 @@ fn run(calls: &[RawCall]) -> (Vec<Outcome>, bool, i64) {
                 Arg::Slot(index) => ops.extend_from_slice(&[0xFE, *index]),
                 Arg::SelfPid => ops.push(0xFD),
                 Arg::Desc(term) => ops.extend_from_slice(&encode_compare_desc(term)),
+                Arg::Raw(bytes) => ops.extend_from_slice(bytes),
             }
         }
     }
@@ -3068,4 +3070,541 @@ fn socket_open_and_accept_malloc_failure_sweeps() {
         assert!(!left, "accept fail_at={fail_at}: {outcomes:?}");
         assert_eq!(leaked, 0, "accept fail_at={fail_at}: {outcomes:?}");
     }
+}
+
+// Raw descriptor tags used by the C harness for terms that `CompareTerm`
+// cannot represent (process references and fake resource references).
+const DESC_TUPLE: u8 = 6;
+const DESC_REF: u8 = 10;
+const DESC_PROCESS_REF: u8 = 22;
+const DESC_RESOURCE_REF: u8 = 26;
+
+fn desc_process_ref(ticks: u64, pid: u32) -> Vec<u8> {
+    let mut desc = vec![DESC_PROCESS_REF];
+    desc.extend_from_slice(&ticks.to_le_bytes());
+    desc.extend_from_slice(&pid.to_le_bytes());
+    desc
+}
+
+fn desc_fake_socket_tuple() -> Vec<u8> {
+    let mut desc = vec![DESC_TUPLE];
+    desc.extend_from_slice(&2u16.to_le_bytes());
+    desc.push(DESC_RESOURCE_REF);
+    desc.extend_from_slice(&16u16.to_le_bytes());
+    desc.push(0);
+    desc.push(DESC_REF);
+    desc.extend_from_slice(&7u64.to_le_bytes());
+    desc
+}
+
+#[test]
+fn socket_send_backpressure_and_valid_setopt_paths() {
+    let setup = |port: u16| -> Vec<RawCall> {
+        vec![
+            socket_open(0, false),
+            socket_open(1, false),
+            RawCall::new(
+                "socket:bind/2",
+                1,
+                vec![Arg::Slot(1), Arg::Desc(inet_loopback(port))],
+            ),
+            RawCall::new("socket:listen/2", 1, vec![Arg::Slot(1), Arg::Desc(int(5))]),
+            RawCall::new(
+                "socket:nif_connect/2",
+                0,
+                vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+            ),
+            RawCall::new("socket:peername/1", 0, vec![Arg::Slot(0)]).with_flags(4),
+            RawCall::new("socket:nif_accept/1", 2, vec![Arg::Slot(1)]).with_flags(4),
+            RawCall::new(
+                "socket:setopt/3",
+                0,
+                vec![
+                    Arg::Slot(0),
+                    Arg::Desc(tuple(vec![atom("socket"), atom("reuseaddr")])),
+                    Arg::Desc(atom("true")),
+                ],
+            ),
+            RawCall::new(
+                "socket:setopt/3",
+                0,
+                vec![
+                    Arg::Slot(0),
+                    Arg::Desc(tuple(vec![atom("otp"), atom("rcvbuf")])),
+                    Arg::Desc(atom("default")),
+                ],
+            ),
+            RawCall::new(
+                "socket:setopt/3",
+                2,
+                vec![
+                    Arg::Slot(2),
+                    Arg::Desc(tuple(vec![atom("socket"), atom("linger")])),
+                    Arg::Desc(map(vec![("onoff", atom("false")), ("linger", int(0))])),
+                ],
+            ),
+        ]
+    };
+    let payload = vec![b'x'; 32768];
+    let port = free_tcp_port();
+    let mut calls = setup(port);
+    let send_start = calls.len();
+    for _ in 0..128 {
+        calls.push(RawCall::new(
+            "socket:nif_send/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(binary(&payload))],
+        ));
+    }
+    let send_end = calls.len();
+    calls.push(RawCall::new("socket:close/1", 2, vec![Arg::Slot(2)]));
+    calls.push(RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]));
+    calls.push(RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]));
+
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    for index in [0usize, 1, 6] {
+        assert_eq!(outcomes[index], Outcome::Value(atom("resource")), "call {index}");
+    }
+    for index in [2usize, 3, 7, 8, 9] {
+        assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}: {:?}", outcomes[index]);
+    }
+    assert!(matches!(outcomes[5], Outcome::Value(_)), "{:?}", outcomes[5]);
+
+    let mut saw_partial = false;
+    let mut saw_eagain = false;
+    for outcome in &outcomes[send_start..send_end] {
+        match outcome {
+            Outcome::Value(CompareTerm::Atom(name)) if name == b"ok" => {}
+            Outcome::Value(CompareTerm::Tuple(items))
+                if items.len() == 2
+                    && items[0] == atom("ok")
+                    && matches!(&items[1], CompareTerm::Binary(rest) if !rest.is_empty()) =>
+            {
+                saw_partial = true;
+            }
+            Outcome::Value(CompareTerm::Tuple(items))
+                if items.len() == 2 && items[0] == atom("error") && items[1] == atom("eagain") =>
+            {
+                saw_eagain = true;
+            }
+            other => panic!("unexpected send outcome: {other:?}"),
+        }
+    }
+    assert!(saw_partial, "expected a partial TCP send");
+    assert!(saw_eagain, "expected send backpressure");
+    let close_start = send_end;
+    for outcome in &outcomes[close_start..] {
+        assert_eq!(*outcome, Outcome::Value(atom("ok")));
+    }
+
+    // With the heap limit flag, the partial-send sub-binary construction cannot
+    // grow the heap and raises out_of_memory.
+    let port = free_tcp_port();
+    let mut limited_calls = setup(port);
+    for _ in 0..128 {
+        limited_calls.push(
+            RawCall::new(
+                "socket:nif_send/2",
+                0,
+                vec![Arg::Slot(0), Arg::Desc(binary(&payload))],
+            )
+            .with_flags(1),
+        );
+    }
+    limited_calls.push(RawCall::new("socket:close/1", 2, vec![Arg::Slot(2)]));
+    limited_calls.push(RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]));
+    limited_calls.push(RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]));
+    let (limited_outcomes, left, leaked) = run(&limited_calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert!(
+        limited_outcomes[send_start..send_end]
+            .iter()
+            .any(|outcome| *outcome == Outcome::Raise(atom("out_of_memory"))),
+        "expected limited partial send to raise out_of_memory"
+    );
+}
+
+#[test]
+fn select_process_reference_and_closed_socket_select_oom_paths() {
+    let process_ref = desc_process_ref(77, 1);
+    let (outcomes, left, leaked) = run(&[
+        socket_open(0, false),
+        RawCall::new(
+            "socket:nif_select_read/2",
+            0,
+            vec![Arg::Slot(0), Arg::Raw(process_ref.clone())],
+        ),
+        RawCall::new(
+            "socket:nif_select_write/2",
+            0,
+            vec![Arg::Slot(0), Arg::Raw(process_ref.clone())],
+        ),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "socket:open/3",
+            1,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("dgram")),
+                Arg::Desc(atom("udp")),
+            ],
+        ),
+        RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+        RawCall::new(
+            "socket:nif_select_read/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(atom("undefined"))],
+        )
+        .with_flags(1),
+        RawCall::new(
+            "atomvm:posix_open/2",
+            2,
+            vec![
+                Arg::Desc(binary(b"/dev/null")),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        ),
+        RawCall::new(
+            "atomvm:posix_select_read/3",
+            2,
+            vec![
+                Arg::Slot(2),
+                Arg::SelfPid,
+                Arg::Raw(desc_process_ref(9, 2)),
+            ],
+        ),
+        RawCall::new("atomvm:posix_close/1", 2, vec![Arg::Slot(2)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    for index in [1usize, 2, 8] {
+        expect_raise(&outcomes[index], "badarg");
+    }
+    assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[4], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[5], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[6], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[7], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[9], Outcome::Value(atom("ok")));
+}
+
+#[test]
+fn ssl_setup_error_fake_bio_and_handshake_want_write() {
+    // Setup with a config that has no RNG fails with badarg.
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new("ssl:nif_init/0", 0, vec![]),
+        RawCall::new("ssl:nif_config_init/0", 1, vec![]),
+        RawCall::new("ssl:nif_setup/2", 0, vec![Arg::Slot(0), Arg::Slot(1)]),
+        RawCall::new(
+            "ssl:nif_set_bio/2",
+            0,
+            vec![Arg::Slot(0), Arg::Raw(desc_fake_socket_tuple())],
+        ),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
+    expect_raise(&outcomes[2], "badarg");
+    expect_raise(&outcomes[3], "badarg");
+
+    // A handshake write on a socket whose send buffer is full returns
+    // `want_write` from the send callback.
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(_) => return,
+            }
+        };
+        let _ = ready_tx.send(());
+        let _ = stop_rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(stream);
+    });
+
+    let mut calls = vec![
+        socket_open(0, false),
+        RawCall::new(
+            "socket:nif_connect/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+        ),
+        RawCall::new("socket:peername/1", 0, vec![Arg::Slot(0)]).with_flags(4),
+    ];
+    let payload = vec![b'x'; 32768];
+    for _ in 0..128 {
+        calls.push(RawCall::new(
+            "socket:nif_send/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(binary(&payload))],
+        ));
+    }
+    let ssl_start = calls.len();
+    calls.extend([
+        RawCall::new("ssl:nif_entropy_init/0", 1, vec![]),
+        RawCall::new("ssl:nif_ctr_drbg_init/0", 2, vec![]),
+        RawCall::new(
+            "ssl:nif_ctr_drbg_seed/3",
+            2,
+            vec![Arg::Slot(2), Arg::Slot(1), Arg::Desc(binary(b""))],
+        ),
+        RawCall::new("ssl:nif_init/0", 1, vec![]),
+        RawCall::new("ssl:nif_config_init/0", 3, vec![]),
+        RawCall::new(
+            "ssl:nif_config_defaults/3",
+            3,
+            vec![
+                Arg::Slot(3),
+                Arg::Desc(atom("client")),
+                Arg::Desc(atom("stream")),
+            ],
+        ),
+        RawCall::new("ssl:nif_conf_rng/2", 3, vec![Arg::Slot(3), Arg::Slot(2)]),
+        RawCall::new("ssl:nif_setup/2", 1, vec![Arg::Slot(1), Arg::Slot(3)]),
+        RawCall::new("ssl:nif_set_bio/2", 1, vec![Arg::Slot(1), Arg::Slot(0)]),
+        RawCall::new(
+            "ssl:nif_write/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(binary(b"hello"))],
+        ),
+        RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    let (outcomes, left, leaked) = run(&calls);
+    let _ = stop_tx.send(());
+    let _ = ready_rx.recv_timeout(std::time::Duration::from_secs(5));
+    peer.join().unwrap();
+    assert!(!left);
+    // The peer thread still owns the accepted connection until it is told to
+    // stop after `run` returns, so that descriptor is the only one left.
+    assert_eq!(leaked, 1);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert!(matches!(outcomes[2], Outcome::Value(_)), "{:?}", outcomes[2]);
+    assert_eq!(outcomes[ssl_start], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[ssl_start + 1], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[ssl_start + 2], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[ssl_start + 3], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[ssl_start + 4], Outcome::Value(atom("resource")));
+    for index in ssl_start + 5..ssl_start + 9 {
+        assert_eq!(
+            outcomes[index],
+            Outcome::Value(atom("ok")),
+            "call {index}: {:?}",
+            outcomes[index]
+        );
+    }
+    assert_eq!(
+        outcomes[ssl_start + 9],
+        Outcome::Value(atom("want_write")),
+        "ssl write outcome"
+    );
+    assert_eq!(
+        outcomes[ssl_start + 10],
+        Outcome::Value(atom("ok")),
+        "close outcome"
+    );
+}
+
+#[test]
+fn posix_refc_read_oom_and_atom_boundary_errors() {
+    // A reference-counted binary allocation failure while reading/preading.
+    for name in ["atomvm:posix_read/2", "atomvm:posix_pread/3"] {
+        let args = if name.contains("pread") {
+            vec![Arg::Slot(0), Arg::Desc(int(64)), Arg::Desc(int(0))]
+        } else {
+            vec![Arg::Slot(0), Arg::Desc(int(64))]
+        };
+        let (outcomes, left, leaked) = run(&[
+            RawCall::new(
+                "atomvm:posix_open/2",
+                0,
+                vec![
+                    Arg::Desc(binary(b"/dev/null")),
+                    Arg::Desc(list(vec![atom("o_rdonly")])),
+                ],
+            ),
+            // Allocation 1 grows the (force-shrunk) process heap; allocation 2
+            // creates the reference-counted binary buffer.
+            RawCall::new(name, 0, args).with_malloc_fail_at(2),
+            RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+        ]);
+        assert!(!left, "{name}");
+        assert_eq!(leaked, 0, "{name}");
+        assert_eq!(outcomes[0], Outcome::Value(atom("resource")), "{name}");
+        expect_raise(&outcomes[1], "out_of_memory");
+        assert_eq!(outcomes[2], Outcome::Value(atom("ok")), "{name}");
+    }
+
+    // Fill the atom table's node group so the next atom insertion needs a
+    // new group, then fail that allocation. This covers errno atom creation
+    // fallback and EOF atom allocation failures.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ephyra-posix-atom-boundary-{}-{}",
+        std::process::id(),
+        4
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let dir_path = temp_dir.to_str().unwrap().as_bytes().to_vec();
+
+    let fillers_calls = |fillers: usize| -> Vec<RawCall> {
+        (0..fillers)
+            .map(|index| {
+                RawCall::new(
+                    "atomvm:posix_stat/1",
+                    0,
+                    vec![Arg::Desc(atom(&format!("ephyra_fill_{index}")))],
+                )
+            })
+            .collect()
+    };
+
+    let open_dev_null = RawCall::new(
+        "atomvm:posix_open/2",
+        0,
+        vec![
+            Arg::Desc(binary(b"/dev/null")),
+            Arg::Desc(list(vec![atom("o_rdonly")])),
+        ],
+    );
+
+    // The heap-growth and GC allocations before the atom insertion vary, so
+    // search the small allocation index range for the boundary-dependent
+    // failure. A fail index is the right one when one filler count raises
+    // out_of_memory and another completes normally.
+    let mut found_read_boundary = false;
+    let mut found_pread_boundary = false;
+    for fail_at in 1..=6u16 {
+        let mut read_oom = false;
+        let mut read_ok = false;
+        let mut pread_oom = false;
+        let mut pread_ok = false;
+        for fillers in 0..8usize {
+            let mut calls = fillers_calls(fillers);
+            calls.extend([
+                open_dev_null.clone(),
+                RawCall::new("atomvm:posix_read/2", 0, vec![Arg::Slot(0), Arg::Desc(int(1))])
+                    .with_malloc_fail_at(fail_at),
+                RawCall::new(
+                    "atomvm:posix_pread/3",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(int(1)), Arg::Desc(int(0))],
+                )
+                .with_malloc_fail_at(fail_at),
+                RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left, "read boundary fail_at={fail_at} fillers={fillers}");
+            assert_eq!(leaked, 0, "read boundary fail_at={fail_at} fillers={fillers}");
+            let base = fillers;
+            assert_eq!(
+                outcomes[base],
+                Outcome::Value(atom("resource")),
+                "read boundary fail_at={fail_at} fillers={fillers}"
+            );
+            match &outcomes[base + 1] {
+                Outcome::Raise(reason) if *reason == atom("out_of_memory") => read_oom = true,
+                Outcome::Value(value) if *value == atom("eof") => read_ok = true,
+                other => panic!("read boundary fail_at={fail_at} fillers={fillers}: {other:?}"),
+            }
+            match &outcomes[base + 2] {
+                Outcome::Raise(reason) if *reason == atom("out_of_memory") => pread_oom = true,
+                Outcome::Value(value) if *value == atom("eof") => pread_ok = true,
+                other => panic!("pread boundary fail_at={fail_at} fillers={fillers}: {other:?}"),
+            }
+            assert_eq!(outcomes[base + 3], Outcome::Value(atom("ok")));
+        }
+        found_read_boundary |= read_oom && read_ok;
+        found_pread_boundary |= pread_oom && pread_ok;
+    }
+    assert!(found_read_boundary, "expected read EOF atom OOM boundary");
+    assert!(found_pread_boundary, "expected pread EOF atom OOM boundary");
+
+    let mut found_readdir_boundary = false;
+    for fail_at in 1..=4u16 {
+        let mut saw_oom = false;
+        let mut saw_eof = false;
+        for fillers in 0..8usize {
+            let mut calls = fillers_calls(fillers);
+            calls.extend([
+                RawCall::new(
+                    "atomvm:posix_opendir/1",
+                    1,
+                    vec![Arg::Desc(binary(&dir_path))],
+                ),
+                RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(1)]),
+                RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(1)]),
+                RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(1)])
+                    .with_malloc_fail_at(fail_at),
+                RawCall::new("atomvm:posix_closedir/1", 1, vec![Arg::Slot(1)]),
+            ]);
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left, "readdir boundary fail_at={fail_at} fillers={fillers}");
+            assert_eq!(leaked, 0, "readdir boundary fail_at={fail_at} fillers={fillers}");
+            let base = fillers;
+            assert_eq!(outcomes[base], Outcome::Value(atom("resource")));
+            // Consume the "." and ".." entries before checking EOF.
+            assert!(matches!(outcomes[base + 1], Outcome::Value(_)));
+            assert!(matches!(outcomes[base + 2], Outcome::Value(_)));
+            match &outcomes[base + 3] {
+                Outcome::Raise(reason) if *reason == atom("out_of_memory") => saw_oom = true,
+                Outcome::Value(value) if *value == atom("eof") => saw_eof = true,
+                other => panic!("readdir boundary fail_at={fail_at} fillers={fillers}: {other:?}"),
+            }
+            assert_eq!(outcomes[base + 4], Outcome::Value(atom("ok")));
+        }
+        found_readdir_boundary |= saw_oom && saw_eof;
+    }
+    assert!(found_readdir_boundary, "expected readdir EOF atom OOM boundary");
+
+    let mut found_errno_fallback = false;
+    for fail_at in 1..=6u16 {
+        let mut saw_atom = false;
+        let mut saw_int = false;
+        for fillers in 0..8usize {
+            let mut calls = fillers_calls(fillers);
+            calls.push(
+                RawCall::new(
+                    "atomvm:posix_kill/2",
+                    0,
+                    vec![Arg::Desc(int(999_999_999)), Arg::Desc(int(0))],
+                )
+                .with_malloc_fail_at(fail_at),
+            );
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left, "errno boundary fail_at={fail_at} fillers={fillers}");
+            assert_eq!(leaked, 0, "errno boundary fail_at={fail_at} fillers={fillers}");
+            match &outcomes[fillers] {
+                Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 => {
+                    assert_eq!(items[0], atom("error"));
+                    match &items[1] {
+                        CompareTerm::Atom(name) if name == b"esrch" => saw_atom = true,
+                        CompareTerm::Int(_) => saw_int = true,
+                        other => panic!("unexpected errno reason {other:?}"),
+                    }
+                }
+                Outcome::Raise(reason) if *reason == atom("out_of_memory") => {}
+                other => panic!("unexpected kill outcome {other:?}"),
+            }
+        }
+        found_errno_fallback |= saw_atom && saw_int;
+    }
+    assert!(found_errno_fallback, "expected errno atom fallback boundary");
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
 }

@@ -220,6 +220,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_external_edges_run(nested_body: *const u8, nested_len: usize) -> bool;
         pub fn avm_shim_external_binary_roots_run(
             data: *const u8,
             data_len: usize,
@@ -671,10 +672,12 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_term_inline_helpers_run() -> bool;
+        pub fn avm_shim_header_inline_extra_run() -> bool;
         pub fn avm_shim_interop_direct_run() -> bool;
         pub fn avm_shim_context_dump_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_context_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_context_oom_cleanup() -> bool;
+        pub fn avm_shim_context_edges_run() -> bool;
         pub fn avm_shim_display_string_closed_stdout_run() -> bool;
         pub fn avm_shim_mailbox_oom_run() -> bool;
         pub fn avm_shim_mailbox_concurrent_enqueue_run() -> bool;
@@ -741,6 +744,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_module_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_code_load_binary(
             beam: *const u8,
             beam_len: usize,

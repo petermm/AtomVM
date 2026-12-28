@@ -777,6 +777,13 @@ fn wire_new_fun(len: u32, arity: u8, index: u32, num_free: u32, body: &[u8]) -> 
 }
 
 #[test]
+fn external_term_edges_and_oom_paths() {
+    let mut nested = vec![104, 20]; // 20-element tuple
+    nested.extend(std::iter::repeat(106).take(20)); // NIL_EXT elements
+    assert!(unsafe { ffi::avm_shim_external_edges_run(nested.as_ptr(), nested.len()) });
+}
+
+#[test]
 fn external_term_extra_malformed_and_decode_paths() {
     // Byte-aligned bit binary and a bit string with trailing bits.
     let aligned = vec![77, 0, 0, 0, 1, 8, 0xAA];

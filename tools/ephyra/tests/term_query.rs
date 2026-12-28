@@ -298,3 +298,8 @@ fn structural_predicates_and_list_length() {
 fn term_inline_helpers() {
     assert!(unsafe { ffi::avm_shim_term_inline_helpers_run() });
 }
+
+#[test]
+fn header_inline_edge_helpers() {
+    assert!(unsafe { ffi::avm_shim_header_inline_extra_run() });
+}
