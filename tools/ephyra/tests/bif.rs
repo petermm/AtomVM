@@ -12186,3 +12186,222 @@ fn code_load_binary_malloc_failure_sweep() {
     }
     assert!(loaded, "module load must eventually succeed");
 }
+
+#[test]
+fn bif_comparison_map_and_atom_allocation_failures() {
+    let deep = || BifArg::Term(nested_list(12, CompareTerm::Int(1)));
+    let deep_other = || BifArg::Term(nested_list(12, CompareTerm::Int(2)));
+    let map_with_deep_key = || {
+        BifArg::Term(CompareTerm::Map(vec![(
+            nested_list(12, CompareTerm::Int(1)),
+            CompareTerm::Int(1),
+        )]))
+    };
+    let mut cases: Vec<(&str, BifCall, u16)> = Vec::new();
+    for name in [
+        "erlang:==/2",
+        "erlang:/=/2",
+        "erlang:=:=/2",
+        "erlang:=/=/2",
+        "erlang:>/2",
+        "erlang:</2",
+        "erlang:=</2",
+        "erlang:>=/2",
+        "erlang:min/2",
+        "erlang:max/2",
+    ] {
+        cases.push((
+            name,
+            BifCall::new(name, vec![deep(), deep_other()]),
+            2,
+        ));
+    }
+    cases.push((
+        "is_map_key deep",
+        BifCall::new(
+            "erlang:is_map_key/2",
+            vec![deep_other(), map_with_deep_key()],
+        ),
+        2,
+    ));
+    cases.push((
+        "map_get deep",
+        BifCall::new(
+            "erlang:map_get/2",
+            vec![deep_other(), map_with_deep_key()],
+        ),
+        2,
+    ));
+    sweep_malloc_failures(cases);
+
+    // A process dictionary key comparison can also fail to allocate.
+    for fail_at in 1..=2u16 {
+        let mut get = BifCall::new(
+            "erlang:get/1",
+            vec![BifArg::Term(nested_list(12, CompareTerm::Int(1)))],
+        );
+        get.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![
+                BifCall::new(
+                    "erlang:put/2",
+                    vec![
+                        BifArg::Term(nested_list(12, CompareTerm::Int(1))),
+                        int(1),
+                    ],
+                ),
+                get,
+            ],
+        });
+        match &results[1].outcome {
+            Outcome::Value(_) => {}
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("get fail_at={fail_at}: {other:?}"),
+        }
+    }
+
+    // Float conversion covers bigint inputs up to the encoder limit.
+    let max_big = Big {
+        neg: false,
+        mag: vec![u32::MAX; BIF_MAX_INT_LIMBS],
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "erlang:float/1",
+            vec![BifArg::Big(max_big.clone())],
+        )],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+
+    // Atom conversion allocation failures.
+    for fail_at in 1..=3u16 {
+        let mut list_to_atom = BifCall::new(
+            "erlang:list_to_atom/1",
+            vec![BifArg::Term(byte_list(b"ephyra_unique_oom_atom_1"))],
+        );
+        list_to_atom.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![list_to_atom],
+        });
+        match &results[0].outcome {
+            Outcome::Value(_) => {}
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("list_to_atom fail_at={fail_at}: {other:?}"),
+        }
+    }
+    for fail_at in 1..=3u16 {
+        let mut binary_to_atom = BifCall::new(
+            "erlang:binary_to_atom/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(vec![0xE9])),
+                BifArg::atom(b"latin1"),
+            ],
+        );
+        binary_to_atom.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![binary_to_atom],
+        });
+        match &results[0].outcome {
+            Outcome::Value(_) => {}
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("binary_to_atom fail_at={fail_at}: {other:?}"),
+        }
+    }
+}
+
+fn probe_loaded_spawn_setup() -> Vec<BifCall> {
+    let pack_options = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
+        CompareTerm::Nil,
+    );
+    vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(atomvm_ephyra::nif_probe_pack(false))),
+                BifArg::Term(pack_options),
+            ],
+        ),
+        BifCall::new(
+            "code:ensure_loaded/1",
+            vec![BifArg::atom(b"ephyra_probe")],
+        ),
+        BifCall::new(
+            "erlang:spawn_opt/4",
+            vec![
+                BifArg::atom(b"ephyra_probe"),
+                BifArg::atom(b"probe"),
+                BifArg::Term(list(vec![CompareTerm::Int(1)], CompareTerm::Nil)),
+                BifArg::Term(CompareTerm::Nil),
+            ],
+        ),
+    ]
+}
+
+#[test]
+fn live_process_monitor_and_link_allocation_failures() {
+    let alias_opts = || {
+        BifArg::Term(list(
+            vec![CompareTerm::Tuple(vec![
+                atom("alias"),
+                atom("explicit_unalias"),
+            ])],
+            CompareTerm::Nil,
+        ))
+    };
+    for fail_at in 1..=4u16 {
+        let mut call = BifCall::new(
+            "erlang:monitor/3",
+            vec![
+                BifArg::atom(b"process"),
+                BifArg::Term(CompareTerm::Pid(2)),
+                alias_opts(),
+            ],
+        );
+        call.malloc_fail_at = fail_at;
+        let mut calls = probe_loaded_spawn_setup();
+        calls.push(call);
+        let results = run(&BifCase { ref_ticks: 0, calls });
+        assert!(matches!(results[2].outcome, Outcome::Value(_)));
+        match &results[3].outcome {
+            Outcome::Value(_) => {}
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("monitor fail_at={fail_at}: {other:?}"),
+        }
+    }
+    for fail_at in 1..=2u16 {
+        let mut call = BifCall::new(
+            "erlang:link/1",
+            vec![BifArg::Term(CompareTerm::Pid(2))],
+        );
+        call.malloc_fail_at = fail_at;
+        let mut calls = probe_loaded_spawn_setup();
+        calls.push(call);
+        let results = run(&BifCase { ref_ticks: 0, calls });
+        assert!(matches!(results[2].outcome, Outcome::Value(_)));
+        match &results[3].outcome {
+            Outcome::Value(_) => {}
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            other => panic!("link fail_at={fail_at}: {other:?}"),
+        }
+    }
+}
