@@ -27,7 +27,7 @@ use atomvm_ephyra::{
     encode_bif_calls, encode_compare_desc, encode_literal_chunk_payload, encode_literal_table,
     encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_type,
     encode_module_table_case, encode_native_only_module_beam, ffi, flatten_iolist_bytes,
-    load_abs_fixture_path, module_type_expected, nif_cases, open_port_cases, parse_avm_pack_fixture_path,
+    load_abs_fixture_path, module_type_expected, nif_cases, nif_local_fun_pack, open_port_cases, parse_avm_pack_fixture_path,
     parse_compare_desc, parse_load_abs_fixture_path, registered_bif_names, AvmPackFixtureKind,
     BeamCase, BifArg, BifCall, BifCase, CompareTerm, IffChunk, LiteralChunkKind, LiteralSpec,
     LoadAbsFixtureKind, ModuleCorruption, ModuleTableCase, BIF_MAX_INT_LIMBS, NIF_NAMES,
@@ -10114,4 +10114,342 @@ fn bif_allocation_paths_report_out_of_memory() {
         }
     }
     assert!(problems.is_empty(), "{problems:?}");
+}
+
+#[test]
+fn arithmetic_boundaries_and_negation_edges() {
+    let max = i64::MAX >> 4;
+    let min = i64::MIN >> 4;
+    let f = |value: f64| BifArg::Term(CompareTerm::Float(value.to_bits()));
+    let calls = vec![
+        BifCall::new("erlang:+/2", vec![int(max), int(max)]),
+        BifCall::new("erlang:-/2", vec![int(min), int(1)]),
+        BifCall::new("erlang:div/2", vec![int(min), int(-1)]),
+        BifCall::new("erlang:-/1", vec![int(min)]),
+        BifCall::new("erlang:-/1", vec![int(-min)]),
+        BifCall::new("erlang:-/1", vec![f(f64::INFINITY)]),
+        BifCall::new("erlang:abs/1", vec![int(min)]),
+        BifCall::new("erlang:abs/1", vec![f(f64::NAN)]),
+    ];
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+    let expected: Vec<Option<CompareTerm>> = vec![
+        Some(CompareTerm::Int(max + max)),
+        Some(CompareTerm::Int(min - 1)),
+        Some(CompareTerm::Int(-min)),
+        Some(CompareTerm::Int(-min)),
+        Some(CompareTerm::Int(min)),
+        None,
+        Some(CompareTerm::Int(-min)),
+        None,
+    ];
+    for (index, (result, expected)) in results.iter().zip(expected).enumerate() {
+        match (expected, &result.outcome) {
+            (Some(value), Outcome::Value(bytes)) => {
+                assert_eq!(parse_compare_desc(bytes), Some(value), "call {index}");
+            }
+            (None, Outcome::Raise { class, .. }) => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {index}");
+            }
+            (_, other) => panic!("call {index}: unexpected outcome {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn is_function_local_fun_arity_and_atom_errors() {
+    let options = list(
+        vec![CompareTerm::Tuple(vec![atom("name"), atom("fun")])],
+        CompareTerm::Nil,
+    );
+    let beam = encode_module_table_case(&ModuleTableCase {
+        atoms: vec![b"nat_fun".to_vec(), b"f".to_vec()],
+        long_format: false,
+        imports: vec![[1, 2, 0]],
+        exports: vec![[2, 0, 1]],
+        locals: Some(vec![[2, 1, 2]]),
+        funs: Some(vec![[2, 0, 2, 0, 0, 42]]),
+        labels_count: 3,
+        code_labels: vec![1, 2],
+        corruption: None,
+    });
+    let local_fun = |arity: i64| {
+        BifCall::new(
+            "erlang:is_function/2",
+            vec![
+                BifArg::LocalFun {
+                    module: b"nat_fun".to_vec(),
+                    index: 0,
+                    free: vec![CompareTerm::Int(1)],
+                },
+                int(arity),
+            ],
+        )
+    };
+    let pack = BifCall::new(
+        "atomvm:add_avm_pack_binary/2",
+        vec![
+            BifArg::Term(CompareTerm::Binary(nif_local_fun_pack())),
+            BifArg::Term(options),
+        ],
+    );
+    let ensure = BifCall::new("code:ensure_loaded/1", vec![BifArg::atom(b"ephyra_fun")]);
+    let local_pack_fun = |arity: i64| {
+        BifCall::new(
+            "erlang:is_function/2",
+            vec![
+                BifArg::LocalFun {
+                    module: b"ephyra_fun".to_vec(),
+                    index: 1,
+                    free: vec![CompareTerm::Int(1)],
+                },
+                int(arity),
+            ],
+        )
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"nat_fun"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            local_fun(1),
+            pack,
+            ensure,
+            local_pack_fun(1),
+            local_pack_fun(0),
+        ],
+    });
+    let value_is = |result: &CallResult, expected: &str| match &result.outcome {
+        Outcome::Value(bytes) => assert_eq!(parse_compare_desc(bytes), Some(atom(expected))),
+        other => panic!("expected {expected}, got {other:?}"),
+    };
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    value_is(&results[1], "false");
+    assert!(matches!(results[2].outcome, Outcome::Value(_)));
+    assert!(matches!(results[3].outcome, Outcome::Value(_)));
+    value_is(&results[4], "true");
+    value_is(&results[5], "false");
+}
+
+#[test]
+fn nif_edge_cases_and_ets_wrapper_paths() {
+    let tuple = |items: Vec<CompareTerm>| CompareTerm::Tuple(items);
+    let table = || BifArg::atom(b"t1");
+    let named = list(vec![atom("named_table")], CompareTerm::Nil);
+    let entry = |key: &str, value: i64| {
+        BifArg::Term(tuple(vec![atom(key), CompareTerm::Int(value)]))
+    };
+    let update = |args: Vec<BifArg>| BifCall::new("ets:update_element/3", args);
+    check_nif("binary:first/1", vec![binary(b"")]);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "ets:new/2",
+                vec![table(), BifArg::Term(named.clone())],
+            ),
+            BifCall::new("ets:insert/2", vec![table(), entry("a", 10)]),
+            BifCall::new(
+                "ets:insert_new/2",
+                vec![table(), entry("a", 1)],
+            ),
+            BifCall::new("ets:member/2", vec![table(), BifArg::atom(b"a")]),
+            BifCall::new("ets:member/2", vec![table(), BifArg::atom(b"missing")]),
+            BifCall::new(
+                "ets:member/2",
+                vec![BifArg::atom(b"missing"), BifArg::atom(b"a")],
+            ),
+            update(vec![
+                table(),
+                BifArg::atom(b"a"),
+                BifArg::Term(tuple(vec![CompareTerm::Int(2), CompareTerm::Int(11)])),
+            ]),
+            update(vec![
+                table(),
+                BifArg::atom(b"missing"),
+                BifArg::Term(tuple(vec![CompareTerm::Int(2), CompareTerm::Int(12)])),
+            ]),
+            update(vec![
+                table(),
+                BifArg::atom(b"a"),
+                BifArg::Term(list(
+                    vec![
+                        tuple(vec![CompareTerm::Int(2), CompareTerm::Int(13)]),
+                        tuple(vec![CompareTerm::Int(2), CompareTerm::Int(14)]),
+                    ],
+                    CompareTerm::Nil,
+                )),
+            ]),
+            BifCall::new(
+                "ets:update_element/4",
+                vec![
+                    table(),
+                    BifArg::atom(b"d"),
+                    BifArg::Term(tuple(vec![CompareTerm::Int(2), CompareTerm::Int(15)])),
+                    BifArg::Term(tuple(vec![atom("d"), CompareTerm::Int(0)])),
+                ],
+            ),
+            update(vec![table(), BifArg::atom(b"a"), BifArg::atom(b"bad")]),
+            update(vec![
+                table(),
+                BifArg::atom(b"a"),
+                BifArg::Term(list(vec![CompareTerm::Int(1)], CompareTerm::Nil)),
+            ]),
+            update(vec![
+                table(),
+                BifArg::atom(b"a"),
+                BifArg::Term(list(
+                    vec![tuple(vec![CompareTerm::Int(2), CompareTerm::Int(16)])],
+                    CompareTerm::Int(1),
+                )),
+            ]),
+            BifCall::new("ets:delete/2", vec![table(), BifArg::atom(b"a")]),
+            BifCall::new("ets:delete/2", vec![table(), BifArg::atom(b"missing")]),
+            BifCall::new(
+                "ets:delete_object/2",
+                vec![
+                    table(),
+                    BifArg::Term(tuple(vec![atom("b"), CompareTerm::Int(20)])),
+                ],
+            ),
+            BifCall::new("ets:delete/1", vec![table()]),
+            BifCall::new("ets:delete/1", vec![table()]),
+        ],
+    });
+    let mut insert_many = BifCall::new(
+        "ets:new/2",
+        vec![
+            BifArg::atom(b"t2"),
+            BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil)),
+        ],
+    );
+    insert_many.fail_label = false;
+    let calls = vec![
+        insert_many,
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                BifArg::atom(b"t2"),
+                BifArg::Term(list(
+                    vec![
+                        tuple(vec![atom("b"), CompareTerm::Int(20)]),
+                        tuple(vec![atom("c"), CompareTerm::Int(30)]),
+                    ],
+                    CompareTerm::Nil,
+                )),
+            ],
+        ),
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                BifArg::atom(b"t2"),
+                BifArg::Term(list(vec![], CompareTerm::Nil)),
+            ],
+        ),
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                BifArg::atom(b"t2"),
+                BifArg::Term(list(vec![CompareTerm::Int(1)], CompareTerm::Nil)),
+            ],
+        ),
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                BifArg::atom(b"t2"),
+                BifArg::Term(list(vec![], CompareTerm::Int(1))),
+            ],
+        ),
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                BifArg::atom(b"t2"),
+                BifArg::Term(list(
+                    vec![tuple(vec![])],
+                    CompareTerm::Nil,
+                )),
+            ],
+        ),
+        BifCall::new(
+            "ets:insert_new/2",
+            vec![
+                BifArg::atom(b"t2"),
+                BifArg::Term(list(
+                    vec![tuple(vec![atom("b"), CompareTerm::Int(1)])],
+                    CompareTerm::Nil,
+                )),
+            ],
+        ),
+        BifCall::new("ets:delete/1", vec![BifArg::atom(b"t2")]),
+    ];
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls,
+    });
+    let expected = [
+        Some(atom("t2")),
+        Some(atom("true")),
+        Some(atom("true")),
+        None,
+        None,
+        None,
+        Some(atom("false")),
+        Some(atom("true")),
+    ];
+    for (index, (result, expected)) in results.iter().zip(expected).enumerate() {
+        match expected {
+            Some(value) => match &result.outcome {
+                Outcome::Value(bytes) => {
+                    assert_eq!(parse_compare_desc(bytes), Some(value), "call {index}")
+                }
+                other => panic!("call {index}: expected {value:?}, got {other:?}"),
+            },
+            None => match &result.outcome {
+                Outcome::Raise { class, reason, .. } => {
+                    assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                    assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+                }
+                other => panic!("call {index}: expected badarg, got {other:?}"),
+            },
+        }
+    }
+
+}
+
+#[test]
+fn code_load_binary_const_binary_reports_out_of_memory() {
+    let beam = encode_module_beam(&BeamCase {
+        atoms: vec![b"const_oom".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+    });
+    let mut call = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"const_oom"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::ConstBinary(beam),
+        ],
+    );
+    call.deny_growth = true;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call],
+    });
+    match &results[0].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
 }
