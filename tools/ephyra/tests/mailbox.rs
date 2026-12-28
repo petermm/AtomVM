@@ -667,3 +667,8 @@ fn mailbox_refc_cleanup_on_disposal_and_gc() {
 fn mailbox_signal_allocation_failure() {
     assert!(unsafe { ffi::avm_shim_mailbox_oom_run() });
 }
+
+#[test]
+fn mailbox_concurrent_enqueue_is_atomic() {
+    assert!(unsafe { ffi::avm_shim_mailbox_concurrent_enqueue_run() });
+}

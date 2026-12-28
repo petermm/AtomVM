@@ -38,6 +38,138 @@ fn guarded(data: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Buffer placed so its last byte ends exactly at a guard page. Any access
+/// one byte past either end faults, even if the access would leave the value
+/// unchanged (which guard bytes cannot detect).
+struct GuardPageBuffer {
+    base: *mut u8,
+    map_len: usize,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl GuardPageBuffer {
+    fn new(data: &[u8]) -> Self {
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        assert!(data.len() <= page);
+        let map_len = page * 2;
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(base, libc::MAP_FAILED);
+        let base = base as *mut u8;
+        let guard = unsafe { base.add(page) };
+        assert_eq!(
+            unsafe { libc::mprotect(guard as *mut libc::c_void, page, libc::PROT_NONE) },
+            0
+        );
+        let ptr = unsafe { base.add(page - data.len()) };
+        if !data.is_empty() {
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len()) };
+        }
+        Self {
+            base,
+            map_len,
+            ptr,
+            len: data.len(),
+        }
+    }
+
+    fn data(&self) -> &[u8] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+}
+
+impl Drop for GuardPageBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.base as *mut libc::c_void, self.map_len);
+        }
+    }
+}
+
+#[test]
+fn copy_helpers_do_not_touch_guard_pages() {
+    let counts = [1usize, 2, 3, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 64, 65, 128];
+    let offsets = [0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 63];
+
+    for offset in offsets {
+        for count in counts {
+            let src: Vec<u8> = (0..bits_to_bytes(count))
+                .map(|i| (i as u8).wrapping_mul(37).wrapping_add(0x5A))
+                .collect();
+            let dst_init: Vec<u8> = (0..bits_to_bytes(offset + count))
+                .map(|i| (i as u8).wrapping_mul(11).wrapping_add(0xA5))
+                .collect();
+            let src_buf = GuardPageBuffer::new(&src);
+            let mut expected = dst_init.clone();
+            reference_copy_bits(&mut expected, offset, &src, count);
+
+            let dst_buf = GuardPageBuffer::new(&dst_init);
+            unsafe {
+                ffi::avm_shim_bitstring_copy_bits(dst_buf.ptr, offset, src_buf.ptr, count);
+            }
+            assert_eq!(
+                dst_buf.data(),
+                expected.as_slice(),
+                "copy_bits offset={offset} count={count}"
+            );
+
+            let incomplete_buf = GuardPageBuffer::new(&dst_init);
+            unsafe {
+                ffi::avm_shim_bitstring_copy_bits_incomplete_bytes(
+                    incomplete_buf.ptr,
+                    offset,
+                    src_buf.ptr,
+                    count,
+                );
+            }
+            assert_eq!(
+                incomplete_buf.data(),
+                expected.as_slice(),
+                "incomplete_bytes offset={offset} count={count}"
+            );
+        }
+    }
+
+    for src_offset in offsets {
+        for count in counts {
+            let src: Vec<u8> = (0..bits_to_bytes(src_offset + count))
+                .map(|i| (i as u8).wrapping_mul(29).wrapping_add(0xC3))
+                .collect();
+            let dst_init = vec![0u8; bits_to_bytes(count)];
+            let src_buf = GuardPageBuffer::new(&src);
+            let dst_buf = GuardPageBuffer::new(&dst_init);
+            let mut expected = dst_init.clone();
+            reference_copy_bits_from(&mut expected, &src, src_offset, count);
+            unsafe {
+                ffi::avm_shim_bitstring_copy_bits_from(
+                    dst_buf.ptr,
+                    src_buf.ptr,
+                    src_offset,
+                    count,
+                );
+            }
+            assert_eq!(
+                dst_buf.data(),
+                expected.as_slice(),
+                "copy_bits_from offset={src_offset} count={count}"
+            );
+        }
+    }
+}
+
 #[ephyra::test(gen = copy_bits_cases())]
 fn copy_bits_matches_reference_and_keeps_guards(case: CopyBitsCase) {
     let mut actual = guarded(&case.dst);

@@ -28,6 +28,9 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -35,12 +38,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #ifndef AVM_SHIM_NO_ZLIB
 #include <zlib.h>
 #endif
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
-#include <pthread.h>
 #include <sanitizer/allocator_interface.h>
 #define AVM_SHIM_HAS_MALLOC_HOOKS
 #endif
@@ -2456,6 +2459,466 @@ bool avm_shim_mailbox_oom_run(void)
     }
     context_destroy(ctx);
     globalcontext_destroy(glb);
+    return ok;
+}
+
+// Synchronization and concurrency tests for the mailbox, scheduler and
+// process table. These run real pthreads so mutations that drop atomics,
+// wakeups or locks are observable.
+
+static void avm_shim_sleep_ms(int ms)
+{
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long) (ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+
+static bool avm_shim_wait_for_atomic(atomic_int *flag, int expected, int timeout_ms)
+{
+    for (int waited = 0; waited <= timeout_ms; waited++) {
+        if (atomic_load_explicit(flag, memory_order_acquire) == expected) {
+            return true;
+        }
+        if (waited < timeout_ms) {
+            avm_shim_sleep_ms(1);
+        }
+    }
+    return false;
+}
+
+#define AVM_SHIM_ENQUEUE_THREADS 4
+#define AVM_SHIM_ENQUEUE_PER_THREAD 12000
+#define AVM_SHIM_ENQUEUE_ROUNDS 4
+
+struct AvmShimEnqueueArg
+{
+    Context *ctx;
+    struct ImmediateSignal *messages;
+    size_t count;
+    atomic_int *ready;
+    atomic_int *start;
+};
+
+static void *avm_shim_enqueue_thread(void *raw)
+{
+    struct AvmShimEnqueueArg *arg = raw;
+    atomic_fetch_add(arg->ready, 1);
+    while (!atomic_load_explicit(arg->start, memory_order_acquire)) {
+        sched_yield();
+    }
+    for (size_t i = 0; i < arg->count; i++) {
+        mailbox_enqueue_message(arg->ctx, &arg->messages[i].base);
+    }
+    return NULL;
+}
+
+bool avm_shim_mailbox_concurrent_enqueue_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->leader = 1;
+    bool ok = true;
+    const size_t total = AVM_SHIM_ENQUEUE_THREADS * AVM_SHIM_ENQUEUE_PER_THREAD;
+    for (int round = 0; ok && round < AVM_SHIM_ENQUEUE_ROUNDS; round++) {
+        struct ImmediateSignal *messages = calloc(total, sizeof(struct ImmediateSignal));
+        bool *seen = calloc(total, sizeof(bool));
+        if (IS_NULL_PTR(messages) || IS_NULL_PTR(seen)) {
+            free(messages);
+            free(seen);
+            ok = false;
+            break;
+        }
+        for (size_t i = 0; i < total; i++) {
+            messages[i].base.next = NULL;
+            messages[i].base.type = KillSignal;
+            messages[i].immediate = term_from_int((avm_int_t) (i + 1));
+        }
+        pthread_t threads[AVM_SHIM_ENQUEUE_THREADS];
+        struct AvmShimEnqueueArg args[AVM_SHIM_ENQUEUE_THREADS];
+        atomic_int ready = 0;
+        atomic_int start = 0;
+        int created = 0;
+        for (int t = 0; t < AVM_SHIM_ENQUEUE_THREADS; t++) {
+            args[t].ctx = ctx;
+            args[t].messages = messages + (size_t) t * AVM_SHIM_ENQUEUE_PER_THREAD;
+            args[t].count = AVM_SHIM_ENQUEUE_PER_THREAD;
+            args[t].ready = &ready;
+            args[t].start = &start;
+            if (pthread_create(&threads[t], NULL, avm_shim_enqueue_thread, &args[t]) != 0) {
+                ok = false;
+                break;
+            }
+            created++;
+        }
+        if (created > 0) {
+            while (atomic_load(&ready) < created) {
+                sched_yield();
+            }
+            atomic_store(&start, 1);
+            for (int t = 0; t < created; t++) {
+                pthread_join(threads[t], NULL);
+            }
+        }
+        if (ok) {
+            size_t count = 0;
+            for (MailboxMessage *m = ctx->mailbox.outer_first; m != NULL; m = m->next) {
+                if (count >= total) {
+                    ok = false;
+                    break;
+                }
+                struct ImmediateSignal *signal = (struct ImmediateSignal *) m;
+                if (!term_is_integer(signal->immediate)) {
+                    ok = false;
+                    break;
+                }
+                avm_int_t value = term_to_int(signal->immediate);
+                if (value < 1 || (size_t) value > total || seen[value - 1]) {
+                    ok = false;
+                    break;
+                }
+                seen[value - 1] = true;
+                count++;
+            }
+            if (ok && count != total) {
+                ok = false;
+            }
+            for (size_t i = 0; ok && i < total; i++) {
+                if (!seen[i]) {
+                    ok = false;
+                }
+            }
+        }
+        ctx->mailbox.outer_first = NULL;
+        free(seen);
+        free(messages);
+    }
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static atomic_int avm_shim_wake_handled;
+static atomic_int avm_shim_smp_a_started;
+static atomic_int avm_shim_smp_a_done;
+static atomic_int avm_shim_smp_b_done;
+static atomic_int avm_shim_smp_a_timed_out;
+
+static void avm_shim_drain_mailbox(Context *ctx)
+{
+    mailbox_first(&ctx->mailbox);
+    while (mailbox_has_next(&ctx->mailbox)) {
+        mailbox_remove_message(&ctx->mailbox, &ctx->heap);
+    }
+}
+
+static NativeHandlerResult avm_shim_wake_handler(Context *ctx)
+{
+    avm_shim_drain_mailbox(ctx);
+    atomic_store(&avm_shim_wake_handled, 1);
+    return NativeContinue;
+}
+
+static bool avm_shim_wait_scheduler_waiting(GlobalContext *glb, int timeout_ms)
+{
+    for (int waited = 0; waited <= timeout_ms; waited++) {
+        SMP_MUTEX_LOCK(glb->schedulers_mutex);
+        bool waiting = glb->waiting_scheduler;
+        SMP_MUTEX_UNLOCK(glb->schedulers_mutex);
+        if (waiting) {
+            return true;
+        }
+        if (waited < timeout_ms) {
+            avm_shim_sleep_ms(1);
+        }
+    }
+    return false;
+}
+
+bool avm_shim_scheduler_wakeup_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    glb->online_schedulers = 2;
+    glb->running_schedulers = 1;
+    Context *target = context_new(glb);
+    if (IS_NULL_PTR(target)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    target->leader = 1;
+    target->native_handler = avm_shim_wake_handler;
+    atomic_store(&avm_shim_wake_handled, 0);
+    smp_scheduler_start(glb);
+    bool ok = avm_shim_wait_scheduler_waiting(glb, 1000);
+    if (ok) {
+        // Let the scheduler enter sys_poll_events before posting.
+        avm_shim_sleep_ms(50);
+        for (int round = 0; ok && round < 4; round++) {
+            atomic_store(&avm_shim_wake_handled, 0);
+            mailbox_send(target, term_from_int(round + 1));
+            ok = avm_shim_wait_for_atomic(&avm_shim_wake_handled, 1, 500);
+        }
+    }
+    scheduler_stop_all(glb);
+    sys_signal(glb);
+    smp_scheduler_join_all();
+    context_destroy(target);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static NativeHandlerResult avm_shim_smp_a_handler(Context *ctx)
+{
+    avm_shim_drain_mailbox(ctx);
+    atomic_store(&avm_shim_smp_a_started, 1);
+    if (!avm_shim_wait_for_atomic(&avm_shim_smp_b_done, 1, 2000)) {
+        atomic_store(&avm_shim_smp_a_timed_out, 1);
+    }
+    atomic_store(&avm_shim_smp_a_done, 1);
+    return NativeContinue;
+}
+
+static NativeHandlerResult avm_shim_smp_b_handler(Context *ctx)
+{
+    avm_shim_drain_mailbox(ctx);
+    atomic_store(&avm_shim_smp_b_done, 1);
+    return NativeContinue;
+}
+
+bool avm_shim_scheduler_smp_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    glb->online_schedulers = 2;
+    glb->running_schedulers = 1;
+    Context *a = context_new(glb);
+    Context *b = context_new(glb);
+    if (IS_NULL_PTR(a) || IS_NULL_PTR(b)) {
+        if (!IS_NULL_PTR(a)) {
+            context_destroy(a);
+        }
+        if (!IS_NULL_PTR(b)) {
+            context_destroy(b);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+    a->leader = 1;
+    b->leader = 1;
+    a->native_handler = avm_shim_smp_a_handler;
+    b->native_handler = avm_shim_smp_b_handler;
+    atomic_store(&avm_shim_smp_a_started, 0);
+    atomic_store(&avm_shim_smp_a_done, 0);
+    atomic_store(&avm_shim_smp_b_done, 0);
+    atomic_store(&avm_shim_smp_a_timed_out, 0);
+    smp_scheduler_start(glb);
+    bool ok = avm_shim_wait_scheduler_waiting(glb, 1000);
+    if (ok) {
+        avm_shim_sleep_ms(50);
+        mailbox_send(a, term_from_int(1));
+        ok = avm_shim_wait_for_atomic(&avm_shim_smp_a_started, 1, 1000);
+    }
+    if (ok) {
+        mailbox_send(b, term_from_int(2));
+        ok = avm_shim_wait_for_atomic(&avm_shim_smp_a_done, 1, 4000);
+    }
+    if (ok && atomic_load(&avm_shim_smp_a_timed_out)) {
+        ok = false;
+    }
+    if (ok) {
+        ok = avm_shim_wait_for_atomic(&avm_shim_smp_b_done, 1, 1000);
+    }
+    scheduler_stop_all(glb);
+    sys_signal(glb);
+    smp_scheduler_join_all();
+    context_destroy(b);
+    context_destroy(a);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+struct AvmShimLockProbe
+{
+    GlobalContext *glb;
+    Context *ctx;
+    Context *result;
+    int32_t pid;
+    int mode;
+    atomic_int started;
+    atomic_int done;
+};
+
+static void *avm_shim_lock_probe_thread(void *raw)
+{
+    struct AvmShimLockProbe *probe = raw;
+    atomic_store(&probe->started, 1);
+    switch (probe->mode) {
+        case 0:
+            probe->result = globalcontext_get_process_lock(probe->glb, probe->pid);
+            break;
+        case 1:
+            (void) synclist_wrlock(&probe->glb->processes_table);
+            synclist_unlock(&probe->glb->processes_table);
+            break;
+        case 2:
+            context_destroy(probe->ctx);
+            break;
+    }
+    atomic_store(&probe->done, 1);
+    return NULL;
+}
+
+bool avm_shim_process_lock_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->leader = 1;
+    bool ok = true;
+
+    // A process-table writer must block a process lookup until it releases
+    // the lock, and the lookup must hold the read lock until explicitly
+    // unlocked.
+    struct AvmShimLockProbe probe;
+    memset(&probe, 0, sizeof(probe));
+    atomic_init(&probe.started, 0);
+    atomic_init(&probe.done, 0);
+    probe.glb = glb;
+    probe.pid = ctx->process_id;
+    probe.mode = 0;
+    pthread_t tid;
+    (void) synclist_wrlock(&glb->processes_table);
+    if (pthread_create(&tid, NULL, avm_shim_lock_probe_thread, &probe) != 0) {
+        synclist_unlock(&glb->processes_table);
+        ok = false;
+    } else if (!avm_shim_wait_for_atomic(&probe.started, 1, 1000)) {
+        synclist_unlock(&glb->processes_table);
+        pthread_detach(tid);
+        ok = false;
+    } else {
+        avm_shim_sleep_ms(100);
+        bool early = atomic_load(&probe.done) != 0;
+        synclist_unlock(&glb->processes_table);
+        if (early) {
+            pthread_join(tid, NULL);
+            ok = false;
+        } else if (!avm_shim_wait_for_atomic(&probe.done, 1, 1000)) {
+            pthread_detach(tid);
+            ok = false;
+        } else {
+            pthread_join(tid, NULL);
+            if (probe.result != ctx) {
+                ok = false;
+            } else {
+                globalcontext_get_process_unlock(glb, probe.result);
+            }
+        }
+    }
+
+    if (ok) {
+        Context *locked = globalcontext_get_process_lock(glb, ctx->process_id);
+        if (locked != ctx) {
+            ok = false;
+            if (!IS_NULL_PTR(locked)) {
+                globalcontext_get_process_unlock(glb, locked);
+            }
+        } else {
+            struct AvmShimLockProbe probe2;
+            memset(&probe2, 0, sizeof(probe2));
+            atomic_init(&probe2.started, 0);
+            atomic_init(&probe2.done, 0);
+            probe2.glb = glb;
+            probe2.mode = 1;
+            pthread_t tid2;
+            if (pthread_create(&tid2, NULL, avm_shim_lock_probe_thread, &probe2) != 0) {
+                globalcontext_get_process_unlock(glb, locked);
+                ok = false;
+            } else if (!avm_shim_wait_for_atomic(&probe2.started, 1, 1000)) {
+                globalcontext_get_process_unlock(glb, locked);
+                pthread_detach(tid2);
+                ok = false;
+            } else {
+                avm_shim_sleep_ms(100);
+                bool early = atomic_load(&probe2.done) != 0;
+                if (early) {
+                    // The lookup did not hold its read lock.
+                    pthread_join(tid2, NULL);
+                    ok = false;
+                } else {
+                    globalcontext_get_process_unlock(glb, locked);
+                    if (!avm_shim_wait_for_atomic(&probe2.done, 1, 1000)) {
+                        pthread_detach(tid2);
+                        ok = false;
+                    } else {
+                        pthread_join(tid2, NULL);
+                    }
+                }
+            }
+        }
+    }
+
+    // Tearing down a context takes the process-table write lock.
+    if (ok) {
+        Context *ctx2 = context_new(glb);
+        if (IS_NULL_PTR(ctx2)) {
+            ok = false;
+        } else {
+            struct AvmShimLockProbe probe3;
+            memset(&probe3, 0, sizeof(probe3));
+            atomic_init(&probe3.started, 0);
+            atomic_init(&probe3.done, 0);
+            probe3.glb = glb;
+            probe3.ctx = ctx2;
+            probe3.mode = 2;
+            pthread_t tid3;
+            (void) synclist_rdlock(&glb->processes_table);
+            if (pthread_create(&tid3, NULL, avm_shim_lock_probe_thread, &probe3) != 0) {
+                synclist_unlock(&glb->processes_table);
+                context_destroy(ctx2);
+                ok = false;
+            } else if (!avm_shim_wait_for_atomic(&probe3.started, 1, 1000)) {
+                synclist_unlock(&glb->processes_table);
+                pthread_detach(tid3);
+                ok = false;
+            } else {
+                avm_shim_sleep_ms(100);
+                bool early = atomic_load(&probe3.done) != 0;
+                synclist_unlock(&glb->processes_table);
+                if (early) {
+                    pthread_join(tid3, NULL);
+                    ok = false;
+                } else if (!avm_shim_wait_for_atomic(&probe3.done, 1, 1000)) {
+                    pthread_detach(tid3);
+                    ok = false;
+                } else {
+                    pthread_join(tid3, NULL);
+                }
+            }
+        }
+    }
+
+    if (ok) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+    }
     return ok;
 }
 

@@ -32,3 +32,8 @@ fn globalcontext_run_and_task_queues() {
         )
     });
 }
+
+#[test]
+fn process_table_lock_serializes_lookup_and_destroy() {
+    assert!(unsafe { ffi::avm_shim_process_lock_run() });
+}
