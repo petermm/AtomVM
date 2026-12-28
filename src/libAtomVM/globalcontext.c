@@ -61,9 +61,47 @@ struct RegisteredProcess
     term local_pid_or_port;
 };
 
-static void globalcontext_destroy_basic_locks(GlobalContext *glb)
+static void globalcontext_destroy_partial(GlobalContext *glb)
 {
-    ets_destroy(&glb->ets, glb);
+    if (glb->platform_data != NULL) {
+        sys_free_platform(glb);
+    }
+#ifndef AVM_NO_SMP
+    if (glb->schedulers_cv != NULL) {
+        smp_condvar_destroy(glb->schedulers_cv);
+    }
+    if (glb->schedulers_mutex != NULL) {
+        smp_mutex_destroy(glb->schedulers_mutex);
+    }
+    if (glb->modules_lock != NULL) {
+        smp_rwlock_destroy(glb->modules_lock);
+    }
+#endif
+    if (glb->modules_by_index != NULL) {
+        for (int i = 0; i < glb->loaded_modules_count; i++) {
+            module_destroy(glb->modules_by_index[i]);
+        }
+        free(glb->modules_by_index);
+    }
+    if (glb->modules_table != NULL) {
+        valueshashtable_destroy(glb->modules_table);
+    }
+    if (glb->atom_table != NULL) {
+        atom_table_destroy(glb->atom_table);
+    }
+    if (synclist_is_initialized(&glb->resource_types)) {
+        struct ListHead *item;
+        struct ListHead *tmp;
+        struct ListHead *types = synclist_nolock(&glb->resource_types);
+        MUTABLE_LIST_FOR_EACH (item, tmp, types) {
+            struct ResourceType *resource_type = GET_LIST_ENTRY(item, struct ResourceType, head);
+            list_remove(item);
+            resource_type_destroy(resource_type);
+        }
+    }
+    if (synclist_is_initialized(&glb->ets.ets_tables)) {
+        ets_destroy(&glb->ets, glb);
+    }
     synclist_destroy(&glb->avmpack_data);
     synclist_destroy(&glb->refc_binaries);
     synclist_destroy(&glb->processes_table);
@@ -71,6 +109,8 @@ static void globalcontext_destroy_basic_locks(GlobalContext *glb)
     synclist_destroy(&glb->listeners);
     synclist_destroy(&glb->resource_types);
     synclist_destroy(&glb->select_events);
+    synclist_destroy(&glb->dist_connections);
+    free(glb);
 }
 
 GlobalContext *globalcontext_new(void)
@@ -79,6 +119,7 @@ GlobalContext *globalcontext_new(void)
     if (IS_NULL_PTR(glb)) {
         return NULL;
     }
+    memset(glb, 0, sizeof(GlobalContext));
     list_init(&glb->ready_processes);
     list_init(&glb->running_processes);
     list_init(&glb->waiting_processes);
@@ -100,19 +141,13 @@ GlobalContext *globalcontext_new(void)
     };
     for (size_t i = 0; i < sizeof(basic_sync_lists) / sizeof(basic_sync_lists[0]); i++) {
         if (UNLIKELY(!synclist_init(basic_sync_lists[i]))) {
-            for (size_t j = 0; j < i; j++) {
-                synclist_destroy(basic_sync_lists[j]);
-            }
-            free(glb);
+            globalcontext_destroy_partial(glb);
             return NULL;
         }
     }
 
     if (UNLIKELY(!ets_init(&glb->ets))) {
-        for (size_t i = 0; i < sizeof(basic_sync_lists) / sizeof(basic_sync_lists[0]); i++) {
-            synclist_destroy(basic_sync_lists[i]);
-        }
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 
@@ -120,29 +155,26 @@ GlobalContext *globalcontext_new(void)
 
     glb->atom_table = atom_table_new();
     if (IS_NULL_PTR(glb->atom_table)) {
-        globalcontext_destroy_basic_locks(glb);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 
-    defaultatoms_init(glb);
+    if (UNLIKELY(!defaultatoms_init(glb))) {
+        globalcontext_destroy_partial(glb);
+        return NULL;
+    }
 
     glb->modules_by_index = NULL;
     glb->loaded_modules_count = 0;
     glb->modules_table = valueshashtable_new();
     if (IS_NULL_PTR(glb->modules_table)) {
-        atom_table_destroy(glb->atom_table);
-        globalcontext_destroy_basic_locks(glb);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 #ifndef AVM_NO_SMP
     glb->modules_lock = smp_rwlock_create();
     if (IS_NULL_PTR(glb->modules_lock)) {
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        globalcontext_destroy_basic_locks(glb);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 #endif
@@ -160,30 +192,27 @@ GlobalContext *globalcontext_new(void)
     glb->node_name = NONODE_AT_NOHOST_ATOM;
     glb->creation = 0;
     if (UNLIKELY(!synclist_init(&glb->dist_connections))) {
-#ifndef AVM_NO_SMP
-        smp_rwlock_destroy(glb->modules_lock);
-#endif
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        globalcontext_destroy_basic_locks(glb);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, glb);
     glb->resource_binary_resource_type = enif_init_resource_type(&env, "resource_binary", &resource_binary_resource_type_init, ERL_NIF_RT_CREATE, NULL);
+    if (IS_NULL_PTR(glb->resource_binary_resource_type)) {
+        globalcontext_destroy_partial(glb);
+        return NULL;
+    }
     glb->dist_connection_resource_type = enif_init_resource_type(&env, "dist_connection", &dist_connection_resource_type_init, ERL_NIF_RT_CREATE, NULL);
+    if (IS_NULL_PTR(glb->dist_connection_resource_type)) {
+        globalcontext_destroy_partial(glb);
+        return NULL;
+    }
 
 #if HAVE_OPEN && HAVE_CLOSE
     glb->posix_fd_resource_type = enif_init_resource_type(&env, "posix_fd", &posix_fd_resource_type_init, ERL_NIF_RT_CREATE, NULL);
     if (IS_NULL_PTR(glb->posix_fd_resource_type)) {
-#ifndef AVM_NO_SMP
-        smp_rwlock_destroy(glb->modules_lock);
-#endif
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 #endif
@@ -193,12 +222,7 @@ GlobalContext *globalcontext_new(void)
     erl_nif_env_partial_init_from_globalcontext(&dir_env, glb);
     glb->posix_dir_resource_type = enif_init_resource_type(&env, "posix_dir", &posix_dir_resource_type_init, ERL_NIF_RT_CREATE, NULL);
     if (IS_NULL_PTR(glb->posix_dir_resource_type)) {
-#ifndef AVM_NO_SMP
-        smp_rwlock_destroy(glb->modules_lock);
-#endif
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 #endif
@@ -206,71 +230,38 @@ GlobalContext *globalcontext_new(void)
 #ifdef HAVE_PSA_CRYPTO
     glb->psa_hash_op_resource_type = enif_init_resource_type(&env, "psa_hash_op", &psa_hash_op_resource_type_init, ERL_NIF_RT_CREATE, NULL);
     if (IS_NULL_PTR(glb->psa_hash_op_resource_type)) {
-#if HAVE_OPEN && HAVE_CLOSE
-        resource_type_destroy(glb->posix_fd_resource_type);
-#endif
-#ifndef AVM_NO_SMP
-        smp_rwlock_destroy(glb->modules_lock);
-#endif
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
     glb->psa_cipher_op_resource_type = enif_init_resource_type(
         &env, "psa_cipher_op", &psa_cipher_op_resource_type_init, ERL_NIF_RT_CREATE, NULL);
     if (IS_NULL_PTR(glb->psa_cipher_op_resource_type)) {
-#if HAVE_OPEN && HAVE_CLOSE
-        resource_type_destroy(glb->posix_fd_resource_type);
-#endif
-#ifndef AVM_NO_SMP
-        smp_rwlock_destroy(glb->modules_lock);
-#endif
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
     glb->psa_mac_op_resource_type = enif_init_resource_type(
         &env, "psa_mac_op", &psa_mac_op_resource_type_init, ERL_NIF_RT_CREATE, NULL);
     if (IS_NULL_PTR(glb->psa_mac_op_resource_type)) {
-#if HAVE_OPEN && HAVE_CLOSE
-        resource_type_destroy(glb->posix_fd_resource_type);
-#endif
-#ifndef AVM_NO_SMP
-        smp_rwlock_destroy(glb->modules_lock);
-#endif
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
 #endif
 
     sys_init_platform(glb);
+    if (IS_NULL_PTR(glb->platform_data) || glb->resource_type_init_failed) {
+        globalcontext_destroy_partial(glb);
+        return NULL;
+    }
 
 #ifndef AVM_NO_SMP
     glb->schedulers_mutex = smp_mutex_create();
     if (IS_NULL_PTR(glb->schedulers_mutex)) {
-#if HAVE_OPEN && HAVE_CLOSE
-        resource_type_destroy(glb->posix_fd_resource_type);
-#endif
-        smp_rwlock_destroy(glb->modules_lock);
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
     glb->schedulers_cv = smp_condvar_create();
     if (IS_NULL_PTR(glb->schedulers_cv)) {
-        smp_mutex_destroy(glb->schedulers_mutex);
-#if HAVE_OPEN && HAVE_CLOSE
-        resource_type_destroy(glb->posix_fd_resource_type);
-#endif
-        smp_rwlock_destroy(glb->modules_lock);
-        valueshashtable_destroy(glb->modules_table);
-        atom_table_destroy(glb->atom_table);
-        free(glb);
+        globalcontext_destroy_partial(glb);
         return NULL;
     }
     glb->online_schedulers = smp_get_online_processors();

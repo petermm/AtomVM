@@ -22,10 +22,11 @@
 
 static const char *const pico_atom = ATOM_STR("\x4", "pico");
 
-void platform_defaultatoms_init(GlobalContext *glb)
+bool platform_defaultatoms_init(GlobalContext *glb)
 {
     term atom_term = globalcontext_make_atom(glb, pico_atom);
-    if (UNLIKELY(term_to_atom_index(atom_term) != PICO_ATOM_INDEX)) {
-        AVM_ABORT();
+    if (UNLIKELY(term_is_invalid_term(atom_term) || term_to_atom_index(atom_term) != PICO_ATOM_INDEX)) {
+        return false;
     }
+    return true;
 }

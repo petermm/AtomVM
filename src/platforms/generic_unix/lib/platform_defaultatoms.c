@@ -23,7 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-void platform_defaultatoms_init(GlobalContext *glb)
+bool platform_defaultatoms_init(GlobalContext *glb)
 {
 // About X macro: https://en.wikipedia.org/wiki/X_macro
 #define X(name, lenstr, str) \
@@ -43,8 +43,9 @@ void platform_defaultatoms_init(GlobalContext *glb)
         }
 
         term atom_term = globalcontext_make_atom(glb, atoms[i]);
-        if (UNLIKELY(term_to_atom_index(atom_term) != i + PLATFORM_ATOMS_BASE_INDEX)) {
-            AVM_ABORT();
+        if (UNLIKELY(term_is_invalid_term(atom_term) || term_to_atom_index(atom_term) != i + PLATFORM_ATOMS_BASE_INDEX)) {
+            return false;
         }
     }
+    return true;
 }

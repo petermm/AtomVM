@@ -22,6 +22,7 @@
 #define _DEFAULTATOMS_H_
 
 #include "globalcontext.h"
+#include <stdbool.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -72,9 +73,9 @@ static inline bool atom_is_boolean(term t)
     return (t == TRUE_ATOM || t == FALSE_ATOM);
 }
 
-void defaultatoms_init(GlobalContext *glb);
+bool defaultatoms_init(GlobalContext *glb);
 
-void platform_defaultatoms_init(GlobalContext *glb);
+bool platform_defaultatoms_init(GlobalContext *glb);
 
 #ifdef __cplusplus
 }

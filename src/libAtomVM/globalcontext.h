@@ -184,6 +184,7 @@ struct GlobalContext
 #endif
 
     void *platform_data;
+    bool resource_type_init_failed;
 };
 
 enum SendMessageResult

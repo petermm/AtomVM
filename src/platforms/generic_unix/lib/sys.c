@@ -532,28 +532,46 @@ term sys_get_info(Context *ctx, term key)
 
 void sys_init_platform(GlobalContext *global)
 {
-    struct GenericUnixPlatformData *platform = malloc(sizeof(struct GenericUnixPlatformData));
+    struct GenericUnixPlatformData *platform = calloc(1, sizeof(struct GenericUnixPlatformData));
     if (UNLIKELY(!platform)) {
-        AVM_ABORT();
+        return;
     }
+    global->platform_data = platform;
     platform->beam_files = NULL;
     list_init(&platform->listeners);
+#ifdef HAVE_KQUEUE
+    platform->kqueue_fd = -1;
+#elif defined(SYS_SIGNAL_ENABLED)
+#ifdef HAVE_EVENTFD
+    platform->signal_fd = -1;
+#else
+    platform->signal_pipe[0] = -1;
+    platform->signal_pipe[1] = -1;
+#endif
+#endif
 #ifndef AVM_NO_SMP
     platform->listeners_mutex = smp_mutex_create();
     if (IS_NULL_PTR(platform->listeners_mutex)) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
 #endif
 #ifdef HAVE_KQUEUE
-    platform->kqueue_fd = kqueue();
+    platform->kqueue_fd = -1;
     platform->listeners_poll_count = 0;
     platform->select_events_poll_count = 0;
+    platform->kqueue_fd = kqueue();
+    if (platform->kqueue_fd < 0) {
+        sys_free_platform(global);
+        return;
+    }
 #ifdef SYS_SIGNAL_ENABLED
     struct timespec ts = { 0, 0 };
     struct kevent kev;
     EV_SET(&kev, SIGNAL_IDENTIFIER, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
     if (UNLIKELY(kevent(platform->kqueue_fd, &kev, 1, NULL, 0, &ts))) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
 #endif
 #else
@@ -568,22 +586,29 @@ void sys_init_platform(GlobalContext *global)
 #endif
 #ifdef SYS_SIGNAL_ENABLED
 #ifdef HAVE_EVENTFD
+    platform->signal_fd = -1;
     int signal_fd = eventfd(0, EFD_NONBLOCK);
     if (UNLIKELY(signal_fd < 0)) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
     platform->signal_fd = signal_fd;
 #else
+    platform->signal_pipe[0] = -1;
+    platform->signal_pipe[1] = -1;
     if (UNLIKELY(pipe(platform->signal_pipe))) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
     int flags = fcntl(platform->signal_pipe[0], F_GETFL);
     if (UNLIKELY(flags < 0)) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
     flags |= O_NONBLOCK;
     if (UNLIKELY(fcntl(platform->signal_pipe[0], F_SETFL, flags) < 0)) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
 #endif
 #endif
@@ -595,11 +620,13 @@ void sys_init_platform(GlobalContext *global)
 #ifndef AVM_NO_SMP
     platform->entropy_mutex = smp_mutex_create();
     if (IS_NULL_PTR(platform->entropy_mutex)) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
     platform->random_mutex = smp_mutex_create();
     if (IS_NULL_PTR(platform->random_mutex)) {
-        AVM_ABORT();
+        sys_free_platform(global);
+        return;
     }
 #endif
     platform->entropy_is_initialized = false;
@@ -609,8 +636,6 @@ void sys_init_platform(GlobalContext *global)
 #ifndef AVM_NO_JIT
     jit_stream_mmap_init(global);
 #endif
-
-    global->platform_data = platform;
 }
 
 void sys_stop_select_thread(GlobalContext *global)
@@ -622,6 +647,9 @@ void sys_stop_select_thread(GlobalContext *global)
 void sys_free_platform(GlobalContext *global)
 {
     struct GenericUnixPlatformData *platform = global->platform_data;
+    if (IS_NULL_PTR(platform)) {
+        return;
+    }
     while (platform->beam_files) {
         MappedFile *file = platform->beam_files;
         platform->beam_files = file->next;
@@ -632,17 +660,25 @@ void sys_free_platform(GlobalContext *global)
 #endif
 
 #ifdef HAVE_KQUEUE
-    close(platform->kqueue_fd);
+    if (platform->kqueue_fd >= 0) {
+        close(platform->kqueue_fd);
+    }
 #else
     free(platform->fds);
 #endif
 #ifdef SYS_SIGNAL_ENABLED
 #ifndef HAVE_KQUEUE
 #ifdef HAVE_EVENTFD
-    close(platform->signal_fd);
+    if (platform->signal_fd >= 0) {
+        close(platform->signal_fd);
+    }
 #else
-    close(platform->signal_pipe[0]);
-    close(platform->signal_pipe[1]);
+    if (platform->signal_pipe[0] >= 0) {
+        close(platform->signal_pipe[0]);
+    }
+    if (platform->signal_pipe[1] >= 0) {
+        close(platform->signal_pipe[1]);
+    }
 #endif
 #endif
 #endif
@@ -663,6 +699,7 @@ void sys_free_platform(GlobalContext *global)
 #endif
 
     free(platform);
+    global->platform_data = NULL;
 }
 
 void event_listener_add_to_polling_set(struct EventListener *listener, GlobalContext *global)

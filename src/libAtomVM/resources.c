@@ -51,21 +51,25 @@ ErlNifResourceType *enif_init_resource_type(ErlNifEnv *env, const char *name, co
     }
     struct ResourceType *result = malloc(sizeof(struct ResourceType));
     if (UNLIKELY(result == NULL)) {
+        env->global->resource_type_init_failed = true;
         return NULL;
     }
     result->name = strdup(name);
     if (UNLIKELY(result->name == NULL)) {
+        env->global->resource_type_init_failed = true;
         free(result);
         return NULL;
     }
     result->global = env->global;
     list_init(&result->head);
     if (UNLIKELY(!synclist_init(&result->monitors))) {
+        env->global->resource_type_init_failed = true;
         free((void *) result->name);
         free(result);
         return NULL;
     }
     if (UNLIKELY(!synclist_init(&result->serialized))) {
+        env->global->resource_type_init_failed = true;
         synclist_destroy(&result->monitors);
         free((void *) result->name);
         free(result);

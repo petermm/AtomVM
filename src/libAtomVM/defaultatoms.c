@@ -24,7 +24,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-void defaultatoms_init(GlobalContext *glb)
+bool defaultatoms_init(GlobalContext *glb)
 {
 
 // About X macro: https://en.wikipedia.org/wiki/X_macro
@@ -45,10 +45,10 @@ void defaultatoms_init(GlobalContext *glb)
         }
 
         term atom_term = globalcontext_make_atom(glb, atoms[i]);
-        if (UNLIKELY(term_to_atom_index(atom_term) != i)) {
-            AVM_ABORT();
+        if (UNLIKELY(term_is_invalid_term(atom_term) || term_to_atom_index(atom_term) != i)) {
+            return false;
         }
     }
 
-    platform_defaultatoms_init(glb);
+    return platform_defaultatoms_init(glb);
 }
