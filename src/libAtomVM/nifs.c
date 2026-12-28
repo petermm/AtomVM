@@ -4157,11 +4157,9 @@ static term nif_binary_split(Context *ctx, int argc, term argv[])
 
     size_t pattern_count = 1;
     if (term_is_list(pattern_term)) {
-        int proper = 0;
+        // is_valid_pattern rejected improper lists above.
+        int proper;
         pattern_count = term_list_length(pattern_term, &proper);
-        if (UNLIKELY(!proper)) {
-            RAISE_ERROR(BADARG_ATOM);
-        }
     }
 
     SplitPattern *patterns = malloc(sizeof(SplitPattern) * pattern_count);

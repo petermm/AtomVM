@@ -41,6 +41,7 @@ start() ->
     ok = fail_split(<<>>),
     ok = fail_split([]),
     ok = fail_split([<<>>]),
+    ok = fail_split([<<":">> | foo]),
     ok = fail_split([foo]),
     ok = fail_split({1, 2}),
     ok = fail_split2({1, 2}),
