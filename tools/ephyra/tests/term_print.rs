@@ -178,6 +178,7 @@ fn covers_printer_error_returns() {
             (CompareTerm::Int(1), CompareTerm::Int(2)),
         ]),
         CompareTerm::Binary(vec![1, 2, 3, 4, 5]),
+        CompareTerm::Binary(b"printable".to_vec()),
         CompareTerm::Bitstring {
             bytes: vec![0xa5, 0xff],
             bits: 13,

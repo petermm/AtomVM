@@ -715,3 +715,42 @@ fn spawn_opt_unresolved_local_fun_raises_badarg() {
         )],
     });
 }
+
+
+#[test]
+fn spawn_opt_monitor_and_link_allocation_failures() {
+    let alias = tuple(vec![
+        atom("monitor"),
+        list(vec![tuple(vec![atom("alias"), atom("reply_demonitor")])]),
+    ]);
+    let options = [
+        list(vec![atom("link")]),
+        list(vec![atom("monitor")]),
+        list(vec![tuple(vec![atom("monitor"), list(vec![atom("bad")])])]),
+        list(vec![alias]),
+        list(vec![atom("link"), atom("monitor")]),
+    ];
+    for opts in options {
+        for fail_at in 3..=14u16 {
+            let mut calls = local_fun_pack_calls();
+            let mut call = BifCall::new(
+                "erlang:spawn_opt/2",
+                vec![
+                    BifArg::LocalFun {
+                        module: b"ephyra_fun".to_vec(),
+                        index: 0,
+                        free: vec![CompareTerm::Int(42)],
+                    },
+                    BifArg::Term(opts.clone()),
+                ],
+            );
+            call.malloc_fail_at = fail_at;
+            calls.push(call);
+            let results = run(&BifCase { ref_ticks: 0, calls });
+            assert!(
+                results.iter().all(|result| !result.leaked),
+                "opts={opts:?} fail_at={fail_at} leaked"
+            );
+        }
+    }
+}

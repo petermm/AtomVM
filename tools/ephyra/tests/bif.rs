@@ -5083,6 +5083,62 @@ fn code_server_type_resolver_matches_type_chunk() {
 }
 
 #[test]
+fn code_server_type_resolver_reports_any_when_type_allocation_fails() {
+    let mut chunk = Vec::new();
+    chunk.extend_from_slice(&4u32.to_be_bytes());
+    chunk.extend_from_slice(&3u32.to_be_bytes());
+    // BITSTRING with a unit byte.
+    chunk.extend_from_slice(&0x8002u16.to_be_bytes());
+    chunk.push(0);
+    // NUMBER with lower and upper bounds.
+    chunk.extend_from_slice(&0x6028u16.to_be_bytes());
+    chunk.extend_from_slice(&i64::MIN.to_be_bytes());
+    chunk.extend_from_slice(&i64::MAX.to_be_bytes());
+    // INTEGER with lower and upper bounds.
+    chunk.extend_from_slice(&0x6020u16.to_be_bytes());
+    chunk.extend_from_slice(&0i64.to_be_bytes());
+    chunk.extend_from_slice(&100i64.to_be_bytes());
+    let beam = encode_module_beam_with_type(Some(&chunk));
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"m"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(beam)),
+        ],
+    );
+    let query = |index: i64| {
+        let mut call = BifCall::new(
+            "code_server:type_resolver/2",
+            vec![
+                BifArg::atom(b"m"),
+                BifArg::Term(CompareTerm::Int(index)),
+            ],
+        );
+        call.deny_any_growth = true;
+        call
+    };
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![load, query(0), query(1), query(2)],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    for (i, result) in results[1..].iter().enumerate() {
+        match &result.outcome {
+            Outcome::Value(value) => {
+                assert_eq!(
+                    parse_compare_desc(value),
+                    Some(atom("any")),
+                    "query {i}: {:?}",
+                    result.outcome
+                );
+            }
+            other => panic!("query {i}: unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn code_server_type_resolver_without_and_reloaded_type_chunks() {
     let mut chunk = Vec::new();
     chunk.extend_from_slice(&3u32.to_be_bytes());
@@ -12131,6 +12187,183 @@ fn ssl_and_socket_init_allocation_failures_raise_out_of_memory() {
 }
 
 #[test]
+fn binary_to_term_uses_distributed_node_identity() {
+    let node = [&[119u8, 14][..], b"test@test_node"].concat();
+    let mut bad_port = vec![131, 120];
+    bad_port.extend_from_slice(&node);
+    bad_port.extend_from_slice(&(1u64 << 28).to_be_bytes());
+    bad_port.extend_from_slice(&42u32.to_be_bytes());
+    let mut local_ref = vec![131, 90];
+    local_ref.extend_from_slice(&2u16.to_be_bytes());
+    local_ref.extend_from_slice(&node);
+    local_ref.extend_from_slice(&42u32.to_be_bytes());
+    local_ref.extend_from_slice(&0x1122_3344u32.to_be_bytes());
+    local_ref.extend_from_slice(&0x5566_7788u32.to_be_bytes());
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:register/2",
+                vec![
+                    BifArg::atom(b"net_kernel"),
+                    BifArg::Term(CompareTerm::Pid(1)),
+                ],
+            ),
+            BifCall::new(
+                "erlang:setnode/2",
+                vec![BifArg::atom(b"test@test_node"), int(42)],
+            ),
+            BifCall::new(
+                "erlang:binary_to_term/1",
+                vec![BifArg::Term(CompareTerm::Binary(bad_port))],
+            ),
+            BifCall::new(
+                "erlang:binary_to_term/1",
+                vec![BifArg::Term(CompareTerm::Binary(local_ref))],
+            ),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    match &results[2].outcome {
+        Outcome::Raise { reason, .. } => {
+            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+        }
+        other => panic!("bad port: {other:?}"),
+    }
+    match &results[3].outcome {
+        Outcome::Value(value) => {
+            assert!(matches!(
+                parse_compare_desc(value),
+                Some(CompareTerm::Ref(0x1122_3344_5566_7788))
+            ));
+        }
+        other => panic!("local ref: {other:?}"),
+    }
+}
+
+#[test]
+fn code_server_literal_resolver_reports_heap_allocation_failure() {
+    let table = encode_literal_table(&[LiteralSpec::Atom(b"ok".to_vec()).encode_etf()]);
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitU",
+        data: encode_literal_chunk_payload(LiteralChunkKind::LitU, &table),
+    }]);
+    let mut query = BifCall::new(
+        "code_server:literal_resolver/2",
+        vec![
+            BifArg::atom(b"m"),
+            BifArg::Term(CompareTerm::Int(0)),
+        ],
+    );
+    query.malloc_fail_at = 1;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(b"m"),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(beam)),
+                ],
+            ),
+            query,
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    expect_oom(&results[1], "literal heap init");
+}
+
+#[test]
+fn binary_to_term_new_fun_resolution_and_temp_stack_oom() {
+    let module_beam = encode_module_table_case(&ModuleTableCase {
+        atoms: vec![b"m".to_vec(), b"f".to_vec()],
+        long_format: false,
+        imports: Vec::new(),
+        exports: Vec::new(),
+        locals: None,
+        funs: Some(vec![[2, 0, 1, 0, 0, 42]]),
+        labels_count: 2,
+        code_labels: vec![1],
+        corruption: None,
+    });
+    let nonode = [&[119u8, 13][..], b"nonode@nohost"].concat();
+    let new_fun = |arity: u8, index: u32, old_index: u8, old_uniq: u8| {
+        let mut out = vec![112];
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(arity);
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(&index.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&[119, 1, b'm']);
+        out.extend_from_slice(&[97, old_index]);
+        out.extend_from_slice(&[97, old_uniq]);
+        out.push(88);
+        out.extend_from_slice(&nonode);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        let len = (out.len() - 1) as u32;
+        out[1..5].copy_from_slice(&len.to_be_bytes());
+        let mut binary = vec![131];
+        binary.extend_from_slice(&out);
+        binary
+    };
+    let mut calls = vec![BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"m"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(module_beam)),
+        ],
+    )];
+    for binary in [
+        new_fun(0, 0, 0, 42),
+        new_fun(0, 1, 0, 42),
+        new_fun(1, 0, 0, 42),
+        new_fun(0, 0, 1, 42),
+        new_fun(0, 0, 0, 41),
+    ] {
+        calls.push(BifCall::new(
+            "erlang:binary_to_term/1",
+            vec![BifArg::Term(CompareTerm::Binary(binary))],
+        ));
+    }
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    for (i, result) in results[1..].iter().enumerate() {
+        assert!(
+            matches!(result.outcome, Outcome::Value(_)),
+            "new fun {i}: {:?}",
+            result.outcome
+        );
+    }
+
+    // A deeply nested external term needs a heap-allocated temp stack.
+    let mut nested = vec![131];
+    for _ in 0..20 {
+        nested.extend_from_slice(&[104, 1]);
+    }
+    nested.extend_from_slice(&[97, 0]);
+    for fail_at in 1..=4u16 {
+        let mut call = BifCall::new(
+            "erlang:binary_to_term/1",
+            vec![BifArg::Term(CompareTerm::Binary(nested.clone()))],
+        );
+        call.malloc_fail_at = fail_at;
+        let result = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+        match &result[0].outcome {
+            Outcome::Value(_) | Outcome::Raise { .. } => {}
+            other => panic!("fail_at={fail_at}: unexpected {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn code_load_binary_malloc_failure_sweep() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"module_oom_sweep".to_vec()],
@@ -13559,6 +13792,214 @@ fn crypto_validation_and_oom_edge_paths() {
         assert_eq!(results.len(), chunk.len());
         for ((label, call), result) in chunk.iter().zip(&results) {
             expect_crypto_outcome(result, &format!("{label}: {}", call.name));
+        }
+    }
+}
+
+
+#[test]
+fn localtime_unique_integer_and_resource_serialization_failures() {
+    let mut localtime = BifCall::new(
+        "erlang:localtime/1",
+        vec![BifArg::Term(CompareTerm::Binary(b"UTC".to_vec()))],
+    );
+    localtime.malloc_fail_at = 2;
+    let mut unique = BifCall::new("erlang:unique_integer/0", vec![]);
+    unique.malloc_fail_at = 1;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![localtime, unique],
+    });
+    expect_oom(&results[0], "localtime tz allocation");
+    expect_oom(&results[1], "unique integer allocation");
+
+    let mut serialize_resource = BifCall::new(
+        "erlang:term_to_binary/1",
+        vec![BifArg::JitStream(64)],
+    );
+    serialize_resource.malloc_fail_at = 2;
+    let result = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![serialize_resource],
+    });
+    assert!(
+        matches!(result[0].outcome, Outcome::Value(_)),
+        "resource serialization failure must fall back to reference 0: {:?}",
+        result[0].outcome
+    );
+    assert!(!result[0].leaked);
+}
+
+#[test]
+fn send_distribution_created_and_existing_connections() {
+    let target = BifArg::Term(CompareTerm::Tuple(vec![
+        atom("registered_name"),
+        atom("other@host"),
+    ]));
+    let payload = BifArg::Term(CompareTerm::Int(7));
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:register/2",
+                vec![BifArg::atom(b"net_kernel"), BifArg::Term(CompareTerm::Pid(1))],
+            ),
+            BifCall::new("erlang:send/2", vec![target.clone(), payload.clone()]),
+            BifCall::new("erlang:send/2", vec![target, payload.clone()]),
+            BifCall::new(
+                "erlang:send/2",
+                vec![BifArg::Term(CompareTerm::Tuple(vec![CompareTerm::Int(1)])), payload.clone()],
+            ),
+            BifCall::new(
+                "erlang:send/2",
+                vec![
+                    BifArg::Term(CompareTerm::Tuple(vec![atom("name"), CompareTerm::Int(1)])),
+                    payload,
+                ],
+            ),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert!(matches!(results[2].outcome, Outcome::Value(_)));
+    for result in &results[3..] {
+        match &result.outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
+            }
+            other => panic!("expected badarg, got {other:?}"),
+        }
+    }
+
+    // Connection resource allocation failure while auto-connecting.
+    let target = BifArg::Term(CompareTerm::Tuple(vec![
+        atom("registered_name"),
+        atom("other@host"),
+    ]));
+    let mut send = BifCall::new(
+        "erlang:send/2",
+        vec![target, BifArg::Term(CompareTerm::Int(7))],
+    );
+    send.malloc_fail_at = 1;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:register/2",
+                vec![BifArg::atom(b"net_kernel"), BifArg::Term(CompareTerm::Pid(1))],
+            ),
+            send,
+        ],
+    });
+    expect_oom(&results[1], "dist connection resource allocation");
+}
+
+#[test]
+fn ets_duplicate_names_and_lookup_allocation_failures() {
+    let named = || BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil));
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("ets:new/2", vec![BifArg::atom(b"dup_tab"), named()]),
+            BifCall::new("ets:new/2", vec![BifArg::atom(b"dup_tab"), named()]),
+        ],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    match &results[1].outcome {
+        Outcome::Raise { class, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+        }
+        other => panic!("expected duplicate name error, got {other:?}"),
+    }
+
+    for fail_at in 1..=4u16 {
+        let mut lookup = BifCall::new(
+            "ets:lookup/2",
+            vec![BifArg::atom(b"t_lookup"), BifArg::atom(b"k")],
+        );
+        lookup.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![
+                BifCall::new("ets:new/2", vec![BifArg::atom(b"t_lookup"), named()]),
+                BifCall::new(
+                    "ets:insert/2",
+                    vec![
+                        BifArg::atom(b"t_lookup"),
+                        BifArg::Term(CompareTerm::Tuple(vec![atom("k"), CompareTerm::Int(1)])),
+                    ],
+                ),
+                lookup,
+            ],
+        });
+        assert!(matches!(results[0].outcome, Outcome::Value(_)));
+        assert!(matches!(results[1].outcome, Outcome::Value(_)));
+        match &results[2].outcome {
+            Outcome::Value(_) | Outcome::Raise { .. } => {}
+            other => panic!("lookup fail_at={fail_at}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn nifs_deep_temp_stack_and_update_counter_list_failures() {
+    let nested_list = |depth: usize| {
+        let mut t = CompareTerm::Binary(b"AAAA".to_vec());
+        for _ in 0..depth {
+            t = CompareTerm::List(vec![t], Box::new(CompareTerm::Nil));
+        }
+        BifArg::Term(t)
+    };
+    // Deeply nested input forces multiple temp-stack growth allocations.
+    for fail_at in 1..=24u16 {
+        for name in ["lists:flatten/1", "erlang:list_to_bitstring/1"] {
+            let mut call = BifCall::new(name, vec![nested_list(20)]);
+            call.malloc_fail_at = fail_at;
+            let results = run(&BifCase {
+                ref_ticks: 0,
+                calls: vec![call],
+            });
+            match &results[0].outcome {
+                Outcome::Value(_) | Outcome::Raise { .. } => {}
+                other => panic!("{name} fail_at={fail_at}: {other:?}"),
+            }
+        }
+    }
+
+    let options = BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil));
+    for fail_at in 1..=6u16 {
+        let mut update = BifCall::new(
+            "ets:update_counter/3",
+            vec![
+                BifArg::atom(b"t_counter"),
+                BifArg::atom(b"k"),
+                BifArg::Term(list(
+                    vec![CompareTerm::Tuple(vec![CompareTerm::Int(2), CompareTerm::Int(1)])],
+                    CompareTerm::Nil,
+                )),
+            ],
+        );
+        update.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![
+                BifCall::new("ets:new/2", vec![BifArg::atom(b"t_counter"), options.clone()]),
+                BifCall::new(
+                    "ets:insert/2",
+                    vec![
+                        BifArg::atom(b"t_counter"),
+                        BifArg::Term(CompareTerm::Tuple(vec![atom("k"), CompareTerm::Int(1)])),
+                    ],
+                ),
+                update,
+            ],
+        });
+        assert!(matches!(results[0].outcome, Outcome::Value(_)));
+        assert!(matches!(results[1].outcome, Outcome::Value(_)));
+        match &results[2].outcome {
+            Outcome::Value(_) | Outcome::Raise { .. } => {}
+            other => panic!("update_counter fail_at={fail_at}: {other:?}"),
         }
     }
 }

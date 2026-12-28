@@ -3060,9 +3060,6 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
         }
         EXT_DESC_BINARY => {
             let len = read_compare_u16(bytes, pos)? as usize;
-            if len > 1024 {
-                return None;
-            }
             let data = bytes.get(*pos..*pos + len)?.to_vec();
             *pos += len;
             Some(CompareTerm::Binary(data))

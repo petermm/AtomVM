@@ -517,3 +517,92 @@ fn term_compare_allocation_failure_paths() {
         }
     }
 }
+
+
+#[test]
+fn term_compare_push_failures_at_deeper_nesting() {
+    let global = Global::new();
+    let nested_list = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for _ in 0..depth {
+            term = CompareTerm::List(vec![term, CompareTerm::Int(1)], Box::new(CompareTerm::Nil));
+        }
+        term
+    };
+    let nested_tuple = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for i in 0..depth {
+            term = CompareTerm::Tuple(vec![
+                term,
+                CompareTerm::Int(i as i64),
+                CompareTerm::Int(7),
+            ]);
+        }
+        term
+    };
+    let nested_map = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for _ in 0..depth {
+            term = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), term),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+                (CompareTerm::Int(3), CompareTerm::Int(3)),
+            ]);
+        }
+        term
+    };
+    let mut pairs = Vec::new();
+    pairs.push((
+        encode_compare_desc(&nested_list(20, CompareTerm::Int(1))),
+        encode_compare_desc(&nested_list(20, CompareTerm::Int(2))),
+    ));
+    pairs.push((
+        encode_compare_desc(&nested_tuple(12, CompareTerm::Int(1))),
+        encode_compare_desc(&nested_tuple(12, CompareTerm::Int(2))),
+    ));
+    pairs.push((
+        encode_compare_desc(&nested_map(8, CompareTerm::Int(1))),
+        encode_compare_desc(&nested_map(8, CompareTerm::Int(2))),
+    ));
+    let left: Vec<_> = (0..24i64)
+        .map(|i| (CompareTerm::Int(i + 1), CompareTerm::Int(1)))
+        .collect();
+    let right: Vec<_> = (0..24i64)
+        .map(|i| (CompareTerm::Int(i + 1), CompareTerm::Int(2)))
+        .collect();
+    pairs.push((
+        encode_compare_desc(&CompareTerm::Map(left)),
+        encode_compare_desc(&CompareTerm::Map(right)),
+    ));
+    let free_left: Vec<CompareTerm> = (0..8).map(CompareTerm::Int).collect();
+    let free_right: Vec<CompareTerm> = (0..8).map(|i| CompareTerm::Int(i + 100)).collect();
+    pairs.push((
+        encode_unresolved_fun_desc(b"mod", 5, 8, 7, 9, &free_left),
+        encode_unresolved_fun_desc(b"mod", 5, 8, 7, 9, &free_right),
+    ));
+    for (a, b) in &pairs {
+        for fail_at in 1..=40 {
+            let mut result = -99;
+            let ok = unsafe {
+                ffi::avm_shim_term_compare_fail(
+                    global.0,
+                    a.as_ptr(),
+                    a.len(),
+                    b.as_ptr(),
+                    b.len(),
+                    false,
+                    fail_at,
+                    &mut result,
+                )
+            };
+            assert!(ok, "compare fail_at={fail_at} a={a:?} b={b:?}");
+            assert!(
+                result == 0
+                    || result == TERM_EQUALS
+                    || result == TERM_LESS_THAN
+                    || result == TERM_GREATER_THAN,
+                "unexpected result {result} for fail_at={fail_at}"
+            );
+        }
+    }
+}

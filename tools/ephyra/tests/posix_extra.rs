@@ -2528,8 +2528,8 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
         "atomvm:subprocess/4",
         0,
         vec![
-            Arg::Desc(binary(b"/bin/true")),
-            Arg::Desc(list(vec![binary(b"/bin/true")])),
+            Arg::Desc(binary(b"/bin/echo")),
+            Arg::Desc(list(vec![binary(b"/bin/echo")])),
             Arg::Desc(atom("undefined")),
             Arg::Desc(atom("undefined")),
         ],
@@ -2543,8 +2543,8 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
         "atomvm:subprocess/4",
         0,
         vec![
-            Arg::Desc(binary(b"/bin/true")),
-            Arg::Desc(list(vec![binary(b"/bin/true")])),
+            Arg::Desc(binary(b"/bin/echo")),
+            Arg::Desc(list(vec![binary(b"/bin/echo")])),
             Arg::Desc(atom("undefined")),
             Arg::Desc(atom("undefined")),
         ],
@@ -2780,14 +2780,11 @@ fn net_getaddrinfo_and_socket_extra_paths() {
         RawCall::new("socket:nif_accept/1", 2, vec![Arg::Slot(0)]).with_flags(4),
     ];
     for _ in 0..8 {
-        calls.push(
-            RawCall::new(
-                "socket:nif_send/2",
-                1,
-                vec![Arg::Slot(1), Arg::Desc(binary(&vec![b'x'; 65535]))],
-            )
-            .with_flags(4),
-        );
+        calls.push(RawCall::new(
+            "socket:nif_send/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(binary(&vec![b'x'; 65535]))],
+        ));
     }
     calls.push(RawCall::new("socket:nif_recv/2", 2, vec![Arg::Slot(2), Arg::Desc(int(16))]).with_flags(1));
     calls.push(RawCall::new("socket:close/1", 2, vec![Arg::Slot(2)]));
@@ -2918,4 +2915,157 @@ fn posix_open_oom_tcsetattr_closed_and_select_disown() {
     assert!(matches!(outcomes[0], Outcome::Value(_)));
     assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
     assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+}
+
+
+#[test]
+fn posix_resource_heap_limits_and_atom_allocation_failures() {
+    // POSIX resource creation under a heap limit fails and closes the fd.
+    let (outcomes, left, leaked) = run(&[RawCall::new(
+        "atomvm:posix_open/2",
+        0,
+        vec![
+            Arg::Desc(binary(b"/dev/null")),
+            Arg::Desc(list(vec![atom("o_rdonly")])),
+        ],
+    )
+    .with_flags(1)]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")));
+
+    // Missing path error conversion can fail while creating the errno atom.
+    for fail_at in 1..=8u16 {
+        let (outcomes, left, leaked) = run(&[RawCall::new(
+            "atomvm:posix_open/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"/no/such/ephyra-file")),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        )
+        .with_malloc_fail_at(fail_at)]);
+        assert!(!left, "fail_at={fail_at}: {outcomes:?}");
+        assert_eq!(leaked, 0, "fail_at={fail_at}: {outcomes:?}");
+    }
+
+    // EOF atom creation allocation failure for read/pread.
+    for name in ["atomvm:posix_read/2", "atomvm:posix_pread/3"] {
+        for fail_at in 1..=8u16 {
+            let args = if name.contains("pread") {
+                vec![Arg::Slot(0), Arg::Desc(int(1)), Arg::Desc(int(0))]
+            } else {
+                vec![Arg::Slot(0), Arg::Desc(int(1))]
+            };
+            let (outcomes, left, leaked) = run(&[
+                RawCall::new(
+                    "atomvm:posix_open/2",
+                    0,
+                    vec![
+                        Arg::Desc(binary(b"/dev/null")),
+                        Arg::Desc(list(vec![atom("o_rdonly")])),
+                    ],
+                ),
+                RawCall::new(name, 0, args).with_malloc_fail_at(fail_at),
+                RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            assert!(!left, "{name} fail_at={fail_at}: {outcomes:?}");
+            assert_eq!(leaked, 0, "{name} fail_at={fail_at}: {outcomes:?}");
+        }
+    }
+
+    // Empty directory readdir EOF atom creation failure.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ephyra-posix-readdir-oom-{}-{}",
+        std::process::id(),
+        3
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let dir_path = temp_dir.to_str().unwrap().as_bytes().to_vec();
+    for fail_at in 1..=8u16 {
+        let (outcomes, left, leaked) = run(&[
+            RawCall::new("atomvm:posix_opendir/1", 0, vec![Arg::Desc(binary(&dir_path))]),
+            RawCall::new("atomvm:posix_readdir/1", 0, vec![Arg::Slot(0)])
+                .with_malloc_fail_at(fail_at),
+            RawCall::new("atomvm:posix_closedir/1", 0, vec![Arg::Slot(0)]),
+        ]);
+        assert!(!left, "readdir fail_at={fail_at}: {outcomes:?}");
+        assert_eq!(leaked, 0, "readdir fail_at={fail_at}: {outcomes:?}");
+    }
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+
+#[test]
+fn ssl_setup_resource_heap_limit_paths() {
+    for name in [
+        "ssl:nif_entropy_init/0",
+        "ssl:nif_ctr_drbg_init/0",
+        "ssl:nif_init/0",
+        "ssl:nif_config_init/0",
+    ] {
+        let (outcomes, left, leaked) = run(&[RawCall::new(name, 0, vec![]).with_flags(1)]);
+        assert!(!left, "{name}: {outcomes:?}");
+        assert_eq!(leaked, 0, "{name}: {outcomes:?}");
+        assert_eq!(
+            outcomes[0],
+            Outcome::Raise(atom("out_of_memory")),
+            "{name}: {outcomes:?}"
+        );
+    }
+}
+
+
+#[test]
+fn socket_open_and_accept_malloc_failure_sweeps() {
+    for fail_at in 1..=8u16 {
+        if fail_at == 2 {
+            // Allocation 2 is the socket rwlock; its factory aborts on OOM.
+            continue;
+        }
+        let (outcomes, left, leaked) = run(&[RawCall::new(
+            "socket:open/3",
+            0,
+            vec![
+                Arg::Desc(atom("inet")),
+                Arg::Desc(atom("stream")),
+                Arg::Desc(atom("tcp")),
+            ],
+        )
+        .with_malloc_fail_at(fail_at)]);
+        assert!(!left, "open fail_at={fail_at}: {outcomes:?}");
+        assert_eq!(leaked, 0, "open fail_at={fail_at}: {outcomes:?}");
+    }
+
+    for fail_at in 1..=10u16 {
+        if fail_at == 2 {
+            continue;
+        }
+        let port = free_tcp_port();
+        let (outcomes, left, leaked) = run(&[
+            socket_open(0, false),
+            RawCall::new(
+                "socket:bind/2",
+                0,
+                vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+            ),
+            RawCall::new("socket:listen/2", 0, vec![Arg::Slot(0), Arg::Desc(int(5))]),
+            socket_open(1, false),
+            RawCall::new(
+                "socket:nif_connect/2",
+                1,
+                vec![Arg::Slot(1), Arg::Desc(inet_loopback(port))],
+            ),
+            RawCall::new("socket:peername/1", 1, vec![Arg::Slot(1)]).with_flags(4),
+            RawCall::new("socket:nif_accept/1", 2, vec![Arg::Slot(0)])
+                .with_flags(4)
+                .with_malloc_fail_at(fail_at),
+            RawCall::new("socket:close/1", 2, vec![Arg::Slot(2)]),
+            RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+            RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+        ]);
+        assert!(!left, "accept fail_at={fail_at}: {outcomes:?}");
+        assert_eq!(leaked, 0, "accept fail_at={fail_at}: {outcomes:?}");
+    }
 }

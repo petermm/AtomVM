@@ -5,13 +5,15 @@
 //! local atoms in order, the imports, and export label searches.
 
 use atomvm_ephyra::{
-    beam_cases, encode_module_beam, encode_module_beam_with_line,
+    beam_cases, encode_beam, encode_literal_chunk_payload, encode_literal_table,
+    encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_line,
     encode_module_beam_with_line_lookup, encode_module_beam_with_literal,
     encode_module_beam_with_type, encode_module_table_case, ffi, module_line_cases,
     module_line_lookup_cases, module_line_lookup_expected, module_literal_cases,
     module_table_cases, module_type_cases, module_type_expected, parse_compare_desc_prefix,
-    BeamCase, CompareTerm, LiteralChunkKind, ModuleCorruption, ModuleLineCase, ModuleLineEntry,
-    ModuleLineLookupCase, ModuleLiteralCase, ModuleTable, ModuleTableCase, ModuleTypeCase,
+    BeamCase, CompareTerm, IffCase, IffChunk, LiteralChunkKind, ModuleCorruption, ModuleLineCase,
+    ModuleLineEntry, ModuleLineLookupCase, ModuleLiteralCase, ModuleTable, ModuleTableCase,
+    ModuleTypeCase,
 };
 use std::ffi::c_void;
 
@@ -729,4 +731,221 @@ fn module_load_reports_allocation_failures() {
             "fail_at={fail_at} should fail module load"
         );
     }
+}
+
+
+fn beam_with_code(code: &[u8], extra_chunks: Vec<IffChunk>) -> Vec<u8> {
+    let mut code_data = vec![0u8; 20];
+    code_data.extend_from_slice(code);
+    let mut chunks = vec![
+        IffChunk {
+            name: *b"AtU8",
+            data: vec![0, 0, 0, 1, 1, b'm'],
+        },
+        IffChunk {
+            name: *b"Code",
+            data: code_data,
+        },
+        IffChunk {
+            name: *b"ImpT",
+            data: 0u32.to_be_bytes().to_vec(),
+        },
+        IffChunk {
+            name: *b"ExpT",
+            data: 0u32.to_be_bytes().to_vec(),
+        },
+    ];
+    chunks.extend(extra_chunks);
+    encode_beam(&IffCase { chunks })
+}
+
+fn host_jit_arch() -> Option<u16> {
+    if cfg!(target_arch = "aarch64") {
+        Some(2)
+    } else if cfg!(target_arch = "x86_64") {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn native_chunk_payload(version: u16, archs: &[(u16, u16, u32)], code: &[u8]) -> Vec<u8> {
+    let info_size = 8 + archs.len() * 8;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(info_size as u32).to_be_bytes());
+    payload.extend_from_slice(&0u32.to_be_bytes());
+    payload.extend_from_slice(&version.to_be_bytes());
+    payload.extend_from_slice(&(archs.len() as u16).to_be_bytes());
+    for &(arch, variant, offset) in archs {
+        payload.extend_from_slice(&arch.to_be_bytes());
+        payload.extend_from_slice(&variant.to_be_bytes());
+        payload.extend_from_slice(&offset.to_be_bytes());
+    }
+    payload.extend_from_slice(code);
+    payload
+}
+
+fn native_only_beam(payload: Vec<u8>) -> Vec<u8> {
+    encode_beam(&IffCase {
+        chunks: vec![
+            IffChunk {
+                name: *b"AtU8",
+                data: vec![0, 0, 0, 1, 1, b'm'],
+            },
+            IffChunk {
+                name: *b"ImpT",
+                data: 0u32.to_be_bytes().to_vec(),
+            },
+            IffChunk {
+                name: *b"ExpT",
+                data: 0u32.to_be_bytes().to_vec(),
+            },
+            IffChunk {
+                name: *b"avmN",
+                data: payload,
+            },
+        ],
+    })
+}
+
+#[test]
+fn module_load_native_chunk_version_and_architecture_errors() {
+    let Some(arch) = host_jit_arch() else {
+        return;
+    };
+    // Version mismatch: the chunk is rejected and the module has no code.
+    let bad_version = native_only_beam(native_chunk_payload(
+        0,
+        &[(arch, 1, 0)],
+        &[0, 0, 0, 0],
+    ));
+    assert!(load_beam(&bad_version).is_none());
+    // No architecture entry matches the host runtime.
+    let bad_arch = native_only_beam(native_chunk_payload(
+        1,
+        &[(arch.wrapping_add(97), 1, 0)],
+        &[0, 0, 0, 0],
+    ));
+    assert!(load_beam(&bad_arch).is_none());
+    // A matching first architecture with a following architecture entry
+    // checks the next entry's offset when sizing the code section.
+    let two_arch = native_only_beam(native_chunk_payload(
+        1,
+        &[(arch, 1, 0), (arch.wrapping_add(97), 1, 4)],
+        &[0, 0, 0, 0],
+    ));
+    assert!(load_beam(&two_arch).is_some());
+}
+
+#[test]
+fn module_load_validates_large_line_ref_and_nbits_integer_operands() {
+    // Line chunk with a large-atom tag whose payload is not 11 bits.
+    let mut line_chunk = Vec::new();
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&1u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.push(0x1A);
+    assert!(load_beam(&encode_module_beam_with_line(&line_chunk)).is_some());
+    let mut bad_large_int = line_chunk[..line_chunk.len() - 1].to_vec();
+    bad_large_int.push(0x09);
+    assert!(load_beam(&encode_module_beam_with_line(&bad_large_int)).is_some());
+
+    // OP_IS_INTEGER with fail label 0 and a compact operand that forces
+    // decode_nbits_integer for a >64-bit integer encoding.
+    let mut code = vec![45, 0x05, 0xF9, 0x10];
+    code.extend_from_slice(&[0u8; 10]);
+    code.push(3);
+    let beam = beam_with_code(&code, Vec::new());
+    assert!(load_beam(&beam).is_some());
+}
+
+#[test]
+fn module_load_allocation_failure_sweep_for_literals_and_lines() {
+    let table = encode_literal_table(&[vec![131, 97, 7]]);
+    let lit_payload = encode_literal_chunk_payload(LiteralChunkKind::LitTCompressed, &table);
+    let lit_beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitT",
+        data: lit_payload,
+    }]);
+
+    // A valid Line table plus an OP_LINE instruction exercises line-ref and
+    // line-offset allocations.
+    let mut line_chunk = Vec::new();
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.extend_from_slice(&2u32.to_be_bytes());
+    line_chunk.extend_from_slice(&0u32.to_be_bytes());
+    line_chunk.push(0x11);
+    line_chunk.push(0x21);
+    let line_beam = beam_with_code(
+        &[153, 0x10, 153, 0x20, 3],
+        vec![IffChunk {
+            name: *b"Line",
+            data: line_chunk,
+        }],
+    );
+
+    for beam in [&lit_beam, &line_beam] {
+        let mut succeeded = false;
+        for fail_at in 1..=32i32 {
+            // Allocation 2 is the module mutex and aborts inside smp_mutex_create.
+            if fail_at == 2 {
+                continue;
+            }
+            let global = Global::new();
+            let mut out = vec![0u8; 1 << 16];
+            let mut out_len = 0usize;
+            unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
+            let ok = unsafe {
+                ffi::avm_shim_module_load(
+                    global.0,
+                    beam.as_ptr(),
+                    beam.len(),
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                )
+            };
+            unsafe { ffi::avm_shim_clear_malloc_fail() };
+            assert!(ok, "shim failed for fail_at={fail_at}");
+            if out_len > 0 && out[0] != 0 {
+                succeeded = true;
+            }
+        }
+        assert!(succeeded, "allocation failures must not reject every load");
+    }
+}
+
+
+#[test]
+fn module_load_rejects_invalid_long_atom_encoding() {
+    // AtU8 with negative count selects long encoding; 0x18 has both length
+    // extension bits set, which read_encoded_len reports as invalid.
+    let atoms_data = vec![0xFF, 0xFF, 0xFF, 0xFF, 0x18];
+    let mut code_data = vec![0u8; 20];
+    code_data.push(3);
+    let beam = encode_beam(&IffCase {
+        chunks: vec![
+            IffChunk {
+                name: *b"AtU8",
+                data: atoms_data,
+            },
+            IffChunk {
+                name: *b"Code",
+                data: code_data,
+            },
+            IffChunk {
+                name: *b"ImpT",
+                data: 0u32.to_be_bytes().to_vec(),
+            },
+            IffChunk {
+                name: *b"ExpT",
+                data: 0u32.to_be_bytes().to_vec(),
+            },
+        ],
+    });
+    assert!(load_beam(&beam).is_none());
 }
