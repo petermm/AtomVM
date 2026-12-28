@@ -1346,7 +1346,8 @@ fn model(
                 match option {
                     Atom(atom_name) => match atom_name.as_slice() {
                         b"named_table" => named = true,
-                        b"private" | b"protected" | b"public" | b"set" | b"compressed" => {}
+                        b"private" | b"protected" | b"public" | b"set" | b"compressed"
+                        | b"ordered_set" => {}
                         b"bag" => kind = EtsKind::Bag,
                         b"duplicate_bag" => kind = EtsKind::DuplicateBag,
                         _ => return error("badarg"),
@@ -9115,6 +9116,74 @@ fn ets_wrappers_cover_success_and_error_results() {
             BifCall::new(
                 "ets:lookup/2",
                 vec![BifArg::atom(b"t1"), BifArg::atom(b"b")],
+            ),
+        ],
+    });
+}
+
+#[test]
+fn ets_new_covers_compatibility_options() {
+    let new = |name: &[u8], options: Vec<CompareTerm>| {
+        BifCall::new(
+            "ets:new/2",
+            vec![
+                BifArg::atom(name),
+                BifArg::Term(list(options, CompareTerm::Nil)),
+            ],
+        )
+    };
+    let pair = |key: &[u8], value: CompareTerm| {
+        CompareTerm::Tuple(vec![CompareTerm::Atom(key.to_vec()), value])
+    };
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            new(b"ordered", vec![atom("ordered_set")]),
+            new(
+                b"ordered_bag",
+                vec![atom("ordered_set"), atom("bag")],
+            ),
+            new(
+                b"decent",
+                vec![
+                    atom("named_table"),
+                    pair(b"decentralized_counters", atom("true")),
+                ],
+            ),
+            new(
+                b"heir",
+                vec![
+                    atom("named_table"),
+                    CompareTerm::Tuple(vec![atom("heir"), atom("none")]),
+                    CompareTerm::Tuple(vec![
+                        atom("heir"),
+                        CompareTerm::Pid(1),
+                        CompareTerm::Nil,
+                    ]),
+                ],
+            ),
+            new(
+                b"read",
+                vec![
+                    atom("named_table"),
+                    pair(b"read_concurrency", atom("false")),
+                ],
+            ),
+            new(
+                b"bad_heir",
+                vec![CompareTerm::Tuple(vec![
+                    atom("heir"),
+                    CompareTerm::Int(1),
+                    atom("data"),
+                ])],
+            ),
+            new(
+                b"bad_heir_arity",
+                vec![CompareTerm::Tuple(vec![atom("heir")])],
+            ),
+            new(
+                b"bad_decent",
+                vec![pair(b"decentralized_counters", atom("bad"))],
             ),
         ],
     });

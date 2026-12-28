@@ -13682,7 +13682,7 @@ fn gen_ets_bif_options(g: &mut Source) -> CompareTerm {
     if g.bool_with(0.9) {
         opts.push(type_atom(b"named_table"));
     }
-    match g.index(10) {
+    match g.index(12) {
         0 => opts.push(type_atom(b"set")),
         1 => opts.push(type_atom(b"bag")),
         2 => opts.push(type_atom(b"duplicate_bag")),
@@ -13705,6 +13705,15 @@ fn gen_ets_bif_options(g: &mut Source) -> CompareTerm {
         7 => {
             opts.push(type_atom(b"duplicate_bag"));
             opts.push(type_atom(b"set"));
+        }
+        8 => opts.push(type_atom(b"ordered_set")),
+        9 => {
+            opts.push(type_atom(b"ordered_set"));
+            opts.push(type_atom(b"bag"));
+        }
+        10 => {
+            opts.push(type_atom(b"duplicate_bag"));
+            opts.push(type_atom(b"ordered_set"));
         }
         _ => (),
     }
@@ -13749,12 +13758,35 @@ fn gen_ets_bif_options(g: &mut Source) -> CompareTerm {
         opts.push(type_atom(b"compressed"));
     }
     if g.bool_with(0.05) {
+        let value = *g.pick(&[&b"true"[..], b"false", b"auto"]);
         opts.push(CompareTerm::Tuple(vec![
             type_atom(b"write_concurrency"),
-            type_atom(b"true"),
+            type_atom(value),
         ]));
     }
-    match g.index(14) {
+    match g.index(8) {
+        0 => {
+            let value = *g.pick(&[&b"true"[..], b"false"]);
+            opts.push(CompareTerm::Tuple(vec![
+                type_atom(b"read_concurrency"),
+                type_atom(value),
+            ]));
+        }
+        1 => {
+            let value = *g.pick(&[&b"true"[..], b"false"]);
+            opts.push(CompareTerm::Tuple(vec![
+                type_atom(b"decentralized_counters"),
+                type_atom(value),
+            ]));
+        }
+        2 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"heir"),
+            CompareTerm::Pid(g.int(1u32..=2)),
+            CompareTerm::Ref(0),
+        ])),
+        _ => (),
+    }
+    match g.index(18) {
         0 => opts.push(type_atom(b"bad_option")),
         1 => opts.push(CompareTerm::Tuple(vec![
             type_atom(b"named_table"),
@@ -13801,6 +13833,22 @@ fn gen_ets_bif_options(g: &mut Source) -> CompareTerm {
         12 => opts.push(CompareTerm::Tuple(vec![
             type_atom(b"read_concurrency"),
             type_atom(b"bad"),
+        ])),
+        13 => opts.push(CompareTerm::Tuple(vec![type_atom(b"heir")])),
+        14 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"heir"),
+            CompareTerm::Int(1),
+            type_atom(b"data"),
+        ])),
+        15 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"decentralized_counters"),
+            type_atom(b"bad"),
+        ])),
+        16 => opts.push(CompareTerm::Tuple(vec![
+            type_atom(b"heir"),
+            CompareTerm::Pid(1),
+            CompareTerm::Int(0),
+            type_atom(b"extra"),
         ])),
         _ => (),
     }
