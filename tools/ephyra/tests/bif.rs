@@ -12373,11 +12373,6 @@ fn code_load_binary_malloc_failure_sweep() {
     });
     let mut loaded = false;
     for fail_at in 1..=12u16 {
-        // Allocation 2 is the module mutex and allocation 7 the module index
-        // array; the runtime aborts when either allocation fails.
-        if fail_at == 2 || fail_at == 7 {
-            continue;
-        }
         let mut call = BifCall::new(
             "code:load_binary/3",
             vec![
@@ -14169,9 +14164,6 @@ fn nifs_read_priv_and_load_abs_oom_edges() {
     let path = load_abs_fixture_path(LoadAbsFixtureKind::Valid, b"nifs_load_oom");
     let mut saw_insert_failure = false;
     for fail_at in 1..=12u16 {
-        if fail_at == 6 {
-            continue; // module mutex allocation aborts inside smp_mutex_create
-        }
         let mut call = BifCall::new(
             "code:load_abs/1",
             vec![BifArg::Term(byte_list(&path))],
@@ -14252,4 +14244,37 @@ fn nifs_deep_temp_stack_and_update_counter_list_failures() {
             other => panic!("update_counter fail_at={fail_at}: {other:?}"),
         }
     }
+}
+
+#[test]
+fn crypto_and_ets_lock_allocation_failure_sweeps() {
+    let key = BifArg::Term(CompareTerm::Binary(vec![0u8; 16]));
+    let mac = BifCall::new(
+        "crypto:mac_init/3",
+        vec![BifArg::atom(b"hmac"), BifArg::atom(b"sha256"), key.clone()],
+    );
+    let cipher = BifCall::new(
+        "crypto:crypto_init/4",
+        vec![
+            BifArg::atom(b"aes_128_cbc"),
+            key.clone(),
+            key,
+            BifArg::atom(b"true"),
+        ],
+    );
+    let ets_new = BifCall::new(
+        "ets:new/2",
+        vec![
+            BifArg::atom(b"ephyra_lock_fail"),
+            BifArg::Term(CompareTerm::List(
+                vec![CompareTerm::Atom(b"named_table".to_vec())],
+                Box::new(CompareTerm::Nil),
+            )),
+        ],
+    );
+    sweep_malloc_failures(vec![
+        ("crypto mac_init", mac, 12),
+        ("crypto crypto_init", cipher, 12),
+        ("ets new", ets_new, 10),
+    ]);
 }

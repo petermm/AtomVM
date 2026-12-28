@@ -150,7 +150,7 @@ fn globalcontext_new_returns_null_when_first_allocation_fails() {
 
 #[test]
 fn globalcontext_new_cleanup_paths_on_allocation_failure() {
-    for fail_at in [1, 10, 11, 12, 45, 46, 58, 62, 66, 70, 74] {
+    for fail_at in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 45, 46, 58, 62, 66, 70, 74] {
         unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
         let ptr = unsafe { ffi::avm_shim_global_new() };
         unsafe { ffi::avm_shim_clear_malloc_fail() };

@@ -3022,10 +3022,6 @@ fn ssl_setup_resource_heap_limit_paths() {
 #[test]
 fn socket_open_and_accept_malloc_failure_sweeps() {
     for fail_at in 1..=8u16 {
-        if fail_at == 2 {
-            // Allocation 2 is the socket rwlock; its factory aborts on OOM.
-            continue;
-        }
         let (outcomes, left, leaked) = run(&[RawCall::new(
             "socket:open/3",
             0,
@@ -3041,9 +3037,6 @@ fn socket_open_and_accept_malloc_failure_sweeps() {
     }
 
     for fail_at in 1..=10u16 {
-        if fail_at == 2 {
-            continue;
-        }
         let port = free_tcp_port();
         let (outcomes, left, leaked) = run(&[
             socket_open(0, false),

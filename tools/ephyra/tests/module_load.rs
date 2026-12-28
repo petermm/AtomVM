@@ -724,8 +724,7 @@ fn load_beam_with_fail(beam: &[u8], fail_at: i32) -> bool {
 #[test]
 fn module_load_reports_allocation_failures() {
     let beam = encode_module_table_case(&table_case(None));
-    // Allocation 2 is the module mutex and aborts inside smp_mutex_create.
-    for fail_at in [1, 3, 4, 5, 6] {
+    for fail_at in 1..=6 {
         assert!(
             !load_beam_with_fail(&beam, fail_at),
             "fail_at={fail_at} should fail module load"
@@ -891,10 +890,6 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
     for beam in [&lit_beam, &line_beam] {
         let mut succeeded = false;
         for fail_at in 1..=32i32 {
-            // Allocation 2 is the module mutex and aborts inside smp_mutex_create.
-            if fail_at == 2 {
-                continue;
-            }
             let global = Global::new();
             let mut out = vec![0u8; 1 << 16];
             let mut out_len = 0usize;
