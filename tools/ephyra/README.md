@@ -444,10 +444,13 @@ ephyra test             # runs the suite and writes artifacts to .ephyra/
 
 The `coverage` feature compiles AtomVM's C code and the shim with clang's
 `-fprofile-instr-generate -fcoverage-mapping`, links clang's profile runtime,
-and enables Ephyra's coverage support (`ephyra/coverage-force`). Rust code is
-not instrumented, so Ephyra's per-property coverage, `coverage::snapshot()`
-and `coverage::Functions::get()` report AtomVM's C functions and their
-counters. Run coverage tests with a single test thread for exact attribution:
+and enables Ephyra's coverage support (`ephyra/coverage-force`). Coverage
+builds also pass `-mllvm -limited-coverage-experimental=true` so unused
+`static inline` definitions in headers do not appear as missed lines in an
+`llvm-cov` report. Rust code is not instrumented, so Ephyra's per-property
+coverage, `coverage::snapshot()` and `coverage::Functions::get()` report
+AtomVM's C functions and their counters. Run coverage tests with a single
+test thread for exact attribution:
 
 ```sh
 cargo test --features coverage -- --test-threads=1

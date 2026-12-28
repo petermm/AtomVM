@@ -190,6 +190,11 @@ fn main() {
         cflags.extend([
             "-fprofile-instr-generate".to_string(),
             "-fcoverage-mapping".to_string(),
+            // Do not emit mapping entries for unused static inline definitions
+            // from headers: llvm-cov otherwise reports their uninstantiated
+            // source lines as missed coverage.
+            "-mllvm".to_string(),
+            "-limited-coverage-experimental=true".to_string(),
         ]);
     }
     cflags.extend([
@@ -457,7 +462,9 @@ fn main() {
         }
         if coverage {
             shim.flag("-fprofile-instr-generate")
-                .flag("-fcoverage-mapping");
+                .flag("-fcoverage-mapping")
+                .flag("-mllvm")
+                .flag("-limited-coverage-experimental=true");
         }
         shim.flag("-g").compile(name);
     }
