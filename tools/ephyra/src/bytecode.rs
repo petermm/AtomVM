@@ -46,6 +46,7 @@ pub struct Module {
     strings: Vec<u8>,
     code: Vec<u8>,
     labels: u32,
+    line_chunk: Option<Vec<u8>>,
 }
 
 impl Module {
@@ -114,8 +115,32 @@ impl Module {
         self.op(2, &[Arg::Atom(self.atoms[0]), Arg::Atom(name), Arg::U(arity)]);
         let entry = self.new_label();
         self.label(entry);
+        if self.line_chunk.is_some() {
+            self.op(153, &[Arg::U(1)]); // line 1
+        }
         self.exports.push([atom, arity, self.labels]);
         entry
+    }
+
+    /// Adds a one-entry Line chunk, so stacktraces include line metadata.
+    pub fn set_line_info(&mut self, filename: &[u8], line: u32) {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&1u32.to_be_bytes());
+        chunk.extend_from_slice(&1u32.to_be_bytes());
+        chunk.push(0x12);
+        if line <= 15 {
+            chunk.push(((line as u8) << 4) | 1);
+        } else {
+            let high = ((line >> 8) & 0x7) as u8;
+            chunk.push((high << 5) | 9 | 0x8);
+            chunk.push(line as u8);
+        }
+        chunk.extend_from_slice(&(filename.len() as u16).to_be_bytes());
+        chunk.extend_from_slice(filename);
+        self.line_chunk = Some(chunk);
     }
 
     pub fn op(&mut self, opcode: u8, args: &[Arg]) {
@@ -193,17 +218,19 @@ impl Module {
         }
         let header = words(&[16, 0, 184, self.labels + 1, self.exports.len() as u32]);
         let chunk = |name: &[u8; 4], data: Vec<u8>| IffChunk { name: *name, data };
-        encode_beam(&IffCase {
-            chunks: vec![
-                chunk(b"AtU8", table(&atoms, self.atoms.len())),
-                chunk(b"Code", [header, self.code].concat()),
-                chunk(b"ImpT", table(&words(&self.imports.concat()), self.imports.len())),
-                chunk(b"ExpT", table(&words(&self.exports.concat()), self.exports.len())),
-                chunk(b"FunT", table(&words(&self.funs.concat()), self.funs.len())),
-                chunk(b"LitU", encode_literal_table(&self.literals)),
-                chunk(b"StrT", self.strings),
-            ],
-        })
+        let mut chunks = vec![
+            chunk(b"AtU8", table(&atoms, self.atoms.len())),
+            chunk(b"Code", [header, self.code].concat()),
+            chunk(b"ImpT", table(&words(&self.imports.concat()), self.imports.len())),
+            chunk(b"ExpT", table(&words(&self.exports.concat()), self.exports.len())),
+            chunk(b"FunT", table(&words(&self.funs.concat()), self.funs.len())),
+            chunk(b"LitU", encode_literal_table(&self.literals)),
+            chunk(b"StrT", self.strings),
+        ];
+        if let Some(line) = self.line_chunk {
+            chunks.push(chunk(b"Line", line));
+        }
+        encode_beam(&IffCase { chunks })
     }
 }
 
@@ -274,6 +301,7 @@ pub fn encode_receive_module(case: &ReceiveCase) -> Vec<u8> {
     use Arg::{Atom, Int, Nil, U, X, Y};
     let (acc, catch) = (Y(0), Y(1));
     let mut m = Module::new("m");
+    m.set_line_info(b"probe.erl", 7);
     let self_bif = m.import("erlang", "self", 0);
     m.function("start", 0);
     m.op(12, &[U(2), U(0)]); // allocate
@@ -482,6 +510,7 @@ pub fn fun_call_expected(case: &FunCallCase) -> CompareTerm {
 pub fn encode_fun_call_module(case: &FunCallCase) -> Vec<u8> {
     use Arg::{Atom, List, Nil, U, X, Y};
     let mut m = Module::new("m");
+    m.set_line_info(b"probe.erl", 7);
     // Returns a tuple with its arguments
     let target_arity = match &case.fun {
         CalledFun::Local { arity, free } => *arity as u32 + free.len() as u32,

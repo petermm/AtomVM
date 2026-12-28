@@ -942,6 +942,7 @@ fn emit_put_tuple(m: &mut Module, items: &[Operand], to: Reg, live: u8) {
 pub fn encode_data_module(case: &DataCase) -> Vec<u8> {
     use Arg::{List, U, X, Y};
     let mut m = Module::new("m");
+    m.set_line_info(b"probe.erl", 7);
     let mut registers = Registers::default();
     m.function("start", 0);
     m.op(12, &[U(FRAME), U(0)]); // allocate

@@ -737,6 +737,7 @@ fn emit_match(m: &mut Module, op: &Match, binary: Arg, result: Arg, size_registe
 pub fn encode_binary_module(case: &BinaryCase) -> Vec<u8> {
     use Arg::{List, U, X, Y};
     let mut m = Module::new("m");
+    m.set_line_info(b"probe.erl", 7);
     m.function("start", 0);
     m.op(12, &[U(FRAME), U(0)]); // allocate
     let mut init = vec![List(FRAME)];

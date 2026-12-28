@@ -270,6 +270,7 @@ fn emit_function(m: &mut Module, case: &CallsCase, index: usize, next: Option<Ar
 pub fn encode_calls_module(case: &CallsCase) -> Vec<u8> {
     use Arg::{Atom, Int, Label, U, X};
     let mut m = Module::new("m");
+    m.set_line_info(b"probe.erl", 7);
     let subtract = m.import("erlang", "-", 2);
     let count_down = m.function("count_down", 1);
     let next = m.new_label();
