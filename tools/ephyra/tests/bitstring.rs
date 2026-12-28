@@ -1405,3 +1405,138 @@ fn bitstring_match_utf_matches_reference(case: EncodedBytesCase) {
         }
     }
 }
+
+#[test]
+fn bitstring_edge_float_and_bigint_paths() {
+    let src = [0u8; 4];
+    let mut out = [0u8; 16];
+    let mut f = 0.0f64;
+    unsafe {
+        // Non-finite floats are rejected by each float insert width.
+        assert!(!ffi::avm_shim_bitstring_insert_float(
+            16,
+            src.as_ptr(),
+            src.len(),
+            0,
+            f64::NAN,
+            0,
+            out.as_mut_ptr(),
+        ));
+        assert!(!ffi::avm_shim_bitstring_insert_float(
+            32,
+            src.as_ptr(),
+            src.len(),
+            0,
+            f64::INFINITY,
+            0,
+            out.as_mut_ptr(),
+        ));
+        assert!(!ffi::avm_shim_bitstring_insert_float(
+            64,
+            src.as_ptr(),
+            src.len(),
+            0,
+            f64::NAN,
+            0,
+            out.as_mut_ptr(),
+        ));
+        // Out-of-range destination for a float insert.
+        assert!(!ffi::avm_shim_bitstring_insert_float(
+            32,
+            src.as_ptr(),
+            1,
+            0,
+            1.0,
+            0,
+            out.as_mut_ptr(),
+        ));
+        // f64 -> f32 rounding that overflows to infinity after mantissa carry.
+        let max_f32 = f32::MAX as f64;
+        let round_to_inf = max_f32 + 0.75 * 2f64.powi(103);
+        assert!(round_to_inf.is_finite());
+        assert!(ffi::avm_shim_bitstring_insert_float(
+            32,
+            src.as_ptr(),
+            4,
+            0,
+            round_to_inf,
+            0,
+            out.as_mut_ptr(),
+        ));
+        // f64 -> f32 subnormal rounding that carries into the smallest normal.
+        let min_normal = 2f64.powi(-126);
+        let round_to_normal = min_normal - 0.75 * 2f64.powi(-150);
+        assert!(ffi::avm_shim_bitstring_insert_float(
+            32,
+            src.as_ptr(),
+            4,
+            0,
+            round_to_normal,
+            0,
+            out.as_mut_ptr(),
+        ));
+        // Extract float with an unsupported bit count reaches the default arm.
+        assert!(!ffi::avm_shim_bitstring_extract_float(
+            32,
+            src.as_ptr(),
+            src.len(),
+            0,
+            8,
+            0,
+            &mut f,
+        ));
+
+        // Bigint insert out of bounds and oversized scratch conversion.
+        let digits = [1u32];
+        assert!(!ffi::avm_shim_bitstring_insert_bigint(
+            src.as_ptr(),
+            1,
+            16,
+            digits.as_ptr(),
+            1,
+            0,
+            8,
+            0,
+            out.as_mut_ptr(),
+        ));
+        let big_init = [0u8; 128];
+        let mut big_out = [0u8; 128];
+        let huge_digits = vec![1u32; 64];
+        assert!(!ffi::avm_shim_bitstring_insert_bigint(
+            big_init.as_ptr(),
+            big_init.len(),
+            0,
+            huge_digits.as_ptr(),
+            huge_digits.len(),
+            0,
+            64,
+            0,
+            big_out.as_mut_ptr(),
+        ));
+        // Little-endian negative insertion wider than the bigint bytes.
+        assert!(ffi::avm_shim_bitstring_insert_bigint(
+            big_init.as_ptr(),
+            big_init.len(),
+            0,
+            digits.as_ptr(),
+            1,
+            4,
+            1024,
+            18,
+            big_out.as_mut_ptr(),
+        ));
+        // Bigint extraction past the 32-byte maximum.
+        let mut extracted = [0u8; 40];
+        let mut extracted_size = 0usize;
+        assert!(!ffi::avm_shim_bitstring_extract_bigint_bytes(
+            src.as_ptr(),
+            src.len(),
+            0,
+            4096,
+            0,
+            extracted.as_mut_ptr(),
+            &mut extracted_size,
+        ));
+    }
+    let _ = f;
+}

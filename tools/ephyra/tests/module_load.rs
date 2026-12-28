@@ -667,3 +667,66 @@ fn module_load_long_atom_encoding() {
     assert_eq!(loaded.atoms, case.atoms);
     assert_eq!(loaded.imports, vec![(long_atom, b"m".to_vec())]);
 }
+
+#[test]
+fn module_load_fail_at_worker() {
+    if let Ok(value) = std::env::var("EPH_MFAT") {
+        let fail_at: i32 = value.parse().unwrap();
+        let beam = encode_module_table_case(&table_case(None));
+        let global = Global::new();
+        let mut out = vec![0u8; 1 << 16];
+        let mut out_len = 0usize;
+        unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
+        let ok = unsafe {
+            ffi::avm_shim_module_load(
+                global.0,
+                beam.as_ptr(),
+                beam.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        };
+        unsafe { ffi::avm_shim_clear_malloc_fail() };
+        let result = if !ok {
+            "SHIMFAIL"
+        } else if out_len == 0 || out[0] == 0 {
+            "FAILED"
+        } else {
+            "LOADED"
+        };
+        println!("RESULT={result}");
+    }
+}
+
+fn load_beam_with_fail(beam: &[u8], fail_at: i32) -> bool {
+    let global = Global::new();
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
+    let ok = unsafe {
+        ffi::avm_shim_module_load(
+            global.0,
+            beam.as_ptr(),
+            beam.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    unsafe { ffi::avm_shim_clear_malloc_fail() };
+    assert!(ok, "shim failed for fail_at={fail_at}");
+    out_len > 0 && out[0] != 0
+}
+
+#[test]
+fn module_load_reports_allocation_failures() {
+    let beam = encode_module_table_case(&table_case(None));
+    // Allocation 2 is the module mutex and aborts inside smp_mutex_create.
+    for fail_at in [1, 3, 4, 5, 6] {
+        assert!(
+            !load_beam_with_fail(&beam, fail_at),
+            "fail_at={fail_at} should fail module load"
+        );
+    }
+}

@@ -147,3 +147,29 @@ fn globalcontext_new_returns_null_when_first_allocation_fails() {
     unsafe { ffi::avm_shim_clear_malloc_fail() };
     assert!(ptr.is_null());
 }
+
+#[test]
+fn globalcontext_new_cleanup_paths_on_allocation_failure() {
+    for fail_at in [1, 10, 11, 12, 45, 46, 58, 62, 66, 70, 74] {
+        unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
+        let ptr = unsafe { ffi::avm_shim_global_new() };
+        unsafe { ffi::avm_shim_clear_malloc_fail() };
+        assert!(ptr.is_null(), "fail_at={fail_at}");
+    }
+}
+
+#[test]
+fn globalcontext_new_fail_at_worker() {
+    if let Ok(value) = std::env::var("EPH_FAT") {
+        let fail_at: i32 = value.parse().unwrap();
+        unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
+        let ptr = unsafe { ffi::avm_shim_global_new() };
+        unsafe { ffi::avm_shim_clear_malloc_fail() };
+        if ptr.is_null() {
+            println!("RESULT=NULL");
+        } else {
+            println!("RESULT=OK");
+            unsafe { ffi::avm_shim_global_destroy(ptr) };
+        }
+    }
+}

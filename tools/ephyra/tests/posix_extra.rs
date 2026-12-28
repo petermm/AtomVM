@@ -730,12 +730,12 @@ fn posix_tcsetattr_options() {
     );
     add_tcs(&mut calls, &mut expects, 
         "tcsanow",
-        map(vec![("ispeed", int(12345))]),
+        map(vec![("ispeed", int(-1))]),
         Expect::AnyValue,
     );
     add_tcs(&mut calls, &mut expects, 
         "tcsanow",
-        map(vec![("ospeed", int(12345))]),
+        map(vec![("ospeed", int(-1))]),
         Expect::AnyValue,
     );
     add_tcs(&mut calls, &mut expects, "bad", map(vec![]), Expect::Badarg);
@@ -2478,5 +2478,381 @@ fn crypto_streaming_allocation_and_heap_failure_paths() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn ssl_and_posix_extra_allocation_and_validation_paths() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ephyra-posix-oom-{}-{}",
+        std::process::id(),
+        2
+    ));
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    std::fs::write(temp_dir.join("entry"), b"payload").unwrap();
+    let dir_path = temp_dir.to_str().unwrap().as_bytes().to_vec();
+    let file_path = temp_dir.join("entry");
+    let file_bytes = file_path.to_str().unwrap().as_bytes().to_vec();
+
+    // POSIX open resource allocation failure closes the just-opened fd.
+    let (outcomes, left, leaked) = run(&[RawCall::new(
+        "atomvm:posix_open/2",
+        0,
+        vec![
+            Arg::Desc(binary(&file_bytes)),
+            Arg::Desc(list(vec![atom("o_rdonly")])),
+        ],
+    )
+    .with_malloc_fail_at(2)]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert!(matches!(outcomes[0], Outcome::Raise(_)), "{:?}", outcomes[0]);
+
+    // Directory resource allocation and readdir heap failure paths.
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new("atomvm:posix_opendir/1", 0, vec![Arg::Desc(binary(&dir_path))]).with_malloc_fail_at(2),
+        RawCall::new("atomvm:posix_opendir/1", 1, vec![Arg::Desc(binary(&dir_path))]),
+        RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(1)]).with_flags(1),
+        RawCall::new("atomvm:posix_closedir/1", 1, vec![Arg::Slot(1)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert!(matches!(outcomes[0], Outcome::Raise(_)), "{:?}", outcomes[0]);
+    assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[2], Outcome::Raise(atom("out_of_memory")));
+    assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+
+    // Subprocess argument list calloc failure and post-spawn heap limit.
+    let (outcomes, left, leaked) = run(&[RawCall::new(
+        "atomvm:subprocess/4",
+        0,
+        vec![
+            Arg::Desc(binary(b"/bin/true")),
+            Arg::Desc(list(vec![binary(b"/bin/true")])),
+            Arg::Desc(atom("undefined")),
+            Arg::Desc(atom("undefined")),
+        ],
+    )
+    .with_malloc_fail_at(2)]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    expect_raise(&outcomes[0], "badarg");
+
+    let (outcomes, left, leaked) = run(&[RawCall::new(
+        "atomvm:subprocess/4",
+        0,
+        vec![
+            Arg::Desc(binary(b"/bin/true")),
+            Arg::Desc(list(vec![binary(b"/bin/true")])),
+            Arg::Desc(atom("undefined")),
+            Arg::Desc(atom("undefined")),
+        ],
+    )
+    .with_flags(1)]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")));
+
+    // Path conversion failures for mkfifo/mkdir and stat allocation failure.
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "atomvm:posix_mkfifo/2",
+            0,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(int(0o666))],
+        ),
+        RawCall::new(
+            "atomvm:posix_mkdir/2",
+            0,
+            vec![Arg::Desc(atom("bad")), Arg::Desc(int(0o777))],
+        ),
+        RawCall::new(
+            "atomvm:posix_stat/1",
+            0,
+            vec![Arg::Desc(binary(&file_bytes))],
+        )
+        .with_malloc_fail_at(2),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    expect_raise(&outcomes[0], "badarg");
+    expect_raise(&outcomes[1], "badarg");
+    assert!(
+        matches!(outcomes[2], Outcome::Raise(_))
+            || matches!(&outcomes[2], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")),
+        "{:?}",
+        outcomes[2]
+    );
+
+    // clock_settime failure path with heap growth disabled.
+    let (outcomes, left, leaked) = run(&[RawCall::new(
+        "atomvm:posix_clock_settime/2",
+        0,
+        vec![
+            Arg::Desc(atom("realtime")),
+            Arg::Desc(tuple(vec![int(0), int(0)])),
+        ],
+    )
+    .with_flags(1)]);
+    assert!(!left);
+    assert!(leaked <= 1, "leaked {leaked} descriptors");
+    match &outcomes[0] {
+        Outcome::Raise(term) => assert_eq!(*term, atom("out_of_memory")),
+        other => panic!("clock_settime: {other:?}"),
+    }
+
+    // tcsetattr validation: invalid resource and invalid baud rates.
+    let pty = Pty::new();
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![
+                Arg::Desc(atom("bad")),
+                Arg::Desc(atom("tcsanow")),
+                Arg::Desc(map(vec![])),
+            ],
+        ),
+        open_call(&pty),
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(atom("tcsanow")),
+                Arg::Desc(map(vec![("ispeed", int(-1))])),
+            ],
+        ),
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![
+                Arg::Slot(0),
+                Arg::Desc(atom("tcsanow")),
+                Arg::Desc(map(vec![("ospeed", int(-1))])),
+            ],
+        ),
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    expect_raise(&outcomes[0], "badarg");
+    assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
+    expect_raise(&outcomes[2], "badarg");
+    expect_raise(&outcomes[3], "badarg");
+    assert_eq!(outcomes[4], Outcome::Value(atom("ok")));
+
+    // getcwd allocation failure and heap limit on the success path.
+    let (outcomes, left, leaked) = run(&[RawCall::new("file:get_cwd/0", 0, vec![])
+        .with_malloc_fail_at(1)]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert!(matches!(outcomes[0], Outcome::Raise(_)), "{:?}", outcomes[0]);
+    let (outcomes, left, leaked) = run(&[RawCall::new("file:get_cwd/0", 0, vec![]).with_flags(1)]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")));
+
+    // getcwd error path with heap growth disabled.
+    let _cwd_lock = cwd_lock();
+    let original = std::env::current_dir().unwrap();
+    let deleted = temp_dir.join("gone");
+    std::fs::create_dir(&deleted).unwrap();
+    std::env::set_current_dir(&deleted).unwrap();
+    std::fs::remove_dir(&deleted).unwrap();
+    let (outcomes, left, leaked) = run(&[RawCall::new("file:get_cwd/0", 0, vec![]).with_flags(1)]);
+    std::env::set_current_dir(&original).unwrap();
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")));
+}
+
+#[test]
+fn net_getaddrinfo_and_socket_extra_paths() {
+    // Normal getaddrinfo, EAI_SERVICE fallback, unspecified host, and gethostname.
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"127.0.0.1")),
+                Arg::Desc(binary(b"80")),
+            ],
+        ),
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"127.0.0.1")),
+                Arg::Desc(binary(b"nosuchservice")),
+            ],
+        ),
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(atom("undefined")),
+                Arg::Desc(binary(b"80")),
+            ],
+        ),
+        RawCall::new("net:gethostname/0", 0, vec![]),
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(atom("undefined")),
+                Arg::Desc(atom("undefined")),
+            ],
+        ),
+    ]);
+    assert!(!left);
+    assert!(leaked <= 2, "leaked {leaked} descriptors");
+    assert!(matches!(outcomes[0], Outcome::Value(_)), "{:?}", outcomes[0]);
+    assert!(
+        matches!(&outcomes[1], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2)
+            || matches!(outcomes[1], Outcome::Value(_)),
+        "{:?}",
+        outcomes[1]
+    );
+    assert!(matches!(outcomes[2], Outcome::Value(_)), "{:?}", outcomes[2]);
+    assert!(
+        matches!(&outcomes[3], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok")),
+        "{:?}",
+        outcomes[3]
+    );
+    expect_raise(&outcomes[4], "badarg");
+
+    // Heap-limit failures on getaddrinfo error/success and gethostname.
+    let (outcomes, left, leaked) = run(&[
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"127.0.0.1")),
+                Arg::Desc(binary(b"80")),
+            ],
+        )
+        .with_flags(1),
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"bad host name")),
+                Arg::Desc(binary(b"80")),
+            ],
+        ),
+        RawCall::new(
+            "net:getaddrinfo_nif/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"bad host name")),
+                Arg::Desc(binary(b"80")),
+            ],
+        )
+        .with_flags(1),
+        RawCall::new("net:gethostname/0", 0, vec![]).with_flags(1),
+    ]);
+    assert!(!left);
+    assert!(leaked <= 2, "leaked {leaked} descriptors");
+    assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")));
+    assert!(matches!(outcomes[1], Outcome::Value(_)), "{:?}", outcomes[1]);
+    assert_eq!(outcomes[2], Outcome::Raise(atom("out_of_memory")));
+    assert_eq!(outcomes[3], Outcome::Raise(atom("out_of_memory")));
+
+    // TCP accept, send (partial/EAGAIN handling), and recv OOM after data is
+    // queued; also stop selecting a fresh socket.
+    let port = free_tcp_port();
+    let mut calls = vec![
+        socket_open(0, false),
+        socket_open(1, false),
+        RawCall::new(
+            "socket:bind/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))],
+        ),
+        RawCall::new("socket:listen/2", 0, vec![Arg::Slot(0), Arg::Desc(int(5))]),
+        RawCall::new(
+            "socket:nif_connect/2",
+            1,
+            vec![Arg::Slot(1), Arg::Desc(inet_loopback(port))],
+        ),
+        RawCall::new("socket:nif_accept/1", 2, vec![Arg::Slot(0)]).with_flags(4),
+    ];
+    for _ in 0..8 {
+        calls.push(
+            RawCall::new(
+                "socket:nif_send/2",
+                1,
+                vec![Arg::Slot(1), Arg::Desc(binary(&vec![b'x'; 65535]))],
+            )
+            .with_flags(4),
+        );
+    }
+    calls.push(RawCall::new("socket:nif_recv/2", 2, vec![Arg::Slot(2), Arg::Desc(int(16))]).with_flags(1));
+    calls.push(RawCall::new("socket:close/1", 2, vec![Arg::Slot(2)]));
+    calls.push(RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]));
+    calls.push(RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]));
+    calls.push(RawCall::new("socket:open/3", 3, vec![
+        Arg::Desc(atom("inet")),
+        Arg::Desc(atom("stream")),
+        Arg::Desc(atom("tcp")),
+    ]));
+    calls.push(RawCall::new("socket:nif_select_stop/1", 3, vec![Arg::Slot(3)]));
+    calls.push(RawCall::new("socket:close/1", 3, vec![Arg::Slot(3)]));
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left, "left resource after tcp script");
+    assert_eq!(leaked, 0);
+    assert!(matches!(outcomes[0], Outcome::Value(_)));
+    assert!(matches!(outcomes[4], Outcome::Value(_)));
+    assert_eq!(outcomes[5], Outcome::Value(atom("resource")), "accept: {:?}", outcomes[5]);
+    // At least one send reaches the peer or reports a retryable error;
+    // the server's recv sees queued data and reports out_of_memory.
+    let recv_index = 5 + 8 + 1;
+    assert_eq!(
+        outcomes[recv_index], Outcome::Raise(atom("out_of_memory")),
+        "recv: {:?}",
+        outcomes[recv_index]
+    );
+    assert!(matches!(outcomes[recv_index + 1], Outcome::Value(_)));
+}
+
+#[test]
+fn interop_string_allocation_failures_are_badarg() {
+    let mut nested_path = binary(b"/dev/null");
+    for _ in 0..12 {
+        nested_path = list(vec![nested_path]);
+    }
+    let path_binary = |fail_at: u16| {
+        RawCall::new(
+            "atomvm:posix_open/2",
+            0,
+            vec![
+                Arg::Desc(binary(b"/dev/null")),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        )
+        .with_malloc_fail_at(fail_at)
+    };
+    let path_list = |fail_at: u16| {
+        RawCall::new(
+            "atomvm:posix_open/2",
+            0,
+            vec![
+                Arg::Desc(nested_path.clone()),
+                Arg::Desc(list(vec![atom("o_rdonly")])),
+            ],
+        )
+        .with_malloc_fail_at(fail_at)
+    };
+    let (outcomes, left, leaked) = run(&[
+        path_binary(1),
+        path_list(1),
+        path_list(3),
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    for outcome in &outcomes {
+        expect_raise(outcome, "badarg");
     }
 }

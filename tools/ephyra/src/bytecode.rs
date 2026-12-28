@@ -143,6 +143,26 @@ impl Module {
         self.line_chunk = Some(chunk);
     }
 
+    /// Adds a one-entry Line chunk whose line reference uses location 0
+    /// (the module's implicit `.erl` filename).
+    pub fn set_line_info_without_filename(&mut self, line: u32) {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.extend_from_slice(&1u32.to_be_bytes());
+        chunk.extend_from_slice(&0u32.to_be_bytes());
+        chunk.push(0x02);
+        if line <= 15 {
+            chunk.push(((line as u8) << 4) | 1);
+        } else {
+            let high = ((line >> 8) & 0x7) as u8;
+            chunk.push((high << 5) | 9 | 0x8);
+            chunk.push(line as u8);
+        }
+        self.line_chunk = Some(chunk);
+    }
+
     pub fn op(&mut self, opcode: u8, args: &[Arg]) {
         self.code.push(opcode);
         for arg in args {

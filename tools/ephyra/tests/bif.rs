@@ -12405,3 +12405,577 @@ fn live_process_monitor_and_link_allocation_failures() {
         }
     }
 }
+
+#[test]
+fn nifs_remaining_allocation_and_edge_paths() {
+    let nested = |depth| BifArg::Term(nested_list(depth, CompareTerm::Binary(b"AAAA".to_vec())));
+    let with_fail = |call: BifCall, fail_at: u16| {
+        let mut call = call;
+        call.malloc_fail_at = fail_at;
+        call
+    };
+    let calls = vec![
+        with_fail(
+            BifCall::new(
+                "erlang:process_info/2",
+                vec![
+                    BifArg::Term(CompareTerm::Pid(1)),
+                    BifArg::atom(b"message_queue_len"),
+                ],
+            ),
+            1,
+        ),
+        with_fail(
+            BifCall::new(
+                "erlang:process_info/2",
+                vec![
+                    BifArg::Term(CompareTerm::Pid(1)),
+                    BifArg::Term(list(vec![atom("message_queue_len")], CompareTerm::Nil)),
+                ],
+            ),
+            2,
+        ),
+        with_fail(
+            BifCall::new("erlang:list_to_binary/1", vec![nested(12)]),
+            3,
+        ),
+        with_fail(
+            BifCall::new("erlang:iolist_to_binary/1", vec![nested(12)]),
+            3,
+        ),
+        with_fail(BifCall::new("console:print/1", vec![nested(12)]), 1),
+        with_fail(BifCall::new("console:print/1", vec![nested(12)]), 2),
+        with_fail(BifCall::new("console:print/1", vec![nested(12)]), 3),
+        with_fail(
+            BifCall::new("lists:flatten/1", vec![
+                BifArg::Term(nested_branch_list(12, CompareTerm::Int(2))),
+            ]),
+            2,
+        ),
+        with_fail(
+            BifCall::new("lists:flatten/1", vec![
+                BifArg::Term(nested_branch_list(12, CompareTerm::Int(2))),
+            ]),
+            3,
+        ),
+        {
+            let mut call = BifCall::new(
+                "erlang:list_to_bitstring/1",
+                vec![BifArg::Term(list(
+                    vec![CompareTerm::Int(1), CompareTerm::Int(2)],
+                    CompareTerm::Nil,
+                ))],
+            );
+            call.deny_growth = true;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "erlang:garbage_collect/0",
+                vec![],
+            );
+            call.deny_growth = true;
+            call
+        },
+        {
+            let mut call = BifCall::new(
+                "erlang:garbage_collect/1",
+                vec![BifArg::Term(CompareTerm::Pid(1))],
+            );
+            call.deny_growth = true;
+            call
+        },
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    for idx in 0..9 {
+        expect_oom(&results[idx], &format!("nif edge call {idx}"));
+    }
+    // The list_to_bitstring and self garbage_collect heap-limit paths must
+    // either report out_of_memory or succeed without leaking.
+    for idx in [9usize, 11] {
+        match &results[idx].outcome {
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            }
+            Outcome::Value(_) => {}
+            other => panic!("call {idx}: {other:?}"),
+        }
+        assert!(!results[idx].leaked);
+    }
+    assert!(matches!(results[10].outcome, Outcome::Value(_)));
+    for result in &results {
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
+fn ets_multimap_insert_revert_and_update_counter_edges() {
+    let table = || BifArg::atom(b"t_mm");
+    let named = || BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil));
+    let create = || BifCall::new("ets:new/2", vec![table(), named()]);
+    let entries = |pairs: &[(&str, i64)]| {
+        BifArg::Term(list(
+            pairs
+                .iter()
+                .map(|&(key, value)| {
+                    CompareTerm::Tuple(vec![atom(key), CompareTerm::Int(value)])
+                })
+                .collect(),
+            CompareTerm::Nil,
+        ))
+    };
+
+    // Table creation allocation failures.
+    for fail_at in [1u16, 2] {
+        let mut call = create();
+        call.malloc_fail_at = fail_at;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+        expect_oom(&results[0], &format!("ets:new fail_at={fail_at}"));
+        assert!(!results[0].leaked);
+    }
+    {
+        let mut call = BifCall::new(
+            "ets:new/2",
+            vec![
+                BifArg::atom(b"t_unnamed"),
+                BifArg::Term(CompareTerm::Nil),
+            ],
+        );
+        call.deny_growth = true;
+        let results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![call],
+        });
+        expect_oom(&results[0], "ets:new unnamed heap limit");
+        assert!(!results[0].leaked);
+    }
+
+    // Batch inserts at every allocation position: failures after partially
+    // inserting must revert the batch without leaking entries.
+    for (name, entries_call) in [
+        (
+            "ets:insert/2",
+            BifCall::new(
+                "ets:insert/2",
+                vec![table(), entries(&[("a", 1), ("b", 2), ("c", 3)])],
+            ),
+        ),
+        (
+            "ets:insert_new/2",
+            BifCall::new(
+                "ets:insert_new/2",
+                vec![table(), entries(&[("d", 4), ("e", 5), ("f", 6)])],
+            ),
+        ),
+    ] {
+        for fail_at in 1..=24u16 {
+            let mut call = entries_call.clone();
+            call.malloc_fail_at = fail_at;
+            let results = run(&BifCase {
+                ref_ticks: 0,
+                calls: vec![create(), call],
+            });
+            assert!(matches!(results[0].outcome, Outcome::Value(_)));
+            match &results[1].outcome {
+                Outcome::Value(_) => {}
+                Outcome::Raise { class, reason, .. } => {
+                    assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                    assert_eq!(
+                        parse_compare_desc(reason),
+                        Some(atom("out_of_memory")),
+                        "{name} fail_at={fail_at}"
+                    );
+                }
+                other => panic!("{name} fail_at={fail_at}: {other:?}"),
+            }
+            assert!(!results[1].leaked, "{name} fail_at={fail_at}");
+        }
+    }
+
+    // Comparison allocation failure during insert_new and batch list insert.
+    let deep = || BifArg::Term(nested_list(12, CompareTerm::Int(1)));
+    let deep_tuple = |key: BifArg| {
+        BifArg::Term(CompareTerm::Tuple(vec![
+            match key {
+                BifArg::Term(term) => term,
+                _ => unreachable!(),
+            },
+            CompareTerm::Int(7),
+        ]))
+    };
+    let deep_entries = || {
+        BifArg::Term(list(
+            vec![
+                CompareTerm::Tuple(vec![
+                    nested_list(12, CompareTerm::Int(1)),
+                    CompareTerm::Int(1),
+                ]),
+                CompareTerm::Tuple(vec![
+                    nested_list(12, CompareTerm::Int(2)),
+                    CompareTerm::Int(2),
+                ]),
+            ],
+            CompareTerm::Nil,
+        ))
+    };
+    let mut insert_new = BifCall::new(
+        "ets:insert_new/2",
+        vec![table(), deep_tuple(deep())],
+    );
+    insert_new.malloc_fail_at = 1;
+    let mut batch_new = BifCall::new("ets:insert_new/2", vec![table(), deep_entries()]);
+    batch_new.malloc_fail_at = 1;
+    let mut list_insert = BifCall::new("ets:insert/2", vec![table(), entries(&[("x", 1), ("y", 2)])]);
+    list_insert.malloc_fail_at = 1;
+    let mut update_counter_existing = BifCall::new(
+        "ets:update_counter/3",
+        vec![
+            table(),
+            BifArg::atom(b"k"),
+            BifArg::Term(CompareTerm::Tuple(vec![
+                CompareTerm::Int(2),
+                CompareTerm::Int(1),
+            ])),
+        ],
+    );
+    update_counter_existing.malloc_fail_at = 2;
+    let calls = vec![
+        create(),
+        BifCall::new(
+            "ets:insert/2",
+            vec![table(), deep_tuple(deep())],
+        ),
+        insert_new,
+        batch_new,
+        list_insert,
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                table(),
+                BifArg::Term(CompareTerm::Tuple(vec![
+                    atom("k"),
+                    CompareTerm::Int(1),
+                ])),
+            ],
+        ),
+        BifCall::new(
+            "ets:lookup/2",
+            vec![
+                table(),
+                BifArg::Term(CompareTerm::Tuple(vec![
+                    atom("k"),
+                    CompareTerm::Int(1),
+                ])),
+            ],
+        ),
+        update_counter_existing,
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                table(),
+                BifArg::Term(CompareTerm::List(
+                    vec![CompareTerm::Tuple(vec![
+                        atom("bad"),
+                        CompareTerm::Int(1),
+                    ])],
+                    Box::new(atom("tail")),
+                )),
+            ],
+        ),
+        BifCall::new(
+            "ets:update_counter/3",
+            vec![
+                table(),
+                BifArg::atom(b"k"),
+                BifArg::Term(CompareTerm::Tuple(vec![CompareTerm::Int(1)])),
+            ],
+        ),
+        BifCall::new(
+            "ets:update_counter/3",
+            vec![
+                table(),
+                BifArg::atom(b"k"),
+                BifArg::Term(CompareTerm::Tuple(vec![
+                    CompareTerm::Int(2),
+                    CompareTerm::Int(1),
+                    atom("bad"),
+                    CompareTerm::Int(99),
+                ])),
+            ],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    for idx in [2usize, 3, 4, 7] {
+        expect_oom(&results[idx], &format!("ets edge call {idx}"));
+    }
+    for idx in [8usize, 9, 10] {
+        match &results[idx].outcome {
+            Outcome::Raise { class, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {idx}")
+            }
+            other => panic!("call {idx}: {other:?}"),
+        }
+    }
+    for result in &results {
+        assert!(!result.leaked);
+    }
+
+    // A table left alive is cleaned up when the process and global context exit.
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![create()],
+    });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(!results[0].leaked);
+}
+
+#[test]
+fn crypto_compute_key_aead_decrypt_and_pbkdf2_error_paths() {
+    let bin = |bytes: &[u8]| BifArg::Term(CompareTerm::Binary(bytes.to_vec()));
+    let p256_public = {
+        let bytes: Vec<u8> = [
+            "04",
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        ]
+        .concat()
+        .as_bytes()
+        .chunks(2)
+        .map(|chunk| u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap())
+        .collect();
+        bytes
+    };
+    let priv32 = vec![1u8; 32];
+    let tag: Vec<u8> = [
+        "58", "e2", "fc", "ce", "fa", "7e", "30", "61", "36", "7f", "1d", "57", "a4", "e7",
+        "45", "5a",
+    ]
+    .iter()
+    .map(|s| u8::from_str_radix(s, 16).unwrap())
+    .collect();
+    let aead_cipher = || BifArg::atom(b"aes_128_gcm");
+    let aead_key = || bin(&[0u8; 16]);
+    let aead_iv = || bin(&[0u8; 12]);
+    let empty = || bin(b"");
+    let compute = |key_type: &[u8], pubkey: &[u8], privkey: &[u8], curve: &[u8]| {
+        BifCall::new(
+            "crypto:compute_key/4",
+            vec![
+                BifArg::atom(key_type),
+                bin(pubkey),
+                bin(privkey),
+                BifArg::atom(curve),
+            ],
+        )
+    };
+    let decrypt = || {
+        BifCall::new(
+            "crypto:crypto_one_time_aead/7",
+            vec![
+                aead_cipher(),
+                aead_key(),
+                aead_iv(),
+                empty(),
+                empty(),
+                bin(&tag),
+                BifArg::atom(b"false"),
+            ],
+        )
+    };
+    let mut compute_oom = compute(b"ecdh", &p256_public, &priv32, b"secp256r1");
+    compute_oom.deny_growth = true;
+    let mut compute_malloc = compute(b"ecdh", &p256_public, &priv32, b"secp256r1");
+    compute_malloc.malloc_fail_at = 1;
+    let mut decrypt_oom = decrypt();
+    decrypt_oom.deny_growth = true;
+    let mut decrypt_malloc1 = decrypt();
+    decrypt_malloc1.malloc_fail_at = 1;
+    let mut decrypt_malloc2 = decrypt();
+    decrypt_malloc2.malloc_fail_at = 2;
+    let calls = vec![
+        compute(b"ecdh", &p256_public, &priv32, b"secp256r1"),
+        compute_oom,
+        compute_malloc,
+        compute(b"ecdh", b"bad", &priv32, b"secp256r1"),
+        compute(b"ecdh", &p256_public, b"bad", b"secp256r1"),
+        compute(b"ecdh", &[0u8; 32], &[0u8; 32], b"x25519"),
+        compute(b"eddh", &[0u8; 32], &[0u8; 32], b"x25519"),
+        decrypt(),
+        decrypt_oom,
+        decrypt_malloc1,
+        decrypt_malloc2,
+        {
+            let mut call = decrypt();
+            call.args[5] = bin(&[0u8; 16]);
+            call
+        },
+        BifCall::new(
+            "crypto:pbkdf2_hmac/5",
+            vec![
+                BifArg::atom(b"ripemd160"),
+                bin(b"password"),
+                bin(b"salt"),
+                int(1),
+                int(16),
+            ],
+        ),
+        BifCall::new(
+            "crypto:compute_key/4",
+            vec![
+                BifArg::atom(b"bogus"),
+                bin(&p256_public),
+                bin(&priv32),
+                BifArg::atom(b"secp256r1"),
+            ],
+        ),
+    ];
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    expect_oom(&results[1], "compute_key heap limit");
+    expect_oom(&results[2], "compute_key malloc");
+    for idx in [3usize, 4, 13] {
+        assert!(
+            matches!(results[idx].outcome, Outcome::Raise { .. }),
+            "call {idx}: {:?}",
+            results[idx].outcome
+        );
+    }
+    assert!(!matches!(results[12].outcome, Outcome::Fail));
+    for idx in [5usize, 6] {
+        assert!(
+            !matches!(results[idx].outcome, Outcome::Fail),
+            "call {idx}: {:?}",
+            results[idx].outcome
+        );
+    }
+    assert!(matches!(results[7].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_compare_desc(match &results[7].outcome {
+            Outcome::Value(v) => v,
+            _ => unreachable!(),
+        }),
+        Some(CompareTerm::Binary(b"".to_vec()))
+    );
+    expect_oom(&results[8], "aead decrypt heap limit");
+    expect_oom(&results[9], "aead decrypt combined malloc");
+    expect_oom(&results[10], "aead decrypt out malloc");
+    // Invalid authentication tag must return the error atom, not raise.
+    match &results[11].outcome {
+        Outcome::Value(v) => assert_eq!(parse_compare_desc(v), Some(atom("error"))),
+        other => panic!("call 11: {other:?}"),
+    }
+    for result in &results {
+        assert!(!result.leaked);
+    }
+}
+
+#[test]
+fn term_compare_allocation_failure_push_edges() {
+    let nested_tuples = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for _ in 0..depth {
+            term = CompareTerm::Tuple(vec![term, CompareTerm::Int(1)]);
+        }
+        term
+    };
+    let nested_maps = |depth: usize, leaf: CompareTerm| {
+        let mut term = leaf;
+        for _ in 0..depth {
+            term = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), term),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+            ]);
+        }
+        term
+    };
+    let run_case = |a: CompareTerm, b: CompareTerm, max_fail: u16| {
+        for fail_at in 1..=max_fail {
+            let mut call = BifCall::new(
+                "erlang:==/2",
+                vec![BifArg::Term(a.clone()), BifArg::Term(b.clone())],
+            );
+            call.malloc_fail_at = fail_at;
+            let results = run(&BifCase {
+                ref_ticks: 0,
+                calls: vec![call],
+            });
+            match &results[0].outcome {
+                Outcome::Value(_) => {}
+                Outcome::Raise { class, reason, .. } => {
+                    assert_eq!(parse_compare_desc(class), Some(atom("error")));
+                    assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+                }
+                other => panic!("compare fail_at={fail_at}: {other:?}"),
+            }
+        }
+    };
+    for depth in 7..=18 {
+        run_case(
+            nested_list(depth, CompareTerm::Int(1)),
+            nested_list(depth, CompareTerm::Int(2)),
+            5,
+        );
+    }
+    for depth in 2..=8 {
+        run_case(
+            nested_tuples(depth, CompareTerm::Int(1)),
+            nested_tuples(depth, CompareTerm::Int(2)),
+            5,
+        );
+    }
+    for entries in 1..=10usize {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for i in 0..entries {
+            left.push((CompareTerm::Int(i as i64), CompareTerm::Int(1)));
+            right.push((CompareTerm::Int(i as i64), CompareTerm::Int(2)));
+        }
+        run_case(CompareTerm::Map(left), CompareTerm::Map(right), 8);
+    }
+    for depth in 1..=5 {
+        run_case(
+            nested_maps(depth, CompareTerm::Int(1)),
+            nested_maps(depth, CompareTerm::Int(2)),
+            8,
+        );
+    }
+    // External funs nested in maps force the fun comparison pushes to grow.
+    for arity_l in 0..=3u8 {
+        for arity_r in 0..=3u8 {
+            if arity_l == arity_r {
+                continue;
+            }
+            let left = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), CompareTerm::Int(1)),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+                (CompareTerm::Int(3), CompareTerm::Int(3)),
+                (
+                    CompareTerm::Int(4),
+                    CompareTerm::Tuple(vec![
+                        CompareTerm::Fun(arity_l),
+                        CompareTerm::Int(1),
+                    ]),
+                ),
+            ]);
+            let right = CompareTerm::Map(vec![
+                (CompareTerm::Int(1), CompareTerm::Int(1)),
+                (CompareTerm::Int(2), CompareTerm::Int(2)),
+                (CompareTerm::Int(3), CompareTerm::Int(3)),
+                (
+                    CompareTerm::Int(4),
+                    CompareTerm::Tuple(vec![
+                        CompareTerm::Fun(arity_r),
+                        CompareTerm::Int(1),
+                    ]),
+                ),
+            ]);
+            run_case(left, right, 10);
+        }
+    }
+}
