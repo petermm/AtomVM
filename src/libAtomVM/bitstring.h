@@ -120,7 +120,7 @@ static inline bool bitstring_extract_integer(term src_bin, size_t offset, avm_in
     enum BitstringFlags bs_flags, union maybe_unsigned_int64 *dst)
 {
     unsigned long capacity_bits = term_bit_size(src_bin);
-    if (capacity_bits - offset < (unsigned long) n) {
+    if (offset > capacity_bits || capacity_bits - offset < (unsigned long) n) {
         return false;
     }
 

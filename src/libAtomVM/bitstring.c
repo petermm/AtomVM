@@ -526,7 +526,12 @@ bool bitstring_utf32_decode(const uint8_t *buf, size_t len, int32_t *c, enum Bit
 static const uint8_t *bitstring_unit_source(term src_bin, size_t offset, uint8_t buf[4], size_t *len)
 {
     const uint8_t *data = (const uint8_t *) term_binary_data(src_bin);
-    size_t avail = (term_bit_size(src_bin) - offset) / 8;
+    size_t capacity_bits = term_bit_size(src_bin);
+    if (offset > capacity_bits) {
+        *len = 0;
+        return data;
+    }
+    size_t avail = (capacity_bits - offset) / 8;
     if ((offset & 0x7) == 0) {
         *len = avail;
         return data + (offset >> 3);
@@ -733,7 +738,8 @@ term bitstring_slice(term bs_bin, size_t offset, size_t len_bits, Heap *heap, Gl
 static bool bitstring_read_float_bits(
     term src_bin, size_t offset, size_t n, enum BitstringFlags bs_flags, uint64_t *bits)
 {
-    if (term_bit_size(src_bin) - offset < n) {
+    size_t capacity_bits = term_bit_size(src_bin);
+    if (offset > capacity_bits || capacity_bits - offset < n) {
         return false;
     }
     const uint8_t *src = (const uint8_t *) term_binary_data(src_bin) + (offset >> 3);
@@ -778,7 +784,8 @@ static bool bitstring_read_float_bits(
 static bool bitstring_write_float_bits(
     term dst_bin, size_t offset, uint64_t bits, size_t n, enum BitstringFlags bs_flags)
 {
-    if (8 * term_binary_size(dst_bin) - offset < n) {
+    size_t capacity_bits = 8 * term_binary_size(dst_bin);
+    if (offset > capacity_bits || capacity_bits - offset < n) {
         return false;
     }
     uint8_t *dst = (uint8_t *) term_binary_data(dst_bin);

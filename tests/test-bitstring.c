@@ -551,6 +551,42 @@ void test_f32_subnormal_float_bits(void)
     globalcontext_destroy(glb);
 }
 
+static void test_offset_past_end_rejected(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(memory_ensure_free(ctx, term_binary_heap_size(4)) == MEMORY_GC_OK);
+    term bin = term_create_empty_binary(4, &ctx->heap, glb);
+    memset((uint8_t *) term_binary_data(bin), 0xA5, 4);
+
+    const size_t bad_offsets[] = { 33, 40, 96 };
+    for (size_t i = 0; i < sizeof(bad_offsets) / sizeof(bad_offsets[0]); i++) {
+        size_t off = bad_offsets[i];
+        union maybe_unsigned_int64 int_val;
+        avm_float_t float_val;
+        uint32_t u32_val;
+        int32_t i32_val;
+        size_t out_size;
+        assert(!bitstring_extract_integer(bin, off, 8, BigEndianInteger, &int_val));
+        assert(!bitstring_extract_f32(bin, off, 32, BigEndianInteger, &float_val));
+        assert(!bitstring_extract_f64(bin, off, 64, BigEndianInteger, &float_val));
+        assert(!bitstring_insert_f32(bin, off, 1.0, BigEndianInteger));
+        assert(!bitstring_insert_f64(bin, off, 1.0, BigEndianInteger));
+        assert(!bitstring_match_utf8(bin, off, &u32_val, &out_size));
+        assert(!bitstring_match_utf16(bin, off, &i32_val, &out_size, BigEndianInteger));
+        assert(!bitstring_match_utf32(bin, off, &i32_val, BigEndianInteger));
+
+        const uint8_t *data = (const uint8_t *) term_binary_data(bin);
+        for (size_t j = 0; j < 4; j++) {
+            assert(data[j] == 0xA5);
+        }
+    }
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 static void test_insert_integer_overwrites_nonzero(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -605,6 +641,7 @@ int main(int argc, char **argv)
     test_slice_shares_byte_aligned_bitstrings();
     test_f32_subnormal_float_bits();
     test_bigint_fields();
+    test_offset_past_end_rejected();
     test_insert_integer_overwrites_nonzero();
 
     return EXIT_SUCCESS;
