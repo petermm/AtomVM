@@ -334,6 +334,81 @@ static void test_reference_compare(void)
     globalcontext_destroy(glb);
 }
 
+struct FailingPrinter
+{
+    PrinterFun base;
+    int fail_after;
+    int calls;
+};
+
+static int failing_printer_print(PrinterFun *pf, const char *fmt, ...)
+{
+    UNUSED(fmt);
+    struct FailingPrinter *fp = (struct FailingPrinter *) pf;
+    if (fp->calls++ >= fp->fail_after) {
+        return -1;
+    }
+    return 1;
+}
+
+static void assert_funprint_fails_at_every_call(term t, GlobalContext *glb)
+{
+    struct FailingPrinter count_fp = {
+        .base = { .print = failing_printer_print },
+        .fail_after = 1000,
+        .calls = 0
+    };
+    int ok_ret = term_funprint(&count_fp.base, t, glb);
+    assert(ok_ret > 0);
+    int total_calls = count_fp.calls;
+    assert(total_calls > 1);
+
+    for (int i = 0; i < total_calls; i++) {
+        struct FailingPrinter fp = {
+            .base = { .print = failing_printer_print },
+            .fail_after = i,
+            .calls = 0
+        };
+        assert(term_funprint(&fp.base, t, glb) == -1);
+    }
+}
+
+static void test_term_funprint_error_propagation(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(memory_ensure_free(ctx, TEST_HEAP_SIZE) == MEMORY_GC_OK);
+
+    term printable_bin = term_from_literal_binary("abc", 3, &ctx->heap, glb);
+    assert_funprint_fails_at_every_call(printable_bin, glb);
+
+    const uint8_t raw[3] = { 1, 2, 3 };
+    term non_printable_bin = term_from_literal_binary(raw, 3, &ctx->heap, glb);
+    assert_funprint_fails_at_every_call(non_printable_bin, glb);
+
+    term tuple = term_alloc_tuple(2, &ctx->heap);
+    term_put_tuple_element(tuple, 0, term_from_int(1));
+    term_put_tuple_element(tuple, 1, term_from_int(2));
+    assert_funprint_fails_at_every_call(tuple, glb);
+
+    term list = term_list_prepend(term_from_int(2), term_nil(), &ctx->heap);
+    list = term_list_prepend(term_from_int(1), list, &ctx->heap);
+    assert_funprint_fails_at_every_call(list, glb);
+
+    term map = term_alloc_map(2, &ctx->heap);
+    term_set_map_assoc(map, 0, term_from_int(1), term_from_int(10));
+    term_set_map_assoc(map, 1, term_from_int(2), term_from_int(20));
+    assert_funprint_fails_at_every_call(map, glb);
+
+    uint32_t words[2] = { 11, 22 };
+    term ext_ref = term_make_external_reference(NONODE_AT_NOHOST_ATOM, 2, words, 0, &ctx->heap);
+    assert_funprint_fails_at_every_call(ext_ref, glb);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 static void write_be32(uint8_t *dst, uint32_t value)
 {
     dst[0] = (uint8_t) (value >> 24);
@@ -668,6 +743,7 @@ int main(int argc, char **argv)
     test_bigint_range_checks();
     test_external_size_over_int_max();
     test_reference_compare();
+    test_term_funprint_error_propagation();
     test_module_type_chunk();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();

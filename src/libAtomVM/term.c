@@ -226,7 +226,11 @@ int term_funprint(PrinterFun *fun, term t, const GlobalContext *global)
             int display_separator = 0;
             while (term_is_nonempty_list(t)) {
                 if (display_separator) {
-                    ret += fun->print(fun, ",");
+                    int sep_printed = fun->print(fun, ",");
+                    if (UNLIKELY(sep_printed < 0)) {
+                        return sep_printed;
+                    }
+                    ret += sep_printed;
                 } else {
                     display_separator = 1;
                 }
@@ -515,10 +519,21 @@ int term_funprint(PrinterFun *fun, term t, const GlobalContext *global)
         const uint32_t *data = term_get_external_reference_words(t);
         // creation is not printed
         int ret = fun->print(fun, "#Ref<%" PRIu32, node_atom_index);
-        for (int i = len - 1; i >= 0; i--) {
-            ret += fun->print(fun, ".%" PRIu32, data[i]);
+        if (UNLIKELY(ret < 0)) {
+            return ret;
         }
-        ret += fun->print(fun, ">");
+        for (int i = len - 1; i >= 0; i--) {
+            int part = fun->print(fun, ".%" PRIu32, data[i]);
+            if (UNLIKELY(part < 0)) {
+                return part;
+            }
+            ret += part;
+        }
+        int end = fun->print(fun, ">");
+        if (UNLIKELY(end < 0)) {
+            return end;
+        }
+        ret += end;
         return ret;
 
     } else if (term_is_boxed_integer(t)) {
