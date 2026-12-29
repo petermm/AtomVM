@@ -101,7 +101,11 @@ fn emscripten_load_rejects_corrupt_modules(case: ModuleTableCase) {
 #[ephyra::test(gen = module_table_cases())]
 fn emscripten_startup_fails_without_a_start_module(case: ModuleTableCase) {
     let beam = encode_module_table_case(&case);
-    assert_eq!(run_main(Source::Local(&beam), "beam"), EXIT_FAILURE);
+    let fds_before = count_open_fds();
+    for source in [Source::Local(&beam), Source::Download(&beam)] {
+        assert_eq!(run_main(source, "beam"), EXIT_FAILURE, "case={case:?}");
+    }
+    assert_eq!(count_open_fds(), fds_before, "FD leaked in startup without start/0");
 }
 
 /// The label is only found to be invalid after the atoms were added.
@@ -117,6 +121,14 @@ fn emscripten_failed_load_of_download_keeps_atoms_valid() {
     let case = small_case(Some(ModuleCorruption::CodeLabel { entry: 0, value: 2 }));
     let beam = encode_module_table_case(&case);
     assert!(!load_module(Source::Download(&beam), &case.atoms));
+}
+
+fn count_open_fds() -> usize {
+    #[cfg(target_os = "macos")]
+    let dir = "/dev/fd";
+    #[cfg(not(target_os = "macos"))]
+    let dir = "/proc/self/fd";
+    std::fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
 }
 
 #[test]
