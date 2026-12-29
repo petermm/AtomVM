@@ -989,7 +989,8 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                                 || temp_stack_push(&temp_stack, other_arity) != TempStackOk
                                 || temp_stack_push(&temp_stack, function_atom) != TempStackOk
                                 || temp_stack_push(&temp_stack, other_function_atom) != TempStackOk) {
-                                return TermCompareMemoryAllocFail;
+                                result = TermCompareMemoryAllocFail;
+                                goto unequal;
                             }
 
                             t = module_atom;
@@ -1039,7 +1040,8 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                                 for (uint32_t i = num_freeze - 1; i >= 1; i--) {
                                     if (temp_stack_push(&temp_stack, local_fun.freeze[i]) != TempStackOk
                                         || temp_stack_push(&temp_stack, other_local_fun.freeze[i]) != TempStackOk) {
-                                        return TermCompareMemoryAllocFail;
+                                        result = TermCompareMemoryAllocFail;
+                                        goto unequal;
                                     }
                                 }
 
@@ -1065,10 +1067,12 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                         term t_tail = term_get_list_tail(t);
                         term other_tail = term_get_list_tail(other);
                         if (UNLIKELY(temp_stack_push(&temp_stack, t_tail) != TempStackOk)) {
-                            return TermCompareMemoryAllocFail;
+                            result = TermCompareMemoryAllocFail;
+                            goto unequal;
                         }
                         if (UNLIKELY(temp_stack_push(&temp_stack, other_tail) != TempStackOk)) {
-                            return TermCompareMemoryAllocFail;
+                            result = TermCompareMemoryAllocFail;
+                            goto unequal;
                         }
                         t = term_get_list_head(t);
                         other = term_get_list_head(other);
@@ -1087,11 +1091,13 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                             for (int i = tuple_size - 1; i >= 1; i--) {
                                 if (UNLIKELY(temp_stack_push(&temp_stack, term_get_tuple_element(t, i))
                                         != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                                 if (UNLIKELY(temp_stack_push(&temp_stack, term_get_tuple_element(other, i))
                                         != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                             }
                             t = term_get_tuple_element(t, 0);
@@ -1217,34 +1223,41 @@ TermCompareResult term_compare(term t, term other, TermCompareOpts opts, GlobalC
                             for (int i = t_size - 1; i >= 0; i--) {
                                 if (UNLIKELY(temp_stack_push(&temp_stack, term_get_map_value(t, i))
                                         != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                                 if (UNLIKELY(temp_stack_push(&temp_stack, term_get_map_value(other, i))
                                         != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                             }
                             for (int i = t_size - 1; i >= 1; i--) {
                                 if (UNLIKELY(
                                         temp_stack_push(&temp_stack, END_MAP_KEY) != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                                 if (UNLIKELY(
                                         temp_stack_push(&temp_stack, term_get_map_key(t, i)) != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                                 if (UNLIKELY(temp_stack_push(&temp_stack, term_get_map_key(other, i))
                                         != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                                 if (UNLIKELY(
                                         temp_stack_push(&temp_stack, BEGIN_MAP_KEY) != TempStackOk)) {
-                                    return TermCompareMemoryAllocFail;
+                                    result = TermCompareMemoryAllocFail;
+                                    goto unequal;
                                 }
                             }
                             map_key_nesting++;
                             if (UNLIKELY(temp_stack_push(&temp_stack, END_MAP_KEY) != TempStackOk)) {
-                                return TermCompareMemoryAllocFail;
+                                result = TermCompareMemoryAllocFail;
+                                goto unequal;
                             }
                             t = term_get_map_key(t, 0);
                             other = term_get_map_key(other, 0);
