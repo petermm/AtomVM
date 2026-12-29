@@ -5643,8 +5643,14 @@ static term nif_erlang_monitor(Context *ctx, int argc, term argv[])
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
-    mailbox_send_monitor_signal(target, MonitorSignal, other_monitor);
+    bool sent = mailbox_send_monitor_signal(target, MonitorSignal, other_monitor);
     globalcontext_get_process_unlock(ctx->global, target);
+    if (UNLIKELY(!sent)) {
+        monitor_destroy(alias_monitor);
+        monitor_destroy(self_monitor);
+        monitor_destroy(other_monitor);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
 
     context_add_monitor(ctx, self_monitor);
     if (is_alias) {
@@ -5746,13 +5752,21 @@ static term nif_erlang_link(Context *ctx, int argc, term argv[])
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
 
+        MailboxMessage *signal = mailbox_create_monitor_signal(MonitorSignal, other_link);
+        if (IS_NULL_PTR(signal)) {
+            monitor_destroy(self_link);
+            monitor_destroy(other_link);
+            globalcontext_get_process_unlock(ctx->global, target);
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         if (UNLIKELY(!context_add_monitor(ctx, self_link) && !context_reactivate_link(ctx, target_pid))) {
             globalcontext_get_process_unlock(ctx->global, target);
+            mailbox_message_dispose(signal, &ctx->heap);
             monitor_destroy(other_link);
             return TRUE_ATOM;
         }
 
-        mailbox_send_monitor_signal(target, MonitorSignal, other_link);
+        mailbox_post_message(target, signal);
         globalcontext_get_process_unlock(ctx->global, target);
 
         return TRUE_ATOM;

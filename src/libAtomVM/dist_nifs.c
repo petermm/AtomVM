@@ -653,8 +653,12 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
 
             Context *target = is_previous_instance ? NULL : globalcontext_get_process_lock(ctx->global, term_to_local_process_id(to_pid));
             if (LIKELY(target)) {
-                mailbox_send_monitor_signal(target, MonitorSignal, remote_link);
+                bool sent = mailbox_send_monitor_signal(target, MonitorSignal, remote_link);
                 globalcontext_get_process_unlock(ctx->global, target);
+                if (UNLIKELY(!sent)) {
+                    monitor_destroy(remote_link);
+                    RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+                }
             } else {
                 dist_enqueue_exit_message(to_pid, link, NOPROC_ATOM, conn_obj, ctx->global);
                 monitor_destroy(remote_link);

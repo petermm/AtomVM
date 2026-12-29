@@ -169,6 +169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a VM abort (`context_monitors_handle_terminate: Assertion 'target != NULL'`) when a
   crashed process was monitored by a process terminating at the same time: printing the crash
   report could drop or reorder signals still pending in the mailbox
+- Fixed a memory leak and incomplete links and monitors when the VM ran out of memory
+  allocating a monitor signal
 - Fixed `process_info/2` counting messages that an inactive alias drops in the
   `message_queue_len` of the calling process
 - Fixed `process_info/2` returning information about a process that already received an exit

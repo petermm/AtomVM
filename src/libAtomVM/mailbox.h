@@ -342,14 +342,12 @@ void mailbox_send_ref_signal(Context *c, enum MessageType type, uint64_t ref_tic
  */
 void mailbox_send_immediate_ref_signal(Context *c, enum MessageType type, term immediate, uint64_t ref_ticks);
 
-/**
- * @brief Sends a ref immediate signal to a certain mailbox.
- *
- * @param c the process context.
- * @param type the type of the signal
- * @param monitor the monitor
- */
-void mailbox_send_monitor_signal(Context *c, enum MessageType type, struct Monitor *monitor);
+/** Create the signal before publishing the other half of a link or monitor.
+ * On allocation failure the caller still owns the monitor. */
+MailboxMessage *mailbox_create_monitor_signal(enum MessageType type, struct Monitor *monitor);
+
+/** Transfers ownership of monitor to the receiver only on success. */
+bool mailbox_send_monitor_signal(Context *c, enum MessageType type, struct Monitor *monitor);
 
 /**
  * @brief Sends an empty body signal to a certain mailbox.

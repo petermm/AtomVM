@@ -284,7 +284,7 @@ MailboxMessage *mailbox_message_create_from_term(enum MessageType type, term t)
 Message *mailbox_message_create_normal_message_from_term(term t)
 {
     MailboxMessage *message = mailbox_message_create_from_term(NormalMessage, t);
-    return CONTAINER_OF(message, Message, base);
+    return IS_NULL_PTR(message) ? NULL : CONTAINER_OF(message, Message, base);
 }
 
 void mailbox_send(Context *c, term t)
@@ -365,18 +365,25 @@ void mailbox_send_immediate_ref_signal(Context *c, enum MessageType type, term i
     mailbox_post_message(c, &immediate_ref_signal->base);
 }
 
-void mailbox_send_monitor_signal(Context *c, enum MessageType type, struct Monitor *monitor)
+MailboxMessage *mailbox_create_monitor_signal(enum MessageType type, struct Monitor *monitor)
 {
     struct MonitorPointerSignal *monitor_signal = malloc(sizeof(struct MonitorPointerSignal));
     if (IS_NULL_PTR(monitor_signal)) {
-        // FIXME this function returns void, so the caller is not told the allocation failed
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        return;
+        return NULL;
     }
     monitor_signal->base.type = type;
     monitor_signal->monitor = monitor;
+    return &monitor_signal->base;
+}
 
-    mailbox_post_message(c, &monitor_signal->base);
+bool mailbox_send_monitor_signal(Context *c, enum MessageType type, struct Monitor *monitor)
+{
+    MailboxMessage *signal = mailbox_create_monitor_signal(type, monitor);
+    if (IS_NULL_PTR(signal)) {
+        return false;
+    }
+    mailbox_post_message(c, signal);
+    return true;
 }
 
 void mailbox_send_empty_body_signal(Context *c, enum MessageType type)

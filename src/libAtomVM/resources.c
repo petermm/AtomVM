@@ -519,10 +519,18 @@ int enif_monitor_process(ErlNifEnv *env, void *obj, const ErlNifPid *target_pid,
         globalcontext_get_process_unlock(env->global, target);
         return -1;
     }
+    MailboxMessage *signal = mailbox_create_monitor_signal(MonitorSignal, monitor);
+    if (IS_NULL_PTR(signal)) {
+        synclist_unlock(&resource_type->monitors);
+        globalcontext_get_process_unlock(env->global, target);
+        monitor_destroy(monitor);
+        free(resource_monitor);
+        return -1;
+    }
     list_append(monitor_list, &resource_monitor->resource_list_head);
     refc_binary_add_refcount(resource, REFC_MONITOR_INC);
     synclist_unlock(&resource_type->monitors);
-    mailbox_send_monitor_signal(target, MonitorSignal, monitor);
+    mailbox_post_message(target, signal);
     globalcontext_get_process_unlock(env->global, target);
 
     if (mon) {
