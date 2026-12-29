@@ -22,10 +22,34 @@
 -export([start/0]).
 
 start() ->
+    ok = test_edges(),
     TestScore = times((fun() -> do_test() end), 10, 0),
     if
         TestScore >= 9 -> 1;
         true -> 0
+    end.
+
+test_edges() ->
+    64 = byte_size(crypto:strong_rand_bytes(64)),
+    badarg =
+        try crypto:strong_rand_bytes(-1) of
+            _ -> unexpected
+        catch
+            error:badarg -> badarg
+        end,
+    case {erlang:system_info(machine), erlang:system_info(wordsize)} of
+        {"ATOM", 8} ->
+            TooLarge = 1 bsl 58,
+            out_of_memory =
+                try crypto:strong_rand_bytes(TooLarge) of
+                    _ -> unexpected
+                catch
+                    error:out_of_memory -> out_of_memory
+                end,
+            4 = byte_size(crypto:strong_rand_bytes(4)),
+            ok;
+        _ ->
+            ok
     end.
 
 do_test() ->

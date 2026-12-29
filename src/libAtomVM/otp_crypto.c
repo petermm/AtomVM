@@ -1812,7 +1812,9 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
     size_t data_len;
     iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -3374,6 +3376,10 @@ term nif_crypto_strong_rand_bytes(Context *ctx, int argc, term argv[])
     }
 
     term out_bin = term_create_uninitialized_binary(out_len, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(out_bin))) {
+        sys_mbedtls_ctr_drbg_context_unlock(ctx->global);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     unsigned char *out = (unsigned char *) term_binary_data(out_bin);
 
     int err = mbedtls_ctr_drbg_random(rnd_ctx, out, out_len);

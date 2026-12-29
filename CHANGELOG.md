@@ -485,6 +485,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `enif_demonitor_process` removing another resource's monitor when called with a different resource of the same type
 - Fixed a use-after-free in `ssl` when a socket resource passed to `ssl:nif_set_bio/2` was garbage collected before the SSL context
 - Fixed `atomvm:posix_seek/3` treating a successful `-1` offset on `/dev/null` on macOS as an error with stale `errno`
+- Fixed `crypto:strong_rand_bytes/1` dereferencing an invalid term and leaving the CTR_DRBG lock held on allocation failure, and propagated `out_of_memory` from `crypto:mac/4`
 
 ## [0.7.0-beta.0] - 2026-09-28
 
