@@ -799,6 +799,15 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_sizeof_message() -> usize;
+        pub fn avm_shim_mailbox_ext_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_mailbox_oom_sweep_run() -> bool;
         pub fn avm_shim_term_reuse_binary_run(
             input: *const u8,
             input_len: usize,
@@ -23757,6 +23766,184 @@ pub fn ets_two_proc_cases() -> impl Gen<Value = EtsTwoProcCase> {
         EtsTwoProcCase { ops }
     })
     .with_shrink(shrink_ets_two_proc_case)
+}
+
+// --- mailbox_ext_cases ---
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum MailboxExtOp {
+    Send(CompareTerm),
+    CreateAlias { alias_type: u8 },
+    Unalias { slot: u8 },
+    SendAlias { slot: u8, term: CompareTerm },
+    SendMonitorDown { slot: u8 },
+    Process,
+    Take,
+    Next,
+    Reset,
+    Peek,
+    Size,
+    Len,
+    NormalLen,
+    Collect,
+    RefcStats,
+    Crashdump,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MailboxExtCase {
+    pub ops: Vec<MailboxExtOp>,
+}
+
+pub fn encode_mailbox_ext_ops(case: &MailboxExtCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            MailboxExtOp::Send(t) => {
+                out.push(0);
+                out.extend_from_slice(&encode_compare_desc(t));
+            }
+            MailboxExtOp::CreateAlias { alias_type } => {
+                out.push(1);
+                out.push(*alias_type);
+            }
+            MailboxExtOp::Unalias { slot } => {
+                out.push(2);
+                out.push(*slot);
+            }
+            MailboxExtOp::SendAlias { slot, term } => {
+                out.push(3);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(term));
+            }
+            MailboxExtOp::SendMonitorDown { slot } => {
+                out.push(4);
+                out.push(*slot);
+            }
+            MailboxExtOp::Process => out.push(5),
+            MailboxExtOp::Take => out.push(6),
+            MailboxExtOp::Next => out.push(7),
+            MailboxExtOp::Reset => out.push(8),
+            MailboxExtOp::Peek => out.push(9),
+            MailboxExtOp::Size => out.push(10),
+            MailboxExtOp::Len => out.push(11),
+            MailboxExtOp::NormalLen => out.push(12),
+            MailboxExtOp::Collect => out.push(13),
+            MailboxExtOp::RefcStats => out.push(14),
+            MailboxExtOp::Crashdump => out.push(15),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn mailbox_ext_case_support(case: &MailboxExtCase) -> bool {
+    if case.ops.len() > 40 {
+        return false;
+    }
+    let mut aliases = 0usize;
+    for op in &case.ops {
+        match op {
+            MailboxExtOp::CreateAlias { alias_type } => {
+                if *alias_type > 2 || aliases >= 8 {
+                    return false;
+                }
+                aliases += 1;
+            }
+            MailboxExtOp::Unalias { slot } => {
+                if (*slot as usize) >= aliases {
+                    return false;
+                }
+            }
+            MailboxExtOp::SendAlias { slot, .. } | MailboxExtOp::SendMonitorDown { slot } => {
+                if *slot != 0xFF && (*slot as usize) >= aliases {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn mailbox_ext_case_metrics(case: &MailboxExtCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_mailbox_ext_case(case: &MailboxExtCase) -> Vec<MailboxExtCase> {
+    let mut out = Vec::new();
+    if !case.ops.is_empty() {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+fn gen_mbox_term(g: &mut Source) -> CompareTerm {
+    match g.index(5) {
+        0 => CompareTerm::Int(g.int(-10i64..=10)),
+        1 => CompareTerm::Atom(b"m".to_vec()),
+        2 => CompareTerm::Binary(vec![g.int(1u8..=250); 72]),
+        3 => CompareTerm::Tuple(vec![CompareTerm::Atom(b"t".to_vec()), CompareTerm::Int(g.int(0i64..=9))]),
+        _ => CompareTerm::List(vec![CompareTerm::Int(1)], Box::new(CompareTerm::Nil)),
+    }
+}
+
+#[ephyra::generator(mailbox_ext_case_support, metrics = mailbox_ext_case_metrics)]
+pub fn mailbox_ext_cases() -> impl Gen<Value = MailboxExtCase> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=32);
+        let mut ops = Vec::with_capacity(n);
+        let mut aliases = 0usize;
+        for _ in 0..n {
+            let op = match g.index(16) {
+                0 | 1 => MailboxExtOp::Send(gen_mbox_term(g)),
+                2 if aliases < 8 => {
+                    aliases += 1;
+                    MailboxExtOp::CreateAlias {
+                        alias_type: g.int(0u8..=2),
+                    }
+                }
+                3 if aliases > 0 => MailboxExtOp::Unalias {
+                    slot: g.index(aliases) as u8,
+                },
+                4 | 5 => MailboxExtOp::SendAlias {
+                    slot: if aliases == 0 || g.bool_with(0.2) {
+                        0xFF
+                    } else {
+                        g.index(aliases) as u8
+                    },
+                    term: gen_mbox_term(g),
+                },
+                6 => MailboxExtOp::SendMonitorDown {
+                    slot: if aliases == 0 || g.bool_with(0.2) {
+                        0xFF
+                    } else {
+                        g.index(aliases) as u8
+                    },
+                },
+                7 => MailboxExtOp::Process,
+                8 => MailboxExtOp::Take,
+                9 => MailboxExtOp::Next,
+                10 => MailboxExtOp::Reset,
+                11 => MailboxExtOp::Peek,
+                12 => MailboxExtOp::Size,
+                13 => MailboxExtOp::Len,
+                14 => MailboxExtOp::NormalLen,
+                _ => match g.index(3) {
+                    0 => MailboxExtOp::Collect,
+                    1 => MailboxExtOp::RefcStats,
+                    _ => MailboxExtOp::Crashdump,
+                },
+            };
+            ops.push(op);
+        }
+        MailboxExtCase { ops }
+    })
+    .with_shrink(shrink_mailbox_ext_case)
 }
 
 // --- spawn4_oom_cases ---

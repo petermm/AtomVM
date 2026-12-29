@@ -490,14 +490,24 @@ fn mailbox_fifo_order_and_cursor() {
     };
     let results = run_ops(&case);
     // FIFO: process restores send order despite the LIFO outer list.
+    assert_eq!(results[0], MailboxResult::Unit);
+    assert_eq!(results[1], MailboxResult::Unit);
+    assert_eq!(results[2], MailboxResult::Byte(1));
     assert_eq!(results[3], MailboxResult::Peeked(true, one.clone()));
+    assert_eq!(results[4], MailboxResult::Unit);
     assert_eq!(results[5], MailboxResult::Peeked(true, two.clone()));
+    assert_eq!(results[6], MailboxResult::Unit);
+    assert_eq!(results[7], MailboxResult::Byte(1));
     // After processing the third message the cursor stays on two.
     assert_eq!(results[8], MailboxResult::Peeked(true, two.clone()));
     // Remove at cursor resets to the head.
+    assert_eq!(results[9], MailboxResult::Unit);
     assert_eq!(results[10], MailboxResult::Peeked(true, one.clone()));
+    assert_eq!(results[11], MailboxResult::Unit);
     assert_eq!(results[12], MailboxResult::Peeked(true, one.clone()));
     assert_eq!(results[13], MailboxResult::Count(2));
+    assert_eq!(results[14], MailboxResult::Unit);
+    assert_eq!(results[15], MailboxResult::Unit);
     assert_eq!(results[16], MailboxResult::Byte(0));
     assert_eq!(results[17], MailboxResult::Peeked(false, CompareTerm::Nil));
 }
@@ -517,11 +527,16 @@ fn mailbox_process_appends_when_cursor_exhausted() {
         ],
     };
     let results = run_ops(&case);
+    assert_eq!(results[0], MailboxResult::Unit);
+    assert_eq!(results[1], MailboxResult::Byte(1));
+    assert_eq!(results[2], MailboxResult::Unit);
     assert_eq!(
         results[3],
         MailboxResult::Byte(0),
         "cursor past the only message"
     );
+    assert_eq!(results[4], MailboxResult::Unit);
+    assert_eq!(results[5], MailboxResult::Byte(1));
     // Processing more mail while exhausted moves the cursor to the new mail.
     assert_eq!(results[6], MailboxResult::Peeked(true, CompareTerm::Int(2)));
     assert_eq!(results[7], MailboxResult::Count(2));
@@ -565,6 +580,10 @@ fn mailbox_detaches_requeues_and_orders_signals() {
         ],
     };
     let results = run_ops(&case);
+    assert_eq!(results[0], MailboxResult::Unit);
+    assert_eq!(results[1], MailboxResult::Unit);
+    assert_eq!(results[2], MailboxResult::Unit);
+    assert_eq!(results[3], MailboxResult::Unit);
     assert_eq!(results[4], MailboxResult::Count(4));
     assert_eq!(results[5], MailboxResult::Count(1));
     assert_eq!(results[6], MailboxResult::Byte(0));
@@ -577,6 +596,8 @@ fn mailbox_detaches_requeues_and_orders_signals() {
             signal_trap.clone()
         ])
     );
+    assert_eq!(results[8], MailboxResult::Unit);
+    assert_eq!(results[9], MailboxResult::Unit);
     // Requeue clears the detached list; the next process received the old
     // signals before the newer signal, and left the normal message behind.
     assert_eq!(results[10], MailboxResult::Pending(Vec::new()));
@@ -616,11 +637,15 @@ fn mailbox_alias_signal_counts_as_queued_normal_until_detached() {
         ],
     };
     let results = run_ops(&case);
+    assert_eq!(results[0], MailboxResult::Unit);
+    assert_eq!(results[1], MailboxResult::Unit);
     assert_eq!(results[2], MailboxResult::Count(2));
     assert_eq!(results[3], MailboxResult::Count(2));
+    assert_eq!(results[4], MailboxResult::Byte(0));
     assert_eq!(results[5], MailboxResult::Count(1));
     assert_eq!(results[6], MailboxResult::Count(1));
     assert_eq!(results[7], MailboxResult::Pending(vec![alias]));
+    assert_eq!(results[8], MailboxResult::Unit);
     assert_eq!(results[9], MailboxResult::Count(2));
     assert_eq!(results[10], MailboxResult::Count(2));
 }
@@ -645,7 +670,7 @@ fn mailbox_refc_cleanup_on_disposal_and_gc() {
             MailboxOp::RefcStats,
             MailboxOp::Collect,
             MailboxOp::RefcStats,
-            MailboxOp::SendSignal(refc_signal),
+            MailboxOp::SendSignal(refc_signal.clone()),
             MailboxOp::Process,
             MailboxOp::Pending,
             MailboxOp::DisposePendingUnsent,
@@ -653,12 +678,20 @@ fn mailbox_refc_cleanup_on_disposal_and_gc() {
         ],
     };
     let results = run_ops(&case);
+    assert_eq!(results[0], MailboxResult::Unit);
     // One source term plus one mailbox copy.
     assert_eq!(results[1], MailboxResult::Refc(1, 2, 80));
+    assert_eq!(results[2], MailboxResult::Byte(1));
     // Processing/removing to the heap keeps the copy alive until GC.
     assert_eq!(results[3], MailboxResult::Refc(1, 2, 80));
+    assert_eq!(results[4], MailboxResult::Unit);
     assert_eq!(results[5], MailboxResult::Refc(1, 2, 80));
+    assert_eq!(results[6], MailboxResult::Unit);
     assert_eq!(results[7], MailboxResult::Refc(1, 1, 80));
+    assert_eq!(results[8], MailboxResult::Unit);
+    assert_eq!(results[9], MailboxResult::Byte(0));
+    assert_eq!(results[10], MailboxResult::Pending(vec![refc_signal]));
+    assert_eq!(results[11], MailboxResult::Unit);
     // The term signal copy is swept immediately by unsent disposal.
     assert_eq!(results[12], MailboxResult::Refc(2, 2, 160));
 }
@@ -702,4 +735,271 @@ fn mailbox_signal_allocation_failure() {
 #[test]
 fn mailbox_concurrent_enqueue_is_atomic() {
     assert!(unsafe { ffi::avm_shim_mailbox_concurrent_enqueue_run() });
+}
+
+#[derive(Clone)]
+struct ExtMsg {
+    stored_term: CompareTerm,
+    payload: CompareTerm,
+    is_alias_signal: bool,
+    alias_ticks: u64,
+    is_down_signal: bool,
+}
+
+fn empty_tuple_savings_mbox(term: &CompareTerm) -> u64 {
+    match term {
+        CompareTerm::Tuple(items) => {
+            if items.is_empty() {
+                1
+            } else {
+                items.iter().map(empty_tuple_savings_mbox).sum()
+            }
+        }
+        CompareTerm::List(heads, tail) => {
+            heads.iter().map(empty_tuple_savings_mbox).sum::<u64>()
+                + empty_tuple_savings_mbox(tail)
+        }
+        CompareTerm::Map(entries) => {
+            let ek = if entries.is_empty() { 1 } else { 0 };
+            ek + entries
+                .iter()
+                .map(|(k, v)| empty_tuple_savings_mbox(k) + empty_tuple_savings_mbox(v))
+                .sum::<u64>()
+        }
+        _ => 0,
+    }
+}
+
+fn ext_msg_size_units(msg: &ExtMsg, sizeof_msg: u64, term_bytes: usize) -> u64 {
+    let est = atomvm_ephyra::compare_term_heap_words(&msg.stored_term, term_bytes)
+        - empty_tuple_savings_mbox(&msg.stored_term);
+    // mailbox_size computes: sizeof(Message) + (heap_end - storage), where
+    // heap_end - storage = STORAGE_HEAP_START_INDEX(1) + est.
+    sizeof_msg + 1 + est
+}
+
+#[ephyra::test(gen = atomvm_ephyra::mailbox_ext_cases())]
+fn mailbox_aliases_take_size_and_crashdump_match_model(case: atomvm_ephyra::MailboxExtCase) {
+    use atomvm_ephyra::MailboxExtOp;
+    let encoded = atomvm_ephyra::encode_mailbox_ext_ops(&case);
+    let mut out = vec![0u8; 1 << 18];
+    let mut out_len = 0usize;
+    assert!(
+        unsafe {
+            ffi::avm_shim_mailbox_ext_run(
+                encoded.as_ptr(),
+                encoded.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        },
+        "mailbox_ext shim failed: {case:?}"
+    );
+    out.truncate(out_len);
+
+    let term_bytes = std::mem::size_of::<usize>();
+    let sizeof_msg = unsafe { ffi::avm_shim_sizeof_message() } as u64;
+    let mut aliases: Vec<(u64, u8, bool)> = Vec::new(); // (ticks, alias_type, active)
+    let mut outer: Vec<ExtMsg> = Vec::new();
+    let mut inner: Vec<ExtMsg> = Vec::new();
+    let mut cursor: Option<usize> = None;
+    let mut ctx_heap_refc: u64 = 0;
+    let mut pos = 0usize;
+
+    let active_alias_count = |aliases: &[(u64, u8, bool)]| aliases.iter().filter(|a| a.2).count();
+
+    for (step, op) in case.ops.iter().enumerate() {
+        match op {
+            MailboxExtOp::Send(t) => {
+                outer.push(ExtMsg {
+                    stored_term: t.clone(),
+                    payload: t.clone(),
+                    is_alias_signal: false,
+                    alias_ticks: 0,
+                    is_down_signal: false,
+                });
+            }
+            MailboxExtOp::CreateAlias { alias_type } => {
+                let ticks = read_u64(&out, &mut pos);
+                aliases.push((ticks, *alias_type, true));
+            }
+            MailboxExtOp::Unalias { slot } => {
+                aliases[*slot as usize].2 = false;
+            }
+            MailboxExtOp::SendAlias { slot, term } => {
+                let ticks = if *slot == 0xFF {
+                    0xBEEF
+                } else {
+                    aliases[*slot as usize].0
+                };
+                outer.push(ExtMsg {
+                    stored_term: CompareTerm::Tuple(vec![CompareTerm::Ref(ticks), term.clone()]),
+                    payload: term.clone(),
+                    is_alias_signal: true,
+                    alias_ticks: ticks,
+                    is_down_signal: false,
+                });
+            }
+            MailboxExtOp::SendMonitorDown { slot } => {
+                let ticks = if *slot == 0xFF {
+                    0xBEEF
+                } else {
+                    aliases[*slot as usize].0
+                };
+                outer.push(ExtMsg {
+                    stored_term: CompareTerm::Nil,
+                    payload: CompareTerm::Nil,
+                    is_alias_signal: false,
+                    alias_ticks: ticks,
+                    is_down_signal: true,
+                });
+            }
+            MailboxExtOp::Process => {
+                let actual_sigs = read_u64(&out, &mut pos);
+                let mut normals = Vec::new();
+                let mut exp_sigs = 0u64;
+                if active_alias_count(&aliases) == 0 {
+                    for msg in outer.drain(..) {
+                        if msg.is_alias_signal {
+                            // disposed unsent
+                        } else if msg.is_down_signal {
+                            exp_sigs += 1;
+                        } else {
+                            normals.push(msg);
+                        }
+                    }
+                } else {
+                    for msg in outer.drain(..) {
+                        if msg.is_alias_signal {
+                            if let Some(a) = aliases.iter_mut().find(|a| a.0 == msg.alias_ticks && a.2) {
+                                let atype = a.1;
+                                if atype == 2 {
+                                    // ReplyDemonitor deactivates alias immediately
+                                    a.2 = false;
+                                }
+                                normals.push(ExtMsg {
+                                    is_alias_signal: false,
+                                    ..msg
+                                });
+                            }
+                        } else if msg.is_down_signal {
+                            if let Some(a) = aliases.iter_mut().find(|a| a.0 == msg.alias_ticks && a.2) {
+                                if a.1 != 0 {
+                                    a.2 = false;
+                                }
+                            }
+                            exp_sigs += 1;
+                        } else {
+                            normals.push(msg);
+                        }
+                    }
+                }
+                if !normals.is_empty() {
+                    if cursor.is_none() {
+                        cursor = Some(inner.len());
+                    }
+                    inner.extend(normals);
+                }
+                assert_eq!(actual_sigs, exp_sigs, "process step={step} case={case:?}");
+            }
+            MailboxExtOp::Take => {
+                let has = read_u8(&out, &mut pos) != 0;
+                let term = read_desc(&out, &mut pos);
+                if let Some(i) = cursor {
+                    let removed = inner.remove(i);
+                    ctx_heap_refc += term_refs(&removed.stored_term, term_bytes);
+                    cursor = (!inner.is_empty()).then_some(0);
+                    assert!(has, "take step={step}");
+                    assert!(
+                        exact_equal(&term, &removed.payload),
+                        "take step={step} actual={term:?} expected={:?}",
+                        removed.payload
+                    );
+                } else {
+                    assert!(!has, "take step={step}");
+                    assert_eq!(term, CompareTerm::Nil, "take step={step}");
+                }
+            }
+            MailboxExtOp::Next => {
+                if let Some(i) = cursor {
+                    let next = i + 1;
+                    cursor = (next < inner.len()).then_some(next);
+                }
+            }
+            MailboxExtOp::Reset => {
+                cursor = (!inner.is_empty()).then_some(0);
+            }
+            MailboxExtOp::Peek => {
+                let has = read_u8(&out, &mut pos) != 0;
+                let term = read_desc(&out, &mut pos);
+                if let Some(i) = cursor {
+                    assert!(has, "peek step={step}");
+                    assert!(exact_equal(&term, &inner[i].payload), "peek step={step}");
+                } else {
+                    assert!(!has, "peek step={step}");
+                    assert_eq!(term, CompareTerm::Nil, "peek step={step}");
+                }
+            }
+            MailboxExtOp::Size => {
+                let actual = read_u64(&out, &mut pos);
+                let exp: u64 = outer
+                    .iter()
+                    .filter(|m| !m.is_alias_signal && !m.is_down_signal)
+                    .chain(inner.iter())
+                    .map(|m| ext_msg_size_units(m, sizeof_msg, term_bytes))
+                    .sum();
+                assert_eq!(actual, exp, "size step={step} case={case:?}");
+            }
+            MailboxExtOp::Len => {
+                let actual = read_u64(&out, &mut pos);
+                assert_eq!(actual, (outer.len() + inner.len()) as u64, "len step={step}");
+            }
+            MailboxExtOp::NormalLen => {
+                let actual = read_u64(&out, &mut pos);
+                let exp = outer.iter().filter(|m| !m.is_down_signal).count() + inner.len();
+                assert_eq!(actual, exp as u64, "normal_len step={step}");
+            }
+            MailboxExtOp::Collect => {
+                ctx_heap_refc = 0;
+            }
+            MailboxExtOp::RefcStats => {
+                let actual = read_u64(&out, &mut pos);
+                let exp: u64 = outer
+                    .iter()
+                    .chain(inner.iter())
+                    .filter(|m| !m.is_down_signal)
+                    .map(|m| term_refs(&m.stored_term, term_bytes))
+                    .sum::<u64>()
+                    + ctx_heap_refc;
+                assert_eq!(actual, exp, "refc_stats step={step} case={case:?}");
+            }
+            MailboxExtOp::Crashdump => {
+                let wrote = read_u8(&out, &mut pos) != 0;
+                let mut kept = Vec::new();
+                let mut normals = Vec::new();
+                for m in outer.drain(..) {
+                    if !m.is_alias_signal && !m.is_down_signal {
+                        normals.push(m);
+                    } else {
+                        kept.push(m);
+                    }
+                }
+                outer = kept;
+                if !normals.is_empty() {
+                    if cursor.is_none() {
+                        cursor = Some(inner.len());
+                    }
+                    inner.extend(normals);
+                }
+                assert_eq!(wrote, !inner.is_empty(), "crashdump step={step} case={case:?}");
+            }
+        }
+    }
+    assert_eq!(pos, out.len());
+}
+
+#[test]
+fn mailbox_oom_sweep_compound_and_refc_terms() {
+    assert!(unsafe { ffi::avm_shim_mailbox_oom_sweep_run() });
 }

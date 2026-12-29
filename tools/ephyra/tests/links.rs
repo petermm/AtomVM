@@ -43,25 +43,32 @@ enum Message {
     Payload(u8),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum OpResult {
     False,
     True,
-    Raised,
+    Raise { class: Vec<u8>, reason: Vec<u8> },
+    Trapped,
     /// The process is dead, or the ref is not one of its refs.
     NotApplicable,
     /// Until the process handles the answer to `process_info/2`.
     Waiting,
 }
 
+fn raise_error(reason: &[u8]) -> OpResult {
+    OpResult::Raise {
+        class: b"error".to_vec(),
+        reason: reason.to_vec(),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Info {
     Links(Vec<u8>),
-    MonitoredBy(Vec<u8>),
+    MonitoredBy(Vec<u8>, (u8, u8)),
     TrapExit(bool),
-    /// Minimum and maximum. AtomVM also counts messages that arrived with the
-    /// request but after it, which OTP does not.
-    MessageQueueLen(u8, u8),
+    /// Exact message queue length observed when `process_info/2` runs.
+    MessageQueueLen(u8),
     /// Slot, or the slot count when the process is not registered.
     RegisteredName(u8),
 }
@@ -73,32 +80,11 @@ enum Answer {
     List(Vec<Info>),
 }
 
-impl Answer {
-    /// Use the actual message queue length if it is in the expected range.
-    fn accept_queue_len(&mut self, actual: &Answer) {
-        let (expected, actual) = match (self, actual) {
-            (Answer::Item(expected), Answer::Item(actual)) => {
-                (std::slice::from_mut(expected), std::slice::from_ref(actual))
-            }
-            (Answer::List(expected), Answer::List(actual)) => (&mut expected[..], &actual[..]),
-            _ => return,
-        };
-        for (expected, actual) in expected.iter_mut().zip(actual) {
-            if let (Info::MessageQueueLen(min, max), Info::MessageQueueLen(len, _)) =
-                (&expected, actual)
-            {
-                if (min..=max).contains(&len) {
-                    *expected = actual.clone();
-                }
-            }
-        }
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
 struct SlotState {
     links: Vec<u8>,
     monitored_by: Vec<u8>,
+    remote_monitored_by: (u8, u8),
     aliases: u8,
 }
 
@@ -287,16 +273,13 @@ impl Process {
         slots
     }
 
-    /// `later` is the number of messages received after the request.
-    fn info(&self, slot: u8, query: InfoQuery, later: usize) -> Answer {
+    /// `later` is the number of messages received after the request in the same batch.
+    fn info(&self, slot: u8, query: InfoQuery, later: usize, remote_bounds: (u8, u8)) -> Answer {
         let info = |item| match item {
             InfoItem::Links => Info::Links(self.active_links()),
-            InfoItem::MonitoredBy => Info::MonitoredBy(self.sorted_monitored_by()),
+            InfoItem::MonitoredBy => Info::MonitoredBy(self.sorted_monitored_by(), remote_bounds),
             InfoItem::TrapExit => Info::TrapExit(self.trap_exit),
-            InfoItem::MessageQueueLen => {
-                let len = self.messages.len();
-                Info::MessageQueueLen(len as u8, (len + later) as u8)
-            }
+            InfoItem::MessageQueueLen => Info::MessageQueueLen((self.messages.len() + later) as u8),
             InfoItem::RegisteredName => Info::RegisteredName(if self.unregistered {
                 LINKS_SLOTS
             } else {
@@ -375,6 +358,24 @@ impl Model {
             next_remote_unlink_id: 0,
             received_unlink_ids: Vec::new(),
         }
+    }
+
+    fn remote_monitor_bounds(
+        connection_state: Connection,
+        connection: u32,
+        process: &Process,
+    ) -> (u8, u8) {
+        let active = if connection_state == Connection::Up {
+            process
+                .remote_monitors
+                .iter()
+                .filter(|m| m.connection == connection)
+                .count() as u8
+        } else {
+            0
+        };
+        let total = process.remote_monitors.len() as u8;
+        (active, total)
     }
 
     fn get(&mut self, slot: u8) -> Option<&mut Process> {
@@ -494,7 +495,7 @@ impl Model {
             self.send(target, Signal::Kill { reason: KILLED });
             if target == from {
                 self.get(from).unwrap().waiting = true;
-                OpResult::Raised
+                OpResult::Trapped
             } else {
                 OpResult::True
             }
@@ -507,7 +508,7 @@ impl Model {
         } else if target == from {
             self.send(target, Signal::Kill { reason });
             self.get(from).unwrap().waiting = true;
-            OpResult::Raised
+            OpResult::Trapped
         } else if reason != NORMAL {
             self.send(target, Signal::Kill { reason });
             OpResult::True
@@ -525,13 +526,33 @@ impl Model {
     fn process_signals(&mut self, slot: u8) -> bool {
         let signals = std::mem::take(&mut self.get(slot).unwrap().inbox);
         for (i, signal) in signals.iter().enumerate() {
-            let later = signals[i + 1..].iter().filter(|signal| {
-                matches!(
-                    signal,
-                    Signal::Message(_) | Signal::AliasMessage { .. } | Signal::Send { .. }
-                )
-            });
-            if let Some(reason) = self.handle_signal(slot, signal.clone(), later.count()) {
+            let mut later = 0usize;
+            if matches!(signal, Signal::InfoRequest { .. }) {
+                let mut aliases = self.get(slot).unwrap().aliases.clone();
+                for s in &signals[i + 1..] {
+                    match s {
+                        Signal::Message(_) | Signal::Send { .. } => later += 1,
+                        Signal::AliasMessage { reference, .. } => {
+                            if let Some(&mode) = aliases.get(reference) {
+                                later += 1;
+                                if mode == MonitorAliasMode::ReplyDemonitor {
+                                    aliases.remove(reference);
+                                }
+                            }
+                        }
+                        Signal::Down { reference, .. } => {
+                            if aliases
+                                .get(reference)
+                                .is_some_and(|&m| m != MonitorAliasMode::ExplicitUnalias)
+                            {
+                                aliases.remove(reference);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(reason) = self.handle_signal(slot, signal.clone(), later) {
                 self.get(slot).unwrap().inbox = signals[i + 1..].to_vec();
                 self.exit(slot, reason, true);
                 return false;
@@ -542,6 +563,8 @@ impl Model {
 
     /// Returns the exit reason if the signal terminates the process.
     fn handle_signal(&mut self, slot: u8, signal: Signal, later: usize) -> Option<u8> {
+        let connection_state = self.connection_state;
+        let connection = self.connection;
         let process = self.processes[slot as usize].as_mut().unwrap();
         match signal {
             Signal::Message(message) => process.messages.push(message),
@@ -612,7 +635,9 @@ impl Model {
                 }
             }
             Signal::InfoRequest { from, query } => {
-                let answer = process.info(slot, query, later);
+                let remote_bounds =
+                    Self::remote_monitor_bounds(connection_state, connection, process);
+                let answer = process.info(slot, query, later, remote_bounds);
                 self.send(from, Signal::InfoAnswer(answer));
             }
             Signal::InfoAnswer(answer) => {
@@ -921,6 +946,15 @@ impl Model {
                     self.exit2(from, target, reason);
                     return Some((target, packet));
                 }
+                if let Signal::RemoteDemonitor { reference, .. } = signal {
+                    if target < LINKS_SLOTS {
+                        if let Some(process) = self.get(target) {
+                            process
+                                .remote_monitors
+                                .retain(|monitor| monitor.reference != reference);
+                        }
+                    }
+                }
                 let (reason, dead) = (NOPROC, target);
                 match (self.send(target, signal.clone()), signal) {
                     (false, Signal::Link { from, .. }) => {
@@ -1065,7 +1099,7 @@ impl Model {
                     if target >= LINKS_SLOTS {
                         process.links.remove(&target);
                     }
-                    OpResult::Raised
+                    raise_error(b"noproc")
                 } else {
                     process.links.insert(target, Link::Active);
                     process.connections.insert(target, connection);
@@ -1105,7 +1139,7 @@ impl Model {
                     // The message is lost
                     OpResult::True
                 } else {
-                    OpResult::Raised
+                    raise_error(b"noproc")
                 }
             }
             LinksOp::Exit2Remote(_, target, reason) => {
@@ -1116,8 +1150,14 @@ impl Model {
                 OpResult::True
             }
             LinksOp::TrapExit(_, flag) => {
-                self.get(slot).unwrap().trap_exit = flag;
-                OpResult::True
+                let process = self.get(slot).unwrap();
+                let prev = process.trap_exit;
+                process.trap_exit = flag;
+                if prev {
+                    OpResult::True
+                } else {
+                    OpResult::False
+                }
             }
             LinksOp::Monitor {
                 target,
@@ -1216,7 +1256,7 @@ impl Model {
                 OpResult::True
             }
             LinksOp::Exit2(_, target, reason) => self.local_exit2(slot, target, reason),
-            LinksOp::Exit2Invalid(_) => OpResult::Raised,
+            LinksOp::Exit2Invalid(_) => raise_error(b"badarg"),
             LinksOp::Unregister(_) => match self.get(slot) {
                 Some(process) if !process.unregistered => {
                     process.unregistered = true;
@@ -1231,9 +1271,13 @@ impl Model {
                     InfoQuery::Pair(first, second) => first == queue_len || second == queue_len,
                     InfoQuery::EmptyList => false,
                 };
+                let connection_state = self.connection_state;
+                let connection = self.connection;
                 let process = self.get(slot).unwrap();
                 if query == InfoQuery::EmptyList || (target == slot && !has_queue_len) {
-                    let answer = process.info(slot, query, 0);
+                    let remote_bounds =
+                        Self::remote_monitor_bounds(connection_state, connection, process);
+                    let answer = process.info(slot, query, 0, remote_bounds);
                     let alive = self.get(target).is_some();
                     self.get(slot).unwrap().answer =
                         Some(if alive { answer } else { Answer::Undefined });
@@ -1286,7 +1330,7 @@ impl Model {
                 }
                 (OpResult::True, Vec::new())
             }
-            LinksOp::ConnectDead => (OpResult::Raised, Vec::new()),
+            LinksOp::ConnectDead => (raise_error(b"badarg"), Vec::new()),
             LinksOp::AbortConnect(attempt) => (self.abort_connect(attempt), Vec::new()),
             _ => self.step(op),
         };
@@ -1303,6 +1347,11 @@ impl Model {
                 process.as_ref().map(|process| SlotState {
                     links: process.active_links(),
                     monitored_by: process.sorted_monitored_by(),
+                    remote_monitored_by: Self::remote_monitor_bounds(
+                        self.connection_state,
+                        self.connection,
+                        process,
+                    ),
                     aliases: process.aliases.len() as u8,
                 })
             })
@@ -1326,33 +1375,55 @@ fn read_links(next: &mut impl FnMut() -> u8) -> Vec<u8> {
         .collect()
 }
 
-fn read_monitored_by(next: &mut impl FnMut() -> u8) -> Vec<u8> {
+fn read_monitored_by(next: &mut impl FnMut() -> u8) -> (Vec<u8>, u8) {
     let mut slots: Vec<u8> = (0..next()).map(|_| next()).collect();
     slots.sort();
-    slots
+    let remote_count = next();
+    (slots, remote_count)
 }
 
 fn read_info(next: &mut impl FnMut() -> u8) -> Info {
     match next() {
         0 => Info::Links(read_links(next)),
-        1 => Info::MonitoredBy(read_monitored_by(next)),
-        2 => Info::TrapExit(next() != 0),
-        3 => {
-            let len = next();
-            Info::MessageQueueLen(len, len)
+        1 => {
+            let (slots, remote_count) = read_monitored_by(next);
+            Info::MonitoredBy(slots, (remote_count, remote_count))
         }
+        2 => Info::TrapExit(next() != 0),
+        3 => Info::MessageQueueLen(next()),
         _ => Info::RegisteredName(next()),
     }
 }
 
-fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
-    let mut next = || bytes.next().expect("truncated shim output");
-    let result = match next() {
+fn read_step(bytes: &mut &[u8]) -> Step {
+    let (&tag, rest) = bytes.split_first().expect("truncated shim output");
+    *bytes = rest;
+    let result = match tag {
         0 => OpResult::False,
         1 => OpResult::True,
-        2 => OpResult::Raised,
+        2 => {
+            let (class, used1) =
+                atomvm_ephyra::parse_compare_desc_prefix(bytes).expect("exception class");
+            *bytes = &bytes[used1..];
+            let (reason, used2) =
+                atomvm_ephyra::parse_compare_desc_prefix(bytes).expect("exception reason");
+            *bytes = &bytes[used2..];
+            let (atomvm_ephyra::CompareTerm::Atom(class), atomvm_ephyra::CompareTerm::Atom(reason)) =
+                (class, reason)
+            else {
+                panic!("expected atom exception class/reason");
+            };
+            OpResult::Raise { class, reason }
+        }
         3 => OpResult::NotApplicable,
-        _ => OpResult::Waiting,
+        4 => OpResult::Waiting,
+        5 => OpResult::Trapped,
+        other => panic!("unexpected links result byte {other}"),
+    };
+    let mut next = || {
+        let (&b, rest) = bytes.split_first().expect("truncated shim output");
+        *bytes = rest;
+        b
     };
     let mut messages: Vec<Message> = (0..next())
         .map(|_| match [next(), next(), next(), next()] {
@@ -1388,9 +1459,12 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
             if next() == 0 {
                 return None;
             }
+            let links = read_links(&mut next);
+            let (monitored_by, remote_monitored_by) = read_monitored_by(&mut next);
             Some(SlotState {
-                links: read_links(&mut next),
-                monitored_by: read_monitored_by(&mut next),
+                links,
+                monitored_by,
+                remote_monitored_by: (remote_monitored_by, remote_monitored_by),
                 aliases: next(),
             })
         })
@@ -1403,6 +1477,60 @@ fn read_step(bytes: &mut impl Iterator<Item = u8>) -> Step {
         slots,
         net_kernel_monitors: next(),
     }
+}
+
+fn info_matches(actual: &Info, expected: &Info) -> bool {
+    match (actual, expected) {
+        (Info::MonitoredBy(a_slots, (a, _)), Info::MonitoredBy(e_slots, (e_min, e_max))) => {
+            a_slots == e_slots && e_min <= a && a <= e_max
+        }
+        _ => actual == expected,
+    }
+}
+
+fn answer_matches(actual: &Option<Answer>, expected: &Option<Answer>) -> bool {
+    match (actual, expected) {
+        (None, None) | (Some(Answer::Undefined), Some(Answer::Undefined)) => true,
+        (Some(Answer::Item(a)), Some(Answer::Item(e))) => info_matches(a, e),
+        (Some(Answer::List(a)), Some(Answer::List(e))) => {
+            a.len() == e.len() && a.iter().zip(e).all(|(ai, ei)| info_matches(ai, ei))
+        }
+        _ => false,
+    }
+}
+
+fn slot_matches(actual: &Option<SlotState>, expected: &Option<SlotState>) -> bool {
+    match (actual, expected) {
+        (None, None) => true,
+        (Some(a), Some(e)) => {
+            let (act, _) = a.remote_monitored_by;
+            let (e_min, e_max) = e.remote_monitored_by;
+            a.links == e.links
+                && a.monitored_by == e.monitored_by
+                && e_min <= act
+                && act <= e_max
+                && a.aliases == e.aliases
+        }
+        _ => false,
+    }
+}
+
+fn assert_step_matches(actual: &Step, expected: &Step, op_index: usize, op: LinksOp, case: &LinksCase) {
+    let ok = actual.result == expected.result
+        && actual.messages == expected.messages
+        && answer_matches(&actual.answer, &expected.answer)
+        && actual.packet == expected.packet
+        && actual.slots.len() == expected.slots.len()
+        && actual
+            .slots
+            .iter()
+            .zip(&expected.slots)
+            .all(|(a, e)| slot_matches(a, e))
+        && actual.net_kernel_monitors == expected.net_kernel_monitors;
+    assert!(
+        ok,
+        "step mismatch after op {op_index} {op:?} of case={case:?}\n  left: {actual:?}\n right: {expected:?}"
+    );
 }
 
 fn check(case: &LinksCase) {
@@ -1421,15 +1549,12 @@ fn check(case: &LinksCase) {
         )
     };
     assert!(ok, "links shim failed for case={case:?}");
-    let mut bytes = out[..out_len].iter().copied();
-    for (i, (op, (mut expected, _))) in case.ops.iter().zip(steps).enumerate() {
+    let mut bytes = &out[..out_len];
+    for (i, (op, (expected, _))) in case.ops.iter().zip(steps).enumerate() {
         let actual = read_step(&mut bytes);
-        if let (Some(expected), Some(actual)) = (&mut expected.answer, &actual.answer) {
-            expected.accept_queue_len(actual);
-        }
-        assert_eq!(actual, expected, "after op {i} {op:?} of case={case:?}");
+        assert_step_matches(&actual, &expected, i, *op, case);
     }
-    assert_eq!(bytes.next(), None, "trailing bytes in shim output");
+    assert!(bytes.is_empty(), "trailing bytes in shim output");
 }
 
 #[ephyra::test(gen = links_cases())]

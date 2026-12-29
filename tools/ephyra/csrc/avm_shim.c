@@ -2538,6 +2538,32 @@ static void *avm_shim_enqueue_thread(void *raw)
     return NULL;
 }
 
+struct AvmShimProdConsArg
+{
+    Context *ctx;
+    int tid;
+    size_t count;
+    atomic_int *ready;
+    atomic_int *start;
+};
+
+static void *avm_shim_prod_cons_thread(void *raw)
+{
+    struct AvmShimProdConsArg *arg = raw;
+    atomic_fetch_add(arg->ready, 1);
+    while (!atomic_load_explicit(arg->start, memory_order_acquire)) {
+        sched_yield();
+    }
+    for (size_t i = 0; i < arg->count; i++) {
+        term payload = term_from_int((avm_int_t) (((size_t) arg->tid << 16) | i));
+        MailboxMessage *msg = mailbox_message_create_from_term(NormalMessage, payload);
+        if (msg) {
+            mailbox_post_message(arg->ctx, msg);
+        }
+    }
+    return NULL;
+}
+
 bool avm_shim_mailbox_concurrent_enqueue_run(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -2552,6 +2578,7 @@ bool avm_shim_mailbox_concurrent_enqueue_run(void)
     ctx->leader = 1;
     bool ok = true;
     const size_t total = AVM_SHIM_ENQUEUE_THREADS * AVM_SHIM_ENQUEUE_PER_THREAD;
+    // Phase 1: multi-producer enqueue-only, checking completeness + per-thread LIFO on outer_first.
     for (int round = 0; ok && round < AVM_SHIM_ENQUEUE_ROUNDS; round++) {
         struct ImmediateSignal *messages = calloc(total, sizeof(struct ImmediateSignal));
         bool *seen = calloc(total, sizeof(bool));
@@ -2561,10 +2588,13 @@ bool avm_shim_mailbox_concurrent_enqueue_run(void)
             ok = false;
             break;
         }
-        for (size_t i = 0; i < total; i++) {
-            messages[i].base.next = NULL;
-            messages[i].base.type = KillSignal;
-            messages[i].immediate = term_from_int((avm_int_t) (i + 1));
+        for (int t = 0; t < AVM_SHIM_ENQUEUE_THREADS; t++) {
+            for (size_t s = 0; s < AVM_SHIM_ENQUEUE_PER_THREAD; s++) {
+                size_t idx = (size_t) t * AVM_SHIM_ENQUEUE_PER_THREAD + s;
+                messages[idx].base.next = NULL;
+                messages[idx].base.type = KillSignal;
+                messages[idx].immediate = term_from_int((avm_int_t) (((size_t) t << 16) | s));
+            }
         }
         pthread_t threads[AVM_SHIM_ENQUEUE_THREADS];
         struct AvmShimEnqueueArg args[AVM_SHIM_ENQUEUE_THREADS];
@@ -2593,6 +2623,10 @@ bool avm_shim_mailbox_concurrent_enqueue_run(void)
             }
         }
         if (ok) {
+            size_t prev_seq[AVM_SHIM_ENQUEUE_THREADS];
+            for (int t = 0; t < AVM_SHIM_ENQUEUE_THREADS; t++) {
+                prev_seq[t] = AVM_SHIM_ENQUEUE_PER_THREAD;
+            }
             size_t count = 0;
             for (MailboxMessage *m = ctx->mailbox.outer_first; m != NULL; m = m->next) {
                 if (count >= total) {
@@ -2605,11 +2639,19 @@ bool avm_shim_mailbox_concurrent_enqueue_run(void)
                     break;
                 }
                 avm_int_t value = term_to_int(signal->immediate);
-                if (value < 1 || (size_t) value > total || seen[value - 1]) {
+                size_t tid = (size_t) (value >> 16);
+                size_t seq = (size_t) (value & 0xFFFF);
+                if (tid >= AVM_SHIM_ENQUEUE_THREADS || seq >= AVM_SHIM_ENQUEUE_PER_THREAD) {
                     ok = false;
                     break;
                 }
-                seen[value - 1] = true;
+                size_t idx = tid * AVM_SHIM_ENQUEUE_PER_THREAD + seq;
+                if (seen[idx] || seq >= prev_seq[tid]) {
+                    ok = false;
+                    break;
+                }
+                prev_seq[tid] = seq;
+                seen[idx] = true;
                 count++;
             }
             if (ok && count != total) {
@@ -2625,6 +2667,91 @@ bool avm_shim_mailbox_concurrent_enqueue_run(void)
         free(seen);
         free(messages);
     }
+
+    // Phase 2: concurrent producers + consumer draining via process_outer_list_native + take.
+    const size_t pc_per_thread = 1000;
+    const size_t pc_total = AVM_SHIM_ENQUEUE_THREADS * pc_per_thread;
+    for (int round = 0; ok && round < 2; round++) {
+        bool *seen = calloc(pc_total, sizeof(bool));
+        if (IS_NULL_PTR(seen)) {
+            ok = false;
+            break;
+        }
+        pthread_t threads[AVM_SHIM_ENQUEUE_THREADS];
+        struct AvmShimProdConsArg args[AVM_SHIM_ENQUEUE_THREADS];
+        atomic_int ready = 0;
+        atomic_int start = 0;
+        int created = 0;
+        for (int t = 0; t < AVM_SHIM_ENQUEUE_THREADS; t++) {
+            args[t].ctx = ctx;
+            args[t].tid = t;
+            args[t].count = pc_per_thread;
+            args[t].ready = &ready;
+            args[t].start = &start;
+            if (pthread_create(&threads[t], NULL, avm_shim_prod_cons_thread, &args[t]) != 0) {
+                ok = false;
+                break;
+            }
+            created++;
+        }
+        if (created > 0) {
+            while (atomic_load(&ready) < created) {
+                sched_yield();
+            }
+            atomic_store(&start, 1);
+            size_t next_seq[AVM_SHIM_ENQUEUE_THREADS];
+            for (int t = 0; t < AVM_SHIM_ENQUEUE_THREADS; t++) {
+                next_seq[t] = 0;
+            }
+            size_t consumed = 0;
+            while (ok && consumed < pc_total) {
+                MailboxMessage *signals = mailbox_process_outer_list_native(&ctx->mailbox);
+                if (signals != NULL) {
+                    ok = false;
+                    break;
+                }
+                term peeked;
+                while (ok && mailbox_peek(ctx, &peeked)) {
+                    MailboxMessage *taken = mailbox_take_message(&ctx->mailbox);
+                    if (IS_NULL_PTR(taken)) {
+                        ok = false;
+                        break;
+                    }
+                    if (!term_is_integer(peeked)) {
+                        ok = false;
+                    } else {
+                        avm_int_t value = term_to_int(peeked);
+                        size_t tid = (size_t) (value >> 16);
+                        size_t seq = (size_t) (value & 0xFFFF);
+                        if (tid >= AVM_SHIM_ENQUEUE_THREADS || seq >= pc_per_thread
+                            || seq != next_seq[tid]) {
+                            ok = false;
+                        } else {
+                            next_seq[tid] = seq + 1;
+                            seen[tid * pc_per_thread + seq] = true;
+                            consumed++;
+                        }
+                    }
+                    mailbox_message_dispose_unsent(CONTAINER_OF(taken, Message, base), glb, false);
+                }
+                if (consumed < pc_total) {
+                    sched_yield();
+                }
+            }
+            for (int t = 0; t < created; t++) {
+                pthread_join(threads[t], NULL);
+            }
+            for (size_t i = 0; ok && i < pc_total; i++) {
+                if (!seen[i]) {
+                    ok = false;
+                }
+            }
+        }
+        mailbox_destroy(&ctx->mailbox, &ctx->heap);
+        mailbox_init(&ctx->mailbox);
+        free(seen);
+    }
+
     context_destroy(ctx);
     globalcontext_destroy(glb);
     return ok;
@@ -16335,7 +16462,11 @@ static bool avm_shim_links_write_message(
     } else if (term_get_tuple_arity(msg) == 5 && term_get_tuple_element(msg, 0) == DOWN_ATOM
         && term_get_tuple_element(msg, 2) == PROCESS_ATOM) {
         out[0] = 2;
-        uint64_t ticks = term_to_ref_ticks(term_get_tuple_element(msg, 1));
+        term ref_term = term_get_tuple_element(msg, 1);
+        if (!term_is_local_reference(ref_term)) {
+            return false;
+        }
+        uint64_t ticks = term_to_ref_ticks(ref_term);
         size_t ref = 0;
         while (ref < s->refs_count && s->refs[ref].ref_ticks != ticks) {
             ref++;
@@ -16343,6 +16474,10 @@ static bool avm_shim_links_write_message(
         out[1] = (uint8_t) ref;
         term object = term_get_tuple_element(msg, 3);
         if (term_is_tuple(object)) {
+            if (term_get_tuple_arity(object) != 2
+                || term_get_tuple_element(object, 1) != s->glb->node_name) {
+                return false;
+            }
             uint8_t slot = 0;
             while (slot < AVM_SHIM_LINKS_SLOTS && s->name[slot] != term_get_tuple_element(object, 0)) {
                 slot++;
@@ -16358,19 +16493,26 @@ static bool avm_shim_links_write_message(
     return avm_shim_desc_write(writer, out, sizeof(out));
 }
 
-// Linked processes as a mask, others as count and slots
+// Linked processes as a mask, others as count, slots, and remote monitor count
 static bool avm_shim_links_write_pids(
     const struct AvmShimLinks *s, struct AvmShimDescWriter *writer, term list, bool links)
 {
     uint8_t slots[UINT8_MAX];
     uint8_t count = 0;
+    uint8_t remote_count = 0;
     uint8_t mask = 0;
     for (; term_is_nonempty_list(list); list = term_get_list_tail(list)) {
-        if (!links && term_is_resource_reference(term_get_list_head(list))) {
-            // Monitors from the other node, checked with their 'DOWN'
+        term head = term_get_list_head(list);
+        if (!links && term_is_resource_reference(head)) {
+            if (term_resource_refc_binary_ptr(head)->resource_type
+                    != s->glb->dist_connection_resource_type
+                || remote_count == UINT8_MAX) {
+                return false;
+            }
+            remote_count++;
             continue;
         }
-        uint8_t slot = avm_shim_links_slot_of(s, term_get_list_head(list));
+        uint8_t slot = avm_shim_links_slot_of(s, head);
         // a process must not be in links twice
         if (slot >= AVM_SHIM_LINKS_ALL_SLOTS || count == UINT8_MAX || (links && mask & (1 << slot))) {
             return false;
@@ -16378,10 +16520,15 @@ static bool avm_shim_links_write_pids(
         slots[count++] = slot;
         mask |= (uint8_t) (1 << slot);
     }
+    if (!term_is_nil(list)) {
+        return false;
+    }
     if (links) {
         return avm_shim_desc_write_u8(writer, mask);
     }
-    return avm_shim_desc_write_u8(writer, count) && avm_shim_desc_write(writer, slots, count);
+    return avm_shim_desc_write_u8(writer, count)
+        && avm_shim_desc_write(writer, slots, count)
+        && avm_shim_desc_write_u8(writer, remote_count);
 }
 
 static const term avm_shim_links_info_keys[] = {
@@ -16484,7 +16631,7 @@ static bool avm_shim_links_write_net_kernel(const struct AvmShimLinks *s, struct
 
 static term avm_shim_links_call(Context *ctx, const char *mfa, int argc)
 {
-    ctx->exception_reason = term_nil();
+    context_clear_exception(ctx);
     // Arguments are in x registers, as when called from bytecode
     return nifs_get(mfa)->nif_ptr(ctx, argc, ctx->x);
 }
@@ -16589,7 +16736,8 @@ static uint8_t avm_shim_links_abort(struct AvmShimLinks *s, uint8_t attempt)
 }
 
 // The process that would handle the connection terminated just before setnode/3
-static bool avm_shim_links_connect_dead(struct AvmShimLinks *s)
+static bool avm_shim_links_connect_dead(
+    struct AvmShimLinks *s, term *exc_class_out, term *exc_reason_out)
 {
     Context *dead = context_new(s->glb);
     Context *ctx = context_new(s->glb);
@@ -16602,7 +16750,12 @@ static bool avm_shim_links_connect_dead(struct AvmShimLinks *s)
     term_put_tuple_element(ctx->x[2], 0, term_from_int(0));
     term_put_tuple_element(ctx->x[2], 1, term_from_int(AVM_SHIM_LINKS_CREATION));
     scheduler_terminate(dead);
-    bool has_raised = term_is_invalid_term(avm_shim_links_call(ctx, "erlang:setnode/3", 3));
+    term ret = avm_shim_links_call(ctx, "erlang:setnode/3", 3);
+    bool has_raised = term_is_invalid_term(ret) && context_has_pending_exception(ctx);
+    if (has_raised) {
+        *exc_class_out = context_exception_class(ctx);
+        *exc_reason_out = ctx->exception_reason;
+    }
     scheduler_terminate(ctx);
     return has_raised;
 }
@@ -16733,24 +16886,44 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
         if (roots[0] == NONE_ATOM) {
             return avm_shim_links_dist_call(s, "erlang:dist_ctrl_get_data_notification/1", 1) == OK_ATOM;
         }
-        size_t size = 0;
-        roots[1] = external_term_from_binary_with_roots(ctx, 0, 1, &size, 1, roots);
-        if (!term_is_tuple(roots[1])) {
+        if (!term_is_binary(roots[0])) {
             return false;
         }
+        size_t bin_len = term_binary_size(roots[0]);
+        if (bin_len < 1 || term_binary_data(roots[0])[0] != 112) {
+            return false;
+        }
+        size_t size = 0;
+        roots[1] = external_term_from_binary_with_roots(ctx, 0, 1, &size, 1, roots);
+        if (!term_is_tuple(roots[1]) || term_get_tuple_arity(roots[1]) < 1
+            || !term_is_integer(term_get_tuple_element(roots[1], 0))) {
+            return false;
+        }
+        size_t ctrl_arity = term_get_tuple_arity(roots[1]);
         struct AvmShimLinksPacket packet = { 0 };
         int from = 1;
         switch (term_to_int(term_get_tuple_element(roots[1], 0))) {
             case 1:
+                if (ctrl_arity != 3 || 1 + size != bin_len) {
+                    return false;
+                }
                 packet.kind = 1;
                 break;
             case 24:
             case 26:
             case 28: {
                 const int operation = term_to_int(term_get_tuple_element(roots[1], 0));
+                if (ctrl_arity != (operation == 28 ? 4 : 3)) {
+                    return false;
+                }
                 packet.kind = operation == 24 ? 2 : (operation == 26 ? 10 : 6);
                 if (operation == 28) {
                     term ref = term_get_tuple_element(roots[1], 3);
+                    if (!term_is_external_reference(ref)
+                        || term_get_external_node(ref) != s->node
+                        || term_get_external_node_creation(ref) != AVM_SHIM_LINKS_CREATION) {
+                        return false;
+                    }
                     const uint32_t *words = term_get_external_reference_words(ref);
                     if (term_get_external_reference_len(ref) != 3 || words[1] != 22 || words[2] != 33) {
                         return false;
@@ -16759,14 +16932,20 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
                 }
                 size_t reason_size = 0;
                 term reason = external_term_from_binary_with_roots(ctx, 0, 1 + size, &reason_size, 2, roots);
+                if (term_is_invalid_term(reason) || 1 + size + reason_size != bin_len) {
+                    return false;
+                }
                 packet.arg = avm_shim_links_reason_of(s, reason);
                 break;
             }
             case 22: {
+                if (ctrl_arity != 3) {
+                    return false;
+                }
                 packet.kind = 5;
                 size_t payload_size = 0;
                 term payload = external_term_from_binary_with_roots(ctx, 0, 1 + size, &payload_size, 2, roots);
-                if (!term_is_integer(payload)) {
+                if (!term_is_integer(payload) || 1 + size + payload_size != bin_len) {
                     return false;
                 }
                 packet.arg = (uint8_t) term_to_int(payload);
@@ -16774,6 +16953,10 @@ static bool avm_shim_links_receive_packets(struct AvmShimLinks *s)
             }
             case 35:
             case 36:
+                if (ctrl_arity != 4 || !term_is_any_integer(term_get_tuple_element(roots[1], 1))
+                    || 1 + size != bin_len) {
+                    return false;
+                }
                 packet.kind = term_to_int(term_get_tuple_element(roots[1], 0)) == 35 ? 3 : 4;
                 packet.id = term_maybe_unbox_int64(term_get_tuple_element(roots[1], 1));
                 from = 2;
@@ -16860,6 +17043,8 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
     const uint8_t slot = op[1];
     if (op[0] == 14 || op[0] == 15 || op[0] == 17 || op[0] == 18) {
         uint8_t result = 1;
+        term exc_class = 0;
+        term exc_reason = term_invalid_term();
         if (op[0] == 14) {
             avm_shim_links_disconnect(s, op[1] != 0);
         } else if (op[0] == 17) {
@@ -16872,14 +17057,18 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
                 avm_shim_links_stop_net_kernel(s);
             }
         } else if (op[1]) {
-            if (!avm_shim_links_connect_dead(s)) {
+            if (!avm_shim_links_connect_dead(s, &exc_class, &exc_reason)) {
                 return false;
             }
             result = 2;
         } else if (!s->dist_ctrl && !avm_shim_links_connect(s)) {
             return false;
         }
-        return result != UINT8_MAX && avm_shim_desc_write_u8(writer, result) && avm_shim_desc_write_u8(writer, 0)
+        return result != UINT8_MAX && avm_shim_desc_write_u8(writer, result)
+            && (result != 2
+                || (avm_shim_write_term_desc(writer, exc_class, s->glb, 0)
+                    && avm_shim_write_term_desc(writer, exc_reason, s->glb, 0)))
+            && avm_shim_desc_write_u8(writer, 0)
             && avm_shim_links_write_answer(s, writer, term_invalid_term()) && avm_shim_desc_write_u8(writer, 0);
     }
     if (op[0] == 12 || op[0] == 13) {
@@ -16927,7 +17116,6 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             ctx->x[1] = op[2] ? TRUE_ATOM : FALSE_ATOM;
             ret = avm_shim_links_call(ctx, "erlang:process_flag/2", 2);
             ok = ret == TRUE_ATOM || ret == FALSE_ATOM;
-            ret = TRUE_ATOM;
             break;
         case 3: {
             if (op[2] >= AVM_SHIM_LINKS_SLOTS || op[3] > 3) {
@@ -17064,11 +17252,28 @@ static bool avm_shim_links_step(struct AvmShimLinks *s, const uint8_t *op, struc
             return false;
     }
 
-    uint8_t result = term_is_invalid_term(ret) ? 2 : (ret == TRUE_ATOM ? 1 : 0);
+    uint8_t result;
+    term exc_class = 0;
+    term exc_reason = term_invalid_term();
+    if (term_is_invalid_term(ret)) {
+        if (context_has_pending_exception(ctx)) {
+            result = 2;
+            exc_class = context_exception_class(ctx);
+            exc_reason = ctx->exception_reason;
+            context_clear_exception(ctx);
+        } else {
+            result = 5;
+        }
+    } else {
+        result = ret == TRUE_ATOM ? 1 : 0;
+    }
     if (op[0] == 11 && s->ctx[slot] && context_get_flags(ctx, Trap)) {
         result = 4;
     }
-    ok = ok && (result != 0 || ret == FALSE_ATOM) && avm_shim_desc_write_u8(writer, result);
+    ok = ok && (result != 0 || ret == FALSE_ATOM) && avm_shim_desc_write_u8(writer, result)
+        && (result != 2
+            || (avm_shim_write_term_desc(writer, exc_class, s->glb, 0)
+                && avm_shim_write_term_desc(writer, exc_reason, s->glb, 0)));
     if (!ok) {
         return false;
     }
@@ -19522,6 +19727,333 @@ bool avm_shim_ets_two_proc_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
         *out_len = writer.pos;
     }
     return ok;
+}
+
+size_t avm_shim_sizeof_message(void)
+{
+    return sizeof(Message);
+}
+
+// Extended mailbox fuzzer: aliases + mailbox_process_outer_list(ctx),
+// mailbox_take_message, mailbox_size, mailbox_crashdump, and refc stats.
+bool avm_shim_mailbox_ext_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if ((ops_len > 0 && IS_NULL_PTR(ops)) || ops_len > 262144 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    uint64_t alias_refs[8];
+    memset(alias_refs, 0, sizeof(alias_refs));
+    size_t alias_count = 0;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t op;
+        if (!avm_shim_take_u8(&p, end, &op)) {
+            ok = false;
+            break;
+        }
+        Heap op_heap;
+        if (memory_init_heap(&op_heap, 2048) != MEMORY_GC_OK) {
+            ok = false;
+            break;
+        }
+        switch (op) {
+            case 0: { // Send(term)
+                term t = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                if (term_is_invalid_term(t)) {
+                    ok = false;
+                    break;
+                }
+                mailbox_send(ctx, t);
+                break;
+            }
+            case 1: { // CreateAlias { alias_type }
+                uint8_t at;
+                if (!avm_shim_take_u8(&p, end, &at) || at > 2 || alias_count >= 8) {
+                    ok = false;
+                    break;
+                }
+                uint64_t ticks = globalcontext_get_ref_ticks(glb);
+                struct Monitor *mon = monitor_alias_new(ticks, (context_monitor_alias_type_t) at);
+                if (IS_NULL_PTR(mon) || !context_add_monitor(ctx, mon)) {
+                    ok = false;
+                    break;
+                }
+                alias_refs[alias_count++] = ticks;
+                ok = avm_shim_desc_write_u64le(&writer, ticks);
+                break;
+            }
+            case 2: { // Unalias { slot }
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot) || slot >= alias_count) {
+                    ok = false;
+                    break;
+                }
+                struct MonitorAlias *alias = context_find_alias(ctx, alias_refs[slot]);
+                if (alias != NULL) {
+                    context_unalias(ctx, alias);
+                }
+                break;
+            }
+            case 3: { // SendAlias { slot (0..7 or 0xFF=unknown), term }
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot)) {
+                    ok = false;
+                    break;
+                }
+                term payload = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                if (term_is_invalid_term(payload)) {
+                    ok = false;
+                    break;
+                }
+                uint64_t ticks = (slot == 0xFF || slot >= alias_count) ? 0xBEEF : alias_refs[slot];
+                term tup = term_alloc_tuple(2, &op_heap);
+                term_put_tuple_element(tup, 0, term_from_ref_ticks(ticks, &op_heap));
+                term_put_tuple_element(tup, 1, payload);
+                mailbox_send_term_signal(ctx, AliasMessageSignal, tup);
+                break;
+            }
+            case 4: { // SendMonitorDown { slot }
+                uint8_t slot;
+                if (!avm_shim_take_u8(&p, end, &slot)) {
+                    ok = false;
+                    break;
+                }
+                uint64_t ticks = (slot == 0xFF || slot >= alias_count) ? 0xBEEF : alias_refs[slot];
+                term down = term_alloc_tuple(5, &op_heap);
+                term_put_tuple_element(down, 0, DOWN_ATOM);
+                term_put_tuple_element(down, 1, term_from_ref_ticks(ticks, &op_heap));
+                term_put_tuple_element(down, 2, PROCESS_ATOM);
+                term_put_tuple_element(down, 3, term_from_local_process_id(ctx->process_id));
+                term_put_tuple_element(down, 4, NORMAL_ATOM);
+                mailbox_send_term_signal(ctx, MonitorDownSignal, down);
+                break;
+            }
+            case 5: { // Process (mailbox_process_outer_list)
+                MailboxMessage *signals = mailbox_process_outer_list(ctx);
+                uint64_t sig_count = 0;
+                MailboxMessage *s = signals;
+                while (s) {
+                    MailboxMessage *next = s->next;
+                    sig_count++;
+                    mailbox_message_dispose(s, &ctx->heap);
+                    s = next;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, sig_count);
+                break;
+            }
+            case 6: { // Take (mailbox_take_message)
+                term out_t = term_nil();
+                bool has = mailbox_peek(ctx, &out_t);
+                if (has) {
+                    MailboxMessage *taken = mailbox_take_message(&ctx->mailbox);
+                    if (IS_NULL_PTR(taken)) {
+                        ok = false;
+                        break;
+                    }
+                    Message *msg = CONTAINER_OF(taken, Message, base);
+                    ok = avm_shim_desc_write_u8(&writer, 1)
+                        && avm_shim_write_term_desc(&writer, msg->message, glb, 0);
+                    mailbox_message_dispose(taken, &ctx->heap);
+                } else {
+                    ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, term_nil(), glb, 0);
+                }
+                break;
+            }
+            case 7: // Next
+                mailbox_next(&ctx->mailbox);
+                break;
+            case 8: // Reset
+                mailbox_reset(&ctx->mailbox);
+                break;
+            case 9: { // Peek
+                term out_t = term_nil();
+                bool has = mailbox_peek(ctx, &out_t);
+                ok = avm_shim_desc_write_u8(&writer, has ? 1 : 0)
+                    && avm_shim_write_term_desc(&writer, has ? out_t : term_nil(), glb, 0);
+                break;
+            }
+            case 10: // Size
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) mailbox_size(&ctx->mailbox));
+                break;
+            case 11: // Len
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) mailbox_len(&ctx->mailbox));
+                break;
+            case 12: // NormalLen
+                ok = avm_shim_desc_write_u64le(
+                    &writer, (uint64_t) mailbox_normal_message_len(&ctx->mailbox));
+                break;
+            case 13: // Collect
+                ok = memory_ensure_free_with_roots(ctx, 0, 0, NULL, MEMORY_FORCE_SHRINK)
+                    == MEMORY_GC_OK;
+                break;
+            case 14: // RefcStats
+                ok = avm_shim_desc_write_u64le(&writer, avm_shim_count_refc_binaries(glb));
+                break;
+            case 15: { // Crashdump
+                int pipefds[2];
+                if (pipe(pipefds) != 0) {
+                    ok = false;
+                    break;
+                }
+                fflush(stderr);
+                int saved_stderr = dup(STDERR_FILENO);
+                if (saved_stderr < 0 || dup2(pipefds[1], STDERR_FILENO) < 0) {
+                    if (saved_stderr >= 0) {
+                        close(saved_stderr);
+                    }
+                    close(pipefds[0]);
+                    close(pipefds[1]);
+                    ok = false;
+                    break;
+                }
+                close(pipefds[1]);
+                mailbox_crashdump(ctx);
+                fflush(stderr);
+                dup2(saved_stderr, STDERR_FILENO);
+                close(saved_stderr);
+                char drain[1024];
+                size_t total_read = 0;
+                ssize_t n;
+                while ((n = read(pipefds[0], drain, sizeof(drain))) > 0) {
+                    total_read += (size_t) n;
+                }
+                close(pipefds[0]);
+                ok = avm_shim_desc_write_u8(&writer, total_read > 0 ? 1 : 0);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+        memory_destroy_heap(&op_heap, glb);
+    }
+
+    mailbox_destroy(&ctx->mailbox, &ctx->heap);
+    mailbox_init(&ctx->mailbox);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+bool avm_shim_mailbox_oom_sweep_run(void)
+{
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+    ctx->flags = NoFlags;
+    Heap src_heap;
+    if (memory_init_heap(&src_heap, 128) != MEMORY_GC_OK) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+    uint8_t payload[80];
+    memset(payload, 0x5A, sizeof(payload));
+    term bin = term_from_literal_binary(payload, sizeof(payload), &src_heap, glb);
+    term lst = term_list_prepend(term_from_int(1),
+        term_list_prepend(term_from_int(2),
+            term_list_prepend(term_from_int(3), term_nil(), &src_heap), &src_heap),
+        &src_heap);
+    term compound = term_alloc_tuple(3, &src_heap);
+    term_put_tuple_element(compound, 0, OK_ATOM);
+    term_put_tuple_element(compound, 1, bin);
+    term_put_tuple_element(compound, 2, lst);
+
+    process_info_key_t keys[4] = {
+        ProcessInfoKeyHeapSize,
+        ProcessInfoKeyStackSize,
+        ProcessInfoKeyMessageQueueLen,
+        ProcessInfoKeyMemory,
+    };
+
+    bool ok = true;
+    for (int kind = 0; ok && kind < 4; kind++) {
+        bool saw_fail = false;
+        bool saw_ok = false;
+        for (int fail_at = 1; fail_at <= 6 && !saw_ok; fail_at++) {
+            avm_shim_set_malloc_fail_at(fail_at);
+            bool succeeded = false;
+            if (kind == 0) {
+                MailboxMessage *mm = mailbox_message_create_from_term(NormalMessage, compound);
+                if (mm != NULL) {
+                    mailbox_message_dispose_unsent(CONTAINER_OF(mm, Message, base), glb, false);
+                    succeeded = true;
+                }
+            } else if (kind == 1) {
+                mailbox_send(ctx, compound);
+                succeeded = ctx->mailbox.outer_first != NULL;
+            } else if (kind == 2) {
+                mailbox_send_term_signal(ctx, MonitorDownSignal, compound);
+                succeeded = ctx->mailbox.outer_first != NULL;
+            } else {
+                succeeded = mailbox_send_process_info_request_signal(
+                    ctx, 1, ProcessInfoList, keys, 4);
+            }
+            avm_shim_clear_malloc_fail();
+            if (!succeeded) {
+                saw_fail = true;
+                ok = ok && ctx->mailbox.outer_first == NULL
+                    && mailbox_len(&ctx->mailbox) == 0
+                    && avm_shim_count_refc_binaries(glb) == 1;
+            } else {
+                saw_ok = true;
+                // Drain and destroy queued message cleanly.
+                MailboxMessage *m = ctx->mailbox.outer_first;
+                ctx->mailbox.outer_first = NULL;
+                while (m) {
+                    MailboxMessage *next = m->next;
+                    if (m->type == NormalMessage || m->type == MonitorDownSignal) {
+                        mailbox_message_dispose_unsent(CONTAINER_OF(m, Message, base), glb, false);
+                    } else {
+                        mailbox_message_dispose(m, &ctx->heap);
+                    }
+                    m = next;
+                }
+                ok = ok && avm_shim_count_refc_binaries(glb) == 1;
+            }
+        }
+        ok = ok && saw_fail && saw_ok;
+    }
+
+    mailbox_destroy(&ctx->mailbox, &ctx->heap);
+    mailbox_init(&ctx->mailbox);
+    memory_destroy_heap(&src_heap, glb);
+    ok = ok && avm_shim_count_refc_binaries(glb) == 0;
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    avm_shim_count_blocks(NULL);
+    return ok && block_count == 0;
 }
 
 // Runs a BIF stream like avm_shim_bif_run, then inspects any spawned child
