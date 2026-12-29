@@ -761,6 +761,21 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_memory_gc_stack_and_dag_run(
+            input: *const u8,
+            input_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_memory_gc_oom_sweep_run() -> bool;
+        pub fn avm_shim_memory_copy_to_storage_run(
+            desc: *const u8,
+            desc_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_memory_fragments_and_overflow_run() -> bool;
         pub fn avm_shim_resources_extra_fuzz_run(
             ops: *const u8,
@@ -4572,8 +4587,8 @@ impl GcCase {
 #[ephyra::generator]
 pub fn gc_case_support(case: &GcCase) -> bool {
     case.strategy <= 2
-        && case.min_heap_size <= 4096
-        && case.max_heap_size <= 4096
+        && case.min_heap_size <= 20_000
+        && case.max_heap_size <= 20_000
         && !case.roots.is_empty()
         && case.roots.len() <= 8
         && case.roots.iter().all(|desc| {
@@ -4588,7 +4603,7 @@ pub fn gc_case_support(case: &GcCase) -> bool {
         && case
             .ops
             .iter()
-            .all(|op| op.mode <= 3 && op.size <= 4096)
+            .all(|op| op.mode <= 3 && op.size <= 20_000)
 }
 
 pub fn gc_case_metrics(case: &GcCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -4713,18 +4728,35 @@ fn gen_gc_term(g: &mut Source) -> CompareTerm {
 pub fn gc_cases() -> impl Gen<Value = GcCase> {
     (|g: &mut Source| {
         let strategy = g.index(3) as u8;
-        let has_min_heap_size = g.bool_with(0.25);
+        let fib_large = strategy == 2 && g.bool_with(0.3);
+        let has_min_heap_size = if fib_large {
+            g.bool_with(0.5)
+        } else {
+            g.bool_with(0.25)
+        };
         let min_heap_size = if has_min_heap_size {
-            g.int(0u64..=512)
+            if fib_large {
+                g.int(10_500u64..=16_000)
+            } else {
+                g.int(0u64..=512)
+            }
         } else {
             0
         };
-        let has_max_heap_size = g.bool_with(0.15);
+        let has_max_heap_size = if fib_large {
+            g.bool_with(0.2)
+        } else {
+            g.bool_with(0.15)
+        };
         let max_heap_size = if has_max_heap_size {
-            match g.index(3) {
-                0 => g.int(0u64..=64),
-                1 => g.int(64u64..=512),
-                _ => g.int(512u64..=4096),
+            if fib_large {
+                g.int(16_000u64..=20_000)
+            } else {
+                match g.index(3) {
+                    0 => g.int(0u64..=64),
+                    1 => g.int(64u64..=512),
+                    _ => g.int(512u64..=4096),
+                }
             }
         } else {
             0
@@ -4748,9 +4780,25 @@ pub fn gc_cases() -> impl Gen<Value = GcCase> {
                 gc_descriptor_for(term, false)
             })
             .collect();
-        let op_count = 1 + g.int(0usize..=3);
+        let op_count = if fib_large {
+            2 + g.int(0usize..=2)
+        } else {
+            1 + g.int(0usize..=3)
+        };
         let ops = (0..op_count)
-            .map(|_| {
+            .map(|i| {
+                if fib_large && i == 0 && !has_min_heap_size {
+                    return GcOpSpec {
+                        mode: 1,
+                        size: g.int(10_500u64..=16_000),
+                    };
+                }
+                if fib_large && i == 1 {
+                    return GcOpSpec {
+                        mode: 1,
+                        size: g.int(0u64..=64),
+                    };
+                }
                 let mode = match g.index(4) {
                     0 => 1,
                     1 => 0,
@@ -22713,6 +22761,179 @@ pub fn module_oom_cases() -> impl Gen<Value = ModuleOomCase> {
     })
     .with_shrink(shrink_module_oom_case)
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4B-1 generators: gc_stack_dag_cases, refc_resource_cases,
+// resources_extra_cases, ets_two_proc_cases, mailbox_ext_cases.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GcStackEntry {
+    Term(Vec<u8>),
+    Cp(u32),
+    CatchLabel { mod_idx: u16, label: u16 },
+    SharedLeafRef,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GcStackDagCase {
+    pub strategy: u8,
+    pub shared_leaf: Vec<u8>,
+    pub stack: Vec<GcStackEntry>,
+    pub garbage: Vec<Vec<u8>>,
+    pub ops: Vec<GcOpSpec>,
+}
+
+pub fn encode_gc_stack_dag_case(case: &GcStackDagCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(case.strategy);
+    out.extend_from_slice(&case.shared_leaf);
+    out.push(case.stack.len() as u8);
+    for entry in &case.stack {
+        match entry {
+            GcStackEntry::Term(desc) => {
+                out.push(0);
+                out.extend_from_slice(desc);
+            }
+            GcStackEntry::Cp(id) => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+            GcStackEntry::CatchLabel { mod_idx, label } => {
+                out.push(2);
+                out.extend_from_slice(&mod_idx.to_le_bytes());
+                out.extend_from_slice(&label.to_le_bytes());
+            }
+            GcStackEntry::SharedLeafRef => {
+                out.push(3);
+            }
+        }
+    }
+    out.push(case.garbage.len() as u8);
+    for g in &case.garbage {
+        out.extend_from_slice(g);
+    }
+    out.push(case.ops.len() as u8);
+    for op in &case.ops {
+        out.push(op.mode);
+        out.extend_from_slice(&op.size.to_le_bytes());
+    }
+    out
+}
+
+#[cfg(test)]
+fn gc_stack_dag_case_support(case: &GcStackDagCase) -> bool {
+    if case.strategy > 2
+        || parse_compare_desc(&case.shared_leaf).is_none()
+        || case.stack.len() > 6
+        || case.garbage.len() > 4
+        || case.ops.is_empty()
+        || case.ops.len() > 6
+    {
+        return false;
+    }
+    for entry in &case.stack {
+        if let GcStackEntry::Term(desc) = entry {
+            if parse_compare_desc(desc).is_none() {
+                return false;
+            }
+        }
+    }
+    for g in &case.garbage {
+        if parse_compare_desc(g).is_none() {
+            return false;
+        }
+    }
+    case.ops.iter().all(|op| op.mode <= 3 && op.size <= 256)
+}
+
+#[cfg(test)]
+fn gc_stack_dag_case_metrics(case: &GcStackDagCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("strategy", case.strategy as f64),
+        ("stack", case.stack.len() as f64),
+        ("garbage", case.garbage.len() as f64),
+        ("ops", case.ops.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_gc_stack_dag_case(case: &GcStackDagCase) -> Vec<GcStackDagCase> {
+    let mut out = Vec::new();
+    if case.stack.len() > 1 {
+        let mut c = case.clone();
+        c.stack.pop();
+        out.push(c);
+    }
+    if !case.garbage.is_empty() {
+        let mut c = case.clone();
+        c.garbage.pop();
+        out.push(c);
+    }
+    if case.ops.len() > 1 {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+fn gen_small_gc_term_desc(g: &mut Source) -> Vec<u8> {
+    let term = match g.index(5) {
+        0 => CompareTerm::Int(g.int(-1000i64..=1000)),
+        1 => CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"k".to_vec()),
+            CompareTerm::Int(g.int(0i64..=100)),
+        ]),
+        2 => CompareTerm::Binary(vec![g.int(0u8..=255); g.int(0usize..=80)]),
+        3 => CompareTerm::List(
+            vec![CompareTerm::Int(g.int(0i64..=9)), CompareTerm::Int(g.int(0i64..=9))],
+            Box::new(CompareTerm::Nil),
+        ),
+        _ => CompareTerm::Tuple(vec![]),
+    };
+    encode_compare_desc(&term)
+}
+
+#[ephyra::generator(gc_stack_dag_case_support, metrics = gc_stack_dag_case_metrics)]
+pub fn gc_stack_dag_cases() -> impl Gen<Value = GcStackDagCase> {
+    (|g: &mut Source| {
+        let strategy = g.int(0u8..=2);
+        let shared_leaf = gen_small_gc_term_desc(g);
+        let stack_len = g.int(0usize..=6);
+        let mut stack = Vec::with_capacity(stack_len);
+        for _ in 0..stack_len {
+            let entry = match g.index(4) {
+                0 => GcStackEntry::Term(gen_small_gc_term_desc(g)),
+                1 => GcStackEntry::Cp(g.int(0u32..=1000)),
+                2 => GcStackEntry::CatchLabel {
+                    mod_idx: g.int(0u16..=63),
+                    label: g.int(0u16..=500),
+                },
+                _ => GcStackEntry::SharedLeafRef,
+            };
+            stack.push(entry);
+        }
+        let garbage_len = g.int(0usize..=4);
+        let garbage = (0..garbage_len).map(|_| gen_small_gc_term_desc(g)).collect();
+        let op_len = g.int(1usize..=6);
+        let ops = (0..op_len)
+            .map(|_| GcOpSpec {
+                mode: g.int(0u8..=3),
+                size: g.int(0u64..=128),
+            })
+            .collect();
+        GcStackDagCase {
+            strategy,
+            shared_leaf,
+            stack,
+            garbage,
+            ops,
+        }
+    })
+    .with_shrink(shrink_gc_stack_dag_case)
+}
+
 // --- resources_extra_cases ---
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

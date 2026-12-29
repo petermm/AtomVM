@@ -192,6 +192,34 @@ fn nif_env_heap_ensure_free_failure_paths() {
     assert!(unsafe { ffi::avm_shim_memory_env_ensure_free_run() });
 }
 
+#[ephyra::test(gen = generated_terms())]
+fn memory_copy_to_storage_exact_size_matches_model(term: CompareTerm) {
+    let desc = encode_compare_desc(&term);
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = usize::MAX;
+    let ok = unsafe {
+        ffi::avm_shim_memory_copy_to_storage_run(
+            desc.as_ptr(),
+            desc.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "copy_to_storage failed for term={term:?}");
+    out.truncate(out_len);
+    let est = u64::from_le_bytes(out[0..8].try_into().unwrap());
+    let used = u64::from_le_bytes(out[8..16].try_into().unwrap());
+    let (copied, consumed) = parse_compare_desc_prefix(&out[16..]).expect("copied term");
+    let refc_after =
+        u64::from_le_bytes(out[16 + consumed..16 + consumed + 8].try_into().unwrap());
+    assert_eq!(16 + consumed + 8, out.len());
+    assert_eq!(est, estimate_model(&term), "term={term:?}");
+    assert!(used <= est, "used={used} > est={est} term={term:?}");
+    assert!(exact_equal(&copied, &term), "copied={copied:?} term={term:?}");
+    assert_eq!(refc_after, 0, "refc leaked after sweep for term={term:?}");
+}
+
 #[test]
 fn memory_fragments_mso_sweep_and_overflow_guard() {
     assert!(unsafe { ffi::avm_shim_memory_fragments_and_overflow_run() });

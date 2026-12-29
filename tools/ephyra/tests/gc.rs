@@ -362,6 +362,12 @@ fn memory_gc_grows_and_shrinks_heap() {
         ],
     };
     let run = run_gc_case(&case);
+    let expected_root = CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(2)]);
+    for (i, op) in run.ops.iter().enumerate() {
+        assert_eq!(op.status, 0, "op {i} status");
+        assert_eq!(op.state.refc_count, 0, "op {i} refc_count");
+        assert!(exact_equal(&op.roots[0], &expected_root), "op {i} root");
+    }
     let live_used = 3; // tuple {1, 2}
     assert_eq!(run.initial.memory_size - run.initial.free_space, live_used);
     assert_eq!(run.ops[0].state.memory_size, live_used + 64);
@@ -371,4 +377,135 @@ fn memory_gc_grows_and_shrinks_heap() {
     assert_eq!(run.ops[2].state.free_space, 128);
     assert_eq!(run.ops[3].state.fragments, 1);
     assert_eq!(run.ops[3].state.memory_size, live_used);
+}
+
+#[test]
+fn memory_gc_fibonacci_auto_shrink_above_10000() {
+    let root = atomvm_ephyra::encode_compare_desc(&CompareTerm::Tuple(vec![
+        CompareTerm::Int(1),
+        CompareTerm::Int(2),
+    ]));
+    let case = GcCase {
+        strategy: 2, // FibonacciHeapGrowth
+        has_min_heap_size: false,
+        min_heap_size: 0,
+        has_max_heap_size: false,
+        max_heap_size: 0,
+        roots: vec![root],
+        garbage: vec![],
+        ops: vec![
+            GcOpSpec { mode: 1, size: 12_000 }, // grow past 10000 threshold
+            GcOpSpec { mode: 1, size: 0 },      // auto-shrink under MEMORY_CAN_SHRINK
+        ],
+    };
+    let run = run_gc_case(&case);
+    let expected_root = CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(2)]);
+    for (i, op) in run.ops.iter().enumerate() {
+        assert_eq!(op.status, 0, "op {i} status");
+        assert_eq!(op.state.refc_count, 0, "op {i} refc_count");
+        assert!(exact_equal(&op.roots[0], &expected_root), "op {i} root");
+    }
+    assert!(run.ops[0].state.memory_size > 10_000);
+    assert_eq!(run.ops[0].state.memory_size, next_fibonacci_heap_size(3 + 12_000));
+    assert_eq!(run.ops[1].state.memory_size, next_fibonacci_heap_size(3));
+    assert_eq!(run.ops[1].state.fragments, 1);
+}
+
+#[ephyra::test(gen = atomvm_ephyra::gc_stack_dag_cases())]
+fn memory_gc_stack_and_dag_matches_model(case: atomvm_ephyra::GcStackDagCase) {
+    let input = atomvm_ephyra::encode_gc_stack_dag_case(&case);
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    assert!(
+        unsafe {
+            ffi::avm_shim_memory_gc_stack_and_dag_run(
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        },
+        "stack/dag gc shim failed: {case:?}"
+    );
+    out.truncate(out_len);
+    let mut pos = 0usize;
+    let leaf = parse_compare_desc(&case.shared_leaf).expect("valid leaf");
+    let expected_dag = CompareTerm::Tuple(vec![
+        leaf.clone(),
+        CompareTerm::List(vec![leaf.clone()], Box::new(leaf.clone())),
+        leaf.clone(),
+    ]);
+    let expected_stack_terms: Vec<CompareTerm> = case
+        .stack
+        .iter()
+        .filter_map(|e| match e {
+            atomvm_ephyra::GcStackEntry::Term(d) => Some(parse_compare_desc(d).unwrap()),
+            _ => None,
+        })
+        .collect();
+    let garbage_terms: Vec<CompareTerm> = case
+        .garbage
+        .iter()
+        .map(|d| parse_compare_desc(d).unwrap())
+        .collect();
+    let term_bytes = std::mem::size_of::<usize>();
+    let live_refc = compare_term_refc_count(&leaf, term_bytes)
+        + expected_stack_terms
+            .iter()
+            .map(|t| compare_term_refc_count(t, term_bytes))
+            .sum::<u64>();
+    let garbage_refc = garbage_terms
+        .iter()
+        .map(|t| compare_term_refc_count(t, term_bytes))
+        .sum::<u64>();
+
+    let _init_mem = read_u64le(&out, &mut pos);
+    let _init_free = read_u64le(&out, &mut pos);
+    let init_frags = read_u64le(&out, &mut pos);
+    let init_refc = read_u64le(&out, &mut pos);
+    assert_eq!(init_frags, 1);
+    assert_eq!(init_refc, live_refc + garbage_refc);
+
+    for (opi, op) in case.ops.iter().enumerate() {
+        let status = out[pos];
+        pos += 1;
+        let _mem = read_u64le(&out, &mut pos);
+        let _free = read_u64le(&out, &mut pos);
+        let _frags = read_u64le(&out, &mut pos);
+        let refc = read_u64le(&out, &mut pos);
+        let slen = read_u64le(&out, &mut pos);
+        let dag_shared = out[pos] != 0;
+        pos += 1;
+        let stack_ok = out[pos] != 0;
+        pos += 1;
+        let (root0, used0) = parse_compare_desc_prefix(&out[pos..]).expect("root0");
+        pos += used0;
+        let (root1, used1) = parse_compare_desc_prefix(&out[pos..]).expect("root1");
+        pos += used1;
+        assert_eq!(status, 0, "op={opi} op={op:?}");
+        assert_eq!(slen, case.stack.len() as u64, "op={opi}");
+        assert!(dag_shared, "DAG pointer sharing lost at op={opi} case={case:?}");
+        assert!(stack_ok, "stack CP/catch/leaf corrupted at op={opi} case={case:?}");
+        assert!(exact_equal(&root0, &expected_dag), "op={opi} root0={root0:?}");
+        assert!(exact_equal(&root1, &leaf), "op={opi} root1={root1:?}");
+        for (si, expected_st) in expected_stack_terms.iter().enumerate() {
+            let (st, used) = parse_compare_desc_prefix(&out[pos..]).expect("stack term");
+            pos += used;
+            assert!(
+                exact_equal(&st, expected_st),
+                "op={opi} stack_term={si} st={st:?} expected={expected_st:?}"
+            );
+        }
+        assert!(
+            refc == live_refc || refc == live_refc + garbage_refc,
+            "unexpected refc={refc} live={live_refc} garbage={garbage_refc}"
+        );
+    }
+    assert_eq!(pos, out.len());
+}
+
+#[test]
+fn memory_gc_oom_sweep_paths() {
+    assert!(unsafe { ffi::avm_shim_memory_gc_oom_sweep_run() });
 }
