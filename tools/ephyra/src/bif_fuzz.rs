@@ -1,4 +1,4 @@
-//! Generated cases for Phase 7 BIF, ETS rollback, and
+//! Generated cases for Phase 7 BIF, ETS rollback, distribution packet, and
 //! deep compare/ETF OOM property tests.
 
 use crate::CompareTerm;
@@ -201,6 +201,95 @@ pub fn ets_multimap_oom_cases() -> impl Gen<Value = EtsMultimapOomCase> {
         }
     })
     .with_shrink(shrink_ets_multimap_oom_case)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DistOpKind {
+    Link,
+    Unlink,
+    Send,
+    Exit,
+    MonitorP,
+    DemonitorP,
+    SendSender,
+    PayloadExit,
+    SpawnRequest,
+    UnlinkId,
+    UnlinkIdAck,
+    MalformedOpcode,
+}
+
+impl DistOpKind {
+    pub const ALL: [DistOpKind; 12] = [
+        DistOpKind::Link,
+        DistOpKind::Unlink,
+        DistOpKind::Send,
+        DistOpKind::Exit,
+        DistOpKind::MonitorP,
+        DistOpKind::DemonitorP,
+        DistOpKind::SendSender,
+        DistOpKind::PayloadExit,
+        DistOpKind::SpawnRequest,
+        DistOpKind::UnlinkId,
+        DistOpKind::UnlinkIdAck,
+        DistOpKind::MalformedOpcode,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DistPacketCase {
+    pub op: DistOpKind,
+    pub id: u8,
+    pub fail_at: u16,
+    pub deny_growth: bool,
+}
+
+pub fn dist_packet_case_support(case: &DistPacketCase) -> bool {
+    case.fail_at <= 8
+}
+
+pub fn dist_packet_case_metrics(
+    case: &DistPacketCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    let idx = DistOpKind::ALL
+        .iter()
+        .position(|k| *k == case.op)
+        .unwrap_or(0);
+    vec![
+        ("op", idx as f64),
+        ("fail_at", case.fail_at as f64),
+        ("deny", if case.deny_growth { 1.0 } else { 0.0 }),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_dist_packet_case(case: &DistPacketCase) -> Vec<DistPacketCase> {
+    let mut out = Vec::new();
+    if case.fail_at > 0 {
+        out.push(DistPacketCase {
+            fail_at: 0,
+            ..case.clone()
+        });
+    }
+    if case.deny_growth {
+        out.push(DistPacketCase {
+            deny_growth: false,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(dist_packet_case_support, metrics = dist_packet_case_metrics)]
+pub fn dist_packet_cases() -> impl Gen<Value = DistPacketCase> {
+    (|g: &mut Source| DistPacketCase {
+        op: DistOpKind::ALL[g.index(DistOpKind::ALL.len())],
+        id: g.int(0u8..=10),
+        fail_at: g.int(0u16..=8),
+        deny_growth: g.bool_with(0.5),
+    })
+    .with_shrink(shrink_dist_packet_case)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

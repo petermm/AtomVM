@@ -11018,8 +11018,8 @@ fn dist_ctrl_put_data_operations_and_validation() {
     ));
     let results = run(&BifCase { ref_ticks: 0, calls });
     assert_eq!(results.len(), 58);
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("true"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
     for index in [
         2, 3, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 23, 25, 27, 29, 32, 33, 38,
         39, 40, 41, 43, 44, 49, 51, 52, 53,
@@ -11032,33 +11032,22 @@ fn dist_ctrl_put_data_operations_and_validation() {
             other => panic!("call {index}: expected badarg, got {other:?}"),
         }
     }
-    match &results[4].outcome {
-        Outcome::Value(bytes) => {
-            assert_eq!(parse_compare_desc(bytes), Some(atom("false")));
-        }
-        other => panic!("call 4: expected false, got {other:?}"),
-    }
-    match &results[21].outcome {
-        Outcome::Value(bytes) => {
-            assert!(matches!(parse_compare_desc(bytes), Some(CompareTerm::Binary(data)) if !data.is_empty()));
+    assert_eq!(parse_value(&results[4]), atom("false"));
+    match parse_value(&results[21]) {
+        CompareTerm::Binary(data) => {
+            assert_eq!(data.first(), Some(&112), "dist packet tag: {data:?}");
+            assert_eq!(data.get(1), Some(&131), "dist packet ETF version: {data:?}");
+            assert!(data.len() > 6, "dist packet too short: {data:?}");
         }
         other => panic!("call 21: expected packet binary, got {other:?}"),
     }
-    match &results[22].outcome {
-        Outcome::Value(bytes) => {
-            assert_eq!(parse_compare_desc(bytes), Some(atom("none")));
-        }
-        other => panic!("call 22: expected none, got {other:?}"),
-    }
+    assert_eq!(parse_value(&results[22]), atom("none"));
     for index in [
         7, 19, 20, 24, 26, 28, 30, 31, 34, 35, 36, 37, 42, 45, 46, 47, 48, 50, 54, 55, 56,
         57,
     ] {
-        assert!(
-            matches!(results[index].outcome, Outcome::Value(_)),
-            "call {index}: {:?}",
-            results[index].outcome
-        );
+        let expected = if index == 57 { atom("true") } else { atom("ok") };
+        assert_eq!(parse_value(&results[index]), expected, "call {index}");
     }
 }
 
@@ -14211,9 +14200,9 @@ fn send_distribution_created_and_existing_connections() {
             ),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
-    assert!(matches!(results[2].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("true"));
+    assert_eq!(parse_value(&results[1]), CompareTerm::Int(7));
+    assert_eq!(parse_value(&results[2]), CompareTerm::Int(7));
     for result in &results[3..] {
         match &result.outcome {
             Outcome::Raise { class, reason, .. } => {
@@ -14349,11 +14338,8 @@ fn extra_nif_and_distribution_edge_paths() {
             ref_ticks: 0,
             calls: vec![call],
         });
-        assert!(
-            matches!(result[0].outcome, Outcome::Value(_) | Outcome::Raise { .. }),
-            "setnode3 fail_at={fail_at}: {:?}",
-            result[0].outcome
-        );
+        expect_oom(&result[0], &format!("setnode3 fail_at={fail_at}"));
+        assert!(!result[0].leaked, "setnode3 fail_at={fail_at}");
     }
 
     // Distribution protocol operations with forced allocation failures.
@@ -14369,6 +14355,13 @@ fn extra_nif_and_distribution_edge_paths() {
             BifCall::new(
                 "erlang:setnode/2",
                 vec![BifArg::atom(b"dist@host"), int(5)],
+            ),
+            BifCall::new(
+                "erlang:binary_to_atom/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(b"other@host".to_vec())),
+                    BifArg::atom(b"utf8"),
+                ],
             ),
         ]
     };
@@ -14389,7 +14382,6 @@ fn extra_nif_and_distribution_edge_paths() {
             None,
         )
     };
-    let mut saw_oom = false;
     for fail_at in 1..=8u16 {
         let mut link_fail = put(link_packet());
         link_fail.malloc_fail_at = fail_at;
@@ -14399,15 +14391,15 @@ fn extra_nif_and_distribution_edge_paths() {
             ref_ticks: 0,
             calls,
         });
-        assert!(matches!(results[0].outcome, Outcome::Value(_)));
-        assert!(matches!(results[1].outcome, Outcome::Value(_)));
-        if let Outcome::Raise { reason, .. } = &results[2].outcome {
-            if parse_compare_desc(reason) == Some(atom("out_of_memory")) {
-                saw_oom = true;
-            }
+        assert_eq!(parse_value(&results[0]), atom("true"));
+        assert_eq!(parse_value(&results[1]), atom("true"));
+        assert_eq!(parse_value(&results[2]), atom("other@host"));
+        assert!(!results[3].leaked, "LINK fail_at={fail_at}");
+        match fail_at {
+            1..=3 => expect_oom(&results[3], &format!("LINK fail_at={fail_at}")),
+            _ => assert_eq!(parse_value(&results[3]), atom("ok"), "LINK fail_at={fail_at}"),
         }
     }
-    assert!(saw_oom, "no LINK allocation failure raised out_of_memory");
 
     // SPAWN_REQUEST, PAYLOAD_EXIT, and UNLINK_ID heap failures.
     let spawn_packet = || {
@@ -14452,7 +14444,8 @@ fn extra_nif_and_distribution_edge_paths() {
             ref_ticks: 0,
             calls,
         });
-        assert!(matches!(results[2].outcome, Outcome::Raise { .. }), "{label}: {:?}", results[2].outcome);
+        expect_oom(&results[3], label);
+        assert!(!results[3].leaked, "{label}");
     }
 
     // Incomplete UTF-8 followed by empty chardata exercises the rest checks.
@@ -14930,6 +14923,153 @@ fn ets_multimap_oom_rollback_matches_model(case: atomvm_ephyra::bif_fuzz::EtsMul
             }
         }
         other => panic!("{case:?}: unexpected {other:?}"),
+    }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::bif_fuzz::dist_packet_cases())]
+fn dist_protocol_packets_match_model(case: atomvm_ephyra::bif_fuzz::DistPacketCase) {
+    use atomvm_ephyra::bif_fuzz::DistOpKind;
+    static WARMUP: std::sync::Once = std::sync::Once::new();
+    WARMUP.call_once(|| {
+        let _ = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![
+                BifCall::new("erlang:register/2", vec![BifArg::atom(b"net_kernel"), BifArg::Term(CompareTerm::Pid(1))]),
+                BifCall::new("erlang:setnode/2", vec![BifArg::atom(b"dist@host"), int(5)]),
+                BifCall::new(
+                    "erlang:dist_ctrl_put_data/2",
+                    vec![
+                        BifArg::Term(CompareTerm::DistHandle),
+                        dist_packet(ext_tuple(&[ext_small_int(99)]), None),
+                    ],
+                ),
+            ],
+        });
+    });
+    let handle = || BifArg::Term(CompareTerm::DistHandle);
+    let local_pid = || ext_pid(b"dist@host", 1, 0, 5);
+    let remote_pid = || ext_pid(b"other@host", 17, 3, 7);
+    let monitor_ref = || ext_ref(b"other@host", 7, &[11, 22, case.id as u32]);
+    let (packet, expect_badarg) = match case.op {
+        DistOpKind::Link => (
+            dist_packet(ext_tuple(&[ext_small_int(1), remote_pid(), local_pid()]), None),
+            false,
+        ),
+        DistOpKind::Unlink => (
+            dist_packet(ext_tuple(&[ext_small_int(4), remote_pid(), local_pid()]), None),
+            true,
+        ),
+        DistOpKind::Send => (
+            dist_packet(ext_tuple(&[ext_small_int(2), ext_nil(), local_pid()]), Some(ext_small_int(case.id))),
+            true,
+        ),
+        DistOpKind::Exit => (
+            dist_packet(ext_tuple(&[ext_small_int(3), remote_pid(), local_pid(), ext_small_atom(b"normal")]), None),
+            true,
+        ),
+        DistOpKind::MonitorP => (
+            dist_packet(ext_tuple(&[ext_small_int(19), remote_pid(), local_pid(), monitor_ref()]), None),
+            false,
+        ),
+        DistOpKind::DemonitorP => (
+            dist_packet(ext_tuple(&[ext_small_int(20), remote_pid(), local_pid(), monitor_ref()]), None),
+            false,
+        ),
+        DistOpKind::SendSender => (
+            dist_packet(ext_tuple(&[ext_small_int(22), remote_pid(), local_pid()]), Some(ext_small_int(case.id))),
+            false,
+        ),
+        DistOpKind::PayloadExit => (
+            dist_packet(ext_tuple(&[ext_small_int(24), remote_pid(), local_pid()]), Some(ext_small_atom(b"normal"))),
+            false,
+        ),
+        DistOpKind::SpawnRequest => (
+            dist_packet(
+                ext_tuple(&[
+                    ext_small_int(29),
+                    ext_small_int(case.id),
+                    local_pid(),
+                    local_pid(),
+                    ext_tuple(&[ext_small_atom(b"erlang"), ext_small_atom(b"self"), ext_small_int(0)]),
+                    ext_nil(),
+                ]),
+                Some(ext_nil()),
+            ),
+            false,
+        ),
+        DistOpKind::UnlinkId => (
+            dist_packet(ext_tuple(&[ext_small_int(35), ext_small_int(case.id), remote_pid(), local_pid()]), None),
+            false,
+        ),
+        DistOpKind::UnlinkIdAck => (
+            dist_packet(ext_tuple(&[ext_small_int(36), ext_small_int(case.id), remote_pid(), local_pid()]), None),
+            false,
+        ),
+        DistOpKind::MalformedOpcode => (
+            dist_packet(ext_tuple(&[ext_small_int(99)]), None),
+            true,
+        ),
+    };
+    let mut put = BifCall::new("erlang:dist_ctrl_put_data/2", vec![handle(), packet]);
+    put.malloc_fail_at = case.fail_at;
+    put.deny_growth = case.deny_growth;
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:register/2", vec![BifArg::atom(b"net_kernel"), BifArg::Term(CompareTerm::Pid(1))]),
+            BifCall::new("erlang:setnode/2", vec![BifArg::atom(b"dist@host"), int(5)]),
+            BifCall::new(
+                "erlang:binary_to_atom/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(b"other@host".to_vec())),
+                    BifArg::atom(b"utf8"),
+                ],
+            ),
+            BifCall::new(
+                "erlang:binary_to_atom/2",
+                vec![
+                    BifArg::Term(CompareTerm::Binary(b"self".to_vec())),
+                    BifArg::atom(b"utf8"),
+                ],
+            ),
+            put,
+        ],
+    });
+    assert_eq!(parse_value(&results[0]), atom("true"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
+    assert_eq!(parse_value(&results[2]), atom("other@host"));
+    assert_eq!(parse_value(&results[3]), atom("self"));
+    assert!(!results[4].leaked, "{case:?}: leaked");
+    if expect_badarg {
+        if case.deny_growth || case.fail_at > 0 {
+            match &results[4].outcome {
+                Outcome::Raise { class, reason, .. } => {
+                    assert_eq!(parse_compare_desc(class), Some(atom("error")), "{case:?}");
+                    let r = parse_compare_desc(reason);
+                    assert!(
+                        r == Some(atom("badarg")) || r == Some(atom("out_of_memory")),
+                        "{case:?}: unexpected reason {r:?}"
+                    );
+                }
+                other => panic!("{case:?}: expected raise, got {other:?}"),
+            }
+        } else {
+            expect_error_badarg(&results[4], &format!("{case:?}"));
+        }
+    } else {
+        match &results[4].outcome {
+            Outcome::Value(v) => assert_eq!(parse_compare_desc(v), Some(atom("ok")), "{case:?}"),
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "{case:?}");
+                assert_eq!(
+                    parse_compare_desc(reason),
+                    Some(atom("out_of_memory")),
+                    "{case:?}: {:?}",
+                    results[4].outcome
+                );
+            }
+            other => panic!("{case:?}: unexpected {other:?}"),
+        }
     }
 }
 
