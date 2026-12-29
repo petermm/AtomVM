@@ -747,6 +747,17 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_interop_oom_sweep_run(
+            mode: u8,
+            desc: *const u8,
+            desc_len: usize,
+            in_enc: u8,
+            out_enc: u8,
+            fail_at: i32,
+            code_out: *mut u8,
+            fail_hit_out: *mut bool,
+            block_delta_out: *mut i64,
+        ) -> bool;
         pub fn avm_shim_memory_copy_run(
             desc: *const u8,
             desc_len: usize,
@@ -3070,25 +3081,158 @@ fn shrink_external_const_literal_case(case: &ExternalConstLiteralCase) -> Vec<Ex
     out
 }
 
+fn encode_simple_etf_term(t: &CompareTerm, out: &mut Vec<u8>) {
+    match t {
+        CompareTerm::Nil => out.push(106),
+        CompareTerm::Int(v) if (0..=255).contains(v) => {
+            out.push(97);
+            out.push(*v as u8);
+        }
+        CompareTerm::Int(v) if i32::try_from(*v).is_ok() => {
+            out.push(98);
+            out.extend_from_slice(&(*v as i32).to_be_bytes());
+        }
+        CompareTerm::Atom(bytes) => {
+            out.push(119);
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+        }
+        CompareTerm::Binary(bytes) => {
+            out.push(109);
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        _ => out.push(106),
+    }
+}
+
 #[ephyra::generator(
     external_const_literal_case_support,
     metrics = external_const_literal_case_metrics
 )]
 pub fn external_const_literal_cases() -> impl Gen<Value = ExternalConstLiteralCase> {
     (|g: &mut Source| {
-        let spec = match g.index(4) {
+        let (mut literal, expected_term, expect_points) = match g.index(8) {
             0 => {
+                // BINARY_EXT (including >= 64 byte refc-sized binaries)
                 let len = g.int(0usize..=96);
-                LiteralSpec::Binary(draw_bytes(g, len))
+                let bytes = draw_bytes(g, len);
+                let spec = LiteralSpec::Binary(bytes.clone());
+                (spec.encode_etf(), Some(CompareTerm::Binary(bytes)), true)
             }
-            _ => gen_literal_spec(g, 0),
+            1 => {
+                // BIT_BINARY_EXT with last_byte_bits in 1..=8
+                let len = g.int(1usize..=96);
+                let last_bits = g.int(1u8..=8);
+                let mut bytes = draw_bytes(g, len);
+                if last_bits < 8 {
+                    let mask = 0xFFu8 << (8 - last_bits);
+                    *bytes.last_mut().unwrap() &= mask;
+                }
+                let mut etf = vec![131, 77];
+                etf.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                etf.push(last_bits);
+                etf.extend_from_slice(&bytes);
+                let term = if last_bits == 8 {
+                    CompareTerm::Binary(bytes)
+                } else {
+                    CompareTerm::Bitstring {
+                        bits: (bytes.len() - 1) * 8 + last_bits as usize,
+                        bytes,
+                    }
+                };
+                (etf, Some(term), true)
+            }
+            2 => {
+                // LARGE_TUPLE_EXT (tag 105)
+                let arity = g.int(0usize..=6);
+                let mut items = Vec::with_capacity(arity);
+                let mut etf = vec![131, 105];
+                etf.extend_from_slice(&(arity as u32).to_be_bytes());
+                for _ in 0..arity {
+                    let spec = gen_literal_spec(g, 2);
+                    spec.encode_etf_body(&mut etf);
+                    items.push(spec.to_compare_term());
+                }
+                (etf, Some(CompareTerm::Tuple(items)), false)
+            }
+            3 => {
+                // MAP_EXT (tag 116) with distinct keys
+                let count = g.int(0usize..=4);
+                let mut entries: Vec<(CompareTerm, CompareTerm)> = Vec::new();
+                for k in 0..count {
+                    let key = match g.index(3) {
+                        0 => CompareTerm::Int(k as i64 * 7 - 5),
+                        1 => CompareTerm::Atom(format!("k{k}").into_bytes()),
+                        _ => CompareTerm::Binary(vec![b'b', k as u8]),
+                    };
+                    let val = match g.index(3) {
+                        0 => CompareTerm::Int(g.int(-1000i64..=1000)),
+                        1 => CompareTerm::Atom(format!("v{k}").into_bytes()),
+                        _ => CompareTerm::Nil,
+                    };
+                    entries.push((key, val));
+                }
+                let mut etf = vec![131, 116];
+                etf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+                for (k, v) in &entries {
+                    encode_simple_etf_term(k, &mut etf);
+                    encode_simple_etf_term(v, &mut etf);
+                }
+                entries.sort_by(|a, b| compare_term_values(&a.0, &b.0, true));
+                (etf, Some(CompareTerm::Map(entries)), false)
+            }
+            4 => {
+                // NEW_FUN_EXT (tag 112) with 0..=3 free variables
+                let mod_name = g.pick(&[&b"ephyra_m"[..], &b"test_mod"[..]]).to_vec();
+                let arity = g.int(0u8..=4);
+                let index = g.int(0u32..=16);
+                let old_index = g.int(0u8..=16);
+                let old_uniq = g.int(0u8..=16);
+                let num_free = g.int(0usize..=3);
+                let mut body = Vec::new();
+                body.push(arity);
+                body.extend_from_slice(&[0u8; 16]); // uniq
+                body.extend_from_slice(&index.to_be_bytes());
+                body.extend_from_slice(&(num_free as u32).to_be_bytes());
+                body.push(119);
+                body.push(mod_name.len() as u8);
+                body.extend_from_slice(&mod_name);
+                body.extend_from_slice(&[97, old_index]);
+                body.extend_from_slice(&[97, old_uniq]);
+                // NEW_PID_EXT (88) for nonode@nohost
+                body.push(88);
+                body.push(119);
+                let nonode = b"nonode@nohost";
+                body.push(nonode.len() as u8);
+                body.extend_from_slice(nonode);
+                body.extend_from_slice(&0u32.to_be_bytes());
+                body.extend_from_slice(&0u32.to_be_bytes());
+                body.extend_from_slice(&0u32.to_be_bytes());
+                for i in 0..num_free {
+                    body.extend_from_slice(&[97, (i * 11) as u8]);
+                }
+                let size = (4 + body.len()) as u32;
+                let mut etf = vec![131, 112];
+                etf.extend_from_slice(&size.to_be_bytes());
+                etf.extend_from_slice(&body);
+                let expected = CompareTerm::Tuple(vec![
+                    CompareTerm::Atom(b"fun".to_vec()),
+                    CompareTerm::Atom(mod_name),
+                    CompareTerm::Int(index as i64),
+                    CompareTerm::Int(arity as i64),
+                ]);
+                (etf, Some(expected), false)
+            }
+            _ => {
+                let spec = gen_literal_spec(g, 0);
+                let points = matches!(
+                    spec,
+                    LiteralSpec::Binary(_) | LiteralSpec::Bitstring { .. }
+                );
+                (spec.encode_etf(), Some(spec.to_compare_term()), points)
+            }
         };
-        let mut literal = spec.encode_etf();
-        let expected_term = Some(spec.to_compare_term());
-        let expect_points = matches!(
-            spec,
-            LiteralSpec::Binary(_) | LiteralSpec::Bitstring { .. }
-        );
         let fault = g.index(8);
         let (expected_term, expect_points_into_input) = match fault {
             0..=4 => (expected_term, expect_points),
@@ -6310,6 +6454,8 @@ pub const INTEROP_OP_LIST_TO_UTF8_STRING: u8 = 6;
 pub const INTEROP_OP_TERM_TO_STRING: u8 = 7;
 pub const INTEROP_OP_CHARDATA_SIZE: u8 = 8;
 pub const INTEROP_OP_CHARDATA_BYTES: u8 = 9;
+pub const INTEROP_OP_PROPLIST_GET_NO_DEFAULT: u8 = 10;
+pub const INTEROP_OP_ATOM_SELECT_INT: u8 = 11;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InteropOp {
@@ -6352,6 +6498,15 @@ pub enum InteropOp {
         term: CompareTerm,
         in_encoding: u8,
         out_encoding: u8,
+    },
+    ProplistGetNoDefault {
+        list: CompareTerm,
+        key: CompareTerm,
+    },
+    AtomSelectInt {
+        table: Vec<(Vec<u8>, i32)>,
+        default_val: i32,
+        term: CompareTerm,
     },
 }
 
@@ -6422,6 +6577,26 @@ pub fn encode_interop_ops(case: &InteropCase) -> Vec<u8> {
                 encode_compare_term(term, &mut out);
                 out.push(*in_encoding);
                 out.push(*out_encoding);
+            }
+            InteropOp::ProplistGetNoDefault { list, key } => {
+                out.push(INTEROP_OP_PROPLIST_GET_NO_DEFAULT);
+                encode_compare_term(list, &mut out);
+                encode_compare_term(key, &mut out);
+            }
+            InteropOp::AtomSelectInt {
+                table,
+                default_val,
+                term,
+            } => {
+                out.push(INTEROP_OP_ATOM_SELECT_INT);
+                out.push(table.len() as u8);
+                for (name, val) in table {
+                    out.push(name.len() as u8);
+                    out.extend_from_slice(name);
+                    out.extend_from_slice(&val.to_le_bytes());
+                }
+                out.extend_from_slice(&default_val.to_le_bytes());
+                encode_compare_term(term, &mut out);
             }
         }
     }
@@ -6683,7 +6858,7 @@ pub fn interop_cases() -> impl Gen<Value = InteropCase> {
             _ => g.int(0usize..=12),
         };
         let ops = (0..count)
-            .map(|_| match g.index(10) {
+            .map(|_| match g.index(12) {
                 0 => InteropOp::ProplistGet {
                     list: gen_proplist(g),
                     key: gen_immediate_key(g),
@@ -6726,7 +6901,34 @@ pub fn interop_cases() -> impl Gen<Value = InteropCase> {
                     },
                 },
                 8 => gen_chardata_op(g, false),
-                _ => gen_chardata_op(g, true),
+                9 => gen_chardata_op(g, true),
+                10 => InteropOp::ProplistGetNoDefault {
+                    list: gen_proplist(g),
+                    key: gen_immediate_key(g),
+                },
+                _ => {
+                    let entries = g.int(0usize..=6);
+                    let mut table = Vec::with_capacity(entries);
+                    for _ in 0..entries {
+                        let name = gen_compare_atom_bytes(g);
+                        let val = g.int(-1000i32..=1000);
+                        table.push((name, val));
+                    }
+                    let default_val = g.int(-1000i32..=1000);
+                    let term = if !table.is_empty() && g.bool_with(0.6) {
+                        let idx = g.int(0usize..table.len());
+                        CompareTerm::Atom(table[idx].0.clone())
+                    } else if g.bool_with(0.5) {
+                        CompareTerm::Atom(gen_compare_atom_bytes(g))
+                    } else {
+                        gen_compare_leaf(g)
+                    };
+                    InteropOp::AtomSelectInt {
+                        table,
+                        default_val,
+                        term,
+                    }
+                }
             })
             .collect();
         InteropCase { ops }

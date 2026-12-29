@@ -4870,14 +4870,9 @@ bool avm_shim_external_safe_run(const uint8_t *body, size_t body_len, bool safe,
             external_term_read_result_t res2 = external_term_deserialize_buf_raw(
                 body, body_len, opts, required_stack, &decode_heap, &decoded, glb);
             if (res2 == ExternalTermReadOk && !term_is_invalid_term(decoded)) {
-                if (!avm_shim_desc_write_u8(&writer, 1)) {
+                if (!avm_shim_desc_write_u8(&writer, 1)
+                    || !avm_shim_write_term_desc(&writer, decoded, glb, 0)) {
                     ok = false;
-                } else {
-                    size_t desc_pos = writer.pos;
-                    if (!avm_shim_write_term_desc(&writer, decoded, glb, 0)) {
-                        writer.pos = desc_pos - 1;
-                        out[desc_pos - 1] = 0;
-                    }
                 }
             } else {
                 ok = avm_shim_desc_write_u8(&writer, 0);
@@ -5310,6 +5305,34 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             case AVM_SHIM_INTEROP_CHARDATA_BYTES:
                 descriptors = 1;
                 break;
+            case AVM_SHIM_INTEROP_PROPLIST_GET_NO_DEFAULT:
+                descriptors = 2;
+                break;
+            case AVM_SHIM_INTEROP_ATOM_SELECT_INT: {
+                if (scan >= end) {
+                    return false;
+                }
+                uint8_t count = *scan++;
+                if (count > 32) {
+                    return false;
+                }
+                for (uint8_t i = 0; i < count; i++) {
+                    if (scan >= end) {
+                        return false;
+                    }
+                    uint8_t atom_len = *scan++;
+                    if (atom_len > 254 || (size_t) (end - scan) < (size_t) atom_len + 4) {
+                        return false;
+                    }
+                    scan += atom_len + 4;
+                }
+                if ((size_t) (end - scan) < 4) {
+                    return false;
+                }
+                scan += 4;
+                descriptors = 1;
+                break;
+            }
             default:
                 return false;
         }
@@ -5441,7 +5464,13 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     : interop_term_to_string(t, &success);
                 const char *bytes = "";
                 size_t len = 0;
-                if (success != 0 && !IS_NULL_PTR(str)) {
+                if ((success != 0 && IS_NULL_PTR(str))
+                    || (success == 0 && !IS_NULL_PTR(str))) {
+                    free(str);
+                    ok = false;
+                    break;
+                }
+                if (success != 0) {
                     bytes = str;
                     len = strlen(str);
                 }
@@ -5499,7 +5528,6 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 size_t rest_size = 0;
                 enum UnicodeConversionResult size_result = interop_chardata_to_bytes_size(
                     t, &size, &rest_size, in_encoding, out_encoding);
-                (void) size_result;
                 // The size call reports no size on BadArg, but the conversion
                 // still writes the converted prefix. Each descriptor byte can
                 // yield at most four output bytes (UCS-4), so size ops_len bound
@@ -5532,6 +5560,69 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     && avm_shim_write_term_desc(&writer, rest, glb, 0);
                 memory_destroy_heap(&rest_heap, glb);
                 free(buffer);
+                break;
+            }
+            case AVM_SHIM_INTEROP_PROPLIST_GET_NO_DEFAULT: {
+                term list = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                term key = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(list) || term_is_invalid_term(key))) {
+                    ok = false;
+                    break;
+                }
+                term result = interop_proplist_get_value(list, key);
+                ok = avm_shim_write_term_desc(&writer, result, glb, 0);
+                break;
+            }
+            case AVM_SHIM_INTEROP_ATOM_SELECT_INT: {
+                if (p >= end) {
+                    ok = false;
+                    break;
+                }
+                uint8_t count = *p++;
+                if (count > 32) {
+                    ok = false;
+                    break;
+                }
+                uint8_t atom_bufs[32][256];
+                AtomStringIntPair pairs[33];
+                for (uint8_t i = 0; i < count; i++) {
+                    if (p >= end) {
+                        ok = false;
+                        break;
+                    }
+                    uint8_t atom_len = *p++;
+                    if (atom_len > 254 || (size_t) (end - p) < (size_t) atom_len + 4) {
+                        ok = false;
+                        break;
+                    }
+                    atom_bufs[i][0] = atom_len;
+                    memcpy(atom_bufs[i] + 1, p, atom_len);
+                    p += atom_len;
+                    int32_t val = (int32_t) ((uint32_t) p[0] | ((uint32_t) p[1] << 8)
+                        | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+                    p += 4;
+                    pairs[i].as_val = (AtomString) atom_bufs[i];
+                    pairs[i].i_val = val;
+                }
+                if (!ok || (size_t) (end - p) < 4) {
+                    ok = false;
+                    break;
+                }
+                int32_t default_val = (int32_t) ((uint32_t) p[0] | ((uint32_t) p[1] << 8)
+                    | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24));
+                p += 4;
+                pairs[count].as_val = NULL;
+                pairs[count].i_val = default_val;
+                term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(t))) {
+                    ok = false;
+                    break;
+                }
+                int selected = interop_atom_term_select_int(pairs, t, glb);
+                uint32_t u = (uint32_t) (int32_t) selected;
+                uint8_t bytes[4] = { (uint8_t) u, (uint8_t) (u >> 8), (uint8_t) (u >> 16),
+                    (uint8_t) (u >> 24) };
+                ok = avm_shim_desc_write(&writer, bytes, 4);
                 break;
             }
             default:
@@ -21598,5 +21689,152 @@ bool avm_shim_external_term_oom_sweep_run(uint8_t mode, const uint8_t *input, si
     if (ok) {
         *out_len = writer.pos;
     }
+    return ok;
+}
+
+// mode 0: interop_list_to_utf8_string
+// mode 1: interop_chardata_to_bytes_size
+// mode 2: interop_chardata_to_bytes
+// mode 3: interop_iolist_size
+// mode 4: interop_write_iolist
+bool avm_shim_interop_oom_sweep_run(uint8_t mode, const uint8_t *desc, size_t desc_len,
+    uint8_t in_enc, uint8_t out_enc, int32_t fail_at, uint8_t *code_out, bool *fail_hit_out,
+    int64_t *block_delta_out)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 65536 || IS_NULL_PTR(code_out)
+        || IS_NULL_PTR(fail_hit_out) || IS_NULL_PTR(block_delta_out) || mode > 4 || in_enc > 1
+        || out_enc > 2) {
+        return false;
+    }
+
+    const uint8_t *scan = desc;
+    const uint8_t *end = desc + desc_len;
+    size_t heap_bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true) || scan != end) {
+        return false;
+    }
+
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+
+    GlobalContext *glb = globalcontext_new();
+    Heap heap;
+    if (IS_NULL_PTR(glb)
+        || memory_init_heap(&heap, heap_bound > 0 ? heap_bound : 1) != MEMORY_GC_OK) {
+        if (glb) {
+            globalcontext_destroy(glb);
+        }
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+
+    const uint8_t *p = desc;
+    term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+    if (term_is_invalid_term(t) || p != end) {
+        memory_destroy_heap(&heap, glb);
+        globalcontext_destroy(glb);
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+
+    bool fail_hit = false;
+    uint8_t code = 0;
+    bool ok = true;
+
+    switch (mode) {
+        case 0: {
+            size_t out_size = 0;
+            interop_utf8_string_result_t res = InteropUTF8StringOk;
+            avm_shim_set_malloc_fail_at(fail_at);
+            char *str = interop_list_to_utf8_string(t, &out_size, &res);
+            fail_hit = avm_shim_get_malloc_fail_hit();
+            avm_shim_clear_malloc_fail();
+            code = (uint8_t) res;
+            free(str);
+            break;
+        }
+        case 1: {
+            size_t size = 0;
+            size_t rest_size = 0;
+            avm_shim_set_malloc_fail_at(fail_at);
+            enum UnicodeConversionResult res = interop_chardata_to_bytes_size(
+                t, &size, &rest_size, (enum CharDataEncoding) in_enc,
+                (enum CharDataEncoding) out_enc);
+            fail_hit = avm_shim_get_malloc_fail_hit();
+            avm_shim_clear_malloc_fail();
+            code = (uint8_t) res;
+            break;
+        }
+        case 2: {
+            size_t size = 0;
+            size_t rest_size = 0;
+            enum UnicodeConversionResult size_res = interop_chardata_to_bytes_size(
+                t, &size, &rest_size, (enum CharDataEncoding) in_enc,
+                (enum CharDataEncoding) out_enc);
+            if (size_res != UnicodeOk && size_res != UnicodeIncompleteTransform
+                && size_res != UnicodeError) {
+                ok = false;
+                break;
+            }
+            uint8_t *buf = malloc(size == 0 ? 1 : size);
+            Heap out_heap;
+            if (IS_NULL_PTR(buf)
+                || memory_init_heap(&out_heap, rest_size == 0 ? 1 : rest_size) != MEMORY_GC_OK) {
+                free(buf);
+                ok = false;
+                break;
+            }
+            term rest = term_nil();
+            avm_shim_set_malloc_fail_at(fail_at);
+            enum UnicodeConversionResult res = interop_chardata_to_bytes(
+                t, buf, &rest, (enum CharDataEncoding) in_enc, (enum CharDataEncoding) out_enc,
+                &out_heap);
+            fail_hit = avm_shim_get_malloc_fail_hit();
+            avm_shim_clear_malloc_fail();
+            code = (uint8_t) res;
+            memory_destroy_heap(&out_heap, glb);
+            free(buf);
+            break;
+        }
+        case 3: {
+            size_t size = 0;
+            avm_shim_set_malloc_fail_at(fail_at);
+            InteropFunctionResult res = interop_iolist_size(t, &size);
+            fail_hit = avm_shim_get_malloc_fail_hit();
+            avm_shim_clear_malloc_fail();
+            code = (uint8_t) res;
+            break;
+        }
+        case 4: {
+            size_t size = 0;
+            if (interop_iolist_size(t, &size) != InteropOk) {
+                ok = false;
+                break;
+            }
+            char *buf = malloc(size == 0 ? 1 : size);
+            if (IS_NULL_PTR(buf)) {
+                ok = false;
+                break;
+            }
+            avm_shim_set_malloc_fail_at(fail_at);
+            InteropFunctionResult res = interop_write_iolist(t, buf);
+            fail_hit = avm_shim_get_malloc_fail_hit();
+            avm_shim_clear_malloc_fail();
+            code = (uint8_t) res;
+            free(buf);
+            break;
+        }
+        default:
+            ok = false;
+            break;
+    }
+
+    memory_destroy_heap(&heap, glb);
+    globalcontext_destroy(glb);
+    avm_shim_count_blocks(NULL);
+
+    *code_out = code;
+    *fail_hit_out = fail_hit;
+    *block_delta_out = (int64_t) block_count;
     return ok;
 }

@@ -90,6 +90,52 @@ fn external_term_roundtrip_matches_serialized_bytes(case: ExternalTermCase) {
             case.desc, serialized
         );
     }
+
+    // Round-tripped bytes must decode back to the exact input descriptor
+    // (with unused trailing bits in bitstrings masked to zero and list tails flattened).
+    fn normalize_term(term: CompareTerm) -> CompareTerm {
+        match term {
+            CompareTerm::Bitstring { mut bytes, bits } => {
+                let rem = bits % 8;
+                if rem != 0 {
+                    if let Some(last) = bytes.last_mut() {
+                        *last &= 0xFFu8 << (8 - rem);
+                    }
+                }
+                CompareTerm::Bitstring { bytes, bits }
+            }
+            CompareTerm::Tuple(items) => {
+                CompareTerm::Tuple(items.into_iter().map(normalize_term).collect())
+            }
+            CompareTerm::List(heads, tail) => {
+                let mut flat: Vec<CompareTerm> = heads.into_iter().map(normalize_term).collect();
+                let mut cur = normalize_term(*tail);
+                while let CompareTerm::List(more, next_tail) = cur {
+                    flat.extend(more);
+                    cur = *next_tail;
+                }
+                CompareTerm::List(flat, Box::new(cur))
+            }
+            CompareTerm::Map(entries) => CompareTerm::Map(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (normalize_term(k), normalize_term(v)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    if let Some(input_term) = atomvm_ephyra::parse_compare_desc(&case.desc) {
+        let run = run_safe(serialized, false);
+        assert!(run.validate_ok, "serialized={serialized:?}");
+        assert_eq!(run.bytes_read, out_len as u64);
+        assert_eq!(
+            run.descriptor.map(|d| d.map(normalize_term)),
+            Some(Some(normalize_term(input_term))),
+            "roundtrip mismatch desc={:?} serialized={serialized:?}",
+            case.desc
+        );
+    }
 }
 
 #[ephyra::test(gen = raw_external_cases())]
@@ -109,6 +155,22 @@ fn external_term_validation_handles_arbitrary_bytes(case: RawExternalCase) {
     if valid {
         assert!(bytes_read <= case.bytes.len(), "bytes={:?}", case.bytes);
         assert!(required_stack >= 1, "bytes={:?}", case.bytes);
+        let mut out = vec![0u8; 1 << 16];
+        let mut out_len = 0usize;
+        let ok = unsafe {
+            ffi::avm_shim_external_safe_run(
+                case.bytes.as_ptr(),
+                case.bytes.len(),
+                false,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        };
+        assert!(ok, "safe_run failed for valid bytes={:?}", case.bytes);
+        assert_eq!(out[0], 1);
+        let safe_bytes_read = u64::from_le_bytes(out[1..9].try_into().unwrap());
+        assert_eq!(safe_bytes_read, bytes_read as u64);
     }
     if case.bytes.is_empty() {
         assert!(!valid);
@@ -200,6 +262,87 @@ fn external_term_safe_mode_matches_model(case: ExternalSafeCase) {
     }
 }
 
+fn validate_term_desc_at(bytes: &[u8], pos: &mut usize, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let Some(&tag) = bytes.get(*pos) else {
+        return false;
+    };
+    *pos += 1;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let end = pos.checked_add(n)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    };
+    let take_u16 = |pos: &mut usize| -> Option<usize> {
+        let s = bytes.get(*pos..pos.checked_add(2)?)?;
+        *pos += 2;
+        Some(u16::from_le_bytes([s[0], s[1]]) as usize)
+    };
+    match tag {
+        0 => true,                                      // NIL
+        1 | 3 | 10 | 11 | 12 => take(pos, 8).is_some(), // INT, FLOAT, REF, PID, PORT
+        2 => {
+            // BIGINT: u8 bytes_len, u8 sign, bytes_len bytes
+            let Some(&len) = bytes.get(*pos) else {
+                return false;
+            };
+            *pos += 1;
+            let Some(&sign) = bytes.get(*pos) else {
+                return false;
+            };
+            *pos += 1;
+            sign <= 1 && take(pos, len as usize).is_some()
+        }
+        4 => take_u16(pos).is_some_and(|len| take(pos, len).is_some()), // BINARY
+        5 => {
+            // BITSTRING: u8 trailing_bits, u16le byte_len, byte_len bytes
+            let Some(&trailing) = bytes.get(*pos) else {
+                return false;
+            };
+            *pos += 1;
+            (1..=7).contains(&trailing)
+                && take_u16(pos).is_some_and(|len| len > 0 && take(pos, len).is_some())
+        }
+        6 => {
+            let Some(arity) = take_u16(pos) else {
+                return false;
+            };
+            arity <= 1024 && (0..arity).all(|_| validate_term_desc_at(bytes, pos, depth + 1))
+        }
+        7 => {
+            let Some(count) = take_u16(pos) else {
+                return false;
+            };
+            count <= 4096
+                && (0..count).all(|_| validate_term_desc_at(bytes, pos, depth + 1))
+                && validate_term_desc_at(bytes, pos, depth + 1)
+        }
+        8 => {
+            let Some(&size) = bytes.get(*pos) else {
+                return false;
+            };
+            *pos += 1;
+            size <= 32
+                && (0..size).all(|_| {
+                    validate_term_desc_at(bytes, pos, depth + 1)
+                        && validate_term_desc_at(bytes, pos, depth + 1)
+                })
+        }
+        9 => take_u16(pos).is_some_and(|len| len <= 4095 && take(pos, len).is_some()), // ATOM
+        13 => true,                                                                    // DIST_HANDLE
+        18 => take(pos, 1).is_some(),                                                  // FUN
+        _ => false,
+    }
+}
+
+fn validate_term_desc_prefix(bytes: &[u8]) -> Option<usize> {
+    let mut pos = 0usize;
+    validate_term_desc_at(bytes, &mut pos, 0).then_some(pos)
+}
+
 #[ephyra::test(gen = raw_external_cases())]
 fn external_term_safe_arbitrary_bytes_are_safe(case: RawExternalCase) {
     for safe in [false, true] {
@@ -215,23 +358,40 @@ fn external_term_safe_arbitrary_bytes_are_safe(case: RawExternalCase) {
                 &mut out_len,
             )
         };
-        assert!(ok, "case={:?} safe={safe}", case.bytes);
+        assert!(ok, "external safe shim failed: body={:?} safe={safe}", case.bytes);
         out.truncate(out_len);
-        let validate_ok = out[0] != 0;
+        let mut pos = 0usize;
+        let validate_ok = out[pos] != 0;
+        pos += 1;
         if !validate_ok {
             assert_eq!(out, vec![0, 0], "case={:?} safe={safe}", case.bytes);
-        } else {
-            assert!(out.len() >= 12, "case={:?} safe={safe}", case.bytes);
-            let bytes_read = u64::from_le_bytes(out[1..9].try_into().unwrap());
-            assert!(bytes_read <= case.bytes.len() as u64);
-            assert_eq!(out[9], 1);
-            let has_desc = out[10] != 0;
-            if !has_desc {
-                assert_eq!(out.len(), 12);
-            } else {
-                assert!(out.len() > 12);
-            }
-            assert!(out[out.len() - 1] <= 1);
+            continue;
+        }
+        let bytes_read = read_u64le(&out, &mut pos);
+        assert!(
+            bytes_read <= case.bytes.len() as u64,
+            "bytes_read={bytes_read} > len={} case={:?} safe={safe}",
+            case.bytes.len(),
+            case.bytes
+        );
+        assert_eq!(out[pos], 1, "required_stack must be nonzero");
+        pos += 1;
+        let has_desc = out[pos] != 0;
+        pos += 1;
+        if has_desc {
+            let used = validate_term_desc_prefix(&out[pos..])
+                .unwrap_or_else(|| panic!("invalid decoded descriptor: body={:?} safe={safe}", case.bytes));
+            pos += used;
+        }
+        let atoms_changed = out[pos] != 0;
+        pos += 1;
+        assert_eq!(pos, out.len(), "trailing shim output: {out:?}");
+        if safe {
+            assert!(
+                !atoms_changed,
+                "safe mode mutated atom table: case={:?}",
+                case.bytes
+            );
         }
     }
 }
@@ -511,17 +671,24 @@ fn external_term_special_values_roundtrip() {
     };
     assert!(!decoded);
 
+    let nonode_wire = wire_small_atom(b"nonode@nohost");
     let mut ref_desc = vec![10];
     ref_desc.extend_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-    assert_eq!(roundtrip_desc(&ref_desc)[0], 90);
+    let ref_ser = roundtrip_desc(&ref_desc);
+    assert_eq!(
+        ref_ser,
+        wire_newer_reference(2, &nonode_wire, 0, &[0x1122_3344, 0x5566_7788])
+    );
 
     let mut pid_desc = vec![11];
     pid_desc.extend_from_slice(&0x0123_4567u64.to_le_bytes());
-    assert_eq!(roundtrip_desc(&pid_desc)[0], 88);
+    let pid_ser = roundtrip_desc(&pid_desc);
+    assert_eq!(pid_ser, wire_pid(&nonode_wire, 0x0123_4567, 0, 0));
 
     let mut port_desc = vec![12];
     port_desc.extend_from_slice(&0x0765_4321u64.to_le_bytes());
-    assert_eq!(roundtrip_desc(&port_desc)[0], 120);
+    let port_ser = roundtrip_desc(&port_desc);
+    assert_eq!(port_ser, wire_port(&nonode_wire, 0x0765_4321, 0));
 }
 
 #[test]
@@ -642,7 +809,15 @@ fn external_term_roundtrips_funs_and_reference_kinds() {
         expected_lf.extend_from_slice(&body);
         assert_eq!(ser, expected_lf, "free={free:?}");
         assert_eq!(validate_raw(&ser), (true, ser.len()));
-        assert!(matches!(run_safe(&ser, false).descriptor, Some(Some(_))));
+        assert_eq!(
+            run_safe(&ser, false).descriptor,
+            Some(Some(CompareTerm::Tuple(vec![
+                CompareTerm::Atom(b"fun".to_vec()),
+                CompareTerm::Atom(b"mod".to_vec()),
+                CompareTerm::Int(5),
+                CompareTerm::Int(2),
+            ])))
+        );
     }
 
     let process_ref = encode_process_ref_desc(0x1122_3344_5566_7788, 42);
@@ -652,13 +827,24 @@ fn external_term_roundtrips_funs_and_reference_kinds() {
         wire_newer_reference(3, &nonode_wire, 0, &[0x1122_3344, 0x5566_7788, 42])
     );
     assert_eq!(validate_raw(&ser), (true, ser.len()));
-    assert!(matches!(run_safe(&ser, false).descriptor, Some(Some(CompareTerm::Ref(_)))));
+    assert_eq!(
+        run_safe(&ser, false).descriptor,
+        Some(Some(CompareTerm::Ref(0x1122_3344_5566_7788)))
+    );
 
     let external_port = encode_external_port_desc(false, 0x1234_5678_9abc, 7);
     let ser = roundtrip_desc(&external_port);
     assert_eq!(ser, wire_port(&ephyra_wire, 0x1234_5678_9abc, 7));
     assert_eq!(validate_raw(&ser), (true, ser.len()));
-    assert!(matches!(run_safe(&ser, false).descriptor, Some(Some(_))));
+    assert_eq!(
+        run_safe(&ser, false).descriptor,
+        Some(Some(CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_port".to_vec()),
+            CompareTerm::Atom(b"ephyra@nohost".to_vec()),
+            CompareTerm::Int(0x1234_5678_9abc),
+            CompareTerm::Int(7),
+        ])))
+    );
 
     let local_node_port = encode_external_port_desc(true, 5, 0);
     let ser = roundtrip_desc(&local_node_port);

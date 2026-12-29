@@ -25,6 +25,7 @@ enum Result {
     ChardataSize(u8, u64, u64),
     /// (code, bytes, rest)
     ChardataBytes(u8, Vec<u8>, CompareTerm),
+    Int32(i32),
 }
 
 fn run_ops(case: &InteropCase) -> Vec<Result> {
@@ -57,11 +58,19 @@ fn run_ops(case: &InteropCase) -> Vec<Result> {
     let mut results = Vec::with_capacity(case.ops.len());
     for op in &case.ops {
         let result = match op {
-            InteropOp::ProplistGet { .. } | InteropOp::MapGet { .. } | InteropOp::KvGet { .. } => {
+            InteropOp::ProplistGet { .. }
+            | InteropOp::ProplistGetNoDefault { .. }
+            | InteropOp::MapGet { .. }
+            | InteropOp::KvGet { .. } => {
                 let (term, consumed) =
                     parse_compare_desc_prefix(&out[pos..]).expect("result term must parse");
                 pos += consumed;
                 Result::Term(term)
+            }
+            InteropOp::AtomSelectInt { .. } => {
+                let v = i32::from_le_bytes(out[pos..pos + 4].try_into().unwrap());
+                pos += 4;
+                Result::Int32(v)
             }
             InteropOp::IolistSize { .. } => {
                 let code = read_u8(&mut pos);
@@ -264,6 +273,24 @@ fn expected(op: &InteropOp) -> Result {
     match op {
         InteropOp::ProplistGet { list, key, default } => {
             Result::Term(proplist_search(list, key, default))
+        }
+        InteropOp::ProplistGetNoDefault { list, key } => {
+            Result::Term(proplist_search(list, key, &CompareTerm::Nil))
+        }
+        InteropOp::AtomSelectInt {
+            table,
+            default_val,
+            term,
+        } => {
+            let val = match term {
+                CompareTerm::Atom(bytes) => table
+                    .iter()
+                    .find(|(name, _)| name == bytes)
+                    .map(|&(_, v)| v)
+                    .unwrap_or(*default_val),
+                _ => *default_val,
+            };
+            Result::Int32(val)
         }
         InteropOp::MapGet { map, key, default } => Result::Term(map_search(map, key, default)),
         InteropOp::KvGet { kv, key, default } => {
@@ -868,17 +895,33 @@ fn eval_chardata(
         }
     };
 
+    let sub_binary_heap_size = |orig_len: usize, suffix_len: usize| -> u64 {
+        let term_bytes = std::mem::size_of::<usize>();
+        let refc_min = term_bytes * 8; // 64 on 64-bit, 32 on 32-bit
+        let sub_min = term_bytes * 2; // 16 on 64-bit, 8 on 32-bit
+        if orig_len >= refc_min && suffix_len >= sub_min {
+            4 // TERM_BOXED_SUB_BINARY_SIZE
+        } else if suffix_len < refc_min {
+            // term_binary_data_size_in_terms(suffix_len) + BINARY_HEADER_SIZE(2)
+            ((suffix_len + term_bytes - 1) / term_bytes + 1 + 2) as u64
+        } else {
+            // TERM_BOXED_REFC_BINARY_SIZE(6) + BINARY_HEADER_SIZE(2)
+            8
+        }
+    };
+
     if let CompareTerm::Binary(bytes) = term {
         let (code, converted, idx) = eval_binary_chardata(bytes, in_enc, out_enc);
         let converted_len = converted.len() as u64;
         if code != 0 {
             let suffix = bytes[idx..].to_vec();
+            let err_rest_size = sub_binary_heap_size(bytes.len(), suffix.len());
             return (
                 code,
                 converted,
                 CompareTerm::Binary(suffix),
                 converted_len,
-                0,
+                err_rest_size,
             );
         }
         return (0, converted, CompareTerm::Nil, converted_len, 0);
@@ -901,7 +944,9 @@ fn eval_chardata(
                 let (code, converted, idx) = eval_binary_chardata(bytes, in_enc, out_enc);
                 out.extend_from_slice(&converted);
                 if code != 0 {
+                    let suffix_len = bytes.len() - idx;
                     rest = CompareTerm::Binary(bytes[idx..].to_vec());
+                    rest_size = sub_binary_heap_size(bytes.len(), suffix_len);
                     if code == 4 {
                         incomplete = true;
                     }
@@ -1129,7 +1174,7 @@ fn chardata_error_and_rest_paths() {
 
 #[ephyra::test(gen = chardata_error_cases())]
 fn chardata_errors_and_rest_match_model(case: ChardataErrorCase) {
-    let (exp_code, exp_bytes, exp_rest, exp_size, _exp_rest_size) =
+    let (exp_code, exp_bytes, exp_rest, exp_size, exp_rest_size) =
         eval_chardata(&case.term, case.in_encoding, case.out_encoding);
     let results = run_single(vec![
         InteropOp::ChardataSize {
@@ -1144,10 +1189,15 @@ fn chardata_errors_and_rest_match_model(case: ChardataErrorCase) {
         },
     ]);
     match &results[0] {
-        Result::ChardataSize(code, size, _) => {
+        Result::ChardataSize(code, size, rest_size) => {
             assert_eq!(*code, exp_code, "size code mismatch for {case:?}");
-            if exp_code != 2 {
+            if exp_code == 2 {
+                // interop_chardata_to_bytes_size returns UnicodeBadArg without writing out-params.
+                assert_eq!(*size, 0, "badarg size must remain 0 for {case:?}");
+                assert_eq!(*rest_size, 0, "badarg rest_size must remain 0 for {case:?}");
+            } else {
                 assert_eq!(*size, exp_size, "size mismatch for {case:?}");
+                assert_eq!(*rest_size, exp_rest_size, "rest_size mismatch for {case:?}");
             }
         }
         other => panic!("expected ChardataSize, got {other:?}"),
@@ -1166,5 +1216,78 @@ fn chardata_errors_and_rest_match_model(case: ChardataErrorCase) {
             );
         }
         other => panic!("expected ChardataBytes, got {other:?}"),
+    }
+}
+
+fn nested_term(leaf: CompareTerm, depth: usize) -> CompareTerm {
+    let mut t = leaf;
+    for _ in 0..depth {
+        t = CompareTerm::List(vec![t], Box::new(CompareTerm::Nil));
+    }
+    t
+}
+
+#[test]
+fn interop_oom_sweeps_return_memory_alloc_fail_without_leaks() {
+    let utf8_list = CompareTerm::List(
+        (0..40)
+            .map(|i| CompareTerm::Int(match i % 3 {
+                0 => 0x1F600,
+                1 => 0x20AC,
+                _ => b'A' as i64,
+            }))
+            .collect(),
+        Box::new(CompareTerm::Nil),
+    );
+    let deep_iolist = nested_term(CompareTerm::Binary(b"hello".to_vec()), 24);
+    let deep_chardata = nested_term(CompareTerm::Int(0x20AC), 24);
+
+    let cases: &[(&str, u8, CompareTerm, u8, u8)] = &[
+        ("list_to_utf8_string", 0, utf8_list, 1, 1),
+        ("chardata_to_bytes_size", 1, deep_chardata.clone(), 1, 1),
+        ("chardata_to_bytes", 2, deep_chardata, 1, 1),
+        ("iolist_size", 3, deep_iolist.clone(), 0, 0),
+        ("write_iolist", 4, deep_iolist, 0, 0),
+    ];
+
+    for &(label, mode, ref term, in_enc, out_enc) in cases {
+        let desc = atomvm_ephyra::encode_compare_desc(term);
+        let mut saw_hit = false;
+        let mut saw_oom = false;
+        let mut saw_ok = false;
+        for fail_at in 1..=20 {
+            let mut code = 255u8;
+            let mut fail_hit = false;
+            let mut block_delta = 0i64;
+            let ok = unsafe {
+                ffi::avm_shim_interop_oom_sweep_run(
+                    mode,
+                    desc.as_ptr(),
+                    desc.len(),
+                    in_enc,
+                    out_enc,
+                    fail_at,
+                    &mut code,
+                    &mut fail_hit,
+                    &mut block_delta,
+                )
+            };
+            assert!(ok, "interop oom shim failed label={label} fail_at={fail_at}");
+            assert_eq!(block_delta, 0, "leak label={label} fail_at={fail_at}");
+            saw_hit |= fail_hit;
+            if fail_hit {
+                assert_eq!(
+                    code, 1,
+                    "expected InteropMemoryAllocFail (1) on OOM for label={label} fail_at={fail_at}, got {code}"
+                );
+                saw_oom = true;
+            } else {
+                assert_eq!(code, 0, "expected Ok (0) for label={label} fail_at={fail_at}, got {code}");
+                saw_ok = true;
+            }
+        }
+        assert!(saw_hit, "OOM never triggered for label={label}");
+        assert!(saw_oom, "OOM code never returned for label={label}");
+        assert!(saw_ok, "Ok never returned for label={label}");
     }
 }
