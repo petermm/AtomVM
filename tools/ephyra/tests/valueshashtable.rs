@@ -102,3 +102,8 @@ fn values_hashtable_updates_and_collisions() {
     assert_eq!(table.get(12345, 777), 777);
     assert_eq!(table.get(12345, 0), 0);
 }
+
+#[test]
+fn values_hashtable_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_valueshashtable_oom_sweep() }, 0);
+}

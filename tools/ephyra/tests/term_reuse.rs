@@ -96,7 +96,7 @@ fn term_reuse_binary_matches_model(case: TermReuseCase) {
     let parent_is_refc_nonconst = match case.kind {
         0 | 3 => src_len >= refc_min,
         1 | 4 => true,
-        2 | 5 => false,
+        2 | 5 | 6 | 7 => false,
         _ => unreachable!(),
     };
     let reused = parent_is_refc_nonconst && !case.alias_refcount_gt1;
@@ -112,7 +112,8 @@ fn term_reuse_binary_matches_model(case: TermReuseCase) {
     assert_eq!(run.result_reused, reused, "case={case:?}");
 
     if case.alias_refcount_gt1 {
-        let expected_alias = if case.kind >= 3 && case.trailing_bits != 0 {
+        let is_sub = matches!(case.kind, 3 | 4 | 5 | 7);
+        let expected_alias = if is_sub && case.trailing_bits != 0 {
             CompareTerm::Bitstring {
                 bits: (src_len - 1) * 8 + case.trailing_bits as usize,
                 bytes: case.data.clone(),
@@ -163,4 +164,30 @@ fn term_reuse_binary_rejects_oversized_result() {
     };
     let run = run_reuse(&case);
     assert!(!run.valid);
+}
+
+#[test]
+fn term_reuse_binary_never_reuses_resource_managed_binary() {
+    for kind in [6u8, 7u8] {
+        let case = TermReuseCase {
+            kind,
+            alias_refcount_gt1: false,
+            trailing_bits: 0,
+            data: vec![1, 2, 3, 4, 5, 6, 7, 8],
+            new_size: 16,
+        };
+        let run = run_reuse(&case);
+        assert!(run.valid, "kind={kind}");
+        assert!(!run.result_reused, "kind={kind} must not reuse resource-managed binary");
+        assert_eq!(
+            run.result,
+            Some(CompareTerm::Binary(vec![1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0])),
+            "kind={kind}"
+        );
+    }
+}
+
+#[test]
+fn term_reuse_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_term_reuse_oom_sweep() }, 0);
 }

@@ -169,3 +169,90 @@ fn intrusive_list_deterministic_sequence() {
     assert_eq!(forward, vec![2]);
     assert_eq!((first, last), (2, 2));
 }
+
+#[ephyra::test(gen = list_cases())]
+fn mutable_list_for_each_conditional_remove_matches_model(case: ListCase) {
+    let list = List::new(case.node_count);
+    let capacity = (case.node_count as usize + 1).max(1);
+    let mut model: Vec<u32> = Vec::new();
+    for &op in &case.ops {
+        assert!(list.apply(op));
+        apply_model(&mut model, op);
+    }
+    let mut mask = 0u64;
+    for (i, &id) in model.iter().enumerate() {
+        if (i ^ (case.node_count as usize) ^ (id as usize)) & 1 == 0 && id < 64 {
+            mask |= 1u64 << id;
+        }
+    }
+    let mut visited = vec![0u64; capacity];
+    let mut visited_len = u32::MAX;
+    assert!(unsafe {
+        ffi::avm_shim_list_remove_if_mask(
+            list.0,
+            mask,
+            visited.as_mut_ptr(),
+            capacity as u32,
+            &mut visited_len,
+        )
+    });
+    visited.truncate(visited_len as usize);
+    let expected_visited: Vec<u64> = model.iter().map(|&n| n as u64).collect();
+    assert_eq!(visited, expected_visited, "case={case:?}");
+
+    model.retain(|&id| id >= 64 || (mask & (1u64 << id)) == 0);
+    let (forward, backward, is_empty, first, last) = list.snapshot(capacity);
+    let expected: Vec<u64> = model.iter().map(|&n| n as u64).collect();
+    assert_eq!(forward, expected);
+    assert_eq!(backward, expected.iter().rev().copied().collect::<Vec<_>>());
+    assert_eq!(is_empty, model.is_empty());
+    assert_eq!(first, expected.first().copied().unwrap_or(u64::MAX));
+    assert_eq!(last, expected.last().copied().unwrap_or(u64::MAX));
+}
+
+#[test]
+fn mutable_list_for_each_removal_patterns() {
+    let patterns: &[(&str, &[u32])] = &[
+        ("head", &[0]),
+        ("middle", &[2, 3]),
+        ("tail", &[5]),
+        ("alternating", &[0, 2, 4]),
+        ("all", &[0, 1, 2, 3, 4, 5]),
+    ];
+    for &(label, remove) in patterns {
+        let list = List::new(6);
+        let mut model = Vec::new();
+        for id in 0..6u32 {
+            assert!(list.apply(ListOp::Append(id)));
+            model.push(id);
+        }
+        let mask = remove.iter().fold(0u64, |acc, &id| acc | (1u64 << id));
+        let mut visited = [0u64; 8];
+        let mut visited_len = 0u32;
+        assert!(
+            unsafe {
+                ffi::avm_shim_list_remove_if_mask(
+                    list.0,
+                    mask,
+                    visited.as_mut_ptr(),
+                    visited.len() as u32,
+                    &mut visited_len,
+                )
+            },
+            "{label}"
+        );
+        assert_eq!(&visited[..visited_len as usize], &[0, 1, 2, 3, 4, 5], "{label}");
+        model.retain(|id| !remove.contains(id));
+        let (forward, backward, is_empty, first, last) = list.snapshot(8);
+        let expected: Vec<u64> = model.iter().map(|&n| n as u64).collect();
+        assert_eq!(forward, expected, "{label}");
+        assert_eq!(backward, expected.iter().rev().copied().collect::<Vec<_>>(), "{label}");
+        assert_eq!(is_empty, expected.is_empty(), "{label}");
+        assert_eq!(first, expected.first().copied().unwrap_or(u64::MAX), "{label}");
+        assert_eq!(last, expected.last().copied().unwrap_or(u64::MAX), "{label}");
+        // Removed nodes must be cleanly re-insertable.
+        for &id in remove {
+            assert!(list.apply(ListOp::Append(id)), "re-insert {id} in {label}");
+        }
+    }
+}

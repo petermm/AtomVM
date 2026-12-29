@@ -1193,6 +1193,22 @@ pub mod ffi {
         pub fn avm_shim_int64_neg_unsigned(u64: u64) -> i64;
         pub fn avm_shim_int32_cond_neg_unsigned(u32: u32, negative: bool) -> i32;
         pub fn avm_shim_int64_cond_neg_unsigned(u64: u64, negative: bool) -> i64;
+        pub fn avm_shim_read_16_unaligned(p: *const u8) -> u16;
+        pub fn avm_shim_read_32_unaligned(p: *const u8) -> u32;
+        pub fn avm_shim_read_64_unaligned(p: *const u8) -> u64;
+        pub fn avm_shim_write_16_unaligned(p: *mut u8, v: u16);
+        pub fn avm_shim_write_32_unaligned(p: *mut u8, v: u32);
+        pub fn avm_shim_write_64_unaligned(p: *mut u8, v: u64);
+        pub fn avm_shim_read_32_aligned(p: *const u32) -> u32;
+        pub fn avm_shim_endian_swap_16(v: u16) -> u16;
+        pub fn avm_shim_endian_swap_32(v: u32) -> u32;
+        pub fn avm_shim_list_remove_if_mask(
+            handle: *mut core::ffi::c_void,
+            remove_mask: u64,
+            visited_out: *mut u64,
+            visited_cap: u32,
+            visited_len: *mut u32,
+        ) -> bool;
         pub fn avm_shim_atom_table_write_mfa(
             table: *mut core::ffi::c_void,
             buf: *mut u8,
@@ -1218,6 +1234,9 @@ pub mod ffi {
             non_atom: bool,
         ) -> bool;
         pub fn avm_shim_atom_table_oom_sweep() -> i32;
+        pub fn avm_shim_valueshashtable_oom_sweep() -> i32;
+        pub fn avm_shim_temp_stack_oom_sweep() -> i32;
+        pub fn avm_shim_term_reuse_oom_sweep() -> i32;
         pub fn avm_shim_intn_to_string_oom_sweep() -> i32;
         pub fn avm_shim_bitstring_slice_oom_sweep() -> i32;
         pub fn avm_shim_global_insert_atom_oom_sweep() -> i32;
@@ -4779,11 +4798,12 @@ impl TermReuseCase {
 
 #[ephyra::generator]
 pub fn term_reuse_case_support(case: &TermReuseCase) -> bool {
-    case.kind <= 5
+    let is_sub = matches!(case.kind, 3 | 4 | 5 | 7);
+    case.kind <= 7
         && case.trailing_bits <= 7
         && case.data.len() <= 1024
-        && (case.kind < 3 || case.trailing_bits == 0 || !case.data.is_empty())
-        && (case.kind >= 3 || case.trailing_bits == 0)
+        && (!is_sub || case.trailing_bits == 0 || !case.data.is_empty())
+        && (is_sub || case.trailing_bits == 0)
 }
 
 pub fn term_reuse_case_metrics(case: &TermReuseCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -4844,8 +4864,8 @@ pub fn term_reuse_case_target_safe(case: &TermReuseCase) -> bool {
 #[ephyra::generator(term_reuse_case_support, metrics = term_reuse_case_metrics)]
 pub fn term_reuse_cases() -> impl Gen<Value = TermReuseCase> {
     (|g: &mut Source| {
-        let kind = g.int(0u8..=5);
-        let is_sub = kind >= 3;
+        let kind = g.int(0u8..=7);
+        let is_sub = matches!(kind, 3 | 4 | 5 | 7);
         let alias_refcount_gt1 = g.bool_with(0.3);
         let mut data_len = match g.index(5) {
             0 => g.int(0usize..=8),
@@ -22063,7 +22083,7 @@ impl AlignCase {
 
 #[ephyra::generator]
 pub fn align_case_support(case: &AlignCase) -> bool {
-    case.n <= 1_000_000 && case.align <= 1024
+    case.n <= 10_000_000 && case.align <= 4_000_000
 }
 
 pub fn align_case_metrics(case: &AlignCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -22103,16 +22123,23 @@ fn shrink_align_case(case: &AlignCase) -> Vec<AlignCase> {
 #[ephyra::generator(align_case_support, metrics = align_case_metrics)]
 pub fn align_cases() -> impl Gen<Value = AlignCase> {
     (|g: &mut Source| {
-        let n = match g.index(4) {
-            0 => *g.pick(&[0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 100, 1000, 65_535]),
+        let n = match g.index(5) {
+            0 => *g.pick(&[
+                0usize, 1, 7, 8, 15, 16, 17, 31, 32, 33, 100, 1000, 65_535, 1_000_001, 10_000_000,
+            ]),
             1 => draw_edge_usize(g, 1024),
             2 => g.int(0usize..=100_000),
+            3 => g.int(1_000_000usize..=10_000_000),
             _ => g.int(0usize..=1_000_000),
         };
-        let align = match g.index(4) {
-            0 => *g.pick(&[0usize, 1, 2, 3, 4, 7, 8, 10, 16, 32, 64, 100, 512, 1024]),
-            1 => 1usize << g.int(0u32..=10),
+        let align = match g.index(5) {
+            0 => *g.pick(&[
+                0usize, 1, 2, 3, 4, 7, 8, 10, 16, 32, 64, 100, 512, 1024, 1_000_001, 1 << 20,
+                2_000_000, 4_000_000,
+            ]),
+            1 => 1usize << g.int(0u32..=21),
             2 => g.int(0usize..=1024),
+            3 => g.int(1_000_001usize..=4_000_000),
             _ => g.int(0usize..=64),
         };
         AlignCase { n, align }

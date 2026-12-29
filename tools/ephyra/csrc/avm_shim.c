@@ -87,7 +87,10 @@
 #include "smp.h"
 #include "stacktrace.h"
 #include "sys.h"
+void *avm_shim_malloc(size_t size);
+#define malloc avm_shim_malloc
 #include "tempstack.h"
+#undef malloc
 #include "term.h"
 #include "timer_list.h"
 #include "unicode.h"
@@ -1103,8 +1106,8 @@ bool avm_shim_temp_stack_is_empty(void *handle)
 
 struct AvmShimListNode
 {
-    struct ListHead head;
     uint64_t id;
+    struct ListHead head;
     bool in_list;
 };
 
@@ -1246,7 +1249,7 @@ bool avm_shim_list_snapshot(void *handle, uint64_t *forward, uint32_t forward_ca
         if (count >= forward_cap) {
             return false;
         }
-        forward[count++] = ((struct AvmShimListNode *) item)->id;
+        forward[count++] = GET_LIST_ENTRY(item, struct AvmShimListNode, head)->id;
     }
     *forward_len = count;
     uint32_t back_count = 0;
@@ -1254,12 +1257,12 @@ bool avm_shim_list_snapshot(void *handle, uint64_t *forward, uint32_t forward_ca
         if (back_count >= backward_cap) {
             return false;
         }
-        backward[back_count++] = ((struct AvmShimListNode *) rev)->id;
+        backward[back_count++] = GET_LIST_ENTRY(rev, struct AvmShimListNode, head)->id;
     }
     *backward_len = back_count;
     if (count > 0) {
-        *first = ((struct AvmShimListNode *) list_first(&list->head))->id;
-        *last = ((struct AvmShimListNode *) list_last(&list->head))->id;
+        *first = GET_LIST_ENTRY(list_first(&list->head), struct AvmShimListNode, head)->id;
+        *last = GET_LIST_ENTRY(list_last(&list->head), struct AvmShimListNode, head)->id;
     } else {
         *first = UINT64_MAX;
         *last = UINT64_MAX;
@@ -5669,7 +5672,7 @@ bool avm_shim_term_reuse_binary_run(const uint8_t *input, size_t input_len,
     uint8_t trailing_bits;
     uint32_t src_len;
     uint64_t new_size_u64;
-    if (!avm_shim_take_u8(&p, end, &kind) || kind > 5
+    if (!avm_shim_take_u8(&p, end, &kind) || kind > 7
         || !avm_shim_take_u8(&p, end, &alias_refcount)
         || !avm_shim_take_u8(&p, end, &trailing_bits) || trailing_bits > 7
         || !avm_shim_take_u32le(&p, end, &src_len) || (size_t) (end - p) < src_len) {
@@ -5727,6 +5730,24 @@ bool avm_shim_term_reuse_binary_run(const uint8_t *input, size_t input_len,
         case 2:
             src = term_from_const_binary(data, src_len, &src_heap, glb);
             break;
+        case 6: {
+            ErlNifEnv env;
+            erl_nif_env_partial_init_from_globalcontext(&env, glb);
+            ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+            ErlNifResourceType *rtype = enif_init_resource_type(
+                &env, "ephyra_reuse_rsrc", &init, ERL_NIF_RT_CREATE, NULL);
+            if (!IS_NULL_PTR(rtype)) {
+                void *managed = enif_alloc_resource(rtype, src_len > 0 ? src_len : 1);
+                if (!IS_NULL_PTR(managed)) {
+                    if (src_len > 0) {
+                        memcpy(managed, data, src_len);
+                    }
+                    src = term_from_resource_binary(managed, managed, src_len, &src_heap, glb);
+                    enif_release_resource(managed);
+                }
+            }
+            break;
+        }
         default: {
             term parent = term_invalid_term();
             if (kind == 3) {
@@ -5735,6 +5756,22 @@ bool avm_shim_term_reuse_binary_run(const uint8_t *input, size_t input_len,
                 parent = term_alloc_refc_binary(src_len, false, &src_heap, glb);
                 if (!term_is_invalid_term(parent) && src_len > 0) {
                     memcpy((void *) term_binary_data(parent), data, src_len);
+                }
+            } else if (kind == 7) {
+                ErlNifEnv env;
+                erl_nif_env_partial_init_from_globalcontext(&env, glb);
+                ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+                ErlNifResourceType *rtype = enif_init_resource_type(
+                    &env, "ephyra_reuse_rsrc", &init, ERL_NIF_RT_CREATE, NULL);
+                if (!IS_NULL_PTR(rtype)) {
+                    void *managed = enif_alloc_resource(rtype, src_len > 0 ? src_len : 1);
+                    if (!IS_NULL_PTR(managed)) {
+                        if (src_len > 0) {
+                            memcpy(managed, data, src_len);
+                        }
+                        parent = term_from_resource_binary(managed, managed, src_len, &src_heap, glb);
+                        enif_release_resource(managed);
+                    }
                 }
             } else {
                 parent = term_from_const_binary(data, src_len, &src_heap, glb);
@@ -17081,6 +17118,82 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
     }
     return ok;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 4A-1 shims: utils unaligned/endian, list MUTABLE_LIST_FOR_EACH,
+// atom_table_write_mfa, globalcontext atom helpers, and OOM sweeps.
+// ---------------------------------------------------------------------------
+
+uint16_t avm_shim_read_16_unaligned(const uint8_t *p)
+{
+    return READ_16_UNALIGNED(p);
+}
+
+uint32_t avm_shim_read_32_unaligned(const uint8_t *p)
+{
+    return READ_32_UNALIGNED(p);
+}
+
+uint64_t avm_shim_read_64_unaligned(const uint8_t *p)
+{
+    return READ_64_UNALIGNED(p);
+}
+
+void avm_shim_write_16_unaligned(uint8_t *p, uint16_t v)
+{
+    WRITE_16_UNALIGNED(p, v);
+}
+
+void avm_shim_write_32_unaligned(uint8_t *p, uint32_t v)
+{
+    WRITE_32_UNALIGNED(p, v);
+}
+
+void avm_shim_write_64_unaligned(uint8_t *p, uint64_t v)
+{
+    WRITE_64_UNALIGNED(p, v);
+}
+
+uint32_t avm_shim_read_32_aligned(const uint32_t *p)
+{
+    return READ_32_ALIGNED(p);
+}
+
+uint16_t avm_shim_endian_swap_16(uint16_t v)
+{
+    return ENDIAN_SWAP_16(v);
+}
+
+uint32_t avm_shim_endian_swap_32(uint32_t v)
+{
+    return ENDIAN_SWAP_32(v);
+}
+
+bool avm_shim_list_remove_if_mask(void *handle, uint64_t remove_mask,
+    uint64_t *visited_out, uint32_t visited_cap, uint32_t *visited_len)
+{
+    struct AvmShimList *list = (struct AvmShimList *) handle;
+    if (IS_NULL_PTR(list) || IS_NULL_PTR(visited_out) || IS_NULL_PTR(visited_len)) {
+        return false;
+    }
+    uint32_t count = 0;
+    struct ListHead *item;
+    struct ListHead *tmp;
+    MUTABLE_LIST_FOR_EACH (item, tmp, &list->head) {
+        struct AvmShimListNode *node = GET_LIST_ENTRY(item, struct AvmShimListNode, head);
+        if (count >= visited_cap) {
+            return false;
+        }
+        visited_out[count++] = node->id;
+        if (node->id < 64 && (remove_mask & (UINT64_C(1) << node->id)) != 0) {
+            list_remove(item);
+            node->in_list = false;
+        }
+    }
+    *visited_len = count;
+    return true;
+}
+
 void avm_shim_atom_table_write_mfa(struct AtomTable *table, char *buf, size_t buf_size,
     uint32_t module, uint32_t function, uint32_t arity)
 {
@@ -17275,6 +17388,263 @@ int32_t avm_shim_atom_table_oom_sweep(void)
         }
     }
     return 0;
+}
+
+int32_t avm_shim_valueshashtable_oom_sweep(void)
+{
+    for (int fail_at = 1; fail_at <= 8; fail_at++) {
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        avm_shim_set_malloc_fail_at(fail_at);
+        struct ValuesHashTable *t = valueshashtable_new();
+        bool triggered = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (t != NULL) {
+            valueshashtable_destroy(t);
+        }
+        avm_shim_count_blocks(NULL);
+        if (block_count != 0) {
+            return 100 + fail_at;
+        }
+        if (triggered && t != NULL) {
+            return 200 + fail_at;
+        }
+        if (!triggered) {
+            break;
+        }
+    }
+
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    struct ValuesHashTable *t = valueshashtable_new();
+    if (t == NULL) {
+        avm_shim_count_blocks(NULL);
+        return 300;
+    }
+    for (uintptr_t i = 0; i < 6; i++) {
+        if (valueshashtable_insert(t, i, 100 + i) != 1) {
+            valueshashtable_destroy(t);
+            avm_shim_count_blocks(NULL);
+            return 301;
+        }
+    }
+    // New-key insert under fail_at=1 must return 0 and preserve existing keys.
+    avm_shim_set_malloc_fail_at(1);
+    int r_new = valueshashtable_insert(t, 999, 999);
+    avm_shim_clear_malloc_fail();
+    if (r_new != 0) {
+        valueshashtable_destroy(t);
+        avm_shim_count_blocks(NULL);
+        return 302;
+    }
+    if (valueshashtable_has_key(t, 999) != 0) {
+        valueshashtable_destroy(t);
+        avm_shim_count_blocks(NULL);
+        return 303;
+    }
+    // Existing-key update under fail_at=1 must succeed without allocating.
+    avm_shim_set_malloc_fail_at(1);
+    int r_upd = valueshashtable_insert(t, 2, 2222);
+    avm_shim_clear_malloc_fail();
+    if (r_upd != 1 || valueshashtable_get_value(t, 2, 0) != 2222) {
+        valueshashtable_destroy(t);
+        avm_shim_count_blocks(NULL);
+        return 304;
+    }
+    for (uintptr_t i = 0; i < 6; i++) {
+        uintptr_t expected = i == 2 ? 2222 : 100 + i;
+        if (valueshashtable_get_value(t, i, 0) != expected) {
+            valueshashtable_destroy(t);
+            avm_shim_count_blocks(NULL);
+            return 305;
+        }
+    }
+    valueshashtable_destroy(t);
+    avm_shim_count_blocks(NULL);
+    if (block_count != 0) {
+        return 306;
+    }
+    return 0;
+}
+
+int32_t avm_shim_temp_stack_oom_sweep(void)
+{
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+
+    // 1. init_with_capacity > 8 fails cleanly
+    struct TempStack s1;
+    avm_shim_set_malloc_fail_at(1);
+    TempStackResult r_init = temp_stack_init_with_capacity(&s1, 16);
+    avm_shim_clear_malloc_fail();
+    if (r_init != TempStackFailedAlloc) {
+        temp_stack_destroy(&s1);
+        avm_shim_count_blocks(NULL);
+        return 1;
+    }
+    temp_stack_destroy(&s1);
+
+    // 2. inline -> heap transition OOM (9th push)
+    struct TempStack s2;
+    if (temp_stack_init(&s2) != TempStackOk) {
+        avm_shim_count_blocks(NULL);
+        return 2;
+    }
+    for (int i = 0; i < MIN_STACK_SIZE; i++) {
+        if (temp_stack_push(&s2, term_from_int(i)) != TempStackOk) {
+            temp_stack_destroy(&s2);
+            avm_shim_count_blocks(NULL);
+            return 3;
+        }
+    }
+    avm_shim_set_malloc_fail_at(1);
+    TempStackResult r_grow1 = temp_stack_push(&s2, term_from_int(99));
+    avm_shim_clear_malloc_fail();
+    if (r_grow1 != TempStackFailedAlloc) {
+        temp_stack_destroy(&s2);
+        avm_shim_count_blocks(NULL);
+        return 4;
+    }
+    for (int i = MIN_STACK_SIZE - 1; i >= 0; i--) {
+        if (temp_stack_pop(&s2) != term_from_int(i)) {
+            temp_stack_destroy(&s2);
+            avm_shim_count_blocks(NULL);
+            return 5;
+        }
+    }
+    if (!temp_stack_is_empty(&s2)) {
+        temp_stack_destroy(&s2);
+        avm_shim_count_blocks(NULL);
+        return 6;
+    }
+    temp_stack_destroy(&s2);
+
+    // 3. heap -> 2x grow transition OOM (after filling 16 heap slots)
+    struct TempStack s3;
+    if (temp_stack_init(&s3) != TempStackOk) {
+        avm_shim_count_blocks(NULL);
+        return 7;
+    }
+    const int fill = MIN_STACK_SIZE * 3; // 8 inline + 16 heap = 24
+    for (int i = 0; i < fill; i++) {
+        if (temp_stack_push(&s3, term_from_int(1000 + i)) != TempStackOk) {
+            temp_stack_destroy(&s3);
+            avm_shim_count_blocks(NULL);
+            return 8;
+        }
+    }
+    avm_shim_set_malloc_fail_at(1);
+    TempStackResult r_grow2 = temp_stack_push(&s3, term_from_int(9999));
+    avm_shim_clear_malloc_fail();
+    if (r_grow2 != TempStackFailedAlloc) {
+        temp_stack_destroy(&s3);
+        avm_shim_count_blocks(NULL);
+        return 9;
+    }
+    for (int i = fill - 1; i >= 0; i--) {
+        if (temp_stack_pop(&s3) != term_from_int(1000 + i)) {
+            temp_stack_destroy(&s3);
+            avm_shim_count_blocks(NULL);
+            return 10;
+        }
+    }
+    if (!temp_stack_is_empty(&s3)) {
+        temp_stack_destroy(&s3);
+        avm_shim_count_blocks(NULL);
+        return 11;
+    }
+    temp_stack_destroy(&s3);
+
+    avm_shim_count_blocks(NULL);
+    return block_count == 0 ? 0 : 12;
+}
+
+int32_t avm_shim_term_reuse_oom_sweep(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return 1;
+    }
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    Heap src_heap;
+    Heap res_heap;
+    if (memory_init_heap(&src_heap, 256) != MEMORY_GC_OK
+        || memory_init_heap(&res_heap, 256) != MEMORY_GC_OK) {
+        if (src_heap.root != NULL) {
+            memory_destroy_heap(&src_heap, glb);
+        }
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 2;
+    }
+    // 1. In-place realloc failure re-links old_refc in glb->refc_binaries
+    term src = term_alloc_refc_binary(64, false, &src_heap, glb);
+    if (term_is_invalid_term(src)) {
+        memory_destroy_heap(&res_heap, glb);
+        memory_destroy_heap(&src_heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 3;
+    }
+    memset((void *) term_binary_data(src), 0x5A, 64);
+    avm_shim_set_malloc_fail_at(1);
+    term r1 = term_reuse_binary(src, 128, &res_heap, glb);
+    avm_shim_clear_malloc_fail();
+    if (!term_is_invalid_term(r1) || term_binary_size(src) != 64
+        || term_binary_data(src)[0] != 0x5A || term_binary_data(src)[63] != 0x5A
+        || synclist_is_empty(&glb->refc_binaries)) {
+        memory_destroy_heap(&res_heap, glb);
+        memory_destroy_heap(&src_heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 4;
+    }
+    // Verify old_refc is actually in glb->refc_binaries list
+    struct RefcBinary *old_refc = (struct RefcBinary *) term_to_term_ptr(src)[3];
+    bool found = false;
+    struct ListHead *refcs = synclist_rdlock(&glb->refc_binaries);
+    struct ListHead *it;
+    LIST_FOR_EACH (it, refcs) {
+        if (GET_LIST_ENTRY(it, struct RefcBinary, head) == old_refc) {
+            found = true;
+            break;
+        }
+    }
+    synclist_unlock(&glb->refc_binaries);
+    if (!found) {
+        memory_destroy_heap(&res_heap, glb);
+        memory_destroy_heap(&src_heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 5;
+    }
+
+    // 2. Fallback term_create_empty_binary OOM for non-reusable binary
+    uint8_t cdata[16];
+    memset(cdata, 0x33, sizeof(cdata));
+    term csrc = term_from_const_binary(cdata, sizeof(cdata), &src_heap, glb);
+    avm_shim_set_malloc_fail_at(1);
+    term r2 = term_reuse_binary(csrc, 128, &res_heap, glb);
+    avm_shim_clear_malloc_fail();
+    if (!term_is_invalid_term(r2) || term_binary_size(csrc) != sizeof(cdata)
+        || memcmp(term_binary_data(csrc), cdata, sizeof(cdata)) != 0) {
+        memory_destroy_heap(&res_heap, glb);
+        memory_destroy_heap(&src_heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 6;
+    }
+
+    memory_destroy_heap(&res_heap, glb);
+    memory_destroy_heap(&src_heap, glb);
+    bool empty = synclist_is_empty(&glb->refc_binaries);
+    avm_shim_count_blocks(NULL);
+    globalcontext_destroy(glb);
+    if (!empty) {
+        return 7;
+    }
+    return block_count == 0 ? 0 : 8;
 }
 
 int32_t avm_shim_intn_to_string_oom_sweep(void)

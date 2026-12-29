@@ -93,3 +93,8 @@ fn temp_stack_boundary_capacities() {
         }
     }
 }
+
+#[test]
+fn temp_stack_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_temp_stack_oom_sweep() }, 0);
+}

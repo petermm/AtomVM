@@ -40,9 +40,12 @@ fn int64_write_to_ascii_buf_matches_reference(case: IntWriteCase) {
         case.base
     );
     assert_eq!(out[len], 0);
-    if len + 1 < out.len() {
-        assert_eq!(out[len + 1], 0xAA);
-    }
+    assert!(
+        out[len + 1..].iter().all(|&b| b == 0xAA),
+        "tail overwritten for value={} base={}",
+        case.value,
+        case.base
+    );
     let actual = std::str::from_utf8(&out[..len]).unwrap();
     assert_eq!(actual, expected, "value={} base={}", case.value, case.base);
 }
@@ -66,9 +69,12 @@ fn intptr_write_to_ascii_buf_matches_reference(case: IntWriteCase) {
         case.base
     );
     assert_eq!(out[len], 0);
-    if len + 1 < out.len() {
-        assert_eq!(out[len + 1], 0xAA);
-    }
+    assert!(
+        out[len + 1..].iter().all(|&b| b == 0xAA),
+        "tail overwritten for value={} base={}",
+        truncated,
+        case.base
+    );
     let actual = std::str::from_utf8(&out[..len]).unwrap();
     assert_eq!(actual, expected, "value={} base={}", truncated, case.base);
 }
@@ -339,5 +345,63 @@ fn utils_integer_helpers_match_reference(case: IntShiftCase) {
     assert_eq!(
         overflow32, expected_overflow32,
         "value={value32} shift={shift}"
+    );
+}
+
+#[ephyra::test(gen = int_write_cases())]
+fn utils_unaligned_and_endian_macros_match_reference(case: IntWriteCase) {
+    let v64 = case.value as u64;
+    let v32 = v64 as u32;
+    let v16 = v64 as u16;
+    for off in 0..8usize {
+        let mut buf = [0xA5u8; 32];
+        unsafe {
+            ffi::avm_shim_write_64_unaligned(buf.as_mut_ptr().add(off), v64);
+        }
+        assert_eq!(&buf[off..off + 8], &v64.to_be_bytes());
+        assert!(buf[..off].iter().all(|&b| b == 0xA5));
+        assert!(buf[off + 8..].iter().all(|&b| b == 0xA5));
+        assert_eq!(
+            unsafe { ffi::avm_shim_read_64_unaligned(buf.as_ptr().add(off)) },
+            v64
+        );
+
+        let mut buf32 = [0xA5u8; 24];
+        unsafe {
+            ffi::avm_shim_write_32_unaligned(buf32.as_mut_ptr().add(off), v32);
+        }
+        assert_eq!(&buf32[off..off + 4], &v32.to_be_bytes());
+        assert!(buf32[..off].iter().all(|&b| b == 0xA5));
+        assert!(buf32[off + 4..].iter().all(|&b| b == 0xA5));
+        assert_eq!(
+            unsafe { ffi::avm_shim_read_32_unaligned(buf32.as_ptr().add(off)) },
+            v32
+        );
+
+        let mut buf16 = [0xA5u8; 16];
+        unsafe {
+            ffi::avm_shim_write_16_unaligned(buf16.as_mut_ptr().add(off), v16);
+        }
+        assert_eq!(&buf16[off..off + 2], &v16.to_be_bytes());
+        assert!(buf16[..off].iter().all(|&b| b == 0xA5));
+        assert!(buf16[off + 2..].iter().all(|&b| b == 0xA5));
+        assert_eq!(
+            unsafe { ffi::avm_shim_read_16_unaligned(buf16.as_ptr().add(off)) },
+            v16
+        );
+    }
+
+    let aligned_val: u32 = u32::from_ne_bytes(v32.to_be_bytes());
+    assert_eq!(
+        unsafe { ffi::avm_shim_read_32_aligned(&aligned_val) },
+        v32
+    );
+    assert_eq!(
+        unsafe { ffi::avm_shim_endian_swap_16(v16) },
+        v16.to_be()
+    );
+    assert_eq!(
+        unsafe { ffi::avm_shim_endian_swap_32(v32) },
+        v32.to_be()
     );
 }
