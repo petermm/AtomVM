@@ -115,6 +115,39 @@ pub struct BinaryCase {
     pub size_register: u8,
 }
 
+impl BinaryCase {
+    /// Freeze native byte order when the same bytecode and expected output
+    /// will be replayed on both little- and big-endian interpreters.
+    pub fn resolve_native_endian(&mut self) {
+        let resolve = |flags: &mut u32| {
+            if *flags & NATIVE != 0 {
+                *flags &= !NATIVE;
+                if cfg!(target_endian = "little") {
+                    *flags |= LITTLE;
+                }
+            }
+        };
+        for build in &mut self.builds {
+            for segment in &mut build.segments {
+                resolve(&mut segment.flags);
+            }
+        }
+        for op in &mut self.matches {
+            match op {
+                Match::Integer { flags, .. } | Match::Float { flags, .. } | Match::Utf(_, flags, _) => resolve(flags),
+                Match::Commands { commands, .. } => {
+                    for command in commands {
+                        if let Command::Integer { flags, .. } = command {
+                            resolve(flags);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 type Bits = Vec<bool>;
 
 fn atom(name: &str) -> BifArg {

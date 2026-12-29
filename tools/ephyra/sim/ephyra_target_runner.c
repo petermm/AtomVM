@@ -52,6 +52,16 @@ static bool rd_u8(Reader *r, uint8_t *v)
     return rd_raw(r, v, 1);
 }
 
+static bool rd_u16(Reader *r, uint16_t *v)
+{
+    uint8_t b[2];
+    if (!rd_raw(r, b, 2)) {
+        return false;
+    }
+    *v = (uint16_t) ((uint16_t) b[0] | ((uint16_t) b[1] << 8));
+    return true;
+}
+
 static bool rd_u32(Reader *r, uint32_t *v)
 {
     uint8_t b[4];
@@ -581,11 +591,18 @@ static bool suite_atom_write_mfa(Reader *r, Writer *w)
         || !rd_u32(r, &arity)) {
         return false;
     }
-    uint8_t out[128];
+    if (module_len + function_len + 14 > 600) {
+        return false;
+    }
+    uint8_t out[600];
     memset(out, 0xA5, sizeof(out));
     avm_shim_atom_write_mfa((char *) out, sizeof(out), module, module_len, function,
         function_len, arity);
-    return wr_raw(w, out, sizeof(out));
+    size_t check_len = module_len + function_len + 16;
+    if (check_len > sizeof(out)) {
+        check_len = sizeof(out);
+    }
+    return wr_raw(w, out, check_len);
 }
 
 /* ----------------------------------------------------------------------- */
@@ -1975,6 +1992,23 @@ typedef struct
     bool (*run)(Reader *r, Writer *w);
 } Suite;
 
+static bool suite_module_run(Reader *r, Writer *w)
+{
+    const uint8_t *beam;
+    const uint8_t *other_beam;
+    size_t beam_len, other_len;
+    if (!rd_bytes(r, &beam, &beam_len) || !rd_bytes(r, &other_beam, &other_len)) {
+        return false;
+    }
+    size_t out_len = 0;
+    if (!avm_shim_module_run(
+            beam, beam_len, other_beam, other_len, w->out + w->pos, w->cap - w->pos, &out_len)) {
+        return false;
+    }
+    w->pos += out_len;
+    return true;
+}
+
 static const Suite SUITES[] = {
     { "bitstring_copy", suite_bitstring_copy },
     { "bitstring_fields", suite_bitstring_fields },
@@ -2036,6 +2070,7 @@ static const Suite SUITES[] = {
     { "mailbox", suite_mailbox },
     { "scheduler_timeout", suite_scheduler_timeout },
     { "bif_registry", suite_bif_registry },
+    { "module_run", suite_module_run },
 };
 
 static bool find_suite(const char *name, size_t name_len, bool (**run)(Reader *, Writer *))
@@ -2132,7 +2167,7 @@ int main(int argc, char **argv)
     unsigned total = 0, failed = 0;
     for (uint32_t s = 0; s < suite_count; s++) {
         uint16_t name_len;
-        if (!rd_raw(&r, &name_len, 2) || (size_t) (r.end - r.p) < name_len) {
+        if (!rd_u16(&r, &name_len) || (size_t) (r.end - r.p) < name_len) {
             fprintf(stderr, "bad suite name\n");
             return 2;
         }
@@ -2202,7 +2237,7 @@ int ephyra_replay_corpus(const uint8_t *corpus, size_t corpus_len)
     unsigned total = 0, passed = 0, failed = 0;
     for (uint32_t s = 0; s < suite_count; s++) {
         uint16_t name_len;
-        if (!rd_raw(&r, &name_len, 2) || (size_t) (r.end - r.p) < name_len || name_len >= 64) {
+        if (!rd_u16(&r, &name_len) || (size_t) (r.end - r.p) < name_len || name_len >= 64) {
             printf("EPHYRA_RESULT FAIL bad suite name\n");
             return -1;
         }
@@ -2268,3 +2303,41 @@ int ephyra_replay_corpus(const uint8_t *corpus, size_t corpus_len)
     free(out_buf);
     return (int) failed;
 }
+
+#ifdef EPHYRA_REPLAY_MAIN
+int main(int argc, char **argv)
+{
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <corpus.evc>\n", argv[0]);
+        return 2;
+    }
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) {
+        perror("fopen");
+        return 2;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return 2;
+    }
+    long size = ftell(f);
+    if (size < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return 2;
+    }
+    uint8_t *buf = malloc((size_t) size == 0 ? 1 : (size_t) size);
+    if (!buf) {
+        fclose(f);
+        return 2;
+    }
+    if (size > 0 && fread(buf, 1, (size_t) size, f) != (size_t) size) {
+        free(buf);
+        fclose(f);
+        return 2;
+    }
+    fclose(f);
+    int failed = ephyra_replay_corpus(buf, (size_t) size);
+    free(buf);
+    return failed == 0 ? 0 : 1;
+}
+#endif

@@ -124,6 +124,9 @@ def main():
         # Drop any relative output/source positions from the CMake rule.
         if token == entry["file"]:
             continue
+        # Do not rewrite struct fields like `ji->malloc` in avm_shim.c.
+        if "=avm_shim_" in token:
+            continue
         compile_command.append(token)
 
     core_library = (
@@ -178,6 +181,17 @@ def main():
         mbedtls_found = True
     if mbedtls_found:
         link_args.extend(["-lmbedtls", "-lmbedx509", "-lmbedcrypto"])
+    if cache_value(cache, "AVM_USE_LIBSODIUM") == "ON":
+        sodium_l = subprocess.run(
+            ["pkg-config", "--libs", "libsodium"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if sodium_l.returncode == 0:
+            link_args.extend(shlex.split(sodium_l.stdout))
+        else:
+            link_args.append("-lsodium")
     link_args.extend(["-lz", "-lm"])
     if sys.platform.startswith("linux"):
         link_args.extend(["-lpthread", "-ldl"])
