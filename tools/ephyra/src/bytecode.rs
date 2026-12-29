@@ -3,6 +3,7 @@
 pub mod binary;
 pub mod calls;
 pub mod data;
+pub mod exceptions;
 
 use crate::big::Big;
 use crate::{

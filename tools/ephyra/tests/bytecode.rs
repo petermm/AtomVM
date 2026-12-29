@@ -58,10 +58,10 @@ fn compile(beam: &[u8], description: &str) -> Option<Vec<u8>> {
 /// process that waits forever cannot be stopped, so that aborts all the tests.
 fn run_module(beam: &[u8], other_beam: &[u8], description: &str) -> Vec<u8> {
     let (_done, finished) = channel::<()>();
-    let description = description.to_string();
+    let desc_clone = description.to_string();
     std::thread::spawn(move || {
         if finished.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout) {
-            eprintln!("the process did not exit: {description}");
+            eprintln!("the process did not exit: {desc_clone}");
             std::process::abort();
         }
     });
@@ -184,17 +184,47 @@ fn spawn_reason(make_fun: impl FnOnce(&mut Module, Arg)) -> CompareTerm {
     m.label(wait);
     m.op(25, &[next]); // wait
     match run(&m.encode(), &erlang_module(), "spawn".to_string()) {
-        CompareTerm::Tuple(items) if items.len() == 5 && items[0] == atom("DOWN") => {
+        CompareTerm::Tuple(items) if items.len() == 5 => {
+            assert_eq!(items[0], atom("DOWN"));
+            assert!(matches!(items[1], CompareTerm::Ref(_)), "bad monitor ref: {:?}", items[1]);
+            assert_eq!(items[2], atom("process"));
+            assert!(matches!(items[3], CompareTerm::Pid(_)), "bad monitor pid: {:?}", items[3]);
             items[4].clone()
         }
         other => panic!("not a monitor message: {other:?}"),
     }
 }
 
-/// The reason of an error, without the stacktrace.
+/// The reason of an error, after validating its stacktrace list.
 fn error_reason(reason: CompareTerm) -> CompareTerm {
     match reason {
-        CompareTerm::Tuple(mut items) if items.len() == 2 => items.swap_remove(0),
+        CompareTerm::Tuple(mut items) if items.len() == 2 => {
+            let stack = items.pop().unwrap();
+            match stack {
+                CompareTerm::Nil => {}
+                CompareTerm::List(frames, tail) => {
+                    assert_eq!(*tail, CompareTerm::Nil, "improper stacktrace: {frames:?}");
+                    for frame in &frames {
+                        match frame {
+                            CompareTerm::Tuple(parts) => {
+                                assert!(
+                                    matches!(parts.len(), 3 | 4),
+                                    "bad stacktrace frame: {frame:?}"
+                                );
+                                assert!(
+                                    matches!(parts[0], CompareTerm::Atom(_))
+                                        && matches!(parts[1], CompareTerm::Atom(_)),
+                                    "bad MFA in stacktrace frame: {frame:?}"
+                                );
+                            }
+                            other => panic!("non-tuple stacktrace frame: {other:?}"),
+                        }
+                    }
+                }
+                other => panic!("invalid stacktrace: {other:?}"),
+            }
+            items.pop().unwrap()
+        }
         other => panic!("not an error: {other:?}"),
     }
 }
@@ -248,5 +278,98 @@ fn spawn_local_funs() {
             fun.extend((4 - free..=3).map(|value| CompareTerm::Int(value as i64)));
             assert_eq!(error_reason(reason), badarity(fun), "free={free}");
         }
+    }
+}
+
+fn run_module_with_strategy(
+    beam: &[u8],
+    other_beam: &[u8],
+    strategy: u8,
+    description: &str,
+) -> Vec<u8> {
+    let (_done, finished) = channel::<()>();
+    let desc_clone = description.to_string();
+    std::thread::spawn(move || {
+        if finished.recv_timeout(Duration::from_secs(30)) == Err(RecvTimeoutError::Timeout) {
+            eprintln!("the process did not exit: {desc_clone}");
+            std::process::abort();
+        }
+    });
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0;
+    let ok = unsafe {
+        ffi::avm_shim_module_run_with_strategy(
+            beam.as_ptr(),
+            beam.len(),
+            other_beam.as_ptr(),
+            other_beam.len(),
+            strategy,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module shim (strategy={strategy}) failed: {description}");
+    out.truncate(out_len);
+    out
+}
+
+fn run_desc_with_strategy(
+    beam: &[u8],
+    other_beam: &[u8],
+    strategy: u8,
+    description: String,
+) -> Vec<u8> {
+    let interpreted = run_module_with_strategy(beam, other_beam, strategy, &description);
+    let native = compile(beam, &description);
+    let other_native = match other_beam {
+        [] => Some(Vec::new()),
+        _ => compile(other_beam, &description),
+    };
+    if let (Some(native), Some(other_native)) = (native, other_native) {
+        let result = run_module_with_strategy(&native, &other_native, strategy, &description);
+        assert_eq!(
+            result, interpreted,
+            "native (left) vs interp (right) strategy={strategy}, {description}"
+        );
+    }
+    interpreted
+}
+
+#[ephyra::test(gen = atomvm_ephyra::bytecode::exceptions::exception_cases())]
+fn exceptions_match_model(case: atomvm_ephyra::bytecode::exceptions::ExceptionCase) {
+    use atomvm_ephyra::bytecode::exceptions::{
+        encode_exception_module, exception_expected, normalize_catch_stacktrace,
+    };
+    let beam = encode_exception_module(&case);
+    let desc = run_desc_with_strategy(&beam, &[], case.strategy, format!("{case:?}"));
+    let (value, consumed) = parse_compare_desc_prefix(&desc).expect("invalid exception term");
+    assert_eq!(consumed, desc.len());
+    let actual = normalize_catch_stacktrace(value);
+    let expected = exception_expected(&case);
+    assert_eq!(actual, expected, "case={case:?}");
+}
+
+#[test]
+fn heap_growth_strategies_match_across_interpreter_and_jit() {
+    use atomvm_ephyra::bytecode::exceptions::{
+        encode_exception_module, exception_expected, normalize_catch_stacktrace, ExceptionCase,
+        ExceptionHandler, ExceptionTrigger,
+    };
+    let case = ExceptionCase {
+        strategy: 0,
+        outer: ExceptionHandler::TryCatch { re_raise: 0 },
+        inner: Some(ExceptionHandler::TryCatch { re_raise: 2 }),
+        in_helper_call: true,
+        with_line_info: true,
+        trigger: ExceptionTrigger::Badmatch(42),
+    };
+    let exc_beam = encode_exception_module(&case);
+    let exc_expected = exception_expected(&case);
+    for strategy in 0u8..=2 {
+        let desc = run_desc_with_strategy(&exc_beam, &[], strategy, format!("exc strategy={strategy}"));
+        let (val, used) = parse_compare_desc_prefix(&desc).unwrap();
+        assert_eq!(used, desc.len());
+        assert_eq!(normalize_catch_stacktrace(val), exc_expected, "strategy={strategy}");
     }
 }

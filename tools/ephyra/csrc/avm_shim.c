@@ -21349,6 +21349,57 @@ bool avm_shim_port_oom_sweep_run(void)
     return ok;
 }
 
+bool avm_shim_module_run_with_strategy(const uint8_t *beam, size_t beam_len,
+    const uint8_t *other_beam, size_t other_beam_len, uint8_t strategy, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (strategy > FibonacciHeapGrowth) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+#ifndef AVM_NO_SMP
+    glb->online_schedulers = 1;
+#endif
+    const uint8_t *beams[] = { other_beam, beam };
+    const size_t beam_lens[] = { other_beam_len, beam_len };
+    Module *mod = NULL;
+    for (size_t i = 0; i < 2; i++) {
+        if (beam_lens[i] == 0) {
+            continue;
+        }
+        mod = module_new_from_iff_binary(glb, beams[i], beam_lens[i]);
+        if (IS_NULL_PTR(mod)) {
+            globalcontext_destroy(glb);
+            return false;
+        }
+        if (globalcontext_insert_module(glb, mod) < 0) {
+            module_destroy(mod);
+            globalcontext_destroy(glb);
+            return false;
+        }
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(mod) || IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->leader = 1;
+    ctx->heap_growth_strategy = (enum HeapGrowthStrategy) strategy;
+    context_execute_loop(ctx, mod, "start", 0);
+    struct AvmShimDescWriter writer = {
+        .out = out, .cap = out_cap, .pos = 0, .clear_unused_bits = true
+    };
+    bool ok = ctx->exit_reason == NORMAL_ATOM && ctx->exception_class == 0
+        && avm_shim_write_term_desc(&writer, ctx->x[0], glb, 0);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    *out_len = writer.pos;
+    return ok;
+}
+
 // ---------------------------------------------------------------------------
 // Phase 4C-1: hash_equals/2, strong_rand_bytes/1, ML-KEM-768, and OOM sweeps
 // ---------------------------------------------------------------------------

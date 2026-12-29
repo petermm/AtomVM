@@ -1267,6 +1267,16 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_port_oom_sweep_run() -> bool;
+        pub fn avm_shim_module_run_with_strategy(
+            beam: *const u8,
+            beam_len: usize,
+            other_beam: *const u8,
+            other_beam_len: usize,
+            strategy: u8,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
