@@ -571,6 +571,9 @@ term dist_monitor(struct DistConnection *conn_obj, term from_pid, term target_pr
         RAISE_ERROR(BADARG_ATOM);
     }
     struct RemoteMonitor *monitor = malloc(sizeof(struct RemoteMonitor));
+    if (IS_NULL_PTR(monitor)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     monitor->target_proc = target_proc;
     monitor->pid_number = term_get_external_pid_process_id(from_pid);
     monitor->pid_serial = term_get_external_pid_serial(from_pid);
@@ -608,7 +611,15 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
     struct DistConnection *conn_obj = (struct DistConnection *) rsrc_obj_ptr;
 
     size_t bytes_read = 0;
+    ctx->exception_class = 0;
+    ctx->exception_reason = term_invalid_term();
     term control = external_term_from_binary_with_roots(ctx, 1, 1, &bytes_read, 2, argv);
+    if (UNLIKELY(term_is_invalid_term(control))) {
+        if (ctx->exception_class != 0) {
+            return term_invalid_term();
+        }
+        RAISE_ERROR(BADARG_ATOM);
+    }
 
     if (UNLIKELY(!term_is_tuple(control))) {
         RAISE_ERROR(BADARG_ATOM);
@@ -657,7 +668,15 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             term to_name = term_get_tuple_element(control, 3);
             term target_process_pid = globalcontext_get_registered_process(ctx->global, term_to_atom_index(to_name));
             if (term_is_local_pid(target_process_pid)) {
+                ctx->exception_class = 0;
+                ctx->exception_reason = term_invalid_term();
                 term payload = external_term_from_binary_with_roots(ctx, 1, 1 + bytes_read, &bytes_read, 2, argv);
+                if (UNLIKELY(term_is_invalid_term(payload))) {
+                    if (ctx->exception_class != 0) {
+                        return term_invalid_term();
+                    }
+                    RAISE_ERROR(BADARG_ATOM);
+                }
                 globalcontext_send_message(ctx->global, term_to_local_process_id(target_process_pid), payload);
             }
             break;
@@ -711,7 +730,15 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
                 RAISE_ERROR(BADARG_ATOM);
             }
             int target_process_id = term_to_local_process_id(target);
+            ctx->exception_class = 0;
+            ctx->exception_reason = term_invalid_term();
             term payload = external_term_from_binary_with_roots(ctx, 1, 1 + bytes_read, &bytes_read, 2, argv);
+            if (UNLIKELY(term_is_invalid_term(payload))) {
+                if (ctx->exception_class != 0) {
+                    return term_invalid_term();
+                }
+                RAISE_ERROR(BADARG_ATOM);
+            }
             globalcontext_send_message(ctx->global, target_process_id, payload);
             break;
         }
@@ -727,7 +754,15 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             roots[0] = argv[0]; // dist handle
             roots[1] = argv[1];
             roots[2] = control;
+            ctx->exception_class = 0;
+            ctx->exception_reason = term_invalid_term();
             term payload = external_term_from_binary_with_roots(ctx, 1, 1 + bytes_read, &bytes_read, 3, roots);
+            if (UNLIKELY(term_is_invalid_term(payload))) {
+                if (ctx->exception_class != 0) {
+                    return term_invalid_term();
+                }
+                RAISE_ERROR(BADARG_ATOM);
+            }
             control = roots[2];
             term target = term_get_tuple_element(control, 2);
             if (LIKELY(term_is_process_reference(target))) {
@@ -746,7 +781,15 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             roots[0] = argv[0]; // dist handle, ensure it's not garbage collected until we return
             roots[1] = argv[1];
             roots[2] = control;
+            ctx->exception_class = 0;
+            ctx->exception_reason = term_invalid_term();
             roots[3] = external_term_from_binary_with_roots(ctx, 1, 1 + bytes_read, &bytes_read, 3, roots);
+            if (UNLIKELY(term_is_invalid_term(roots[3]))) {
+                if (ctx->exception_class != 0) {
+                    return term_invalid_term();
+                }
+                RAISE_ERROR(BADARG_ATOM);
+            }
             if (UNLIKELY(memory_ensure_free_with_roots(ctx, LIST_SIZE(1, TUPLE_SIZE(2) + TUPLE_SIZE(5)), 4, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
             }
@@ -786,7 +829,9 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             roots[1] = term_get_tuple_element(mfa, 1);
             roots[2] = arglist;
             roots[3] = spawn_opts;
-            nif_erlang_spawn_opt(ctx, 4, roots);
+            if (UNLIKELY(term_is_invalid_term(nif_erlang_spawn_opt(ctx, 4, roots)))) {
+                return term_invalid_term();
+            }
             break;
         }
         case OPERATION_PAYLOAD_EXIT:
@@ -798,7 +843,15 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
             roots[0] = argv[0]; // dist handle, ensure it's not garbage collected until we return
             roots[1] = argv[1];
             roots[2] = control;
+            ctx->exception_class = 0;
+            ctx->exception_reason = term_invalid_term();
             roots[3] = external_term_from_binary_with_roots(ctx, 1, 1 + bytes_read, &bytes_read, 3, roots);
+            if (UNLIKELY(term_is_invalid_term(roots[3]))) {
+                if (ctx->exception_class != 0) {
+                    return term_invalid_term();
+                }
+                RAISE_ERROR(BADARG_ATOM);
+            }
             if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(3), 4, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
                 RAISE_ERROR(OUT_OF_MEMORY_ATOM);
             }
@@ -857,6 +910,7 @@ static term nif_erlang_dist_ctrl_put_data(Context *ctx, int argc, term argv[])
                 roots[1] = argv[1]; // dist handle, ensure it's not garbage collected until we return
                 roots[2] = control;
                 if (UNLIKELY(memory_ensure_free_with_roots(ctx, TUPLE_SIZE(2), 3, roots, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+                    globalcontext_get_process_unlock(ctx->global, target);
                     RAISE_ERROR(OUT_OF_MEMORY_ATOM);
                 }
                 control = roots[2];
