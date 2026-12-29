@@ -4552,3 +4552,56 @@ fn socket_edge_ops_match_model(case: SocketEdgeOpCase) {
         SocketEdgeOpCase::ClosedConnect => assert_closed_connect(),
     }
 }
+
+#[test]
+fn posix_readdir_long_filename_refc_oom_is_safe() {
+    let dir = std::env::temp_dir().join(format!(
+        "ephyra-readdir-long-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let long_name = "a".repeat(80);
+    std::fs::write(dir.join(&long_name), b"x").unwrap();
+    let dir_bytes = dir.to_str().unwrap().as_bytes().to_vec();
+
+    let mut saw_oom = false;
+    let mut saw_long = false;
+    for fail_at in 1..=6 {
+        let (outcomes, left, leaked) = run(&[
+            RawCall::new("atomvm:posix_opendir/1", 0, vec![Arg::Desc(binary(&dir_bytes))]),
+            RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(0)])
+                .with_malloc_fail_at(fail_at),
+            RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(0)])
+                .with_malloc_fail_at(fail_at),
+            RawCall::new("atomvm:posix_readdir/1", 1, vec![Arg::Slot(0)])
+                .with_malloc_fail_at(fail_at),
+            RawCall::new("atomvm:posix_closedir/1", 0, vec![Arg::Slot(0)]),
+        ]);
+        assert!(!left);
+        assert_eq!(leaked, 0);
+        assert_eq!(outcomes[4], Outcome::Value(atom("ok")));
+        for outcome in &outcomes[1..=3] {
+            match outcome {
+                Outcome::Raise(r) => {
+                    assert_eq!(r, &atom("out_of_memory"), "fail_at={fail_at}: {outcome:?}");
+                    saw_oom = true;
+                }
+                Outcome::Value(CompareTerm::Tuple(items))
+                    if items.len() == 2 && items[0] == atom("ok") =>
+                {
+                    if let CompareTerm::Tuple(dirent) = &items[1] {
+                        if dirent.len() == 3 && dirent[2] == binary(long_name.as_bytes()) {
+                            saw_long = true;
+                        }
+                    }
+                }
+                Outcome::Value(v) if v == &atom("eof") => {}
+                other => panic!("unexpected readdir fail_at={fail_at}: {other:?}"),
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(saw_long, "expected to observe long filename");
+    assert!(saw_oom, "expected refc binary OOM path to fire");
+}
