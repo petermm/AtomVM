@@ -14925,13 +14925,37 @@ bool avm_shim_zlib_compress_run(const uint8_t *ops, size_t ops_len, uint8_t *out
 
 bool avm_shim_bif_registry_has(const uint8_t *mfa, size_t len)
 {
-    if (IS_NULL_PTR(mfa) || len >= 512) {
+    if (IS_NULL_PTR(mfa) || len >= 512 || memchr(mfa, '\0', len) != NULL) {
         return false;
     }
     char buf[512];
     memcpy(buf, mfa, len);
     buf[len] = '\0';
     return bif_registry_get_handler(buf) != NULL;
+}
+
+bool avm_shim_bif_registry_info(const uint8_t *mfa, size_t len, int *out_type, uintptr_t *out_fn_ptr)
+{
+    if (IS_NULL_PTR(mfa) || len >= 512 || memchr(mfa, '\0', len) != NULL
+        || IS_NULL_PTR(out_type) || IS_NULL_PTR(out_fn_ptr)) {
+        return false;
+    }
+    char buf[512];
+    memcpy(buf, mfa, len);
+    buf[len] = '\0';
+    const struct ExportedFunction *fn = bif_registry_get_handler(buf);
+    if (IS_NULL_PTR(fn)) {
+        return false;
+    }
+    *out_type = (int) fn->type;
+    if (fn->type == BIFFunctionType) {
+        *out_fn_ptr = (uintptr_t) ((const struct Bif *) fn)->bif0_ptr;
+    } else if (fn->type == GCBIFFunctionType) {
+        *out_fn_ptr = (uintptr_t) ((const struct GCBif *) fn)->gcbif1_ptr;
+    } else {
+        *out_fn_ptr = 0;
+    }
+    return true;
 }
 
 // Calls of BIFs and NIFs, as from bytecode. The stream is a sequence of:

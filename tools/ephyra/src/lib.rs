@@ -1060,6 +1060,12 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_bif_registry_has(mfa: *const u8, len: usize) -> bool;
+        pub fn avm_shim_bif_registry_info(
+            mfa: *const u8,
+            len: usize,
+            out_type: *mut std::ffi::c_int,
+            out_fn_ptr: *mut usize,
+        ) -> bool;
         pub fn avm_shim_bif_run(
             ops: *const u8,
             ops_len: usize,
@@ -13350,15 +13356,14 @@ pub fn zlib_cases() -> impl Gen<Value = ZlibCase> {
 // BIF registry lookup
 // ---------------------------------------------------------------------------
 
-/// The MFA names registered in `src/libAtomVM/bifs.gperf`, parsed at
-/// compile time from the same source the gperf table is generated from.
-pub fn registered_bif_names() -> &'static Vec<String> {
+/// The MFA names and whether each is a GCBif registered in `src/libAtomVM/bifs.gperf`.
+pub fn registered_bif_entries() -> &'static Vec<(String, bool)> {
     use std::sync::OnceLock;
-    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
+    static ENTRIES: OnceLock<Vec<(String, bool)>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
         let text = include_str!("../../../src/libAtomVM/bifs.gperf");
         let mut in_entries = false;
-        let mut names = Vec::new();
+        let mut entries = Vec::new();
         for line in text.lines() {
             if line == "%%" {
                 in_entries = true;
@@ -13372,11 +13377,26 @@ pub fn registered_bif_names() -> &'static Vec<String> {
             };
             let name = line[..comma].trim();
             if name.contains(':') {
-                names.push(name.to_string());
+                let is_gcbif = if line.contains("GCBIFFunctionType") {
+                    true
+                } else if line.contains("BIFFunctionType") {
+                    false
+                } else {
+                    panic!("bifs.gperf entry has unknown FunctionType: {line}");
+                };
+                entries.push((name.to_string(), is_gcbif));
             }
         }
-        names
+        entries
     })
+}
+
+/// The MFA names registered in `src/libAtomVM/bifs.gperf`, parsed at
+/// compile time from the same source the gperf table is generated from.
+pub fn registered_bif_names() -> &'static Vec<String> {
+    use std::sync::OnceLock;
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| registered_bif_entries().iter().map(|(n, _)| n.clone()).collect())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13386,7 +13406,10 @@ pub struct BifLookupCase {
 
 #[ephyra::generator]
 pub fn bif_lookup_case_support(case: &BifLookupCase) -> bool {
-    case.names.len() <= 64 && case.names.iter().all(|n| n.len() <= 600)
+    case.names
+        .iter()
+        .all(|n| n.len() < 512 && !n.contains(&0))
+        && case.names.len() <= 64
 }
 
 pub fn bif_lookup_case_metrics(case: &BifLookupCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -13396,9 +13419,18 @@ pub fn bif_lookup_case_metrics(case: &BifLookupCase, _size: usize) -> Vec<(&'sta
 #[ephyra::shrinker]
 fn shrink_bif_lookup_case(case: &BifLookupCase) -> Vec<BifLookupCase> {
     let mut candidates = Vec::new();
-    let empty = BifLookupCase { names: Vec::new() };
     if !case.names.is_empty() {
-        candidates.push(empty);
+        candidates.push(BifLookupCase { names: Vec::new() });
+        for i in 0..case.names.len() {
+            let mut without = case.names.clone();
+            without.remove(i);
+            candidates.push(BifLookupCase { names: without });
+            if !case.names[i].is_empty() {
+                let mut shorter = case.names.clone();
+                shorter[i].pop();
+                candidates.push(BifLookupCase { names: shorter });
+            }
+        }
     }
     candidates
 }
@@ -13432,7 +13464,7 @@ pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
                         }
                         1 => {
                             for b in bytes.iter_mut() {
-                                b.make_ascii_lowercase();
+                                b.make_ascii_uppercase();
                             }
                         }
                         2 => bytes.push(b' '),
@@ -13447,7 +13479,8 @@ pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
                     let module =
                         *g.pick(&[&b"erlang"[..], &b"lists"[..], &b"crypto"[..], &b""[..]]);
                     let fun_len = g.int(0usize..=12);
-                    let fun = draw_bytes(g, fun_len);
+                    let mut fun = draw_bytes(g, fun_len);
+                    fun.retain(|b| *b != 0);
                     let mut name = module.to_vec();
                     name.push(b':');
                     name.extend_from_slice(&fun);
@@ -13457,7 +13490,9 @@ pub fn bif_lookup_cases() -> impl Gen<Value = BifLookupCase> {
                 }
                 _ => {
                     let len = g.int(0usize..=40);
-                    draw_bytes(g, len)
+                    let mut bytes = draw_bytes(g, len);
+                    bytes.retain(|b| *b != 0);
+                    bytes
                 }
             })
             .collect();

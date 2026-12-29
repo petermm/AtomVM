@@ -92,7 +92,8 @@ fn run(case: &BifCase) -> Vec<CallResult> {
                 reason: take_term(&mut take),
             },
             2 => Outcome::Fail,
-            _ => Outcome::FailAndRaise,
+            3 => Outcome::FailAndRaise,
+            other => panic!("unexpected BIF outcome kind {other}"),
         };
         let leaked = take(1)[0] != 0;
         let args = take_term(&mut take);
@@ -858,17 +859,96 @@ fn time_bif_unit_ok(unit: &BifArg, monotonic: bool) -> bool {
     rem_part <= i128::from(i64::MAX) - result
 }
 
+fn tm_to_seconds(tm: &libc::tm) -> i64 {
+    days_from_civil(
+        tm.tm_year as i64 + 1900,
+        tm.tm_mon as i64 + 1,
+        tm.tm_mday as i64,
+    ) * 86400
+        + tm.tm_hour as i64 * 3600
+        + tm.tm_min as i64 * 60
+        + tm.tm_sec as i64
+}
+
+fn local_seconds_for_tz(ts: libc::time_t, tz: Option<&[u8]>) -> Option<i64> {
+    use std::ffi::CString;
+    use std::sync::Mutex;
+
+    extern "C" {
+        fn tzset();
+    }
+
+    static TZ_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = TZ_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = match tz {
+        None => unsafe {
+            tzset();
+            libc::localtime_r(&ts, &mut tm)
+        },
+        Some(bytes) => {
+            let c_tz = CString::new(bytes).ok()?;
+            let prev = std::env::var_os("TZ");
+            unsafe {
+                std::env::set_var("TZ", &c_tz.to_string_lossy().as_ref());
+                tzset();
+                let r = libc::localtime_r(&ts, &mut tm);
+                match prev {
+                    Some(v) => std::env::set_var("TZ", v),
+                    None => std::env::remove_var("TZ"),
+                }
+                tzset();
+                r
+            }
+        }
+    };
+    if res.is_null() {
+        None
+    } else {
+        Some(tm_to_seconds(&tm))
+    }
+}
+
+fn tz_bytes_from_arg(arg: &BifArg) -> Option<Vec<u8>> {
+    let mut bytes = iodata(arg)?;
+    if let Some(nul) = bytes.iter().position(|&b| b == 0) {
+        bytes.truncate(nul);
+    }
+    Some(bytes)
+}
+
 fn time_value_valid(
     name: &str,
     args: &[BifArg],
     actual: &CompareTerm,
     before: i128,
     after: i128,
+    before_mono: i128,
+    after_mono: i128,
 ) -> bool {
+    let scale_with_freq = |ns: i128, freq: i128| {
+        let sec = ns.div_euclid(1_000_000_000);
+        let rem = ns.rem_euclid(1_000_000_000);
+        sec * freq
+            + rem * (freq / 1_000_000_000)
+            + rem * (freq % 1_000_000_000) / 1_000_000_000
+    };
     let in_window = |ns: i128, slack: i128| ns >= before - slack && ns <= after + slack;
     match name {
         "erlang:monotonic_time/0" | "erlang:monotonic_time/1" => {
-            matches!(actual, CompareTerm::Int(_))
+            let CompareTerm::Int(value) = actual else {
+                return false;
+            };
+            let freq = match args.first() {
+                None => 1_000_000_000,
+                Some(arg) => match time_unit_frequency(arg) {
+                    Some(freq) => freq,
+                    None => return false,
+                },
+            };
+            let low = scale_with_freq(before_mono, freq) - 1;
+            let high = scale_with_freq(after_mono, freq) + 1;
+            (*value as i128) >= low && (*value as i128) <= high
         }
         "erlang:system_time/0"
         | "erlang:system_time/1"
@@ -884,8 +964,9 @@ fn time_value_valid(
                     None => return false,
                 },
             };
-            let ns = (*value as i128) * 1_000_000_000 / freq;
-            in_window(ns, 60_000_000_000)
+            let low = scale_with_freq(before - 2_000_000_000, freq) - 1;
+            let high = scale_with_freq(after + 2_000_000_000, freq) + 1;
+            (*value as i128) >= low && (*value as i128) <= high
         }
         "erlang:timestamp/0" => {
             let CompareTerm::Tuple(parts) = actual else {
@@ -901,13 +982,50 @@ fn time_value_valid(
             }
             let ns = ((*mega as i128) * 1_000_000 + *sec as i128) * 1_000_000_000
                 + (*micro as i128) * 1000;
-            in_window(ns, 60_000_000_000)
+            in_window(ns, 2_000_001_000)
         }
-        "erlang:universaltime/0" | "erlang:localtime/0" | "erlang:localtime/1" => {
+        "erlang:universaltime/0" => {
             let Some(seconds) = date_time_seconds(actual) else {
                 return false;
             };
-            in_window(seconds as i128 * 1_000_000_000, 2 * 86400 * 1_000_000_000)
+            let before_s = (before.div_euclid(1_000_000_000)) as i64;
+            let after_s = (after.div_euclid(1_000_000_000)) as i64;
+            seconds >= before_s - 2 && seconds <= after_s + 2
+        }
+        "erlang:localtime/0" => {
+            let Some(seconds) = date_time_seconds(actual) else {
+                return false;
+            };
+            let before_s = before.div_euclid(1_000_000_000) as libc::time_t;
+            let after_s = after.div_euclid(1_000_000_000) as libc::time_t;
+            let (Some(lo), Some(hi)) = (
+                local_seconds_for_tz(before_s, None),
+                local_seconds_for_tz(after_s, None),
+            ) else {
+                return false;
+            };
+            seconds >= lo - 2 && seconds <= hi + 2
+        }
+        "erlang:localtime/1" => {
+            let Some(seconds) = date_time_seconds(actual) else {
+                return false;
+            };
+            let Some(tz) = args.first().and_then(tz_bytes_from_arg) else {
+                return false;
+            };
+            let before_s = before.div_euclid(1_000_000_000) as i64;
+            let after_s = after.div_euclid(1_000_000_000) as i64;
+            if tz.is_empty() || tz == b"UTC" {
+                seconds >= before_s - 2 && seconds <= after_s + 2
+            } else {
+                let (Some(lo), Some(hi)) = (
+                    local_seconds_for_tz(before_s as libc::time_t, Some(&tz)),
+                    local_seconds_for_tz(after_s as libc::time_t, Some(&tz)),
+                ) else {
+                    return false;
+                };
+                seconds >= lo - 2 && seconds <= hi + 2
+            }
         }
         _ => false,
     }
@@ -1657,21 +1775,8 @@ fn model(
             _ => error("badarg"),
         },
         "localtime/0" | "localtime/1" => {
-            if args.len() == 1 {
-                let valid = match &args[0] {
-                    BifArg::Term(Binary(_)) => true,
-                    BifArg::Term(Nil) => true,
-                    BifArg::Term(List(heads, tail)) => {
-                        matches!(**tail, Nil)
-                            && heads.iter().all(
-                                |item| matches!(item, CompareTerm::Int(byte) if (0..=255).contains(byte)),
-                            )
-                    }
-                    _ => false,
-                };
-                if !valid {
-                    return error("badarg");
-                }
+            if args.len() == 1 && iodata(&args[0]).is_none() {
+                return error("badarg");
             }
             value(atom("$time"))
         }
@@ -2650,16 +2755,26 @@ fn model(
             Err(Outcome::Raise {
                 class: encode(&args[0]),
                 stack: encode_compare_desc(&list(
-                    frames.iter().map(serialize_funs).collect(),
+                    frames.iter().map(|f| canonical(&serialize_funs(f))).collect(),
                     Nil,
                 )),
                 reason: match &args[1] {
-                    BifArg::Term(term) => encode_compare_desc(&serialize_funs(term)),
+                    BifArg::Term(term) => encode_compare_desc(&canonical(&serialize_funs(term))),
                     other => encode(other),
                 },
             })
         }
-        "get/1" => value(atom("undefined")),
+        "get/1" => {
+            let val = match &args[0] {
+                BifArg::Term(key) => match dict_find(&process.dictionary, key) {
+                    Some(index) => process.dictionary[index].1.clone(),
+                    None => Atom(b"undefined".to_vec()),
+                },
+                // put/2 in this model only stores BifArg::Term keys.
+                _ => Atom(b"undefined".to_vec()),
+            };
+            value(val)
+        }
         "unique_integer/0" => {
             *ref_ticks += 1;
             small(*ref_ticks as usize)
@@ -3808,15 +3923,21 @@ fn check(case: &BifCase) {
             },
         );
     }
+    let mono_ns = || {
+        let (sec, nsec) = clock_timespec(libc::CLOCK_MONOTONIC);
+        sec * 1_000_000_000 + nsec
+    };
     let before = time_ns(SystemTime::now());
+    let before_mono = mono_ns();
     let actual_results = run(case);
+    let after_mono = mono_ns();
     let after = time_ns(SystemTime::now());
     for ((call, expected), actual) in case.calls.iter().zip(outcomes).zip(actual_results) {
         match (&actual.outcome, &expected) {
             (Outcome::Value(a), Outcome::Value(_)) if is_time_nif(&call.name) => {
                 let a = atomvm_ephyra::parse_compare_desc(a).expect("invalid result descriptor");
                 assert!(
-                    time_value_valid(&call.name, &call.args, &a, before, after),
+                    time_value_valid(&call.name, &call.args, &a, before, after, before_mono, after_mono),
                     "call={call:?}, got {a:?}"
                 );
             }
@@ -4150,10 +4271,13 @@ fn code_load_binary_out_of_memory_when_heap_cannot_grow() {
     };
     let results = run(&BifCase {
         ref_ticks: 0,
-        calls: vec![limited(beam), limited(b"not a beam file".to_vec())],
+        calls: vec![
+            limited(beam),
+            limited(b"not a beam file".to_vec()),
+            BifCall::new("erlang:module_loaded/1", vec![BifArg::atom(b"loaded")]),
+        ],
     });
-    // The loaded module stays in the global context until it is destroyed.
-    for result in &results {
+    for result in &results[..2] {
         match &result.outcome {
             Outcome::Raise { class, reason, .. } => {
                 assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -4164,7 +4288,15 @@ fn code_load_binary_out_of_memory_when_heap_cannot_grow() {
             }
             other => panic!("expected out_of_memory, got {other:?}"),
         }
+        assert!(!result.leaked);
     }
+    match &results[2].outcome {
+        Outcome::Value(bytes) => {
+            assert_eq!(parse_compare_desc(bytes), Some(atom("false")));
+        }
+        other => panic!("expected false, got {other:?}"),
+    }
+    assert!(!results[2].leaked);
 }
 
 #[test]
@@ -4785,8 +4917,14 @@ fn code_server_import_resolver_out_of_memory_when_heap_cannot_grow() {
             query,
         ],
     });
+    assert!(results.iter().all(|r| !r.leaked));
     match &results[0].outcome {
-        Outcome::Value(_) => {}
+        Outcome::Value(bytes) => {
+            assert_eq!(
+                parse_compare_desc(bytes),
+                Some(CompareTerm::Tuple(vec![atom("module"), atom("resolver_mod")]))
+            );
+        }
         other => panic!("expected module load, got {other:?}"),
     }
     match &results[1].outcome {
@@ -5297,8 +5435,14 @@ fn code_server_code_chunk_out_of_memory_when_heap_cannot_grow() {
             query,
         ],
     });
+    assert!(results.iter().all(|r| !r.leaked));
     match &results[0].outcome {
-        Outcome::Value(_) => {}
+        Outcome::Value(bytes) => {
+            assert_eq!(
+                parse_compare_desc(bytes),
+                Some(CompareTerm::Tuple(vec![atom("module"), atom("m")]))
+            );
+        }
         other => panic!("expected module load, got {other:?}"),
     }
     match &results[1].outcome {
@@ -5651,6 +5795,7 @@ fn code_load_abs_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected out_of_memory, got {other:?}"),
     }
+    assert!(!results[1].leaked);
     match &results[1].outcome {
         Outcome::Value(value) => {
             assert_eq!(parse_compare_desc(value), Some(atom("false")));
@@ -5739,6 +5884,7 @@ fn avm_pack_file_error_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected out_of_memory, got {other:?}"),
     }
+    assert!(!results[1].leaked);
     match &results[1].outcome {
         Outcome::Value(value) => {
             assert_eq!(parse_compare_desc(value), Some(atom("error")));
@@ -6319,7 +6465,8 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
     assert!(!results[0].leaked);
     error(&results[1]);
     assert!(!results[1].leaked);
-    assert!(matches!(parse_value(&results[2]), CompareTerm::Port(_)));
+    assert_eq!(parse_value(&results[2]), CompareTerm::Port(2));
+    assert!(!results[2].leaked);
     error(&results[3]);
     assert!(!results[3].leaked);
 }
@@ -6550,7 +6697,9 @@ fn process_info_out_of_memory_when_heap_cannot_grow() {
         other => panic!("expected a value, got {other:?}"),
     };
     let reason = |result: &CallResult| match &result.outcome {
-        Outcome::Raise { reason, .. } => {
+        Outcome::Raise { class, stack, reason } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(stack), Some(CompareTerm::Nil));
             atomvm_ephyra::parse_compare_desc(reason).expect("invalid result descriptor")
         }
         other => panic!("expected a raise, got {other:?}"),
@@ -8726,6 +8875,7 @@ fn erlang_memory_reports_refc_binary_size_and_validates_type() {
             memory(CompareTerm::Nil),
         ],
     });
+    assert!(results.iter().all(|r| !r.leaked));
     match &results[0].outcome {
         Outcome::Value(bytes) => assert_eq!(parse_compare_desc(bytes), Some(CompareTerm::Int(0))),
         other => panic!("expected 0, got {other:?}"),
@@ -8752,6 +8902,13 @@ fn erlang_memory_reports_refc_binary_size_and_validates_type() {
             memory(CompareTerm::Atom(b"binary".to_vec())),
         ],
     });
+    assert!(results.iter().all(|r| !r.leaked));
+    match &results[0].outcome {
+        Outcome::Value(bytes) => {
+            assert_eq!(parse_compare_desc(bytes), Some(atom("undefined")));
+        }
+        other => panic!("expected undefined, got {other:?}"),
+    }
     match &results[1].outcome {
         Outcome::Value(bytes) => assert_eq!(
             parse_compare_desc(bytes),
@@ -9360,7 +9517,8 @@ fn ets_wrappers_report_allocation_failures() {
             CompareTerm::Nil,
         )
     );
-    assert!(matches!(parse_value(&results[6]), CompareTerm::Ref(_)));
+    // results[0] (ets:new(t1, [named_table])) consumed Ref(1), so t2 gets Ref(2).
+    assert_eq!(parse_value(&results[6]), CompareTerm::Ref(2));
     assert!(results.iter().all(|result| !result.leaked));
 }
 
