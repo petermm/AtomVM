@@ -2254,8 +2254,7 @@ fn posix_and_socket_malloc_failure_sweeps() {
             assert!(!left, "{target_name} fail_at={fail_at}");
             assert_eq!(leaked, 0, "{target_name} fail_at={fail_at}");
             let expected = match fail_at {
-                1 | 2 => Outcome::Raise(atom("noproc")),
-                3 => Outcome::Value(atom("ok")), // mailbox_send_monitor_signal returns void
+                1..=3 => Outcome::Raise(atom("noproc")),
                 4 | 5 => Outcome::Raise(atom("out_of_memory")),
                 _ => Outcome::Value(atom("ok")),
             };

@@ -4563,14 +4563,14 @@ bool avm_shim_mailbox_oom_run(uint8_t *out, size_t out_cap, size_t *out_len)
     avm_shim_count_blocks(NULL);
     ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
 
-    // 5: MonitorSignal (void return)
+    // 5: MonitorSignal (returns bool)
     block_count = 0;
     avm_shim_count_blocks(&block_count);
     avm_shim_set_malloc_fail_at(1);
-    mailbox_send_monitor_signal(ctx, MonitorSignal, NULL);
+    ret = mailbox_send_monitor_signal(ctx, MonitorSignal, NULL);
     avm_shim_clear_malloc_fail();
     avm_shim_count_blocks(NULL);
-    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, ret, block_count);
 
     // 6: GCSignal (empty body signal, void return)
     block_count = 0;

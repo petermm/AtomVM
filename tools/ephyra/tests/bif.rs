@@ -14719,7 +14719,7 @@ fn extra_nif_and_distribution_edge_paths() {
         assert_eq!(parse_value(&results[2]), atom("other@host"));
         assert!(!results[3].leaked, "LINK fail_at={fail_at}");
         match fail_at {
-            1..=3 => expect_oom(&results[3], &format!("LINK fail_at={fail_at}")),
+            1..=4 => expect_oom(&results[3], &format!("LINK fail_at={fail_at}")),
             _ => assert_eq!(parse_value(&results[3]), atom("ok"), "LINK fail_at={fail_at}"),
         }
     }
