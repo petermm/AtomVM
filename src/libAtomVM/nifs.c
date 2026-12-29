@@ -1816,6 +1816,9 @@ static term nif_erlang_spawn_fun_opt(Context *ctx, int argc, term argv[])
     }
 
     Context *new_ctx = context_new_spawning(ctx->global);
+    if (IS_NULL_PTR(new_ctx)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     if (use_apply) {
         new_ctx->x[0] = fun_term;
         new_ctx->x[1] = term_nil();
@@ -1874,6 +1877,9 @@ term nif_erlang_spawn_opt(Context *ctx, int argc, term argv[])
     }
 
     Context *new_ctx = context_new_spawning(ctx->global);
+    if (IS_NULL_PTR(new_ctx)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
 
     Module *found_module = globalcontext_get_module(ctx->global, term_to_atom_index(module_term));
     if (UNLIKELY(!found_module)) {
@@ -5725,6 +5731,7 @@ static term nif_erlang_link(Context *ctx, int argc, term argv[])
         term self_pid = term_from_local_process_id(ctx->process_id);
         struct Monitor *other_link = monitor_link_new(self_pid);
         if (IS_NULL_PTR(other_link)) {
+            monitor_destroy(self_link);
             globalcontext_get_process_unlock(ctx->global, target);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
@@ -6239,6 +6246,10 @@ static term nif_atomvm_read_priv(Context *ctx, int argc, term argv[])
 
     int complete_path_len = app_len + strlen("/priv/") + strlen(path) + 1;
     char *complete_path = malloc(complete_path_len);
+    if (IS_NULL_PTR(complete_path)) {
+        free(path);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     snprintf(complete_path, complete_path_len, "%.*s/priv/%s", (int) app_len, app_data, path);
     free(path);
 
@@ -6946,6 +6957,13 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
 
     const uint8_t *data;
     if (term_is_refc_binary(binary)) {
+        if (UNLIKELY(memory_ensure_free_with_roots(
+                         ctx, TUPLE_SIZE(2), 3, argv, MEMORY_CAN_SHRINK)
+                != MEMORY_GC_OK)) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+        module_name = argv[0];
+        binary = argv[2];
         if (!term_refc_binary_is_const(binary)) {
             // TODO: track this and decrement when we free the Module
             refc_binary_increment_refcount((struct RefcBinary *) term_refc_binary_ptr(binary));
@@ -6953,10 +6971,12 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
         data = (const uint8_t *) term_binary_data(binary);
     } else {
         if (UNLIKELY(memory_ensure_free_with_roots(
-                         ctx, TERM_BOXED_REFC_BINARY_SIZE, 1, &binary, MEMORY_CAN_SHRINK)
+                         ctx, TERM_BOXED_REFC_BINARY_SIZE + TUPLE_SIZE(2), 3, argv, MEMORY_CAN_SHRINK)
                 != MEMORY_GC_OK)) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
+        module_name = argv[0];
+        binary = argv[2];
         term copied_binary = term_alloc_refc_binary(bin_size, false, &ctx->heap, ctx->global);
         if (UNLIKELY(term_is_invalid_term(copied_binary))) {
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -6980,11 +7000,8 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
     new_module->module_platform_data = NULL;
 
     if (UNLIKELY(globalcontext_insert_module(ctx->global, new_module) < 0)) {
+        module_destroy(new_module);
         return ERROR_ATOM;
-    }
-
-    if (UNLIKELY(memory_ensure_free(ctx, TUPLE_SIZE(2)) != MEMORY_GC_OK)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
     term result = term_alloc_tuple(2, &ctx->heap);
@@ -7740,6 +7757,9 @@ static term nif_unicode_characters_to_binary(Context *ctx, int argc, term argv[]
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     term result = term_create_uninitialized_binary(len, &ctx->heap, ctx->global);
+    if (UNLIKELY(term_is_invalid_term(result))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     uint8_t *binary_data = (uint8_t *) term_binary_data(result);
     term rest;
     conv_result = interop_chardata_to_bytes(argv[0], binary_data, &rest, in_encoding, out_encoding, &ctx->heap);
@@ -8501,6 +8521,9 @@ static term nif_zlib_compress_1(Context *ctx, int argc, term argv[])
     term bin_res = term_from_literal_binary(output_buf, to_allocate, &ctx->heap, ctx->global);
 
     free(output_buf);
+    if (UNLIKELY(term_is_invalid_term(bin_res))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     return bin_res;
 }
 #endif
