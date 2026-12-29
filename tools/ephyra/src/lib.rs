@@ -1087,6 +1087,7 @@ pub mod ffi {
         pub fn avm_shim_int64_neg_unsigned(u64: u64) -> i64;
         pub fn avm_shim_int32_cond_neg_unsigned(u32: u32, negative: bool) -> i32;
         pub fn avm_shim_int64_cond_neg_unsigned(u64: u64, negative: bool) -> i64;
+        pub fn avm_shim_bitstring_slice_oom_sweep() -> i32;
     }
 }
 

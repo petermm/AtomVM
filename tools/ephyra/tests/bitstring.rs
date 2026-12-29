@@ -1819,3 +1819,8 @@ fn bitstring_edge_float_and_bigint_paths() {
         let _ = out;
     }
 }
+
+#[test]
+fn bitstring_slice_refc_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_bitstring_slice_oom_sweep() }, 0);
+}

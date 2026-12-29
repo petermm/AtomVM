@@ -16744,6 +16744,57 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
     }
     return ok;
 }
+int32_t avm_shim_bitstring_slice_oom_sweep(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return 1;
+    }
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    Heap heap;
+    if (memory_init_heap(&heap, 256) != MEMORY_GC_OK) {
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 2;
+    }
+    uint8_t src_bytes[80];
+    for (size_t i = 0; i < sizeof(src_bytes); i++) {
+        src_bytes[i] = (uint8_t) (i * 3 + 1);
+    }
+    term src = term_from_const_binary(src_bytes, sizeof(src_bytes), &heap, glb);
+    for (int fail_at = 1; fail_at <= 3; fail_at++) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        term sliced = bitstring_slice(src, 1, 65 * 8, &heap, glb);
+        bool triggered = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (triggered) {
+            if (!term_is_invalid_term(sliced)) {
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 10 + fail_at;
+            }
+        } else {
+            if (term_is_invalid_term(sliced) || !term_is_binary(sliced)
+                || term_binary_size(sliced) != 65) {
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 20 + fail_at;
+            }
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    bool empty = synclist_is_empty(&glb->refc_binaries);
+    avm_shim_count_blocks(NULL);
+    globalcontext_destroy(glb);
+    if (!empty) {
+        return 30;
+    }
+    return block_count == 0 ? 0 : 40;
+}
+
 bool avm_shim_memory_fragments_and_overflow_run(void)
 {
     Heap dummy;
