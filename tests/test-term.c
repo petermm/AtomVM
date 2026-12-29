@@ -708,6 +708,56 @@ static void test_unique_integer_boxed_heap_growth(void)
     globalcontext_destroy(glb);
 }
 
+static void test_external_term_from_binary_oom(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    static const uint8_t etf[] = { 131, 104, 4, 97, 1, 97, 2, 97, 3, 97, 4 };
+    assert(memory_ensure_free(ctx, term_binary_heap_size(sizeof(etf))) == MEMORY_GC_OK);
+    term bin = term_from_literal_binary(etf, sizeof(etf), &ctx->heap, glb);
+
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    assert(memory_ensure_free_with_roots(ctx, 0, 1, &bin, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    ctx->has_max_heap_size = 1;
+    ctx->max_heap_size = memory_heap_memory_size(&ctx->heap);
+
+    ctx->exception_class = 0;
+    ctx->exception_reason = term_invalid_term();
+    size_t bytes_read = 0;
+    term res = external_term_from_binary_with_roots(ctx, 0, 0, &bytes_read, 1, &bin);
+    assert(term_is_invalid_term(res));
+    assert(context_has_pending_exception(ctx));
+    assert(context_exception_class(ctx) == ERROR_ATOM);
+    assert(ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+
+    // Same valid binary decodes once heap growth is allowed again.
+    ctx->has_max_heap_size = 0;
+    ctx->exception_class = 0;
+    ctx->exception_reason = term_invalid_term();
+    res = external_term_from_binary_with_roots(ctx, 0, 0, &bytes_read, 1, &bin);
+    assert(!term_is_invalid_term(res));
+    assert(bytes_read == sizeof(etf));
+    assert(term_is_tuple(res));
+    assert(term_get_tuple_arity(res) == 4);
+    for (int i = 0; i < 4; i++) {
+        assert(term_get_tuple_element(res, i) == term_from_int(i + 1));
+    }
+
+    // Invalid ETF returns invalid term without setting out_of_memory.
+    static const uint8_t bad_etf[] = { 131, 99 };
+    assert(memory_ensure_free(ctx, term_binary_heap_size(sizeof(bad_etf))) == MEMORY_GC_OK);
+    term bad_bin = term_from_literal_binary(bad_etf, sizeof(bad_etf), &ctx->heap, glb);
+    ctx->exception_class = 0;
+    ctx->exception_reason = term_invalid_term();
+    res = external_term_from_binary_with_roots(ctx, 0, 0, &bytes_read, 1, &bad_bin);
+    assert(term_is_invalid_term(res));
+    assert(ctx->exception_class == 0);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 static void test_external_term_to_binary_oom(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -749,6 +799,7 @@ int main(int argc, char **argv)
     test_intn_is_uint64();
     test_int64_parse_ascii_buf_trailing_invalid();
     test_unique_integer_boxed_heap_growth();
+    test_external_term_from_binary_oom();
     test_external_term_to_binary_oom();
 
     return EXIT_SUCCESS;
