@@ -12,95 +12,27 @@
 //! passing the generated key binaries back as descriptor terms.
 
 use atomvm_ephyra::{
-    crypto_sign_cases, encode_crypto_sign_ops, ffi, parse_compare_desc_prefix, CompareTerm,
+    assert_crypto_error_3tuple, assert_crypto_error_atom, crypto_sign_cases,
+    encode_crypto_sign_ops, ffi, parse_compare_desc_prefix, CompareTerm, CryptoException,
     CryptoSignCase, CryptoSignOp,
 };
 
-fn skip_descriptor(bytes: &[u8], pos: &mut usize) -> bool {
-    let Some(&tag) = bytes.get(*pos) else {
-        return false;
-    };
-    *pos += 1;
-    match tag {
-        0 => true,
-        1 | 3 | 10 | 11 | 12 => {
-            *pos += 8;
-            *pos <= bytes.len()
-        }
-        2 => {
-            let Some(&len) = bytes.get(*pos) else {
-                return false;
-            };
-            *pos += 1 + 1 + len as usize;
-            *pos <= bytes.len()
-        }
-        4 => {
-            let Some(len) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2 + len;
-            *pos <= bytes.len()
-        }
-        5 => {
-            let Some(len) = bytes
-                .get(*pos + 1..*pos + 3)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 1 + 2 + len;
-            *pos <= bytes.len()
-        }
-        6 => {
-            let Some(arity) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2;
-            (0..arity).all(|_| skip_descriptor(bytes, pos))
-        }
-        7 => {
-            let Some(count) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2;
-            (0..count).all(|_| skip_descriptor(bytes, pos)) && skip_descriptor(bytes, pos)
-        }
-        8 => {
-            let Some(&count) = bytes.get(*pos) else {
-                return false;
-            };
-            *pos += 1;
-            (0..count).all(|_| skip_descriptor(bytes, pos) && skip_descriptor(bytes, pos))
-        }
-        9 => {
-            let Some(len) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2 + len;
-            *pos <= bytes.len()
-        }
-        _ => false,
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum SignResult {
-    Ok,
+    Ok(CompareTerm),
     /// (signature bytes) for sign, (atom bytes) for verify result
     Bytes(Vec<u8>),
-    Fail,
+    Raise(CryptoException),
+}
+
+fn read_exception(bytes: &[u8], pos: &mut usize) -> CryptoException {
+    let (class, used_class) =
+        parse_compare_desc_prefix(&bytes[*pos..]).expect("exception class must parse");
+    *pos += used_class;
+    let (reason, used_reason) =
+        parse_compare_desc_prefix(&bytes[*pos..]).expect("exception reason must parse");
+    *pos += used_reason;
+    CryptoException { class, reason }
 }
 
 fn run_ops(case: &CryptoSignCase) -> Vec<SignResult> {
@@ -125,41 +57,40 @@ fn run_ops(case: &CryptoSignCase) -> Vec<SignResult> {
         let status = out[pos];
         pos += 1;
         let result = match op {
-            CryptoSignOp::GenerateKey { .. } => {
-                assert!(skip_descriptor(&out, &mut pos), "genkey result must parse");
-                if status == 1 {
-                    SignResult::Ok
-                } else {
-                    SignResult::Fail
+            CryptoSignOp::GenerateKey { .. } => match status {
+                1 => {
+                    let (term, consumed) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("genkey result must parse");
+                    pos += consumed;
+                    SignResult::Ok(term)
                 }
-            }
-            CryptoSignOp::Sign { .. } | CryptoSignOp::SignWithKey { .. } => {
-                if status == 1 {
+                0 => SignResult::Raise(read_exception(&out, &mut pos)),
+                other => panic!("unexpected shim status {other}"),
+            },
+            CryptoSignOp::Sign { .. } | CryptoSignOp::SignWithKey { .. } => match status {
+                1 => {
                     let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
                     pos += 8;
                     let bytes = out[pos..pos + len].to_vec();
                     pos += len;
                     SignResult::Bytes(bytes)
-                } else {
-                    let (_t, consumed) =
-                        parse_compare_desc_prefix(&out[pos..]).expect("exception must parse");
-                    pos += consumed;
-                    SignResult::Fail
                 }
-            }
-            CryptoSignOp::Verify { .. } | CryptoSignOp::VerifyWithKey { .. } => {
-                let (term, consumed) =
-                    parse_compare_desc_prefix(&out[pos..]).expect("result must parse");
-                pos += consumed;
-                if status == 1 {
+                0 => SignResult::Raise(read_exception(&out, &mut pos)),
+                other => panic!("unexpected shim status {other}"),
+            },
+            CryptoSignOp::Verify { .. } | CryptoSignOp::VerifyWithKey { .. } => match status {
+                1 => {
+                    let (term, consumed) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("result must parse");
+                    pos += consumed;
                     match term {
                         CompareTerm::Atom(bytes) => SignResult::Bytes(bytes),
                         other => panic!("verify result must be an atom, got {other:?}"),
                     }
-                } else {
-                    SignResult::Fail
                 }
-            }
+                0 => SignResult::Raise(read_exception(&out, &mut pos)),
+                other => panic!("unexpected shim status {other}"),
+            },
         };
         results.push(result);
     }
@@ -262,28 +193,44 @@ fn crypto_sign_matches_model(case: CryptoSignCase) {
         match op {
             CryptoSignOp::GenerateKey { curve } => {
                 if VALID_CURVES.contains(&curve.as_slice()) || curve.as_slice() == b"x25519" {
-                    assert_eq!(actual, &SignResult::Ok, "op={op:?} case={case:?}");
+                    match actual {
+                        SignResult::Ok(CompareTerm::Tuple(items)) if items.len() == 2 => {
+                            assert!(matches!(&items[0], CompareTerm::Binary(b) if !b.is_empty()));
+                            assert!(matches!(&items[1], CompareTerm::Binary(b) if !b.is_empty()));
+                        }
+                        other => panic!("expected keypair tuple for {op:?}, got {other:?}"),
+                    }
                     slots.push(curve.clone());
                 } else {
-                    assert_eq!(actual, &SignResult::Fail, "op={op:?} case={case:?}");
+                    match actual {
+                        SignResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+                        other => panic!("expected badarg raise for {op:?}, got {other:?}"),
+                    }
                 }
             }
             CryptoSignOp::Sign { slot, hash, data } => {
-                let valid = VALID_CURVES.contains(&slots[*slot as usize].as_slice())
-                    && VALID_HASHES.contains(&hash.as_slice())
-                    && flatten(data).is_some();
-                if valid {
-                    match actual {
-                        SignResult::Bytes(sig) => {
-                            assert!(
-                                der_signature_well_formed(sig),
-                                "op={op:?} sig={sig:?} case={case:?}"
-                            );
-                        }
-                        other => panic!("expected signature, got {other:?} op={op:?}"),
-                    }
+                let expected_err = if !VALID_HASHES.contains(&hash.as_slice()) {
+                    Some("Bad digest type")
+                } else if !VALID_CURVES.contains(&slots[*slot as usize].as_slice()) {
+                    Some("Couldn't get ECDSA private key")
+                } else if flatten(data).is_none() {
+                    Some("Expected a binary or a list")
                 } else {
-                    assert_eq!(actual, &SignResult::Fail, "op={op:?} case={case:?}");
+                    None
+                };
+                match (actual, expected_err) {
+                    (SignResult::Bytes(sig), None) => {
+                        assert!(
+                            der_signature_well_formed(sig),
+                            "op={op:?} sig={sig:?} case={case:?}"
+                        );
+                    }
+                    (SignResult::Raise(exc), Some(msg)) => {
+                        assert_crypto_error_3tuple(exc, "badarg", msg);
+                    }
+                    (actual, expected_err) => {
+                        panic!("op={op:?} actual={actual:?} expected_err={expected_err:?}")
+                    }
                 }
             }
             CryptoSignOp::SignWithKey { .. } | CryptoSignOp::VerifyWithKey { .. } => {
@@ -295,20 +242,25 @@ fn crypto_sign_matches_model(case: CryptoSignCase) {
                 data,
                 signature: _,
             } => {
-                let valid = VALID_CURVES.contains(&slots[*slot as usize].as_slice())
-                    && VALID_HASHES.contains(&hash.as_slice())
-                    && flatten(data).is_some();
-                if valid {
-                    // Random signature bytes were not produced by signing in
-                    // this run (signatures here are never fed back), so
-                    // verification must answer false rather than fail.
-                    assert_eq!(
-                        actual,
-                        &SignResult::Bytes(b"false".to_vec()),
-                        "op={op:?} case={case:?}"
-                    );
+                let expected_err = if !VALID_HASHES.contains(&hash.as_slice()) {
+                    Some("Bad digest type")
+                } else if !VALID_CURVES.contains(&slots[*slot as usize].as_slice()) {
+                    Some("Couldn't get ECDSA public key")
+                } else if flatten(data).is_none() {
+                    Some("Expected a binary or a list")
                 } else {
-                    assert_eq!(actual, &SignResult::Fail, "op={op:?} case={case:?}");
+                    None
+                };
+                match (actual, expected_err) {
+                    (SignResult::Bytes(bytes), None) => {
+                        assert_eq!(bytes, b"false", "op={op:?} case={case:?}");
+                    }
+                    (SignResult::Raise(exc), Some(msg)) => {
+                        assert_crypto_error_3tuple(exc, "badarg", msg);
+                    }
+                    (actual, expected_err) => {
+                        panic!("op={op:?} actual={actual:?} expected_err={expected_err:?}")
+                    }
                 }
             }
         }
@@ -340,7 +292,6 @@ fn ecdsa_roundtrip_across_runs() {
     // case, then extract keys via a dedicated genkey-only run whose result
     // descriptor we parse from the raw stream with a fresh shim call.
     let ops = encode_crypto_sign_ops(&gen_case);
-    let global = Global::new();
     let mut out = vec![0u8; 4096];
     let mut out_len = 0usize;
     let ok = unsafe {
@@ -354,24 +305,16 @@ fn ecdsa_roundtrip_across_runs() {
     };
     assert!(ok);
     assert_eq!(out[0], 1, "genkey must succeed");
-    // The result descriptor is a {Pub, Priv} tuple of binaries; pub keys
-    // are 65 bytes for secp256r1, beyond the compare parser's binary limit,
-    // so parse it directly.
-    let bytes = &out[1..out_len];
-    assert_eq!(bytes[0], 6, "expected tuple tag");
-    assert_eq!(u16::from_le_bytes(bytes[1..3].try_into().unwrap()), 2);
-    let mut pos = 3usize;
-    let mut read_binary = |pos: &mut usize| -> Vec<u8> {
-        assert_eq!(bytes[*pos], 4, "expected binary tag");
-        let len = u16::from_le_bytes(bytes[*pos + 1..*pos + 3].try_into().unwrap()) as usize;
-        *pos += 3;
-        let data = bytes[*pos..*pos + len].to_vec();
-        *pos += len;
-        data
+    let (keypair, used) =
+        parse_compare_desc_prefix(&out[1..out_len]).expect("genkey keypair descriptor");
+    assert_eq!(1 + used, out_len);
+    let (pub_key, priv_key) = match keypair {
+        CompareTerm::Tuple(items) if items.len() == 2 => match (&items[0], &items[1]) {
+            (CompareTerm::Binary(p), CompareTerm::Binary(s)) => (p.clone(), s.clone()),
+            other => panic!("expected binary keypair, got {other:?}"),
+        },
+        other => panic!("expected 2-tuple keypair, got {other:?}"),
     };
-    let pub_key = read_binary(&mut pos);
-    let priv_key = read_binary(&mut pos);
-    assert_eq!(pos, bytes.len());
 
     let sign_case = CryptoSignCase {
         ops: vec![CryptoSignOp::SignWithKey {
@@ -431,68 +374,73 @@ fn ecdsa_roundtrip_across_runs() {
     let _ = priv_key;
 }
 
-struct Global(*mut std::ffi::c_void);
-
-impl Global {
-    fn new() -> Self {
-        let ptr = unsafe { ffi::avm_shim_global_new() };
-        assert!(!ptr.is_null(), "globalcontext_new failed");
-        Self(ptr)
-    }
-}
-
-impl Drop for Global {
-    fn drop(&mut self) {
-        unsafe { ffi::avm_shim_global_destroy(self.0) };
-    }
-}
-
 #[test]
 fn ecdsa_sign_verify_reject_malformed_keys() {
     let sig = vec![0u8; 8];
     let sign_cases = vec![
-        CompareTerm::Atom(b"bad".to_vec()),
-        CompareTerm::List(
-            vec![
-                CompareTerm::Atom(b"bad".to_vec()),
-                CompareTerm::Atom(b"secp256r1".to_vec()),
-            ],
-            Box::new(CompareTerm::Nil),
+        (
+            CompareTerm::Atom(b"bad".to_vec()),
+            "Couldn't get ECDSA private key",
         ),
-        CompareTerm::List(
-            vec![CompareTerm::Binary(vec![1; 32])],
-            Box::new(CompareTerm::Nil),
+        (
+            CompareTerm::List(
+                vec![
+                    CompareTerm::Atom(b"bad".to_vec()),
+                    CompareTerm::Atom(b"secp256r1".to_vec()),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            "Couldn't get ECDSA private key",
         ),
-        CompareTerm::List(
-            vec![
-                CompareTerm::Binary(vec![1; 31]),
-                CompareTerm::Atom(b"secp256r1".to_vec()),
-            ],
-            Box::new(CompareTerm::Nil),
+        (
+            CompareTerm::List(
+                vec![CompareTerm::Binary(vec![1; 32])],
+                Box::new(CompareTerm::Nil),
+            ),
+            "Couldn't get ECDSA private key",
         ),
-        CompareTerm::List(
-            vec![
-                CompareTerm::Binary(vec![1; 32]),
-                CompareTerm::Atom(b"x25519".to_vec()),
-            ],
-            Box::new(CompareTerm::Nil),
+        (
+            CompareTerm::List(
+                vec![
+                    CompareTerm::Binary(vec![1; 31]),
+                    CompareTerm::Atom(b"secp256r1".to_vec()),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            "Couldn't get ECDSA private key",
         ),
-        CompareTerm::List(
-            vec![
-                CompareTerm::Binary(vec![1; 32]),
-                CompareTerm::Atom(b"bogus".to_vec()),
-            ],
-            Box::new(CompareTerm::Nil),
+        (
+            CompareTerm::List(
+                vec![
+                    CompareTerm::Binary(vec![1; 32]),
+                    CompareTerm::Atom(b"x25519".to_vec()),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            "Couldn't get ECDSA private key",
         ),
-        CompareTerm::List(
-            vec![
-                CompareTerm::Binary(vec![0; 32]),
-                CompareTerm::Atom(b"secp256r1".to_vec()),
-            ],
-            Box::new(CompareTerm::Nil),
+        (
+            CompareTerm::List(
+                vec![
+                    CompareTerm::Binary(vec![1; 32]),
+                    CompareTerm::Atom(b"bogus".to_vec()),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            "Couldn't get ECDSA private key",
+        ),
+        (
+            CompareTerm::List(
+                vec![
+                    CompareTerm::Binary(vec![0; 32]),
+                    CompareTerm::Atom(b"secp256r1".to_vec()),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            "Unexpected error",
         ),
     ];
-    for key_list in sign_cases {
+    for (idx, (key_list, expected_msg)) in sign_cases.into_iter().enumerate() {
         let case = CryptoSignCase {
             ops: vec![CryptoSignOp::SignWithKey {
                 hash: b"sha256".to_vec(),
@@ -500,7 +448,10 @@ fn ecdsa_sign_verify_reject_malformed_keys() {
                 key_list,
             }],
         };
-        assert_eq!(run_ops(&case)[0], SignResult::Fail);
+        match &run_ops(&case)[0] {
+            SignResult::Raise(exc) => assert_crypto_error_3tuple(exc, "badarg", expected_msg),
+            other => panic!("sign case {idx}: expected {expected_msg:?}, got {other:?}"),
+        }
     }
     let verify_cases = vec![
         CompareTerm::Atom(b"bad".to_vec()),
@@ -537,7 +488,7 @@ fn ecdsa_sign_verify_reject_malformed_keys() {
             Box::new(CompareTerm::Nil),
         ),
     ];
-    for key_list in verify_cases {
+    for (idx, key_list) in verify_cases.into_iter().enumerate() {
         let case = CryptoSignCase {
             ops: vec![CryptoSignOp::VerifyWithKey {
                 hash: b"sha256".to_vec(),
@@ -547,9 +498,12 @@ fn ecdsa_sign_verify_reject_malformed_keys() {
             }],
         };
         match &run_ops(&case)[0] {
-            SignResult::Fail => {}
-            SignResult::Bytes(bytes) if bytes == b"false" => {}
-            other => panic!("unexpected verify result {other:?}"),
+            SignResult::Raise(exc) => {
+                assert_crypto_error_3tuple(exc, "badarg", "Couldn't get ECDSA public key");
+            }
+            other => panic!(
+                "verify case {idx}: expected Couldn't get ECDSA public key, got {other:?}"
+            ),
         }
     }
 }

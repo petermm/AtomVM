@@ -12413,11 +12413,12 @@ bool avm_shim_crypto_cipher_stream_run(const uint8_t *ops, size_t ops_len, uint8
                 break;
             }
             term argv[4] = { cipher, key, iv, options };
+            ctx->exception_class = 0;
             ctx->exception_reason = term_invalid_term();
             term ret = init_nif->nif_ptr(ctx, 4, argv);
             bool success = !term_is_invalid_term(ret);
             if (success) {
-                if (slot_count >= 255
+                if (ctx->exception_class != 0 || slot_count >= 255
                     || !avm_shim_crypto_cipher_store_slot(ctx, slot_count, ret)) {
                     ok = false;
                     break;
@@ -12425,9 +12426,16 @@ bool avm_shim_crypto_cipher_stream_run(const uint8_t *ops, size_t ops_len, uint8
                 slot_count++;
                 ok = avm_shim_desc_write_u8(&writer, 1);
             } else {
+                if (ctx->exception_class == 0) {
+                    ok = false;
+                    break;
+                }
+                term exc_class = context_exception_class(ctx);
                 term reason = ctx->exception_reason;
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                     && avm_shim_write_term_desc(&writer, reason, glb, 0);
             }
         } else if (opcode == AVM_SHIM_CRYPTO_CIPHER_STREAM_UPDATE
@@ -12450,14 +12458,26 @@ bool avm_shim_crypto_cipher_stream_run(const uint8_t *ops, size_t ops_len, uint8
                 break;
             }
             term argv[2] = { state, data };
+            ctx->exception_class = 0;
             ctx->exception_reason = term_invalid_term();
             term ret = update_nif->nif_ptr(ctx, 2, argv);
             if (term_is_invalid_term(ret)) {
+                if (ctx->exception_class == 0) {
+                    ok = false;
+                    break;
+                }
+                term exc_class = context_exception_class(ctx);
                 term reason = ctx->exception_reason;
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                     && avm_shim_write_term_desc(&writer, reason, glb, 0);
             } else {
+                if (ctx->exception_class != 0) {
+                    ok = false;
+                    break;
+                }
                 ctx->exception_reason = term_invalid_term();
                 size_t out_len_bytes = term_binary_size(ret);
                 ok = avm_shim_desc_write_u8(&writer, 1)
@@ -12481,14 +12501,26 @@ bool avm_shim_crypto_cipher_stream_run(const uint8_t *ops, size_t ops_len, uint8
                 break;
             }
             term argv[1] = { state };
+            ctx->exception_class = 0;
             ctx->exception_reason = term_invalid_term();
             term ret = final_nif->nif_ptr(ctx, 1, argv);
             if (term_is_invalid_term(ret)) {
+                if (ctx->exception_class == 0) {
+                    ok = false;
+                    break;
+                }
+                term exc_class = context_exception_class(ctx);
                 term reason = ctx->exception_reason;
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                     && avm_shim_write_term_desc(&writer, reason, glb, 0);
             } else {
+                if (ctx->exception_class != 0) {
+                    ok = false;
+                    break;
+                }
                 ctx->exception_reason = term_invalid_term();
                 size_t out_len_bytes = term_binary_size(ret);
                 ok = avm_shim_desc_write_u8(&writer, 1)
@@ -12643,14 +12675,26 @@ bool avm_shim_crypto_aead_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 argc = 7;
             }
         }
+        ctx->exception_class = 0;
         ctx->exception_reason = term_invalid_term();
         term ret = nif->nif_ptr(ctx, argc, argv);
         if (term_is_invalid_term(ret)) {
+            if (ctx->exception_class == 0) {
+                ok = false;
+                break;
+            }
+            term exc_class = context_exception_class(ctx);
             term reason = ctx->exception_reason;
+            ctx->exception_class = 0;
             ctx->exception_reason = term_invalid_term();
             ok = avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                 && avm_shim_write_term_desc(&writer, reason, glb, 0);
         } else {
+            if (ctx->exception_class != 0) {
+                ok = false;
+                break;
+            }
             ctx->exception_reason = term_invalid_term();
             ok = avm_shim_desc_write_u8(&writer, 1)
                 && avm_shim_write_term_desc(&writer, ret, glb, 0);
@@ -13176,22 +13220,32 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             term curve_param = globalcontext_insert_atom_maybe_copy(
                 glb, (const uint8_t *) "ecdh", 4, true);
             term argv[2] = { curve_param, curve };
+            ctx->exception_class = 0;
             ctx->exception_reason = term_invalid_term();
             term ret = genkey_nif->nif_ptr(ctx, 2, argv);
-            ctx->exception_reason = term_invalid_term();
             bool success = !term_is_invalid_term(ret);
             if (success) {
-                if (slot_count >= 255
+                if (ctx->exception_class != 0 || slot_count >= 255
                     || !avm_shim_ecdsa_store_slot(ctx, slot_count, ret, curve)) {
                     ok = false;
                     break;
                 }
                 slot_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
             } else {
-                ret = term_nil();
+                if (ctx->exception_class == 0) {
+                    ok = false;
+                    break;
+                }
+                term exc_class = context_exception_class(ctx);
+                term reason = ctx->exception_reason;
+                ctx->exception_class = 0;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
             }
-            ok = avm_shim_desc_write_u8(&writer, success ? 1 : 0)
-                && avm_shim_write_term_desc(&writer, ret, glb, 0);
         } else if (opcode == 3 || opcode == 4) {
             uint16_t hash_len;
             if (!avm_shim_take_u16le(&p, end, &hash_len) || hash_len > 254
@@ -13215,14 +13269,26 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     break;
                 }
                 term argv[4] = { ecdsa_atom, hash, data, key_list };
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 term ret = sign_nif->nif_ptr(ctx, 4, argv);
                 if (term_is_invalid_term(ret)) {
+                    if (ctx->exception_class == 0) {
+                        ok = false;
+                        break;
+                    }
+                    term exc_class = context_exception_class(ctx);
                     term reason = ctx->exception_reason;
+                    ctx->exception_class = 0;
                     ctx->exception_reason = term_invalid_term();
                     ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                         && avm_shim_write_term_desc(&writer, reason, glb, 0);
                 } else {
+                    if (ctx->exception_class != 0) {
+                        ok = false;
+                        break;
+                    }
                     ctx->exception_reason = term_invalid_term();
                     size_t sig_len = term_binary_size(ret);
                     ok = avm_shim_desc_write_u8(&writer, 1)
@@ -13245,14 +13311,26 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     break;
                 }
                 term argv[5] = { ecdsa_atom, hash, data, sig, key_list };
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 term ret = verify_nif->nif_ptr(ctx, 5, argv);
                 if (term_is_invalid_term(ret)) {
+                    if (ctx->exception_class == 0) {
+                        ok = false;
+                        break;
+                    }
+                    term exc_class = context_exception_class(ctx);
                     term reason = ctx->exception_reason;
+                    ctx->exception_class = 0;
                     ctx->exception_reason = term_invalid_term();
                     ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                         && avm_shim_write_term_desc(&writer, reason, glb, 0);
                 } else {
+                    if (ctx->exception_class != 0) {
+                        ok = false;
+                        break;
+                    }
                     ctx->exception_reason = term_invalid_term();
                     ok = avm_shim_desc_write_u8(&writer, 1)
                         && avm_shim_write_term_desc(&writer, ret, glb, 0);
@@ -13294,14 +13372,26 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             term priv_bin = term_get_tuple_element(priv_keys, 1);
             term pub_bin = term_get_tuple_element(pub_keys, 0);
             term argv2[4] = { type_terms[0], pub_bin, priv_bin, type_terms[1] };
+            ctx->exception_class = 0;
             ctx->exception_reason = term_invalid_term();
             term ret = compute_nif->nif_ptr(ctx, 4, argv2);
             if (term_is_invalid_term(ret)) {
+                if (ctx->exception_class == 0) {
+                    ok = false;
+                    break;
+                }
+                term exc_class = context_exception_class(ctx);
                 term reason = ctx->exception_reason;
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                     && avm_shim_write_term_desc(&writer, reason, glb, 0);
             } else {
+                if (ctx->exception_class != 0) {
+                    ok = false;
+                    break;
+                }
                 ctx->exception_reason = term_invalid_term();
                 size_t secret_len = term_binary_size(ret);
                 ok = avm_shim_desc_write_u8(&writer, 1)
@@ -13338,14 +13428,26 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 term priv = term_get_tuple_element(keys, 1);
                 term key_list = avm_shim_ecdsa_key_list(&heap, priv, curve);
                 term argv[4] = { ecdsa_atom, hash, data, key_list };
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 term ret = sign_nif->nif_ptr(ctx, 4, argv);
                 if (term_is_invalid_term(ret)) {
+                    if (ctx->exception_class == 0) {
+                        ok = false;
+                        break;
+                    }
+                    term exc_class = context_exception_class(ctx);
                     term reason = ctx->exception_reason;
+                    ctx->exception_class = 0;
                     ctx->exception_reason = term_invalid_term();
                     ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                         && avm_shim_write_term_desc(&writer, reason, glb, 0);
                 } else {
+                    if (ctx->exception_class != 0) {
+                        ok = false;
+                        break;
+                    }
                     ctx->exception_reason = term_invalid_term();
                     size_t sig_len = term_binary_size(ret);
                     ok = avm_shim_desc_write_u8(&writer, 1)
@@ -13364,14 +13466,26 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 term pub = term_get_tuple_element(keys, 0);
                 term key_list = avm_shim_ecdsa_key_list(&heap, pub, curve);
                 term argv[5] = { ecdsa_atom, hash, data, sig, key_list };
+                ctx->exception_class = 0;
                 ctx->exception_reason = term_invalid_term();
                 term ret = verify_nif->nif_ptr(ctx, 5, argv);
                 if (term_is_invalid_term(ret)) {
+                    if (ctx->exception_class == 0) {
+                        ok = false;
+                        break;
+                    }
+                    term exc_class = context_exception_class(ctx);
                     term reason = ctx->exception_reason;
+                    ctx->exception_class = 0;
                     ctx->exception_reason = term_invalid_term();
                     ok = avm_shim_desc_write_u8(&writer, 0)
+                        && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
                         && avm_shim_write_term_desc(&writer, reason, glb, 0);
                 } else {
+                    if (ctx->exception_class != 0) {
+                        ok = false;
+                        break;
+                    }
                     ctx->exception_reason = term_invalid_term();
                     ok = avm_shim_desc_write_u8(&writer, 1)
                         && avm_shim_write_term_desc(&writer, ret, glb, 0);

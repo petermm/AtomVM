@@ -9,15 +9,16 @@
 //! fails the whole operation.
 
 use atomvm_ephyra::{
-    aes_encrypt_block, crypto_aead_cases, encode_crypto_aead_ops, ffi, parse_compare_desc_prefix,
-    AeadMode, CompareTerm, CryptoAeadCase, CryptoAeadOp,
+    aes_encrypt_block, assert_crypto_error_2tuple, assert_crypto_error_3tuple,
+    crypto_aead_cases, encode_crypto_aead_ops, ffi, parse_compare_desc_prefix, AeadMode,
+    CompareTerm, CryptoAeadCase, CryptoAeadOp, CryptoException,
 };
 use std::cmp::Ordering;
 
 #[derive(Debug, PartialEq)]
 enum AeadResult {
     Term(CompareTerm),
-    Fail,
+    Raise(CryptoException),
 }
 
 fn run_ops(case: &CryptoAeadCase) -> Vec<AeadResult> {
@@ -41,14 +42,24 @@ fn run_ops(case: &CryptoAeadCase) -> Vec<AeadResult> {
     for _op in &case.ops {
         let status = out[pos];
         pos += 1;
-        let (term, consumed) =
-            parse_compare_desc_prefix(&out[pos..]).expect("result term must parse");
-        pos += consumed;
-        results.push(if status == 1 {
-            AeadResult::Term(term)
-        } else {
-            AeadResult::Fail
-        });
+        match status {
+            1 => {
+                let (term, consumed) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("result term must parse");
+                pos += consumed;
+                results.push(AeadResult::Term(term));
+            }
+            0 => {
+                let (class, used_class) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception class");
+                pos += used_class;
+                let (reason, used_reason) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception reason");
+                pos += used_reason;
+                results.push(AeadResult::Raise(CryptoException { class, reason }));
+            }
+            other => panic!("unexpected aead shim status {other}"),
+        }
     }
     assert_eq!(pos, out.len(), "trailing bytes in shim output");
     results
@@ -432,7 +443,14 @@ fn chacha20_poly1305_encrypt(
     (ciphertext, tag)
 }
 
-fn expected(op: &CryptoAeadOp) -> AeadResult {
+#[derive(Clone, Debug, PartialEq)]
+enum ExpectedAead {
+    Term(CompareTerm),
+    UnknownCipher,
+    Error3Tuple(&'static str),
+}
+
+fn expected(op: &CryptoAeadOp) -> ExpectedAead {
     let (key_len, family) = match op.cipher.as_slice() {
         b"aes_128_gcm" => (16, AeadFamily::Gcm),
         b"aes_192_gcm" => (24, AeadFamily::Gcm),
@@ -441,24 +459,7 @@ fn expected(op: &CryptoAeadOp) -> AeadResult {
         b"aes_192_ccm" => (24, AeadFamily::Ccm),
         b"aes_256_ccm" => (32, AeadFamily::Ccm),
         b"chacha20_poly1305" => (32, AeadFamily::ChaCha),
-        _ => return AeadResult::Fail,
-    };
-    let (CompareTerm::Binary(key), CompareTerm::Binary(iv)) = (&op.key, &op.iv) else {
-        return AeadResult::Fail;
-    };
-    if key.len() != key_len {
-        return AeadResult::Fail;
-    }
-    let nonce_ok = match family {
-        AeadFamily::Gcm => !iv.is_empty(),
-        AeadFamily::Ccm => (7..=13).contains(&iv.len()),
-        AeadFamily::ChaCha => iv.len() == 12,
-    };
-    if !nonce_ok {
-        return AeadResult::Fail;
-    }
-    let (Some(intext), Some(aad)) = (flatten(&op.intext), flatten(&op.aad)) else {
-        return AeadResult::Fail;
+        _ => return ExpectedAead::UnknownCipher,
     };
     let tag_len_valid = |tag_len: usize| match family {
         AeadFamily::Ccm => (4..=16).contains(&tag_len) && tag_len % 2 == 0,
@@ -466,6 +467,64 @@ fn expected(op: &CryptoAeadOp) -> AeadResult {
         AeadFamily::ChaCha => tag_len == 16,
         _ => (4..=16).contains(&tag_len),
     };
+    // Match otp_crypto.c validation order exactly: tag_len -> key -> iv -> import -> iodata -> aead.
+    match &op.mode {
+        AeadMode::EncryptDefaultTag => {}
+        AeadMode::EncryptTagLength(tag_len) => {
+            if *tag_len == 0 || *tag_len > 16 {
+                return ExpectedAead::Error3Tuple("Bad tag length");
+            }
+        }
+        AeadMode::Decrypt { tag } => {
+            let CompareTerm::Binary(tag_bytes) = tag else {
+                return ExpectedAead::Error3Tuple("Tag must be a binary");
+            };
+            if tag_bytes.is_empty() || tag_bytes.len() > 16 {
+                return ExpectedAead::Error3Tuple("Bad tag length");
+            }
+        }
+    }
+    let CompareTerm::Binary(key) = &op.key else {
+        return ExpectedAead::Error3Tuple("Bad key");
+    };
+    if key.len() != key_len {
+        return ExpectedAead::Error3Tuple("Bad key size");
+    }
+    let CompareTerm::Binary(iv) = &op.iv else {
+        return ExpectedAead::Error3Tuple("Bad iv");
+    };
+    // Check iodata before tag_len_valid: psa_import_key accepts tag lengths
+    // 1..=16 on MbedTLS and invalid tag lengths are rejected at encrypt/decrypt.
+    let (Some(intext), Some(aad)) = (flatten(&op.intext), flatten(&op.aad)) else {
+        return ExpectedAead::Error3Tuple("Expected a binary or a list");
+    };
+    let requested_tag_len = match &op.mode {
+        AeadMode::EncryptDefaultTag => 16usize,
+        AeadMode::EncryptTagLength(n) => *n as usize,
+        AeadMode::Decrypt { tag } => match tag {
+            CompareTerm::Binary(b) => b.len(),
+            _ => unreachable!(),
+        },
+    };
+    let nonce_ok = match family {
+        AeadFamily::Gcm => !iv.is_empty(),
+        AeadFamily::Ccm => (7..=13).contains(&iv.len()),
+        AeadFamily::ChaCha => iv.len() == 12,
+    };
+    // Match MbedTLS PSA error codes for ChaCha20-Poly1305:
+    // nonce length 8 or 12 passes MbedTLS nonce-length validation and then
+    // returns NOT_SUPPORTED for unsupported nonce=8 or shortened tag != 16;
+    // any other nonce length returns INVALID_ARGUMENT.
+    if family == AeadFamily::ChaCha {
+        if iv.len() != 8 && iv.len() != 12 {
+            return ExpectedAead::Error3Tuple("Invalid argument");
+        }
+        if !nonce_ok || requested_tag_len != 16 {
+            return ExpectedAead::Error3Tuple("Unsupported algorithm or parameters");
+        }
+    } else if !nonce_ok || !tag_len_valid(requested_tag_len) {
+        return ExpectedAead::Error3Tuple("Invalid argument");
+    }
     let encrypt_full = |tag_len: usize| -> (Vec<u8>, Vec<u8>) {
         match family {
             AeadFamily::Gcm => {
@@ -487,34 +546,27 @@ fn expected(op: &CryptoAeadOp) -> AeadResult {
     match &op.mode {
         AeadMode::EncryptDefaultTag => {
             let (ciphertext, tag) = encrypt_full(16);
-            AeadResult::Term(CompareTerm::Tuple(vec![
+            ExpectedAead::Term(CompareTerm::Tuple(vec![
                 CompareTerm::Binary(ciphertext),
                 CompareTerm::Binary(tag),
             ]))
         }
         AeadMode::EncryptTagLength(tag_len) => {
-            if !tag_len_valid(*tag_len as usize) {
-                return AeadResult::Fail;
-            }
             let (ciphertext, tag) = encrypt_full(*tag_len as usize);
-            AeadResult::Term(CompareTerm::Tuple(vec![
+            ExpectedAead::Term(CompareTerm::Tuple(vec![
                 CompareTerm::Binary(ciphertext),
                 CompareTerm::Binary(tag),
             ]))
         }
         AeadMode::Decrypt { tag } => {
             let CompareTerm::Binary(tag_bytes) = tag else {
-                return AeadResult::Fail;
+                unreachable!()
             };
-            if !tag_len_valid(tag_bytes.len()) {
-                return AeadResult::Fail;
-            }
-            let (expected_ciphertext_for_tag, expected_tag) = encrypt_full(tag_bytes.len());
-            let _ = expected_ciphertext_for_tag;
+            let (_, expected_tag) = encrypt_full(tag_bytes.len());
             if expected_tag != *tag_bytes {
                 // Authentication failure is reported as the atom `error`,
                 // not an exception.
-                return AeadResult::Term(CompareTerm::Atom(b"error".to_vec()));
+                return ExpectedAead::Term(CompareTerm::Atom(b"error".to_vec()));
             }
             let plaintext = match family {
                 AeadFamily::Gcm => {
@@ -530,16 +582,12 @@ fn expected(op: &CryptoAeadOp) -> AeadResult {
                     &intext,
                 ),
             };
-            AeadResult::Term(CompareTerm::Binary(plaintext))
+            ExpectedAead::Term(CompareTerm::Binary(plaintext))
         }
     }
 }
 
 fn exact_equal(a: &CompareTerm, b: &CompareTerm) -> bool {
-    // Use the library ordering model via a tiny local check: descriptor
-    // terms compare equal here iff their canonical encodings match after
-    // parsing, which the shim serializer guarantees for our shapes. Fall
-    // back to structural equality through the ordering model.
     use atomvm_ephyra::compare_term_values;
     compare_term_values(a, b, true) == Ordering::Equal
 }
@@ -548,15 +596,22 @@ fn exact_equal(a: &CompareTerm, b: &CompareTerm) -> bool {
 fn crypto_aead_matches_model(case: CryptoAeadCase) {
     let results = run_ops(&case);
     for (op, actual) in case.ops.iter().zip(results.iter()) {
-        let expected = expected(op);
-        let equal = match (actual, &expected) {
-            (AeadResult::Term(a), AeadResult::Term(b)) => exact_equal(a, b),
-            _ => actual == &expected,
-        };
-        assert!(
-            equal,
-            "op={op:?} actual={actual:?} expected={expected:?} case={case:?}"
-        );
+        let exp = expected(op);
+        match (actual, exp) {
+            (AeadResult::Term(a), ExpectedAead::Term(b)) => {
+                assert!(
+                    exact_equal(a, &b),
+                    "op={op:?} actual={a:?} expected={b:?} case={case:?}"
+                );
+            }
+            (AeadResult::Raise(exc), ExpectedAead::UnknownCipher) => {
+                assert_crypto_error_2tuple(exc, "badarg", "Unknown cipher");
+            }
+            (AeadResult::Raise(exc), ExpectedAead::Error3Tuple(msg)) => {
+                assert_crypto_error_3tuple(exc, "badarg", msg);
+            }
+            (actual, exp) => panic!("op={op:?} actual={actual:?} expected={exp:?}"),
+        }
     }
 }
 
@@ -590,7 +645,10 @@ fn gcm_known_vector_and_roundtrip() {
             CompareTerm::Binary(hex_bytes("1fcf623907a8b1af4526ef23563b29d9")),
         ]))
     );
-    assert_eq!(results[0], expected(&encrypt_op));
+    assert_eq!(expected(&encrypt_op), ExpectedAead::Term(CompareTerm::Tuple(vec![
+        CompareTerm::Binary(hex_bytes("62eab9")),
+        CompareTerm::Binary(hex_bytes("1fcf623907a8b1af4526ef23563b29d9")),
+    ])));
 
     // Decrypting with the produced tag returns the plaintext.
     let decrypt_op = CryptoAeadOp {
@@ -649,15 +707,15 @@ fn ccm_and_chacha_known_vectors() {
         (&ccm_op, "527790", "56f96c65b3777615f3559ccf3c1bbcc2"),
         (&cha_op, "e8996b", "e6dcada2314971a315d1ea62fee7758b"),
     ] {
-        let expected_term = AeadResult::Term(CompareTerm::Tuple(vec![
+        let expected_term = CompareTerm::Tuple(vec![
             CompareTerm::Binary(hex_bytes(ct_hex)),
             CompareTerm::Binary(hex_bytes(tag_hex)),
-        ]));
-        assert_eq!(expected(op), expected_term, "oracle cipher={:?}", op.cipher);
+        ]);
+        assert_eq!(expected(op), ExpectedAead::Term(expected_term.clone()), "oracle cipher={:?}", op.cipher);
         let case = CryptoAeadCase {
             ops: vec![op.clone()],
         };
-        assert_eq!(run_ops(&case)[0], expected_term, "C cipher={:?}", op.cipher);
+        assert_eq!(run_ops(&case)[0], AeadResult::Term(expected_term), "C cipher={:?}", op.cipher);
     }
 }
 
@@ -680,6 +738,14 @@ fn aead_rejects_invalid_flag_tag_length_and_tag() {
     op(&mut ops, "aes_128_gcm", 4, &CompareTerm::Atom(b"bad".to_vec()));
     op(&mut ops, "aes_128_gcm", 4, &CompareTerm::Int(-1));
     op(&mut ops, "aes_128_gcm", 5, &CompareTerm::Int(4));
+    // Tag length 0 and 80 (64+16 wrap bug regression) must be rejected with Bad tag length.
+    op(&mut ops, "aes_128_gcm", 4, &CompareTerm::Int(0));
+    op(&mut ops, "aes_128_gcm", 4, &CompareTerm::Int(80));
+    op(&mut ops, "aes_128_gcm", 5, &CompareTerm::Binary(vec![0u8; 80]));
+    // /6 with EncFlag = false must raise bare error:badarg (no C11 memcpy(NULL,0) UB).
+    op(&mut ops, "aes_128_gcm", 3, &CompareTerm::Atom(b"false".to_vec()));
+    // Unknown cipher raises 2-tuple {badarg, "Unknown cipher"}.
+    op(&mut ops, "unknown_aead", 3, &CompareTerm::Atom(b"true".to_vec()));
     let mut out = vec![0u8; 1 << 16];
     let mut out_len = 0usize;
     let ok = unsafe {
@@ -695,32 +761,31 @@ fn aead_rejects_invalid_flag_tag_length_and_tag() {
     let bytes = &out[..out_len];
     let mut pos = 0usize;
     let expectations = [
-        "EncFlag must be a boolean",
-        "TagLength must be an integer",
-        "Bad tag length",
-        "Tag must be a binary",
+        ("3tuple", "EncFlag must be a boolean"),
+        ("3tuple", "TagLength must be an integer"),
+        ("3tuple", "Bad tag length"),
+        ("3tuple", "Tag must be a binary"),
+        ("3tuple", "Bad tag length"),
+        ("3tuple", "Bad tag length"),
+        ("3tuple", "Bad tag length"),
+        ("atom", "badarg"),
+        ("2tuple", "Unknown cipher"),
     ];
-    for expected in expectations {
-        assert_eq!(bytes[pos], 0);
+    for (kind, expected) in expectations {
+        assert_eq!(bytes[pos], 0, "expected raise for {expected}");
         pos += 1;
-        let (term, used) =
-            parse_compare_desc_prefix(&bytes[pos..]).expect("exception descriptor");
-        pos += used;
-        match term {
-            CompareTerm::Tuple(items) if items.len() == 3 => {
-                let message: Vec<u8> = match &items[2] {
-                    CompareTerm::List(heads, _) => heads
-                        .iter()
-                        .map(|head| match head {
-                            CompareTerm::Int(value) => *value as u8,
-                            _ => panic!("bad message {head:?}"),
-                        })
-                        .collect(),
-                    other => panic!("bad message {other:?}"),
-                };
-                assert_eq!(String::from_utf8(message).unwrap(), expected);
-            }
-            other => panic!("unexpected error term {other:?}"),
+        let (class, used_class) =
+            parse_compare_desc_prefix(&bytes[pos..]).expect("exception class descriptor");
+        pos += used_class;
+        let (reason, used_reason) =
+            parse_compare_desc_prefix(&bytes[pos..]).expect("exception reason descriptor");
+        pos += used_reason;
+        let exc = CryptoException { class, reason };
+        match kind {
+            "3tuple" => assert_crypto_error_3tuple(&exc, "badarg", expected),
+            "2tuple" => assert_crypto_error_2tuple(&exc, "badarg", expected),
+            "atom" => atomvm_ephyra::assert_crypto_error_atom(&exc, expected),
+            _ => unreachable!(),
         }
     }
     assert_eq!(pos, bytes.len());

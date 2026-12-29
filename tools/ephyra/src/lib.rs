@@ -3180,6 +3180,113 @@ pub fn parse_compare_desc_prefix(bytes: &[u8]) -> Option<(CompareTerm, usize)> {
     Some((term, pos))
 }
 
+/// Exception `(class, reason)` returned by crypto shim runners on failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoException {
+    pub class: CompareTerm,
+    pub reason: CompareTerm,
+}
+
+/// Parses an Erlang proper string (proper list of `0..=255` integers
+/// terminated by `Nil`). Rejects binaries and improper lists.
+pub fn parse_proper_string(term: &CompareTerm) -> Option<String> {
+    match term {
+        CompareTerm::Nil => Some(String::new()),
+        CompareTerm::List(heads, tail) if **tail == CompareTerm::Nil => {
+            let mut bytes = Vec::with_capacity(heads.len());
+            for head in heads {
+                match head {
+                    CompareTerm::Int(value) if (0..=255).contains(value) => {
+                        bytes.push(*value as u8);
+                    }
+                    _ => return None,
+                }
+            }
+            String::from_utf8(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Asserts `exc` is `error:{expected_tag, {File, Line}, expected_msg}` where
+/// `File` is a proper string ending in `"otp_crypto.c"` and `Line > 0`.
+pub fn assert_crypto_error_3tuple(
+    exc: &CryptoException,
+    expected_tag: &str,
+    expected_msg: &str,
+) {
+    assert_eq!(
+        exc.class,
+        CompareTerm::Atom(b"error".to_vec()),
+        "unexpected exception class in {exc:?}"
+    );
+    let CompareTerm::Tuple(items) = &exc.reason else {
+        panic!("expected 3-tuple crypto error reason, got {exc:?}");
+    };
+    assert_eq!(items.len(), 3, "expected 3-tuple crypto error reason, got {exc:?}");
+    assert_eq!(
+        items[0],
+        CompareTerm::Atom(expected_tag.as_bytes().to_vec()),
+        "unexpected crypto error tag in {exc:?}"
+    );
+    let CompareTerm::Tuple(loc) = &items[1] else {
+        panic!("expected {{File, Line}} 2-tuple, got {:?}", items[1]);
+    };
+    assert_eq!(loc.len(), 2, "expected {{File, Line}} 2-tuple, got {loc:?}");
+    let file =
+        parse_proper_string(&loc[0]).unwrap_or_else(|| panic!("bad File string: {:?}", loc[0]));
+    assert!(
+        file.ends_with("otp_crypto.c"),
+        "expected File ending in otp_crypto.c, got {file:?}"
+    );
+    match loc[1] {
+        CompareTerm::Int(line) if line > 0 => {}
+        ref other => panic!("expected positive Line int, got {other:?}"),
+    }
+    let msg =
+        parse_proper_string(&items[2]).unwrap_or_else(|| panic!("bad Msg string: {:?}", items[2]));
+    assert_eq!(msg, expected_msg, "unexpected crypto error message in {exc:?}");
+}
+
+/// Asserts `exc` is `error:{expected_tag, expected_msg}` (used by AEAD unknown cipher).
+pub fn assert_crypto_error_2tuple(
+    exc: &CryptoException,
+    expected_tag: &str,
+    expected_msg: &str,
+) {
+    assert_eq!(
+        exc.class,
+        CompareTerm::Atom(b"error".to_vec()),
+        "unexpected exception class in {exc:?}"
+    );
+    let CompareTerm::Tuple(items) = &exc.reason else {
+        panic!("expected 2-tuple crypto error reason, got {exc:?}");
+    };
+    assert_eq!(items.len(), 2, "expected 2-tuple crypto error reason, got {exc:?}");
+    assert_eq!(
+        items[0],
+        CompareTerm::Atom(expected_tag.as_bytes().to_vec()),
+        "unexpected crypto error tag in {exc:?}"
+    );
+    let msg =
+        parse_proper_string(&items[1]).unwrap_or_else(|| panic!("bad Msg string: {:?}", items[1]));
+    assert_eq!(msg, expected_msg, "unexpected crypto error message in {exc:?}");
+}
+
+/// Asserts `exc` is `error:expected_reason` where `expected_reason` is a bare atom.
+pub fn assert_crypto_error_atom(exc: &CryptoException, expected_reason: &str) {
+    assert_eq!(
+        exc.class,
+        CompareTerm::Atom(b"error".to_vec()),
+        "unexpected exception class in {exc:?}"
+    );
+    assert_eq!(
+        exc.reason,
+        CompareTerm::Atom(expected_reason.as_bytes().to_vec()),
+        "unexpected crypto error reason in {exc:?}"
+    );
+}
+
 /// Encodes a local fun of an unloaded module for comparison and printing paths
 /// that only need the fun metadata, without a loaded BEAM module.
 pub fn encode_unresolved_fun_desc(
@@ -11787,6 +11894,340 @@ pub fn crypto_mac_stream_cases() -> impl Gen<Value = CryptoMacStreamCase> {
         CryptoMacStreamCase { ops }
     })
     .with_shrink(shrink_crypto_mac_stream_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CryptoCipherStreamOp {
+    Init {
+        cipher: Vec<u8>,
+        key: CompareTerm,
+        iv: CompareTerm,
+        options: CompareTerm,
+    },
+    Update {
+        slot: u8,
+        data: CompareTerm,
+    },
+    Final {
+        slot: u8,
+    },
+    UpdateBad {
+        data: CompareTerm,
+    },
+    FinalBad,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoCipherStreamCase {
+    pub ops: Vec<CryptoCipherStreamOp>,
+}
+
+/// Validates streaming cipher init parameters matching `otp_crypto.c`.
+/// Returns `Ok((key_len, is_cbc, is_ecb))` when init succeeds and allocates a slot.
+fn cipher_stream_init_is_valid(
+    cipher: &[u8],
+    key: &CompareTerm,
+    iv: &CompareTerm,
+    options: &CompareTerm,
+) -> bool {
+    let (expected_key_len, is_cbc, is_ecb) = match cipher {
+        b"aes_128_ecb" => (16, false, true),
+        b"aes_192_ecb" => (24, false, true),
+        b"aes_256_ecb" => (32, false, true),
+        b"aes_128_cbc" => (16, true, false),
+        b"aes_192_cbc" => (24, true, false),
+        b"aes_256_cbc" => (32, true, false),
+        b"aes_128_cfb128" | b"aes_128_ctr" | b"aes_128_ofb" => (16, false, false),
+        b"aes_192_cfb128" | b"aes_192_ctr" | b"aes_192_ofb" => (24, false, false),
+        b"aes_256_cfb128" | b"aes_256_ctr" | b"aes_256_ofb" => (32, false, false),
+        _ => return false,
+    };
+    let mut padding_is_pkcs = false;
+    match options {
+        CompareTerm::Atom(name) if name == b"true" || name == b"false" => {}
+        CompareTerm::Nil => {}
+        CompareTerm::List(items, tail) if **tail == CompareTerm::Nil => {
+            for item in items {
+                let CompareTerm::Tuple(pair) = item else {
+                    return false;
+                };
+                if pair.len() != 2 {
+                    return false;
+                }
+                match (&pair[0], &pair[1]) {
+                    (CompareTerm::Atom(k), CompareTerm::Atom(v))
+                        if k == b"encrypt" && (v == b"true" || v == b"false") => {}
+                    (CompareTerm::Atom(k), CompareTerm::Atom(v))
+                        if k == b"padding" && (v == b"none" || v == b"pkcs_padding") =>
+                    {
+                        padding_is_pkcs = v == b"pkcs_padding";
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => return false,
+    }
+    let CompareTerm::Binary(key_bytes) = key else {
+        return false;
+    };
+    if key_bytes.len() != expected_key_len {
+        return false;
+    }
+    let CompareTerm::Binary(iv_bytes) = iv else {
+        return false;
+    };
+    if !is_ecb && iv_bytes.len() != 16 {
+        return false;
+    }
+    if padding_is_pkcs && !is_cbc {
+        return false;
+    }
+    true
+}
+
+pub fn encode_crypto_cipher_stream_ops(case: &CryptoCipherStreamCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            CryptoCipherStreamOp::Init {
+                cipher,
+                key,
+                iv,
+                options,
+            } => {
+                out.push(0);
+                out.extend_from_slice(&(cipher.len() as u16).to_le_bytes());
+                out.extend_from_slice(cipher);
+                encode_compare_term(key, &mut out);
+                encode_compare_term(iv, &mut out);
+                encode_compare_term(options, &mut out);
+            }
+            CryptoCipherStreamOp::Update { slot, data } => {
+                out.push(1);
+                out.push(*slot);
+                encode_compare_term(data, &mut out);
+            }
+            CryptoCipherStreamOp::Final { slot } => {
+                out.push(2);
+                out.push(*slot);
+            }
+            CryptoCipherStreamOp::UpdateBad { data } => {
+                out.push(3);
+                encode_compare_term(data, &mut out);
+            }
+            CryptoCipherStreamOp::FinalBad => {
+                out.push(4);
+            }
+        }
+    }
+    out
+}
+
+#[ephyra::generator]
+pub fn crypto_cipher_stream_case_support(case: &CryptoCipherStreamCase) -> bool {
+    if case.ops.len() > 128 {
+        return false;
+    }
+    let mut slot_count = 0usize;
+    for op in &case.ops {
+        match op {
+            CryptoCipherStreamOp::Init {
+                cipher,
+                key,
+                iv,
+                options,
+            } => {
+                if cipher.len() > 254 {
+                    return false;
+                }
+                if cipher_stream_init_is_valid(cipher, key, iv, options) {
+                    if slot_count >= 255 {
+                        return false;
+                    }
+                    slot_count += 1;
+                }
+            }
+            CryptoCipherStreamOp::Update { slot, .. }
+            | CryptoCipherStreamOp::Final { slot } => {
+                if (*slot as usize) >= slot_count {
+                    return false;
+                }
+            }
+            CryptoCipherStreamOp::UpdateBad { .. } | CryptoCipherStreamOp::FinalBad => {}
+        }
+    }
+    true
+}
+
+pub fn crypto_cipher_stream_case_metrics(
+    case: &CryptoCipherStreamCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_cipher_stream_case(case: &CryptoCipherStreamCase) -> Vec<CryptoCipherStreamCase> {
+    let mut candidates = Vec::new();
+    let empty = CryptoCipherStreamCase { ops: Vec::new() };
+    if encode_crypto_cipher_stream_ops(&empty).len() < encode_crypto_cipher_stream_ops(case).len() {
+        candidates.push(empty);
+    }
+    if case.ops.len() > 1 {
+        let mut trimmed = case.clone();
+        trimmed.ops.pop();
+        if crypto_cipher_stream_case_support(&trimmed) {
+            candidates.push(trimmed);
+        }
+    }
+    candidates
+}
+
+#[ephyra::generator(crypto_cipher_stream_case_support, metrics = crypto_cipher_stream_case_metrics)]
+pub fn crypto_cipher_stream_cases() -> impl Gen<Value = CryptoCipherStreamCase> {
+    const VALID_CIPHERS: &[(&[u8], usize)] = &[
+        (b"aes_128_ecb", 16),
+        (b"aes_192_ecb", 24),
+        (b"aes_256_ecb", 32),
+        (b"aes_128_cbc", 16),
+        (b"aes_192_cbc", 24),
+        (b"aes_256_cbc", 32),
+        (b"aes_128_cfb128", 16),
+        (b"aes_192_cfb128", 24),
+        (b"aes_256_cfb128", 32),
+        (b"aes_128_ctr", 16),
+        (b"aes_192_ctr", 24),
+        (b"aes_256_ctr", 32),
+        (b"aes_128_ofb", 16),
+        (b"aes_192_ofb", 24),
+        (b"aes_256_ofb", 32),
+    ];
+    let atom = |s: &[u8]| CompareTerm::Atom(s.to_vec());
+    let prop = move |k: &[u8], v: &[u8]| {
+        CompareTerm::Tuple(vec![atom(k), atom(v)])
+    };
+    (move |g: &mut Source| {
+        let count = match g.index(5) {
+            0 => 0,
+            1 => g.int(1usize..=6),
+            _ => g.int(1usize..=28),
+        };
+        let mut slot_count = 0usize;
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let roll = if slot_count == 0 {
+                g.index(4)
+            } else {
+                g.index(12)
+            };
+            match roll {
+                0..=2 => {
+                    let (cipher, key_len) = if g.index(10) == 0 {
+                        (b"aes_128_foo".to_vec(), 16usize)
+                    } else {
+                        let (c, kl) = *g.pick(VALID_CIPHERS);
+                        (c.to_vec(), kl)
+                    };
+                    let key = match g.index(10) {
+                        0 => atom(b"bad"),
+                        1 => {
+                            let bad_len = *g.pick(&[0usize, 8, 15, 17, 24, 31, 33]);
+                            CompareTerm::Binary(draw_bytes(g, bad_len))
+                        }
+                        _ => CompareTerm::Binary(draw_bytes(g, key_len)),
+                    };
+                    let iv = match g.index(10) {
+                        0 => atom(b"bad"),
+                        1 => {
+                            let bad_len = *g.pick(&[0usize, 8, 12, 15, 17]);
+                            CompareTerm::Binary(draw_bytes(g, bad_len))
+                        }
+                        _ => CompareTerm::Binary(draw_bytes(g, 16)),
+                    };
+                    let options = match g.index(12) {
+                        0 => atom(b"true"),
+                        1 => atom(b"false"),
+                        2 => CompareTerm::Nil,
+                        3 => CompareTerm::List(
+                            vec![prop(b"encrypt", if g.bool() { b"true" } else { b"false" })],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        4 => CompareTerm::List(
+                            vec![prop(b"padding", if g.bool() { b"none" } else { b"pkcs_padding" })],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        5..=6 => CompareTerm::List(
+                            vec![
+                                prop(b"encrypt", if g.bool() { b"true" } else { b"false" }),
+                                prop(b"padding", if g.bool() { b"none" } else { b"pkcs_padding" }),
+                            ],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        7 => CompareTerm::List(
+                            vec![
+                                prop(b"encrypt", b"true"),
+                                prop(b"encrypt", b"false"),
+                            ],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        8 => CompareTerm::Int(1),
+                        9 => CompareTerm::List(
+                            vec![CompareTerm::Tuple(vec![atom(b"encrypt")])],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        10 => CompareTerm::List(
+                            vec![prop(b"foo", b"true")],
+                            Box::new(CompareTerm::Nil),
+                        ),
+                        _ => CompareTerm::List(
+                            vec![prop(b"encrypt", b"true")],
+                            Box::new(atom(b"tail")),
+                        ),
+                    };
+                    if cipher_stream_init_is_valid(&cipher, &key, &iv, &options) {
+                        slot_count += 1;
+                    }
+                    ops.push(CryptoCipherStreamOp::Init {
+                        cipher,
+                        key,
+                        iv,
+                        options,
+                    });
+                }
+                3..=8 if slot_count > 0 => {
+                    let slot = g.int(0usize..slot_count) as u8;
+                    let data = match g.index(10) {
+                        0 => CompareTerm::Binary(Vec::new()),
+                        1..=3 => {
+                            let len = *g.pick(&[1usize, 2, 3, 5, 15, 16, 17, 31, 32, 33, 48]);
+                            CompareTerm::Binary(draw_bytes(g, len))
+                        }
+                        4..=7 => gen_iolist(g, 0),
+                        8 => CompareTerm::Int(1),
+                        _ => CompareTerm::List(vec![CompareTerm::Int(1)], Box::new(atom(b"tail"))),
+                    };
+                    ops.push(CryptoCipherStreamOp::Update { slot, data });
+                }
+                9..=10 if slot_count > 0 => {
+                    let slot = g.int(0usize..slot_count) as u8;
+                    ops.push(CryptoCipherStreamOp::Final { slot });
+                }
+                _ => {
+                    if g.bool() {
+                        let len = g.int(0usize..=8);
+                        ops.push(CryptoCipherStreamOp::UpdateBad {
+                            data: CompareTerm::Binary(draw_bytes(g, len)),
+                        });
+                    } else {
+                        ops.push(CryptoCipherStreamOp::FinalBad);
+                    }
+                }
+            }
+        }
+        CryptoCipherStreamCase { ops }
+    })
+    .with_shrink(shrink_crypto_cipher_stream_case)
 }
 
 // ---------------------------------------------------------------------------

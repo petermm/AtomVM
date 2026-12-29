@@ -7,95 +7,17 @@
 //! size in bytes. Type/curve mismatches and unknown types fail.
 
 use atomvm_ephyra::{
-    crypto_compute_cases, encode_crypto_compute_ops, ffi, parse_compare_desc_prefix,
-    CryptoComputeCase, CryptoComputeOp,
+    assert_crypto_error_3tuple, assert_crypto_error_atom, crypto_compute_cases,
+    encode_crypto_compute_ops, ffi, parse_compare_desc_prefix, CompareTerm, CryptoComputeCase,
+    CryptoComputeOp, CryptoException,
 };
 use std::collections::HashMap;
 
-fn skip_descriptor(bytes: &[u8], pos: &mut usize) -> bool {
-    let Some(&tag) = bytes.get(*pos) else {
-        return false;
-    };
-    *pos += 1;
-    match tag {
-        0 => true,
-        1 | 3 | 10 | 11 | 12 => {
-            *pos += 8;
-            *pos <= bytes.len()
-        }
-        2 => {
-            let Some(&len) = bytes.get(*pos) else {
-                return false;
-            };
-            *pos += 1 + 1 + len as usize;
-            *pos <= bytes.len()
-        }
-        4 => {
-            let Some(len) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2 + len;
-            *pos <= bytes.len()
-        }
-        5 => {
-            let Some(len) = bytes
-                .get(*pos + 1..*pos + 3)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 1 + 2 + len;
-            *pos <= bytes.len()
-        }
-        6 => {
-            let Some(arity) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2;
-            (0..arity).all(|_| skip_descriptor(bytes, pos))
-        }
-        7 => {
-            let Some(count) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2;
-            (0..count).all(|_| skip_descriptor(bytes, pos)) && skip_descriptor(bytes, pos)
-        }
-        8 => {
-            let Some(&count) = bytes.get(*pos) else {
-                return false;
-            };
-            *pos += 1;
-            (0..count).all(|_| skip_descriptor(bytes, pos) && skip_descriptor(bytes, pos))
-        }
-        9 => {
-            let Some(len) = bytes
-                .get(*pos..*pos + 2)
-                .map(|b| u16::from_le_bytes(b.try_into().unwrap()) as usize)
-            else {
-                return false;
-            };
-            *pos += 2 + len;
-            *pos <= bytes.len()
-        }
-        _ => false,
-    }
-}
-
 #[derive(Debug, PartialEq)]
 enum ComputeResult {
-    Ok,
+    Ok(CompareTerm),
     Secret(Vec<u8>),
-    Fail,
+    Raise(CryptoException),
 }
 
 fn run_ops(case: &CryptoComputeCase) -> Vec<ComputeResult> {
@@ -120,33 +42,64 @@ fn run_ops(case: &CryptoComputeCase) -> Vec<ComputeResult> {
         let status = out[pos];
         pos += 1;
         let result = match op {
-            CryptoComputeOp::GenerateKey { .. } => {
-                assert!(skip_descriptor(&out, &mut pos), "genkey result must parse");
-                if status == 1 {
-                    ComputeResult::Ok
-                } else {
-                    ComputeResult::Fail
+            CryptoComputeOp::GenerateKey { .. } => match status {
+                1 => {
+                    let (term, consumed) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("genkey result must parse");
+                    pos += consumed;
+                    ComputeResult::Ok(term)
                 }
-            }
-            CryptoComputeOp::Compute { .. } => {
-                if status == 1 {
+                0 => {
+                    let (class, used_class) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("exception class");
+                    pos += used_class;
+                    let (reason, used_reason) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("exception reason");
+                    pos += used_reason;
+                    ComputeResult::Raise(CryptoException { class, reason })
+                }
+                other => panic!("unexpected shim status {other}"),
+            },
+            CryptoComputeOp::Compute { .. } => match status {
+                1 => {
                     let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
                     pos += 8;
                     let bytes = out[pos..pos + len].to_vec();
                     pos += len;
                     ComputeResult::Secret(bytes)
-                } else {
-                    let (_term, consumed) =
-                        parse_compare_desc_prefix(&out[pos..]).expect("exception must parse");
-                    pos += consumed;
-                    ComputeResult::Fail
                 }
-            }
+                0 => {
+                    let (class, used_class) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("exception class");
+                    pos += used_class;
+                    let (reason, used_reason) =
+                        parse_compare_desc_prefix(&out[pos..]).expect("exception reason");
+                    pos += used_reason;
+                    ComputeResult::Raise(CryptoException { class, reason })
+                }
+                other => panic!("unexpected shim status {other}"),
+            },
         };
         results.push(result);
     }
     assert_eq!(pos, out.len(), "trailing bytes in shim output");
     results
+}
+
+fn assert_keypair(result: &ComputeResult, curve: &[u8]) {
+    match result {
+        ComputeResult::Ok(CompareTerm::Tuple(items)) if items.len() == 2 => {
+            assert!(
+                matches!(&items[0], CompareTerm::Binary(b) if !b.is_empty()),
+                "bad pubkey for {curve:?}: {items:?}"
+            );
+            assert!(
+                matches!(&items[1], CompareTerm::Binary(b) if !b.is_empty()),
+                "bad privkey for {curve:?}: {items:?}"
+            );
+        }
+        other => panic!("expected keypair tuple for {curve:?}, got {other:?}"),
+    }
 }
 
 const GENKEY_CURVES: &[&[u8]] = &[
@@ -182,10 +135,13 @@ fn crypto_compute_matches_model(case: CryptoComputeCase) {
         match op {
             CryptoComputeOp::GenerateKey { curve } => {
                 if GENKEY_CURVES.contains(&curve.as_slice()) {
-                    assert_eq!(actual, &ComputeResult::Ok, "op={op:?} case={case:?}");
+                    assert_keypair(actual, curve);
                     slots.push(curve.clone());
                 } else {
-                    assert_eq!(actual, &ComputeResult::Fail, "op={op:?} case={case:?}");
+                    match actual {
+                        ComputeResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+                        other => panic!("expected badarg raise for {op:?}, got {other:?}"),
+                    }
                 }
             }
             CryptoComputeOp::Compute {
@@ -228,7 +184,15 @@ fn crypto_compute_matches_model(case: CryptoComputeCase) {
                         }
                     }
                 } else {
-                    assert_eq!(actual, &ComputeResult::Fail, "op={op:?} case={case:?}");
+                    match actual {
+                        ComputeResult::Raise(exc) if !type_ok => {
+                            assert_crypto_error_atom(exc, "badarg");
+                        }
+                        ComputeResult::Raise(exc) => {
+                            assert_crypto_error_3tuple(exc, "badarg", "Unexpected error");
+                        }
+                        other => panic!("expected error raise for {op:?}, got {other:?}"),
+                    }
                 }
             }
         }
@@ -275,9 +239,9 @@ fn compute_key_symmetry_deterministic() {
         ],
     };
     let results = run_ops(&case);
-    assert_eq!(results[0], ComputeResult::Ok);
-    assert_eq!(results[1], ComputeResult::Ok);
-    assert_eq!(results[2], ComputeResult::Ok);
+    assert_keypair(&results[0], b"x25519");
+    assert_keypair(&results[1], b"x25519");
+    assert_keypair(&results[2], b"secp256r1");
     match (&results[3], &results[4]) {
         (ComputeResult::Secret(a), ComputeResult::Secret(b)) => {
             assert_eq!(a, b, "DH secrets must agree");
@@ -290,11 +254,10 @@ fn compute_key_symmetry_deterministic() {
         "secp256r1 self-agreement: {:?}",
         results[5]
     );
-    assert_eq!(
-        results[6],
-        ComputeResult::Fail,
-        "eddh rejects Weierstrass curves"
-    );
+    match &results[6] {
+        ComputeResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+        other => panic!("eddh rejects Weierstrass curves with badarg, got {other:?}"),
+    }
 }
 
 #[test]
@@ -334,9 +297,20 @@ fn compute_key_rejects_curve_type_and_key_errors() {
         ],
     };
     let results = run_ops(&case);
-    assert_eq!(results[0], ComputeResult::Ok);
-    assert_eq!(results[1], ComputeResult::Ok);
-    for index in 2..6 {
-        assert_eq!(results[index], ComputeResult::Fail, "op {index}");
+    assert_keypair(&results[0], b"x448");
+    assert_keypair(&results[1], b"secp256r1");
+    for index in [2, 3] {
+        match &results[index] {
+            ComputeResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+            other => panic!("op {index}: expected badarg, got {other:?}"),
+        }
+    }
+    for index in [4, 5] {
+        match &results[index] {
+            ComputeResult::Raise(exc) => {
+                assert_crypto_error_3tuple(exc, "badarg", "Unexpected error");
+            }
+            other => panic!("op {index}: expected Unexpected error, got {other:?}"),
+        }
     }
 }

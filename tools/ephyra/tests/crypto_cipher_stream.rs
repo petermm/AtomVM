@@ -1,8 +1,13 @@
 //! Properties for the streaming cipher API (`crypto:crypto_init/4`,
 //! `crypto:crypto_update/2`, `crypto:crypto_final/1`) in
-//! `src/libAtomVM/otp_crypto.c`.
+//! `src/libAtomVM/otp_crypto.c`, cross-checked against a pure-Rust AES
+//! streaming oracle.
 
-use atomvm_ephyra::{encode_compare_desc, ffi, parse_compare_desc_prefix, CompareTerm};
+use atomvm_ephyra::{
+    aes_decrypt_block, aes_encrypt_block, assert_crypto_error_3tuple, crypto_cipher_stream_cases,
+    encode_crypto_cipher_stream_ops, ffi, parse_compare_desc_prefix, CompareTerm,
+    CryptoCipherStreamCase, CryptoCipherStreamOp, CryptoException,
+};
 
 fn atom(name: &str) -> CompareTerm {
     CompareTerm::Atom(name.as_bytes().to_vec())
@@ -37,66 +42,226 @@ fn options(items: Vec<CompareTerm>) -> CompareTerm {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    Init,
-    Update,
-    Final,
-    UpdateBad,
-    FinalBad,
+enum StreamMode {
+    Ecb,
+    Cbc,
+    Cfb128,
+    Ctr,
+    Ofb,
 }
 
-fn push_atom(out: &mut Vec<u8>, name: &str) {
-    let bytes = name.as_bytes();
-    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-    out.extend_from_slice(bytes);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Padding {
+    Default,
+    None,
+    Pkcs,
 }
 
-fn push_init(
-    ops: &mut Vec<u8>,
-    kinds: &mut Vec<Kind>,
-    cipher: &str,
-    key: CompareTerm,
-    iv: CompareTerm,
-    opts: CompareTerm,
-) {
-    ops.push(0);
-    kinds.push(Kind::Init);
-    push_atom(ops, cipher);
-    ops.extend_from_slice(&encode_compare_desc(&key));
-    ops.extend_from_slice(&encode_compare_desc(&iv));
-    ops.extend_from_slice(&encode_compare_desc(&opts));
+#[derive(Clone, Debug)]
+struct StreamSlot {
+    key: Vec<u8>,
+    mode: StreamMode,
+    encrypt: bool,
+    padding: Padding,
+    finalized: bool,
+    state: [u8; 16],
+    keystream: [u8; 16],
+    offset: usize,
+    buf: Vec<u8>,
 }
 
-fn push_update(
-    ops: &mut Vec<u8>,
-    kinds: &mut Vec<Kind>,
-    slot: u8,
-    data: CompareTerm,
-) {
-    ops.push(1);
-    kinds.push(Kind::Update);
-    ops.push(slot);
-    ops.extend_from_slice(&encode_compare_desc(&data));
+impl StreamSlot {
+    fn new(
+        key: Vec<u8>,
+        iv: [u8; 16],
+        mode: StreamMode,
+        encrypt: bool,
+        padding: Padding,
+    ) -> Self {
+        Self {
+            key,
+            mode,
+            encrypt,
+            padding,
+            finalized: false,
+            state: iv,
+            keystream: [0u8; 16],
+            offset: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match self.mode {
+            StreamMode::Ctr => {
+                for &b in chunk {
+                    if self.offset == 0 {
+                        self.keystream = aes_encrypt_block(&self.key, &self.state);
+                        let mut c = u128::from_be_bytes(self.state);
+                        c = c.wrapping_add(1);
+                        self.state = c.to_be_bytes();
+                    }
+                    out.push(b ^ self.keystream[self.offset]);
+                    self.offset = (self.offset + 1) & 15;
+                }
+            }
+            StreamMode::Cfb128 => {
+                for &b in chunk {
+                    if self.offset == 0 {
+                        self.keystream = aes_encrypt_block(&self.key, &self.state);
+                    }
+                    let y = b ^ self.keystream[self.offset];
+                    self.state[self.offset] = if self.encrypt { y } else { b };
+                    out.push(y);
+                    self.offset = (self.offset + 1) & 15;
+                }
+            }
+            StreamMode::Ofb => {
+                for &b in chunk {
+                    if self.offset == 0 {
+                        self.state = aes_encrypt_block(&self.key, &self.state);
+                    }
+                    out.push(b ^ self.state[self.offset]);
+                    self.offset = (self.offset + 1) & 15;
+                }
+            }
+            StreamMode::Ecb => {
+                self.buf.extend_from_slice(chunk);
+                while self.buf.len() >= 16 {
+                    let block: [u8; 16] = self.buf[..16].try_into().unwrap();
+                    self.buf.drain(..16);
+                    let res = if self.encrypt {
+                        aes_encrypt_block(&self.key, &block)
+                    } else {
+                        aes_decrypt_block(&self.key, &block)
+                    };
+                    out.extend_from_slice(&res);
+                }
+            }
+            StreamMode::Cbc => {
+                let hold_last = !self.encrypt && self.padding == Padding::Pkcs;
+                self.buf.extend_from_slice(chunk);
+                let threshold = if hold_last { 17 } else { 16 };
+                while self.buf.len() >= threshold {
+                    let block: [u8; 16] = self.buf[..16].try_into().unwrap();
+                    self.buf.drain(..16);
+                    if self.encrypt {
+                        let mut xored = [0u8; 16];
+                        for i in 0..16 {
+                            xored[i] = block[i] ^ self.state[i];
+                        }
+                        let ct = aes_encrypt_block(&self.key, &xored);
+                        self.state = ct;
+                        out.extend_from_slice(&ct);
+                    } else {
+                        let dec = aes_decrypt_block(&self.key, &block);
+                        for i in 0..16 {
+                            out.push(dec[i] ^ self.state[i]);
+                        }
+                        self.state = block;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> Result<Vec<u8>, (&'static str, &'static str)> {
+        self.finalized = true;
+        match self.mode {
+            StreamMode::Ctr | StreamMode::Cfb128 | StreamMode::Ofb => Ok(Vec::new()),
+            StreamMode::Ecb => {
+                if self.buf.is_empty() {
+                    Ok(Vec::new())
+                } else {
+                    match self.padding {
+                        Padding::Default => Ok(Vec::new()),
+                        Padding::None => Err(("error", "Padding 'none' but unfilled last block")),
+                        Padding::Pkcs => unreachable!(),
+                    }
+                }
+            }
+            StreamMode::Cbc => match (self.encrypt, self.padding) {
+                (_, Padding::Default) => Ok(Vec::new()),
+                (_, Padding::None) => {
+                    if self.buf.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        Err(("error", "Padding 'none' but unfilled last block"))
+                    }
+                }
+                (true, Padding::Pkcs) => {
+                    let pad = 16 - self.buf.len();
+                    let mut block = [pad as u8; 16];
+                    block[..self.buf.len()].copy_from_slice(&self.buf);
+                    let mut xored = [0u8; 16];
+                    for i in 0..16 {
+                        xored[i] = block[i] ^ self.state[i];
+                    }
+                    let ct = aes_encrypt_block(&self.key, &xored);
+                    self.state = ct;
+                    self.buf.clear();
+                    Ok(ct.to_vec())
+                }
+                (false, Padding::Pkcs) => {
+                    if self.buf.len() != 16 {
+                        return Err(("badarg", "Unexpected PKCS padding error"));
+                    }
+                    let block: [u8; 16] = self.buf[..16].try_into().unwrap();
+                    let dec = aes_decrypt_block(&self.key, &block);
+                    let mut plain = [0u8; 16];
+                    for i in 0..16 {
+                        plain[i] = dec[i] ^ self.state[i];
+                    }
+                    self.state = block;
+                    self.buf.clear();
+                    let pad = plain[15] as usize;
+                    if pad == 0 || pad > 16 || plain[16 - pad..].iter().any(|&b| b as usize != pad) {
+                        return Err(("badarg", "Unexpected error"));
+                    }
+                    Ok(plain[..16 - pad].to_vec())
+                }
+            },
+        }
+    }
 }
 
-fn push_final(ops: &mut Vec<u8>, kinds: &mut Vec<Kind>, slot: u8) {
-    ops.push(2);
-    kinds.push(Kind::Final);
-    ops.push(slot);
+fn oracle_cbc(key: &[u8], iv: [u8; 16], data: &[u8], encrypt: bool, padding: Padding) -> Vec<u8> {
+    let mut slot = StreamSlot::new(key.to_vec(), iv, StreamMode::Cbc, encrypt, padding);
+    let mut out = slot.update(data);
+    out.extend(slot.finish().expect("oracle finish"));
+    out
 }
 
-fn push_update_bad(ops: &mut Vec<u8>, kinds: &mut Vec<Kind>, data: CompareTerm) {
-    ops.push(3);
-    kinds.push(Kind::UpdateBad);
-    ops.extend_from_slice(&encode_compare_desc(&data));
+fn oracle_ofb(key: &[u8], iv: [u8; 16], data: &[u8]) -> Vec<u8> {
+    let mut slot = StreamSlot::new(key.to_vec(), iv, StreamMode::Ofb, false, Padding::Default);
+    let mut out = slot.update(data);
+    out.extend(slot.finish().expect("oracle finish"));
+    out
 }
 
-fn push_final_bad(ops: &mut Vec<u8>, kinds: &mut Vec<Kind>) {
-    ops.push(4);
-    kinds.push(Kind::FinalBad);
+fn flatten_iolist(term: &CompareTerm) -> Option<Vec<u8>> {
+    match term {
+        CompareTerm::Binary(bytes) => Some(bytes.clone()),
+        CompareTerm::Nil => Some(Vec::new()),
+        CompareTerm::List(heads, tail) => {
+            let mut out = Vec::new();
+            for head in heads {
+                match head {
+                    CompareTerm::Int(v) if (0..=255).contains(v) => out.push(*v as u8),
+                    other => out.extend(flatten_iolist(other)?),
+                }
+            }
+            out.extend(flatten_iolist(tail)?);
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
-fn run(ops: &[u8], kinds: &[Kind]) -> Vec<Result<Option<Vec<u8>>, CompareTerm>> {
+fn run(case: &CryptoCipherStreamCase) -> Vec<Result<Option<Vec<u8>>, CryptoException>> {
+    let ops = encode_crypto_cipher_stream_ops(case);
     let mut out = vec![0u8; 1 << 18];
     let mut out_len = 0usize;
     let ok = unsafe {
@@ -108,256 +273,321 @@ fn run(ops: &[u8], kinds: &[Kind]) -> Vec<Result<Option<Vec<u8>>, CompareTerm>> 
             &mut out_len,
         )
     };
-    assert!(ok, "cipher stream shim failed");
+    assert!(ok, "cipher stream shim failed for case={case:?}");
     let bytes = &out[..out_len];
     let mut pos = 0usize;
-    let mut results = Vec::with_capacity(kinds.len());
-    for kind in kinds {
+    let mut results = Vec::with_capacity(case.ops.len());
+    for op in &case.ops {
         let status = bytes[pos];
         pos += 1;
-        match kind {
-            Kind::Init => {
-                if status == 1 {
-                    results.push(Ok(None));
-                } else {
-                    let (term, used) =
-                        parse_compare_desc_prefix(&bytes[pos..]).expect("exception descriptor");
-                    pos += used;
-                    results.push(Err(term));
-                }
+        match (op, status) {
+            (CryptoCipherStreamOp::Init { .. }, 1) => results.push(Ok(None)),
+            (
+                CryptoCipherStreamOp::Update { .. }
+                | CryptoCipherStreamOp::Final { .. }
+                | CryptoCipherStreamOp::UpdateBad { .. }
+                | CryptoCipherStreamOp::FinalBad,
+                1,
+            ) => {
+                let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                results.push(Ok(Some(bytes[pos..pos + len].to_vec())));
+                pos += len;
             }
-            Kind::Update | Kind::Final | Kind::UpdateBad | Kind::FinalBad => {
-                if status == 1 {
-                    let len = u64::from_le_bytes(bytes[pos..pos + 8].try_into().unwrap()) as usize;
-                    pos += 8;
-                    results.push(Ok(Some(bytes[pos..pos + len].to_vec())));
-                    pos += len;
-                } else {
-                    let (term, used) =
-                        parse_compare_desc_prefix(&bytes[pos..]).expect("exception descriptor");
-                    pos += used;
-                    results.push(Err(term));
-                }
+            (_, 0) => {
+                let (class, used_class) =
+                    parse_compare_desc_prefix(&bytes[pos..]).expect("exception class descriptor");
+                pos += used_class;
+                let (reason, used_reason) =
+                    parse_compare_desc_prefix(&bytes[pos..]).expect("exception reason descriptor");
+                pos += used_reason;
+                results.push(Err(CryptoException { class, reason }));
             }
+            (_, other) => panic!("unexpected cipher stream shim status {other}"),
         }
     }
     assert_eq!(pos, bytes.len(), "trailing bytes in output");
     results
 }
 
-fn term_bytes(term: &CompareTerm) -> Option<Vec<u8>> {
-    match term {
-        CompareTerm::Binary(bytes) => Some(bytes.clone()),
-        CompareTerm::Nil => Some(Vec::new()),
-        CompareTerm::List(heads, tail) => {
-            let mut out = Vec::new();
-            for head in heads {
-                match head {
-                    CompareTerm::Int(value) if (0..=255).contains(value) => out.push(*value as u8),
-                    _ => return None,
+fn model_init(
+    cipher: &[u8],
+    key: &CompareTerm,
+    iv: &CompareTerm,
+    opts: &CompareTerm,
+) -> Result<StreamSlot, &'static str> {
+    let (mode, key_len) = match cipher {
+        b"aes_128_ecb" => (StreamMode::Ecb, 16),
+        b"aes_192_ecb" => (StreamMode::Ecb, 24),
+        b"aes_256_ecb" => (StreamMode::Ecb, 32),
+        b"aes_128_cbc" => (StreamMode::Cbc, 16),
+        b"aes_192_cbc" => (StreamMode::Cbc, 24),
+        b"aes_256_cbc" => (StreamMode::Cbc, 32),
+        b"aes_128_cfb128" => (StreamMode::Cfb128, 16),
+        b"aes_192_cfb128" => (StreamMode::Cfb128, 24),
+        b"aes_256_cfb128" => (StreamMode::Cfb128, 32),
+        b"aes_128_ctr" => (StreamMode::Ctr, 16),
+        b"aes_192_ctr" => (StreamMode::Ctr, 24),
+        b"aes_256_ctr" => (StreamMode::Ctr, 32),
+        b"aes_128_ofb" => (StreamMode::Ofb, 16),
+        b"aes_192_ofb" => (StreamMode::Ofb, 24),
+        b"aes_256_ofb" => (StreamMode::Ofb, 32),
+        _ => return Err("Unknown cipher"),
+    };
+    let CompareTerm::Binary(key_bytes) = key else {
+        return Err("Bad key");
+    };
+    if key_bytes.len() != key_len {
+        return Err("Bad key size");
+    }
+    let CompareTerm::Binary(iv_bytes) = iv else {
+        return Err("Bad iv type");
+    };
+    let iv_arr = if mode == StreamMode::Ecb {
+        [0u8; 16]
+    } else {
+        if iv_bytes.len() != 16 {
+            return Err("Bad iv size");
+        }
+        iv_bytes.as_slice().try_into().unwrap()
+    };
+    let mut encrypt = true;
+    let mut padding = Padding::Default;
+    match opts {
+        CompareTerm::Atom(name) if name == b"true" => encrypt = true,
+        CompareTerm::Atom(name) if name == b"false" => encrypt = false,
+        CompareTerm::Nil => {}
+        CompareTerm::List(items, tail) => {
+            for item in items {
+                let CompareTerm::Tuple(pair) = item else {
+                    return Err("Bad option format");
+                };
+                if pair.len() != 2 {
+                    return Err("Bad option format");
+                }
+                match &pair[0] {
+                    CompareTerm::Atom(k) if k == b"encrypt" => match &pair[1] {
+                        CompareTerm::Atom(v) if v == b"true" => encrypt = true,
+                        CompareTerm::Atom(v) if v == b"false" => encrypt = false,
+                        _ => return Err("Bad encrypt option value"),
+                    },
+                    CompareTerm::Atom(k) if k == b"padding" => match &pair[1] {
+                        CompareTerm::Atom(v) if v == b"none" => padding = Padding::None,
+                        CompareTerm::Atom(v) if v == b"pkcs_padding" => padding = Padding::Pkcs,
+                        _ => return Err("Bad padding option value"),
+                    },
+                    _ => return Err("Unknown option"),
                 }
             }
-            out.extend(term_bytes(tail)?);
-            Some(out)
+            if **tail != CompareTerm::Nil {
+                return Err("Options is not a proper list");
+            }
         }
-        _ => None,
+        _ => return Err("Options are not a boolean or a proper list"),
+    }
+    if padding == Padding::Pkcs && mode != StreamMode::Cbc {
+        return Err("PKCS padding is supported only with CBC ciphers");
+    }
+    Ok(StreamSlot::new(key_bytes.clone(), iv_arr, mode, encrypt, padding))
+}
+
+#[ephyra::test(gen = crypto_cipher_stream_cases())]
+fn crypto_cipher_stream_matches_model(case: CryptoCipherStreamCase) {
+    let results = run(&case);
+    let mut slots: Vec<StreamSlot> = Vec::new();
+    for (idx, (op, actual)) in case.ops.iter().zip(results.iter()).enumerate() {
+        match op {
+            CryptoCipherStreamOp::Init {
+                cipher,
+                key,
+                iv,
+                options,
+            } => match model_init(cipher, key, iv, options) {
+                Ok(slot) => {
+                    assert_eq!(actual, &Ok(None), "op {idx} {op:?}");
+                    slots.push(slot);
+                }
+                Err(expected_msg) => match actual {
+                    Err(exc) => assert_crypto_error_3tuple(exc, "badarg", expected_msg),
+                    other => panic!("op {idx} {op:?}: expected {expected_msg:?}, got {other:?}"),
+                },
+            },
+            CryptoCipherStreamOp::Update { slot, data } => {
+                let st = &mut slots[*slot as usize];
+                if st.finalized {
+                    match actual {
+                        Err(exc) => assert_crypto_error_3tuple(
+                            exc,
+                            "badarg",
+                            "Bad state: AtomVM does not allow operations after crypto_final",
+                        ),
+                        other => panic!("op {idx} {op:?}: expected post-final error, got {other:?}"),
+                    }
+                } else if let Some(bytes) = flatten_iolist(data) {
+                    let expected = st.update(&bytes);
+                    assert_eq!(actual, &Ok(Some(expected)), "op {idx} {op:?}");
+                } else {
+                    match actual {
+                        Err(exc) => assert_crypto_error_3tuple(exc, "badarg", "expected binary"),
+                        other => panic!("op {idx} {op:?}: expected bad iodata error, got {other:?}"),
+                    }
+                }
+            }
+            CryptoCipherStreamOp::Final { slot } => {
+                let st = &mut slots[*slot as usize];
+                if st.finalized {
+                    match actual {
+                        Err(exc) => assert_crypto_error_3tuple(
+                            exc,
+                            "badarg",
+                            "Bad state: AtomVM does not allow calling crypto_final more than once",
+                        ),
+                        other => panic!("op {idx} {op:?}: expected double-final error, got {other:?}"),
+                    }
+                } else {
+                    match st.finish() {
+                        Ok(expected) => assert_eq!(actual, &Ok(Some(expected)), "op {idx} {op:?}"),
+                        Err((tag, msg)) => match actual {
+                            Err(exc) => assert_crypto_error_3tuple(exc, tag, msg),
+                            other => panic!("op {idx} {op:?}: expected {tag}:{msg:?}, got {other:?}"),
+                        },
+                    }
+                }
+            }
+            CryptoCipherStreamOp::UpdateBad { .. } | CryptoCipherStreamOp::FinalBad => {
+                match actual {
+                    Err(exc) => assert_crypto_error_3tuple(exc, "badarg", "Bad State"),
+                    other => panic!("op {idx} {op:?}: expected Bad State, got {other:?}"),
+                }
+            }
+        }
     }
 }
 
-fn message(term: &CompareTerm) -> Option<String> {
-    match term {
-        CompareTerm::Tuple(items) if items.len() == 3 => {
-            String::from_utf8(term_bytes(&items[2])?).ok()
-        }
-        _ => None,
-    }
+fn key_bytes(len: usize) -> Vec<u8> {
+    (0..len).map(|i| i as u8).collect()
 }
 
-fn assert_error_message(result: &Result<Option<Vec<u8>>, CompareTerm>, expected: &str) {
-    match result {
-        Err(term) => {
-            assert_eq!(
-                message(term).as_deref(),
-                Some(expected),
-                "unexpected error {term:?}"
-            );
-        }
-        other => panic!("expected error {expected:?}, got {other:?}"),
-    }
-}
-
-fn key(len: usize) -> CompareTerm {
-    binary(&(0..len).map(|i| i as u8).collect::<Vec<_>>())
-}
-
-fn iv() -> CompareTerm {
-    binary(&(0..16).map(|i| (0xa0 + i) as u8).collect::<Vec<_>>())
+fn iv_bytes() -> [u8; 16] {
+    std::array::from_fn(|i| (0xa0 + i) as u8)
 }
 
 #[test]
 fn streaming_cipher_errors_and_bad_state() {
-    let mut ops = Vec::new();
-    let mut kinds = Vec::new();
-    let key16 = key(16);
-    let iv16 = iv();
-    // Unknown cipher.
-    push_init(&mut ops, &mut kinds, "aes_128_foo", key16.clone(), iv16.clone(), atom("true"));
-    // Key not a binary.
-    push_init(&mut ops, &mut kinds, "aes_128_cbc", atom("bad"), iv16.clone(), atom("true"));
-    // Bad key size.
-    push_init(&mut ops, &mut kinds, "aes_256_cbc", key16.clone(), iv16.clone(), atom("true"));
-    // Bad IV type.
-    push_init(&mut ops, &mut kinds, "aes_128_cbc", key16.clone(), atom("bad"), atom("true"));
-    // Bad IV size.
-    push_init(&mut ops, &mut kinds, "aes_128_cbc", key16.clone(), binary(b"abcd"), atom("true"));
-    // Options not boolean or list.
-    push_init(&mut ops, &mut kinds, "aes_128_cbc", key16.clone(), iv16.clone(), int(1));
-    // Bad option format.
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![int(1)]),
-    );
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![tuple(vec![atom("encrypt")])]),
-    );
-    // Bad encrypt option value.
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![prop("encrypt", atom("bad"))]),
-    );
-    // Bad padding option value.
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![prop("padding", atom("bad"))]),
-    );
-    // Unknown option key.
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![prop("foo", atom("true"))]),
-    );
-    // Improper option list.
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        CompareTerm::List(
-            vec![prop("encrypt", atom("true"))],
-            Box::new(atom("tail")),
-        ),
-    );
-    // PKCS padding on a non-CBC cipher.
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_ctr",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![prop("padding", atom("pkcs_padding"))]),
-    );
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_ecb",
-        key16.clone(),
-        iv16.clone(),
-        options(vec![prop("padding", atom("pkcs_padding"))]),
-    );
-    // Bad state updates and finals.
-    push_update_bad(&mut ops, &mut kinds, binary(b"data"));
-    push_final_bad(&mut ops, &mut kinds);
-    let results = run(&ops, &kinds);
-    assert_error_message(&results[0], "Unknown cipher");
-    assert_error_message(&results[1], "Bad key");
-    assert_error_message(&results[2], "Bad key size");
-    assert_error_message(&results[3], "Bad iv type");
-    assert_error_message(&results[4], "Bad iv size");
-    assert_error_message(&results[5], "Options are not a boolean or a proper list");
-    assert_error_message(&results[6], "Bad option format");
-    assert_error_message(&results[7], "Bad option format");
-    assert_error_message(&results[8], "Bad encrypt option value");
-    assert_error_message(&results[9], "Bad padding option value");
-    assert_error_message(&results[10], "Unknown option");
-    assert_error_message(&results[11], "Options is not a proper list");
-    assert_error_message(&results[12], "PKCS padding is supported only with CBC ciphers");
-    assert_error_message(&results[13], "PKCS padding is supported only with CBC ciphers");
-    assert_error_message(&results[14], "Bad State");
-    assert_error_message(&results[15], "Bad State");
+    let key16 = binary(&key_bytes(16));
+    let iv16 = binary(&iv_bytes());
+    let case = CryptoCipherStreamCase {
+        ops: vec![
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_foo".to_vec(), key: key16.clone(), iv: iv16.clone(), options: atom("true") },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: atom("bad"), iv: iv16.clone(), options: atom("true") },
+            CryptoCipherStreamOp::Init { cipher: b"aes_256_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: atom("true") },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: atom("bad"), options: atom("true") },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: binary(b"abcd"), options: atom("true") },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: int(1) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![int(1)]) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![tuple(vec![atom("encrypt")])]) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![prop("encrypt", atom("bad"))]) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![prop("padding", atom("bad"))]) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![prop("foo", atom("true"))]) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: CompareTerm::List(vec![prop("encrypt", atom("true"))], Box::new(atom("tail"))) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_ctr".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![prop("padding", atom("pkcs_padding"))]) },
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_ecb".to_vec(), key: key16.clone(), iv: iv16.clone(), options: options(vec![prop("padding", atom("pkcs_padding"))]) },
+            CryptoCipherStreamOp::UpdateBad { data: binary(b"data") },
+            CryptoCipherStreamOp::FinalBad,
+        ],
+    };
+    let results = run(&case);
+    let expected = [
+        "Unknown cipher",
+        "Bad key",
+        "Bad key size",
+        "Bad iv type",
+        "Bad iv size",
+        "Options are not a boolean or a proper list",
+        "Bad option format",
+        "Bad option format",
+        "Bad encrypt option value",
+        "Bad padding option value",
+        "Unknown option",
+        "Options is not a proper list",
+        "PKCS padding is supported only with CBC ciphers",
+        "PKCS padding is supported only with CBC ciphers",
+        "Bad State",
+        "Bad State",
+    ];
+    for (idx, msg) in expected.iter().enumerate() {
+        match &results[idx] {
+            Err(exc) => assert_crypto_error_3tuple(exc, "badarg", msg),
+            other => panic!("case {idx}: expected {msg:?}, got {other:?}"),
+        }
+    }
 }
 
 #[test]
 fn streaming_cipher_roundtrips_and_padding() {
-    let key16 = key(16);
-    let iv16 = iv();
+    let key16_b = key_bytes(16);
+    let key24_b = key_bytes(24);
+    let iv16_b = iv_bytes();
+    let key16 = binary(&key16_b);
+    let iv16 = binary(&iv16_b);
     let plaintext: Vec<u8> = (0..40).map(|i| (i * 7 + 3) as u8).collect();
+    let expected_ct = oracle_cbc(&key16_b, iv16_b, &plaintext, true, Padding::Pkcs);
+    assert_eq!(expected_ct.len(), 48);
 
     // CBC with PKCS padding, split into several updates.
-    let mut ops = Vec::new();
-    let mut kinds = Vec::new();
     let cbc_pkcs = options(vec![
         prop("encrypt", atom("true")),
         prop("padding", atom("pkcs_padding")),
     ]);
-    push_init(&mut ops, &mut kinds, "aes_128_cbc", key16.clone(), iv16.clone(), cbc_pkcs);
-    push_update(&mut ops, &mut kinds, 0, binary(&plaintext[..5]));
-    push_update(&mut ops, &mut kinds, 0, binary(&plaintext[5..21]));
-    push_update(&mut ops, &mut kinds, 0, list(vec![binary(&plaintext[21..40])]));
-    push_final(&mut ops, &mut kinds, 0);
-    // Update/final after finalization fail.
-    push_update(&mut ops, &mut kinds, 0, binary(b"x"));
-    push_final(&mut ops, &mut kinds, 0);
-    let results = run(&ops, &kinds);
+    let case = CryptoCipherStreamCase {
+        ops: vec![
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: cbc_pkcs },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(&plaintext[..5]) },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(&plaintext[5..21]) },
+            CryptoCipherStreamOp::Update { slot: 0, data: list(vec![binary(&plaintext[21..40])]) },
+            CryptoCipherStreamOp::Final { slot: 0 },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(b"x") },
+            CryptoCipherStreamOp::Final { slot: 0 },
+        ],
+    };
+    let results = run(&case);
     assert_eq!(results[0], Ok(None));
     let mut ciphertext = Vec::new();
-    for result in &results[1..4] {
+    for result in &results[1..5] {
         ciphertext.extend(result.as_ref().unwrap().as_ref().unwrap());
     }
-    ciphertext.extend(results[4].as_ref().unwrap().as_ref().unwrap());
-    assert_eq!(ciphertext.len(), 48); // 40 bytes + 8 bytes padding
-    assert_error_message(&results[5], "Bad state: AtomVM does not allow operations after crypto_final");
-    assert_error_message(&results[6], "Bad state: AtomVM does not allow calling crypto_final more than once");
+    assert_eq!(ciphertext, expected_ct);
+    match &results[5] {
+        Err(exc) => assert_crypto_error_3tuple(
+            exc,
+            "badarg",
+            "Bad state: AtomVM does not allow operations after crypto_final",
+        ),
+        other => panic!("expected post-final error, got {other:?}"),
+    }
+    match &results[6] {
+        Err(exc) => assert_crypto_error_3tuple(
+            exc,
+            "badarg",
+            "Bad state: AtomVM does not allow calling crypto_final more than once",
+        ),
+        other => panic!("expected double-final error, got {other:?}"),
+    }
 
-    let mut ops = Vec::new();
-    let mut kinds = Vec::new();
     let cbc_pkcs_decrypt = options(vec![
         prop("encrypt", atom("false")),
         prop("padding", atom("pkcs_padding")),
     ]);
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_128_cbc",
-        key16.clone(),
-        iv16.clone(),
-        cbc_pkcs_decrypt,
-    );
     let mid = ciphertext.len() / 2;
-    push_update(&mut ops, &mut kinds, 0, binary(&ciphertext[..mid]));
-    push_update(&mut ops, &mut kinds, 0, binary(&ciphertext[mid..]));
-    push_final(&mut ops, &mut kinds, 0);
-    let results = run(&ops, &kinds);
+    let dec_case = CryptoCipherStreamCase {
+        ops: vec![
+            CryptoCipherStreamOp::Init { cipher: b"aes_128_cbc".to_vec(), key: key16.clone(), iv: iv16.clone(), options: cbc_pkcs_decrypt },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(&ciphertext[..mid]) },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(&ciphertext[mid..]) },
+            CryptoCipherStreamOp::Final { slot: 0 },
+        ],
+    };
+    let results = run(&dec_case);
     assert_eq!(results[0], Ok(None));
     let mut decrypted: Vec<u8> = Vec::new();
     for result in &results[1..4] {
@@ -365,78 +595,67 @@ fn streaming_cipher_roundtrips_and_padding() {
     }
     assert_eq!(decrypted, plaintext);
 
-    // CBC without padding: a complete block succeeds, a partial block is
-    // discarded by default or rejected when padding is explicitly none.
-    let mut ops = Vec::new();
-    let mut kinds = Vec::new();
-    push_init(&mut ops, &mut kinds, "aes_192_cbc", key(24), iv16.clone(), atom("true"));
-    push_update(&mut ops, &mut kinds, 0, binary(&plaintext[..16]));
-    push_final(&mut ops, &mut kinds, 0);
-    push_init(&mut ops, &mut kinds, "aes_192_cbc", key(24), iv16.clone(), atom("true"));
-    push_update(&mut ops, &mut kinds, 1, binary(&plaintext[..5]));
-    push_final(&mut ops, &mut kinds, 1);
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_192_cbc",
-        key(24),
-        iv16.clone(),
-        options(vec![prop("padding", atom("none"))]),
-    );
-    push_update(&mut ops, &mut kinds, 2, binary(&plaintext[..5]));
-    push_final(&mut ops, &mut kinds, 2);
-    let results = run(&ops, &kinds);
+    // CBC without padding: a complete block matches the oracle, a partial block
+    // is discarded by default or rejected with tag `error` when padding is none.
+    let expected_block = oracle_cbc(&key24_b, iv16_b, &plaintext[..16], true, Padding::None);
+    let nopad_case = CryptoCipherStreamCase {
+        ops: vec![
+            CryptoCipherStreamOp::Init { cipher: b"aes_192_cbc".to_vec(), key: binary(&key24_b), iv: iv16.clone(), options: atom("true") },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(&plaintext[..16]) },
+            CryptoCipherStreamOp::Final { slot: 0 },
+            CryptoCipherStreamOp::Init { cipher: b"aes_192_cbc".to_vec(), key: binary(&key24_b), iv: iv16.clone(), options: atom("true") },
+            CryptoCipherStreamOp::Update { slot: 1, data: binary(&plaintext[..5]) },
+            CryptoCipherStreamOp::Final { slot: 1 },
+            CryptoCipherStreamOp::Init { cipher: b"aes_192_cbc".to_vec(), key: binary(&key24_b), iv: iv16.clone(), options: options(vec![prop("padding", atom("none"))]) },
+            CryptoCipherStreamOp::Update { slot: 2, data: binary(&plaintext[..5]) },
+            CryptoCipherStreamOp::Final { slot: 2 },
+        ],
+    };
+    let results = run(&nopad_case);
     assert_eq!(results[0], Ok(None));
-    assert_eq!(results[1].as_ref().unwrap().as_ref().unwrap().len(), 16);
+    assert_eq!(results[1], Ok(Some(expected_block)));
     assert_eq!(results[2], Ok(Some(Vec::new())));
     assert_eq!(results[3], Ok(None));
-    assert_eq!(results[4].as_ref().unwrap().as_ref().unwrap().len(), 0);
+    assert_eq!(results[4], Ok(Some(Vec::new())));
     assert_eq!(results[5], Ok(Some(Vec::new())));
     assert_eq!(results[6], Ok(None));
     assert_eq!(results[7], Ok(Some(Vec::new())));
     match &results[8] {
-        Err(term) => {
-            match term {
-                CompareTerm::Tuple(items) => {
-                    assert_eq!(items[0], atom("error"), "term={term:?}");
-                }
-                other => panic!("unexpected error term {other:?}"),
-            }
-            assert_eq!(
-                message(term).as_deref(),
-                Some("Padding 'none' but unfilled last block")
-            );
-        }
+        Err(exc) => assert_crypto_error_3tuple(
+            exc,
+            "error",
+            "Padding 'none' but unfilled last block",
+        ),
         other => panic!("expected error, got {other:?}"),
     }
 }
 
 #[test]
 fn streaming_cipher_false_shorthand_and_invalid_updates() {
-    let mut ops = Vec::new();
-    let mut kinds = Vec::new();
-    push_init(
-        &mut ops,
-        &mut kinds,
-        "aes_256_ofb",
-        key(32),
-        iv(),
-        atom("false"),
-    );
-    // Empty input exercises the zero-size update output buffer branch.
-    push_update(&mut ops, &mut kinds, 0, binary(b""));
-    push_update(&mut ops, &mut kinds, 0, int(1));
-    push_update(
-        &mut ops,
-        &mut kinds,
-        0,
-        CompareTerm::List(vec![int(1)], Box::new(atom("tail"))),
-    );
-    push_final(&mut ops, &mut kinds, 0);
-    let results = run(&ops, &kinds);
+    let key32_b = key_bytes(32);
+    let iv16_b = iv_bytes();
+    let sample = b"hello ofb stream!";
+    let case = CryptoCipherStreamCase {
+        ops: vec![
+            CryptoCipherStreamOp::Init { cipher: b"aes_256_ofb".to_vec(), key: binary(&key32_b), iv: binary(&iv16_b), options: atom("false") },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(b"") },
+            CryptoCipherStreamOp::Update { slot: 0, data: int(1) },
+            CryptoCipherStreamOp::Update { slot: 0, data: CompareTerm::List(vec![int(1)], Box::new(atom("tail"))) },
+            CryptoCipherStreamOp::Update { slot: 0, data: binary(sample) },
+            CryptoCipherStreamOp::Final { slot: 0 },
+        ],
+    };
+    let results = run(&case);
     assert_eq!(results[0], Ok(None));
     assert_eq!(results[1], Ok(Some(Vec::new())));
-    assert_error_message(&results[2], "expected binary");
-    assert_error_message(&results[3], "expected binary");
-    assert_eq!(results[4], Ok(Some(Vec::new())));
+    match &results[2] {
+        Err(exc) => assert_crypto_error_3tuple(exc, "badarg", "expected binary"),
+        other => panic!("expected badarg, got {other:?}"),
+    }
+    match &results[3] {
+        Err(exc) => assert_crypto_error_3tuple(exc, "badarg", "expected binary"),
+        other => panic!("expected badarg, got {other:?}"),
+    }
+    assert_eq!(results[4], Ok(Some(oracle_ofb(&key32_b, iv16_b, sample))));
+    assert_eq!(results[5], Ok(Some(Vec::new())));
 }
