@@ -464,6 +464,21 @@ static void test_intn_edge_cases(void)
     assert(intn_from_integer_bytes(s33_over, sizeof(s33_over), IntnUnsignedBigEndian | IntnSigned, out, &sign) == -1);
 }
 
+static void test_term_alloc_refc_binary_oversize_preserves_heap(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(memory_ensure_free(ctx, 16) == MEMORY_GC_OK);
+    term *before = ctx->heap.heap_ptr;
+    term t = term_alloc_refc_binary(TERM_MAX_BINARY_SIZE + 1, false, &ctx->heap, glb);
+    assert(term_is_invalid_term(t));
+    assert(ctx->heap.heap_ptr == before);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 static void write_be32(uint8_t *dst, uint32_t value)
 {
     dst[0] = (uint8_t) (value >> 24);
@@ -850,6 +865,7 @@ int main(int argc, char **argv)
     test_reference_compare();
     test_term_funprint_error_propagation();
     test_intn_edge_cases();
+    test_term_alloc_refc_binary_oversize_preserves_heap();
     test_module_type_chunk();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();

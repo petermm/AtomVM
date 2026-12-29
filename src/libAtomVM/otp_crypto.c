@@ -747,7 +747,6 @@ static term make_mlkem768_binary(Context *ctx, const unsigned char *data, size_t
 {
     term binary = term_create_uninitialized_binary(size, &ctx->heap, ctx->global);
     if (UNLIKELY(term_is_invalid_term(binary))) {
-        memory_heap_trim(&ctx->heap, TERM_BOXED_REFC_BINARY_SIZE);
         return term_invalid_term();
     }
     memcpy((void *) term_binary_data(binary), data, size);

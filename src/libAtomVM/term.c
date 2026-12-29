@@ -1472,6 +1472,14 @@ term term_alloc_refc_binary(size_t size, bool is_const, Heap *heap, GlobalContex
     if (UNLIKELY(size > TERM_MAX_BINARY_SIZE)) {
         return term_invalid_term();
     }
+    struct RefcBinary *refc = NULL;
+    if (!is_const) {
+        refc = refc_binary_create_refc(size);
+        if (IS_NULL_PTR(refc)) {
+            fprintf(stderr, "memory_create_refc_binary: Unable to allocate %zu bytes for refc_binary.\n", size);
+            return term_invalid_term();
+        }
+    }
     term *boxed_value = memory_heap_alloc(heap, TERM_BOXED_REFC_BINARY_SIZE);
     boxed_value[0] = ((TERM_BOXED_REFC_BINARY_SIZE - 1) << 6) | TERM_BOXED_REFC_BINARY;
     boxed_value[1] = (term) size;
@@ -1483,12 +1491,6 @@ term term_alloc_refc_binary(size_t size, bool is_const, Heap *heap, GlobalContex
         boxed_value[4] = term_nil(); // mso_list is not used
         boxed_value[5] = term_nil(); // for const binaries
     } else {
-        struct RefcBinary *refc = refc_binary_create_refc(size);
-        if (IS_NULL_PTR(refc)) {
-            // TODO propagate error to callers of this function, e.g., as an invalid term
-            fprintf(stderr, "memory_create_refc_binary: Unable to allocate %zu bytes for refc_binary.\n", size);
-            return term_invalid_term();
-        }
         boxed_value[3] = (term) refc;
         refc->ref_count = 1; // added to mso list, increment ref count
         heap->root->mso_list = term_list_init_prepend(boxed_value + REFC_BINARY_CONS_OFFSET, ret, heap->root->mso_list);
