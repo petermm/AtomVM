@@ -74,7 +74,11 @@ fn run(ops: &[u8]) -> (Vec<Vec<Outcome>>, bool, i64) {
         let (term, used) = parse_compare_desc_prefix(&rest[3..3 + len]).expect("invalid term");
         assert_eq!(used, len);
         rest = &rest[3 + len..];
-        outcomes.push(if kind == 1 { Outcome::Raise(term) } else { Outcome::Value(term) });
+        outcomes.push(match kind {
+            0 | 2 => Outcome::Value(term),
+            1 => Outcome::Raise(term),
+            other => panic!("unexpected outcome kind {other} for term {term:?}"),
+        });
         if kind != 2 {
             calls.push(std::mem::take(&mut outcomes));
         }
@@ -209,7 +213,7 @@ impl System {
 
     fn store(&mut self, slot: u8, value: Slot) -> Outcome {
         self.slots[slot as usize] = value;
-        Outcome::Value(atom("resource"))
+        Outcome::Value(ok(atom("resource")))
     }
 
     fn call(&mut self, step: &Step) -> Expected {
@@ -433,14 +437,23 @@ fn check_stat(outcomes: &[Outcome], st: &libc::stat, context: &str) {
     for (name, value) in equal {
         assert_eq!(get(name), value, "{name} {context}");
     }
-    // The same operations ran a moment before, but other programs use the
-    // devices too
+    // AtomVM ran just before Rust's stat; shared character devices like
+    // /dev/null can be updated by other processes in between.
     let shared = st.st_mode & libc::S_IFMT == libc::S_IFCHR;
     for (name, value) in close {
-        let near = (get(name) - value).abs() <= 10;
-        assert!(shared || near, "{name}: {} {value} {context}", get(name));
+        let actual = get(name);
+        if shared {
+            assert!(actual > 0 && actual <= value + 10, "{name}: {actual} {value} {context}");
+        } else {
+            let near = (actual - value).abs() <= 10;
+            assert!(near, "{name}: {actual} {value} {context}");
+        }
     }
-    assert!(get("st_ino") > 0, "{context}");
+    if shared {
+        assert_eq!(get("st_ino"), st.st_ino as i64, "{context}");
+    } else {
+        assert!(get("st_ino") > 0, "{context}");
+    }
 }
 
 fn check(case: &PosixCase) {
@@ -467,13 +480,16 @@ fn check(case: &PosixCase) {
                     .iter()
                     .map(|entry| match entry {
                         Outcome::Value(CompareTerm::Tuple(items)) => match &items[..] {
-                            [_, CompareTerm::Tuple(dirent)] => match &dirent[..] {
-                                [tag, CompareTerm::Int(1..), CompareTerm::Binary(name)] => {
-                                    assert_eq!(tag, &atom("dirent"));
-                                    name.clone()
+                            [status, CompareTerm::Tuple(dirent)] => {
+                                assert_eq!(status, &atom("ok"), "{context}");
+                                match &dirent[..] {
+                                    [tag, CompareTerm::Int(1..), CompareTerm::Binary(name)] => {
+                                        assert_eq!(tag, &atom("dirent"));
+                                        name.clone()
+                                    }
+                                    _ => panic!("{dirent:?} {context}"),
                                 }
-                                _ => panic!("{dirent:?} {context}"),
-                            },
+                            }
                             _ => panic!("{items:?} {context}"),
                         },
                         _ => panic!("{entry:?} {context}"),

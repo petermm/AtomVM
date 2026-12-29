@@ -1,7 +1,8 @@
 //! Each case starts a fresh AtomVM client and connects to the same echo peer.
 
 use super::{
-    atom, encode_step, int, lock, ok_value, run, Address, CompareTerm, Op, Outcome, Step, Wait,
+    atom, encode_step, int, lock, ok_value, run, tuple, Address, CompareTerm, Op, Outcome, Step,
+    Wait,
 };
 use atomvm_ephyra::{
     encode_compare_desc,
@@ -32,7 +33,7 @@ fn assert_loopback_peername(term: &CompareTerm, expected_port: u16) {
 }
 
 fn assert_connect_results(results: &[Vec<Outcome>], port: u16) {
-    assert_eq!(results[0], [Outcome::Value(atom("resource"))]);
+    assert_eq!(results[0], [Outcome::Value(tuple(vec![atom("ok"), atom("socket")]))]);
     // Nonblocking loopback connect returns `ok` immediately or `undefined`
     // (EINPROGRESS) until peername completes the handshake.
     assert!(

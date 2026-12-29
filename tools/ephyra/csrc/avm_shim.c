@@ -14894,7 +14894,57 @@ static term avm_shim_posix_slot_key(GlobalContext *glb, uint8_t slot)
     return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
 }
 
-// Handles the signals and removes the notifications, that keep the file open.
+static term avm_shim_posix_arg_key(GlobalContext *glb, uint8_t arg_index)
+{
+    char name[16];
+    int len = snprintf(name, sizeof(name), "$arg_%u", arg_index);
+    return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
+}
+
+static bool avm_shim_posix_is_valid_select_notification(GlobalContext *glb, term msg)
+{
+    if (!term_is_tuple(msg) || term_get_tuple_arity(msg) != 4) {
+        return false;
+    }
+    term tag = term_get_tuple_element(msg, 0);
+    if (globalcontext_is_term_equal_to_atom_string(glb, tag, ATOM_STR("\x6", "select"))) {
+        term rsrc = term_get_tuple_element(msg, 1);
+        term ref = term_get_tuple_element(msg, 2);
+        term status = term_get_tuple_element(msg, 3);
+        return term_is_resource_reference(rsrc)
+            && (ref == UNDEFINED_ATOM || term_is_local_reference(ref))
+            && (globalcontext_is_term_equal_to_atom_string(
+                    glb, status, ATOM_STR("\xB", "ready_input"))
+                || globalcontext_is_term_equal_to_atom_string(
+                    glb, status, ATOM_STR("\xC", "ready_output")));
+    }
+    if (globalcontext_is_term_equal_to_atom_string(glb, tag, ATOM_STR("\x7", "$socket"))) {
+        term sock_tuple = term_get_tuple_element(msg, 1);
+        term kind = term_get_tuple_element(msg, 2);
+        term info = term_get_tuple_element(msg, 3);
+        bool valid_sock = term_is_tuple(sock_tuple) && term_get_tuple_arity(sock_tuple) == 2
+            && term_is_resource_reference(term_get_tuple_element(sock_tuple, 0))
+            && (term_get_tuple_element(sock_tuple, 1) == UNDEFINED_ATOM
+                || term_is_local_reference(term_get_tuple_element(sock_tuple, 1)));
+        if (!valid_sock) {
+            return false;
+        }
+        if (globalcontext_is_term_equal_to_atom_string(glb, kind, ATOM_STR("\x6", "select"))) {
+            return info == UNDEFINED_ATOM || term_is_local_reference(info);
+        }
+        if (globalcontext_is_term_equal_to_atom_string(glb, kind, ATOM_STR("\x5", "abort"))) {
+            return term_is_tuple(info) && term_get_tuple_arity(info) == 2
+                && (term_get_tuple_element(info, 0) == UNDEFINED_ATOM
+                    || term_is_local_reference(term_get_tuple_element(info, 0)))
+                && globalcontext_is_term_equal_to_atom_string(
+                    glb, term_get_tuple_element(info, 1), ATOM_STR("\x6", "closed"));
+        }
+        return false;
+    }
+    return false;
+}
+
+// Handles the signals, validates select notifications, and removes them.
 static bool avm_shim_posix_receive(Context *ctx)
 {
     bool ok = true;
@@ -14914,6 +14964,10 @@ static bool avm_shim_posix_receive(Context *ctx)
         signal = next;
     }
     while (mailbox_has_next(&ctx->mailbox)) {
+        term msg;
+        if (mailbox_peek(ctx, &msg) && !avm_shim_posix_is_valid_select_notification(ctx->global, msg)) {
+            ok = false;
+        }
         mailbox_remove_message(&ctx->mailbox, &ctx->heap);
     }
     return ok;
@@ -14997,22 +15051,50 @@ static bool avm_shim_posix_step(
         }
     }
 
+    bool save_args = (flags & (AVM_SHIM_POSIX_REPEAT | AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN)) != 0;
+    // Save every constructed argument in a temporary dictionary key so WAIT/DRAIN/REPEAT
+    // retries can never observe stale args[0..] after GC.
+    if (save_args) {
+        for (uint8_t i = 0; i < argc; i++) {
+            term old;
+            if (dictionary_put(&ctx->dictionary, avm_shim_posix_arg_key(glb, i), ctx->x[i], &old, glb)
+                != DictionaryOk) {
+                return false;
+            }
+        }
+    }
+
     uint32_t drain = 0;
     if ((flags & AVM_SHIM_POSIX_DRAIN) && !avm_shim_take_u32le(p, end, &drain)) {
         return false;
     }
-    bool more;
+    bool step_ok = true;
+    bool more = false;
     do {
+        if (save_args) {
+            for (uint8_t i = 0; i < argc; i++) {
+                if (dictionary_get(&ctx->dictionary, avm_shim_posix_arg_key(glb, i), &ctx->x[i], glb)
+                    != DictionaryOk) {
+                    step_ok = false;
+                    break;
+                }
+            }
+            if (!step_ok) {
+                break;
+            }
+        }
         // The previous call did not keep its argument
         if ((flags & (AVM_SHIM_POSIX_REPEAT | AVM_SHIM_POSIX_WAIT | AVM_SHIM_POSIX_DRAIN))
             && dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, first_slot), &ctx->x[0], glb)
                 != DictionaryOk) {
-            return false;
+            step_ok = false;
+            break;
         }
         // Also closes the files that are not used any more
         if (memory_ensure_free_with_roots(ctx, 0, argc, ctx->x, MEMORY_FORCE_SHRINK) != MEMORY_GC_OK
             || context_avail_free_memory(ctx) != 0) {
-            return false;
+            step_ok = false;
+            break;
         }
         term args[AVM_SHIM_POSIX_MAX_ARGS];
         memcpy(args, ctx->x, sizeof(args));
@@ -15038,11 +15120,25 @@ static bool avm_shim_posix_step(
             if (result != OK_ATOM) {
                 poll(NULL, 0, 1);
             }
+            for (uint8_t i = 0; i < argc; i++) {
+                if (dictionary_get(&ctx->dictionary, avm_shim_posix_arg_key(glb, i), &args[i], glb)
+                    != DictionaryOk) {
+                    step_ok = false;
+                    break;
+                }
+            }
+            if (!step_ok) {
+                break;
+            }
             if (dictionary_get(&ctx->dictionary, avm_shim_posix_slot_key(glb, first_slot), &args[0], glb)
                 != DictionaryOk) {
-                return false;
+                step_ok = false;
+                break;
             }
             result = nif->nif_ptr(ctx, argc, args);
+        }
+        if (!step_ok) {
+            break;
         }
         if ((flags & AVM_SHIM_POSIX_WAIT) && result == UNDEFINED_ATOM && strcmp(name, "socket:nif_connect/2") == 0) {
             // Follow socket:connect/2. Only EINPROGRESS needs a write select.
@@ -15072,7 +15168,8 @@ static bool avm_shim_posix_step(
         bool thrown = failed && context_exception_class(ctx) == THROW_ATOM;
         if (failed != (ctx->exception_class != 0)
             || (failed && !thrown && context_exception_class(ctx) != ERROR_ATOM)) {
-            return false;
+            step_ok = false;
+            break;
         }
         bool ok = !failed && term_is_tuple(result) && term_get_tuple_arity(result) == 2
             && term_get_tuple_element(result, 0) == OK_ATOM;
@@ -15084,20 +15181,30 @@ static bool avm_shim_posix_step(
             if (dictionary_put(&ctx->dictionary, key,
                     term_get_tuple_element(result, 2), &old, glb)
                 != DictionaryOk) {
-                return false;
+                step_ok = false;
+                break;
             }
             term_put_tuple_element(result, 2,
                 globalcontext_make_atom(glb, ATOM_STR("\x8", "resource")));
         }
         term returned = ok ? term_get_tuple_element(result, 1) : result;
         if (term_is_resource_reference(returned) || term_is_otp_socket(returned)) {
+            bool is_socket = term_is_otp_socket(returned);
             term old;
             term key = avm_shim_posix_slot_key(glb, slot);
             if (dictionary_put(&ctx->dictionary, key, returned, &old, glb)
                 != DictionaryOk) {
-                return false;
+                step_ok = false;
+                break;
             }
-            result = globalcontext_make_atom(glb, ATOM_STR("\x8", "resource"));
+            term tag = is_socket
+                ? globalcontext_make_atom(glb, ATOM_STR("\x6", "socket"))
+                : globalcontext_make_atom(glb, ATOM_STR("\x8", "resource"));
+            if (ok) {
+                term_put_tuple_element(result, 1, tag);
+            } else {
+                result = tag;
+            }
         }
         more = ok && flags & AVM_SHIM_POSIX_REPEAT;
         if (ok && drain > 0 && term_is_binary(returned)) {
@@ -15109,9 +15216,19 @@ static bool avm_shim_posix_step(
                                            : 0;
         if (!avm_shim_desc_write_u8(writer, more ? 2 : kind)
             || !avm_shim_bif_write_term(writer, failed ? ctx->exception_reason : result, glb)) {
-            return false;
+            step_ok = false;
+            break;
         }
     } while (more);
+    if (save_args) {
+        for (uint8_t i = 0; i < argc; i++) {
+            term old;
+            dictionary_erase(&ctx->dictionary, avm_shim_posix_arg_key(glb, i), &old, glb);
+        }
+    }
+    if (!step_ok) {
+        return false;
+    }
     // Sends the notifications, and destroys the events that were stopped
     sys_poll_events(glb, 0);
     return true;
@@ -15174,16 +15291,22 @@ bool avm_shim_posix_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
 
 // Scheduler lifecycle operations over fresh process contexts. The stream
 // is a sequence of:
-//   0 create:     no operands        -> ok byte (slot assigned in order)
-//   1 make_ready: slot u8            -> ok byte (1 when the slot is alive)
-//   2 terminate:  slot u8            -> ok byte (1 when the slot was alive)
-//   3 flags:      slot u8            -> u64le flags word (UINT64_MAX when dead)
+//   0 create:        no operands        -> ok byte (slot assigned in order)
+//   1 make_ready:    slot u8            -> ok byte (1 when the slot is alive)
+//   2 terminate:     slot u8            -> ok byte (1 when the slot was alive)
+//   3 flags:         slot u8            -> u64le flags word (UINT64_MAX when dead)
+//   4 create_leader: no operands        -> ok byte (slot assigned in order)
+//   5 ready_queue:   no operands        -> u8 count, then slot bytes
 // Terminating a non-leader context frees it (scheduler_terminate calls
-// context_destroy), so terminated slots must not be touched again.
+// context_destroy), so terminated non-leader slots must not be touched again.
+// Leader contexts remain allocated with Killed set so MakeReady/Flags can
+// exercise the Killed guard path.
 #define AVM_SHIM_SCHED_CREATE 0
 #define AVM_SHIM_SCHED_MAKE_READY 1
 #define AVM_SHIM_SCHED_TERMINATE 2
 #define AVM_SHIM_SCHED_FLAGS 3
+#define AVM_SHIM_SCHED_CREATE_LEADER 4
+#define AVM_SHIM_SCHED_READY_QUEUE 5
 
 bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t out_cap, size_t *out_len)

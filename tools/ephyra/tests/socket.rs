@@ -89,9 +89,10 @@ fn run(ops: &[u8]) -> (Vec<Vec<Outcome>>, bool, i64) {
         assert_eq!(used, len);
         rest = &rest[3 + len..];
         outcomes.push(match kind {
+            0 | 2 => Outcome::Value(term),
             1 => Outcome::Raise(term),
             3 => Outcome::Throw(term),
-            _ => Outcome::Value(term),
+            other => panic!("unexpected outcome kind {other} for term {term:?}"),
         });
         if kind != 2 {
             calls.push(std::mem::take(&mut outcomes));
@@ -460,7 +461,7 @@ impl Model {
         }
         let local = (Ip::Loopback, self.connections[connection].ports[1]);
         self.store(slot, State::Connected(connection, 1), Some(local))?;
-        Some((Wait::Yes, Expected::One(Outcome::Value(atom("resource")))))
+        Some((Wait::Yes, Expected::One(Outcome::Value(tuple(vec![atom("ok"), atom("socket")])))))
     }
 
     fn send_to(&mut self, slot: usize, data: &[u8], ip: Ip, port: u16) -> Plan {
@@ -585,7 +586,7 @@ impl Model {
             Op::Open { tcp } => {
                 let state = if *tcp { State::Tcp } else { State::Udp(VecDeque::new()) };
                 self.store(step.slot, state, None)?;
-                return one(Outcome::Value(atom("resource")));
+                return one(Outcome::Value(tuple(vec![atom("ok"), atom("socket")])));
             }
             Op::Accept(listener) => return self.accept(*listener, step.slot),
             Op::Select { .. } if step.limit => return None,
@@ -770,10 +771,13 @@ impl Ports {
         let expected = match expected.1 {
             Port::Zero => 0,
             Port::Own(i) => self.own[i as usize] as i64,
-            Port::System(id) => *self.system.entry(id).or_insert(port),
+            Port::System(id) => {
+                assert!((1..65536).contains(&port), "ephemeral port out of range: {port} {context}");
+                *self.system.entry(id).or_insert(port)
+            }
         };
         assert_eq!(port, expected, "{context}");
-        assert!(port < 65536, "{context}");
+        assert!((0..65536).contains(&port), "{context}");
     }
 }
 
