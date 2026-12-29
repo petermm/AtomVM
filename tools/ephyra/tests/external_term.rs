@@ -575,30 +575,134 @@ fn external_term_validation_rejects_malformed_buffers() {
 
 #[test]
 fn external_term_roundtrips_funs_and_reference_kinds() {
-    let external_pid = encode_compare_desc(&CompareTerm::ExternalPid);
-    let external_fun = encode_compare_desc(&CompareTerm::Fun(2));
-    let local_fun = encode_unresolved_fun_desc(b"mod", 5, 2, 7, 9, &[]);
-    let process_ref = encode_process_ref_desc(0x1122_3344_5566_7788, 42);
-    let external_port = encode_external_port_desc(false, 0x1234_5678_9abc, 7);
-    let local_node_port = encode_external_port_desc(true, 5, 0);
-    let external_ref = encode_external_ref_desc(false, 7, &[1, 2, 3]);
-    let external_ref4 = encode_external_ref_desc(false, 7, &[1, 2, 3, 4]);
+    let nonode_wire = wire_small_atom(b"nonode@nohost");
+    let ephyra_wire = wire_small_atom(b"ephyra@nohost");
 
-    for desc in [
-        external_pid,
-        external_fun,
-        local_fun,
-        process_ref,
-        external_port,
-        local_node_port,
-        external_ref,
-        external_ref4,
-    ] {
-        let serialized = roundtrip_desc(&desc);
-        let (valid, bytes_read) = validate_raw(&serialized);
-        assert!(valid, "desc={desc:?} serialized={serialized:?}");
-        assert_eq!(bytes_read, serialized.len());
+    let external_pid = encode_compare_desc(&CompareTerm::ExternalPid);
+    let ser = roundtrip_desc(&external_pid);
+    assert_eq!(ser, wire_pid(&ephyra_wire, 77, 1, 7));
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    let run = run_safe(&ser, false);
+    assert_eq!(
+        run.descriptor,
+        Some(Some(CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_pid".to_vec()),
+            CompareTerm::Atom(b"ephyra@nohost".to_vec()),
+            CompareTerm::Int(77),
+            CompareTerm::Int(1),
+            CompareTerm::Int(7),
+        ])))
+    );
+
+    let external_fun = encode_compare_desc(&CompareTerm::Fun(2));
+    let ser = roundtrip_desc(&external_fun);
+    let mut expected_ef = vec![113];
+    expected_ef.extend_from_slice(&wire_small_atom(b"erlang"));
+    expected_ef.extend_from_slice(&wire_small_atom(b"self"));
+    expected_ef.extend_from_slice(&[97, 2]);
+    assert_eq!(ser, expected_ef);
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    assert_eq!(
+        run_safe(&ser, false).descriptor,
+        Some(Some(CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_fun".to_vec()),
+            CompareTerm::Atom(b"erlang".to_vec()),
+            CompareTerm::Atom(b"self".to_vec()),
+            CompareTerm::Int(2),
+        ])))
+    );
+
+    // Unresolved NEW_FUN_EXT with 0 free vars and with non-empty free vars
+    // (verifies serialize_simple_term writes arity - num_free).
+    for free in [&[][..], &[CompareTerm::Int(42), CompareTerm::Atom(b"ok".to_vec())][..]] {
+        let local_fun = encode_unresolved_fun_desc(b"mod", 5, 2, 7, 9, free);
+        let ser = roundtrip_desc(&local_fun);
+        assert_eq!(ser[0], 112);
+        assert_eq!(ser[5], 2, "NEW_FUN_EXT arity byte must stay 2 for free={free:?}");
+        let mut expected_lf = Vec::new();
+        let mut body = Vec::new();
+        body.push(2u8); // arity
+        body.extend_from_slice(&[0u8; 16]); // uniq
+        body.extend_from_slice(&5u32.to_be_bytes()); // index
+        body.extend_from_slice(&(free.len() as u32).to_be_bytes()); // num_free
+        body.extend_from_slice(&wire_small_atom(b"mod"));
+        body.extend_from_slice(&[97, 7]); // old_index
+        body.extend_from_slice(&[97, 9]); // old_uniq
+        body.extend_from_slice(&wire_pid(&nonode_wire, 0, 0, 0));
+        for v in free {
+            match v {
+                CompareTerm::Int(i) => body.extend_from_slice(&[97, *i as u8]),
+                CompareTerm::Atom(a) => body.extend_from_slice(&wire_small_atom(a)),
+                _ => unreachable!(),
+            }
+        }
+        let size = (4 + body.len()) as u32;
+        expected_lf.push(112);
+        expected_lf.extend_from_slice(&size.to_be_bytes());
+        expected_lf.extend_from_slice(&body);
+        assert_eq!(ser, expected_lf, "free={free:?}");
+        assert_eq!(validate_raw(&ser), (true, ser.len()));
+        assert!(matches!(run_safe(&ser, false).descriptor, Some(Some(_))));
     }
+
+    let process_ref = encode_process_ref_desc(0x1122_3344_5566_7788, 42);
+    let ser = roundtrip_desc(&process_ref);
+    assert_eq!(
+        ser,
+        wire_newer_reference(3, &nonode_wire, 0, &[0x1122_3344, 0x5566_7788, 42])
+    );
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    assert!(matches!(run_safe(&ser, false).descriptor, Some(Some(CompareTerm::Ref(_)))));
+
+    let external_port = encode_external_port_desc(false, 0x1234_5678_9abc, 7);
+    let ser = roundtrip_desc(&external_port);
+    assert_eq!(ser, wire_port(&ephyra_wire, 0x1234_5678_9abc, 7));
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    assert!(matches!(run_safe(&ser, false).descriptor, Some(Some(_))));
+
+    let local_node_port = encode_external_port_desc(true, 5, 0);
+    let ser = roundtrip_desc(&local_node_port);
+    assert_eq!(ser, wire_port(&nonode_wire, 5, 0));
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    assert_eq!(
+        run_safe(&ser, false).descriptor,
+        Some(Some(CompareTerm::Port(5)))
+    );
+
+    let external_ref = encode_external_ref_desc(false, 7, &[1, 2, 3]);
+    let ser = roundtrip_desc(&external_ref);
+    assert_eq!(ser, wire_newer_reference(3, &ephyra_wire, 7, &[1, 2, 3]));
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    assert_eq!(
+        run_safe(&ser, false).descriptor,
+        Some(Some(CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_ref".to_vec()),
+            CompareTerm::Atom(b"ephyra@nohost".to_vec()),
+            CompareTerm::Int(7),
+            CompareTerm::Int(3),
+            CompareTerm::Int(1),
+            CompareTerm::Int(2),
+            CompareTerm::Int(3),
+        ])))
+    );
+
+    let external_ref4 = encode_external_ref_desc(false, 7, &[1, 2, 3, 4]);
+    let ser = roundtrip_desc(&external_ref4);
+    assert_eq!(ser, wire_newer_reference(4, &ephyra_wire, 7, &[1, 2, 3, 4]));
+    assert_eq!(validate_raw(&ser), (true, ser.len()));
+    assert_eq!(
+        run_safe(&ser, false).descriptor,
+        Some(Some(CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"ext_ref".to_vec()),
+            CompareTerm::Atom(b"ephyra@nohost".to_vec()),
+            CompareTerm::Int(7),
+            CompareTerm::Int(4),
+            CompareTerm::Int(1),
+            CompareTerm::Int(2),
+            CompareTerm::Int(3),
+            CompareTerm::Int(4),
+        ])))
+    );
 }
 
 fn wire_small_atom(name: &[u8]) -> Vec<u8> {
@@ -645,7 +749,7 @@ fn wire_port(node: &[u8], number: u64, creation: u32) -> Vec<u8> {
 #[test]
 fn external_term_malformed_special_terms() {
     // ATOM_EXT with more than 255 bytes passes sizing but fails decoding.
-    let mut long_latin1 = wire_atom_latin1(&[b'a'; 256]);
+    let long_latin1 = wire_atom_latin1(&[b'a'; 256]);
     let run = run_safe(&long_latin1, false);
     assert!(run.validate_ok);
     assert_eq!(run.descriptor, Some(None));
@@ -720,14 +824,16 @@ fn external_term_malformed_special_terms() {
     assert_eq!(run.descriptor, Some(None));
 
     // A resource reference with no matching resource type becomes a plain
-    // local reference.
-    let resource_ref = wire_newer_reference(4, &nonode, 0, &[0, 0, 0, 1]);
+    // local reference (ref ticks = 1 on a fresh GlobalContext).
+    let resource_ref = wire_newer_reference(
+        4,
+        &nonode,
+        0,
+        &[0x1234_5678, 0x9ABC_DEF0, 0x1111_2222, 0x3333_4444],
+    );
     let run = run_safe(&resource_ref, false);
     assert!(run.validate_ok);
-    match run.descriptor {
-        Some(Some(CompareTerm::Ref(_))) => {}
-        other => panic!("expected local reference, got {other:?}"),
-    }
+    assert_eq!(run.descriptor, Some(Some(CompareTerm::Ref(1))));
 
     // A NEW_FUN_EXT with invalid module atom bytes and a valid header.
     let local_fun = encode_unresolved_fun_desc(b"mod", 0, 1, 0, 0, &[]);
@@ -795,10 +901,24 @@ fn external_term_extra_malformed_and_decode_paths() {
     assert_eq!(validate_raw(&trailing).0, true);
     let run = run_safe(&trailing, false);
     assert!(run.validate_ok);
-    assert!(matches!(
+    assert_eq!(
         run.descriptor,
-        Some(Some(CompareTerm::Bitstring { .. }))
-    ));
+        Some(Some(CompareTerm::Bitstring {
+            bytes: vec![0xAA],
+            bits: 3,
+        }))
+    );
+    let trailing13 = vec![77, 0, 0, 0, 2, 5, 0xA5, 0xF8];
+    assert_eq!(validate_raw(&trailing13).0, true);
+    let run = run_safe(&trailing13, false);
+    assert!(run.validate_ok);
+    assert_eq!(
+        run.descriptor,
+        Some(Some(CompareTerm::Bitstring {
+            bytes: vec![0xA5, 0xF8],
+            bits: 13,
+        }))
+    );
 
     // A nine-byte bigint whose value still fits in an int64.
     let mut fit_big = vec![110, 9, 0];

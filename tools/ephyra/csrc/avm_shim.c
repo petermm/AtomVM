@@ -4382,6 +4382,7 @@ bool avm_shim_external_edges_run(const uint8_t *nested_body, size_t nested_len)
             oom_ctx->heap_growth_strategy = MinimumHeapGrowth;
             oom_ctx->has_max_heap_size = 1;
             oom_ctx->max_heap_size = 1;
+            bytes_read = SIZE_MAX;
             term oom_result = external_term_from_binary_with_roots(
                 oom_ctx, 0, 0, &bytes_read, 1, roots);
             if (!term_is_invalid_term(oom_result)) {
@@ -4389,6 +4390,10 @@ bool avm_shim_external_edges_run(const uint8_t *nested_body, size_t nested_len)
                     (unsigned long) oom_result);
                 ok = false;
             }
+            AVM_EXT_EDGE_CHECK(bytes_read == SIZE_MAX, "oom bytes_read SIZE_MAX");
+            AVM_EXT_EDGE_CHECK(context_exception_class(oom_ctx) == ERROR_ATOM
+                    && oom_ctx->exception_reason == OUT_OF_MEMORY_ATOM,
+                "oom exception class/reason");
             context_destroy(oom_ctx);
         }
         memory_destroy_heap(&root_heap, glb);
@@ -4468,9 +4473,28 @@ bool avm_shim_external_edges_run(const uint8_t *nested_body, size_t nested_len)
     AVM_EXT_EDGE_CHECK(vres == ExternalTermReadOk && required_stack > MIN_STACK_SIZE,
         "nested validate");
     if (vres == ExternalTermReadOk) {
-        AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(glb, nested_body, nested_len,
-                                required_stack, required_heap + 8, true),
-            "nested temp stack OOM");
+        // Positive control without injected failure.
+        AVM_EXT_EDGE_CHECK(avm_shim_external_deserialize_attempt(glb, nested_body, nested_len,
+                               required_stack, required_heap + 8, false),
+            "nested positive control");
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        Heap heap;
+        if (memory_init_heap(&heap, required_heap + 8) != MEMORY_GC_OK) {
+            ok = false;
+        } else {
+            term decoded = term_invalid_term();
+            avm_shim_set_malloc_fail_at(1);
+            external_term_read_result_t res = external_term_deserialize_buf_raw(
+                nested_body, nested_len, ExternalTermReadNoOpts, required_stack, &heap, &decoded, glb);
+            bool triggered = avm_shim_malloc_fail_at == 0;
+            avm_shim_clear_malloc_fail();
+            memory_destroy_heap(&heap, glb);
+            AVM_EXT_EDGE_CHECK(res != ExternalTermReadOk && term_is_invalid_term(decoded) && triggered,
+                "nested temp stack OOM");
+        }
+        avm_shim_count_blocks(NULL);
+        AVM_EXT_EDGE_CHECK(block_count == 0, "nested temp stack OOM leak");
     }
 
     // Refc binary allocation failure while decoding BIT_BINARY_EXT.
@@ -4489,9 +4513,28 @@ bool avm_shim_external_edges_run(const uint8_t *nested_body, size_t nested_len)
         &required_heap, &required_stack, &validated_bytes, glb);
     AVM_EXT_EDGE_CHECK(vres == ExternalTermReadOk, "bit binary validate");
     if (vres == ExternalTermReadOk) {
-        AVM_EXT_EDGE_CHECK(!avm_shim_external_deserialize_attempt(glb, bit_binary,
-                                sizeof(bit_binary), required_stack, required_heap + 8, true),
-            "bit binary refc OOM");
+        // Positive control without injected failure.
+        AVM_EXT_EDGE_CHECK(avm_shim_external_deserialize_attempt(glb, bit_binary,
+                               sizeof(bit_binary), required_stack, required_heap + 8, false),
+            "bit binary positive control");
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        Heap heap;
+        if (memory_init_heap(&heap, required_heap + 8) != MEMORY_GC_OK) {
+            ok = false;
+        } else {
+            term decoded = term_invalid_term();
+            avm_shim_set_malloc_fail_at(1);
+            external_term_read_result_t res = external_term_deserialize_buf_raw(
+                bit_binary, sizeof(bit_binary), ExternalTermReadNoOpts, required_stack, &heap, &decoded, glb);
+            bool triggered = avm_shim_malloc_fail_at == 0;
+            avm_shim_clear_malloc_fail();
+            memory_destroy_heap(&heap, glb);
+            AVM_EXT_EDGE_CHECK(res != ExternalTermReadOk && term_is_invalid_term(decoded) && triggered,
+                "bit binary refc OOM");
+        }
+        avm_shim_count_blocks(NULL);
+        AVM_EXT_EDGE_CHECK(block_count == 0, "bit binary refc OOM leak");
     }
 #undef AVM_EXT_EDGE_CHECK
 
