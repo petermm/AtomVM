@@ -8,14 +8,15 @@
 //! iolist elements and unknown algorithms raise `badarg`.
 
 use atomvm_ephyra::{
-    crypto_cases, encode_crypto_ops, ffi, md5, sha1, sha256_with_iv, sha512_with_iv, CompareTerm,
-    CryptoCase, SHA224_IV, SHA256_IV, SHA384_IV, SHA512_IV,
+    assert_crypto_error_atom, crypto_cases, encode_crypto_ops, ffi, md5, parse_compare_desc_prefix,
+    sha1, sha256_with_iv, sha512_with_iv, CompareTerm, CryptoCase, CryptoException, SHA224_IV,
+    SHA256_IV, SHA384_IV, SHA512_IV,
 };
 
 #[derive(Debug, PartialEq)]
 enum HashResult {
     Digest(Vec<u8>),
-    Exception(Vec<u8>),
+    Raise(CryptoException),
 }
 
 fn run_ops(case: &CryptoCase) -> Vec<HashResult> {
@@ -39,15 +40,26 @@ fn run_ops(case: &CryptoCase) -> Vec<HashResult> {
     for _op in &case.ops {
         let status = out[pos];
         pos += 1;
-        let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
-        pos += 8;
-        let bytes = out[pos..pos + len].to_vec();
-        pos += len;
-        results.push(if status == 1 {
-            HashResult::Digest(bytes)
-        } else {
-            HashResult::Exception(bytes)
-        });
+        let result = match status {
+            1 => {
+                let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let bytes = out[pos..pos + len].to_vec();
+                pos += len;
+                HashResult::Digest(bytes)
+            }
+            0 => {
+                let (class, c1) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception class must parse");
+                pos += c1;
+                let (reason, c2) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception reason must parse");
+                pos += c2;
+                HashResult::Raise(CryptoException { class, reason })
+            }
+            other => panic!("unexpected crypto_hash status byte {other}"),
+        };
+        results.push(result);
     }
     assert_eq!(pos, out.len(), "trailing bytes in shim output");
     results
@@ -82,11 +94,12 @@ fn flatten(term: &CompareTerm) -> Option<Vec<u8>> {
     }
 }
 
-fn expected(op: &atomvm_ephyra::CryptoHashOp) -> HashResult {
-    let Some(data) = flatten(&op.data) else {
-        return HashResult::Exception(b"badarg".to_vec());
-    };
-    let digest: Option<Vec<u8>> = match op.algo.as_slice() {
+fn expected(op: &atomvm_ephyra::CryptoHashOp) -> Option<Vec<u8>> {
+    if op.bad_algo.is_some() {
+        return None;
+    }
+    let data = flatten(&op.data)?;
+    match op.algo.as_slice() {
         b"md5" => Some(md5(&data).to_vec()),
         b"sha" => Some(sha1(&data).to_vec()),
         b"sha224" => Some(sha256_with_iv(&data, &SHA224_IV)[..28].to_vec()),
@@ -94,10 +107,6 @@ fn expected(op: &atomvm_ephyra::CryptoHashOp) -> HashResult {
         b"sha384" => Some(sha512_with_iv(&data, &SHA384_IV)[..48].to_vec()),
         b"sha512" => Some(sha512_with_iv(&data, &SHA512_IV).to_vec()),
         _ => None,
-    };
-    match digest {
-        Some(bytes) => HashResult::Digest(bytes),
-        None => HashResult::Exception(b"badarg".to_vec()),
     }
 }
 
@@ -105,7 +114,11 @@ fn expected(op: &atomvm_ephyra::CryptoHashOp) -> HashResult {
 fn crypto_hash_matches_model(case: CryptoCase) {
     let results = run_ops(&case);
     for (op, actual) in case.ops.iter().zip(results.iter()) {
-        assert_eq!(actual, &expected(op), "op={op:?} case={case:?}");
+        match (actual, expected(op)) {
+            (HashResult::Digest(got), Some(exp)) => assert_eq!(got, &exp, "op={op:?} case={case:?}"),
+            (HashResult::Raise(exc), None) => assert_crypto_error_atom(exc, "badarg"),
+            (actual, exp) => panic!("mismatch actual={actual:?} expected={exp:?} op={op:?}"),
+        }
     }
 }
 
@@ -168,6 +181,7 @@ fn known_vectors() {
         let case = CryptoCase {
             ops: vec![atomvm_ephyra::CryptoHashOp {
                 algo: algo.as_bytes().to_vec(),
+                bad_algo: None,
                 data: CompareTerm::Binary(data.to_vec()),
             }],
         };
@@ -179,7 +193,7 @@ fn known_vectors() {
         // The Rust oracle must agree with the same vectors.
         assert_eq!(
             expected(&case.ops[0]),
-            HashResult::Digest(hex_bytes(expected_hex)),
+            Some(hex_bytes(expected_hex)),
             "oracle algo={algo} data={data:?}"
         );
     }
@@ -197,18 +211,22 @@ fn known_vectors() {
         ops: vec![
             atomvm_ephyra::CryptoHashOp {
                 algo: b"sha256".to_vec(),
+                bad_algo: None,
                 data: iolist,
             },
             atomvm_ephyra::CryptoHashOp {
                 algo: b"sha256".to_vec(),
+                bad_algo: None,
                 data: CompareTerm::List(vec![CompareTerm::Int(256)], Box::new(CompareTerm::Nil)),
             },
             atomvm_ephyra::CryptoHashOp {
                 algo: b"bogus".to_vec(),
+                bad_algo: None,
                 data: CompareTerm::Binary(vec![1, 2, 3]),
             },
             atomvm_ephyra::CryptoHashOp {
                 algo: b"md5".to_vec(),
+                bad_algo: None,
                 data: CompareTerm::Nil,
             },
         ],
@@ -221,11 +239,35 @@ fn known_vectors() {
         )),
         "iolist of abc"
     );
-    assert_eq!(results[1], HashResult::Exception(b"badarg".to_vec()));
-    assert_eq!(results[2], HashResult::Exception(b"badarg".to_vec()));
+    match &results[1] {
+        HashResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+        other => panic!("expected badarg, got {other:?}"),
+    }
+    match &results[2] {
+        HashResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+        other => panic!("expected badarg, got {other:?}"),
+    }
     assert_eq!(
         results[3],
         HashResult::Digest(hex_bytes("d41d8cd98f00b204e9800998ecf8427e")),
         "empty iolist hashes empty input"
     );
+}
+
+#[test]
+fn crypto_hash_oom_sweep() {
+    let mut saw_oom = false;
+    let mut saw_ok = false;
+    for fail_at in 1..=12 {
+        let mut oom = false;
+        let mut ok_res = false;
+        let mut leaked = false;
+        assert!(unsafe {
+            ffi::avm_shim_crypto_oom_sweep_run(0, fail_at, &mut oom, &mut ok_res, &mut leaked)
+        });
+        assert!(!leaked, "crypto_hash leaked at fail_at={fail_at}");
+        saw_oom |= oom;
+        saw_ok |= ok_res;
+    }
+    assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
 }

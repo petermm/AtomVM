@@ -13205,12 +13205,21 @@ bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t heap_bound = 0;
     size_t op_count = 0;
     while (scan < end) {
-        uint16_t algo_len;
-        if (!avm_shim_take_u16le(&scan, end, &algo_len) || algo_len > 254
-            || (size_t) (end - scan) < algo_len) {
+        uint8_t tag = *scan++;
+        if (tag == 0) {
+            uint16_t algo_len;
+            if (!avm_shim_take_u16le(&scan, end, &algo_len) || algo_len > 254
+                || (size_t) (end - scan) < algo_len) {
+                return false;
+            }
+            scan += algo_len;
+        } else if (tag == 1) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        } else {
             return false;
         }
-        scan += algo_len;
         if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
             return false;
         }
@@ -13245,41 +13254,36 @@ bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     const uint8_t *p = ops;
     bool ok = true;
     while (ok && p < end) {
-        uint16_t algo_len;
-        if (!avm_shim_take_u16le(&p, end, &algo_len) || algo_len > 254
-            || (size_t) (end - p) < algo_len) {
+        uint8_t tag = *p++;
+        term algo = term_invalid_term();
+        if (tag == 0) {
+            uint16_t algo_len;
+            if (!avm_shim_take_u16le(&p, end, &algo_len) || algo_len > 254
+                || (size_t) (end - p) < algo_len) {
+                ok = false;
+                break;
+            }
+            algo = globalcontext_insert_atom_maybe_copy(glb, p, algo_len, true);
+            p += algo_len;
+        } else if (tag == 1) {
+            algo = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        } else {
             ok = false;
             break;
         }
-        term algo = globalcontext_insert_atom_maybe_copy(glb, p, algo_len, true);
-        p += algo_len;
         term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
         if (UNLIKELY(term_is_invalid_term(algo) || term_is_invalid_term(data))) {
             ok = false;
             break;
         }
         term argv[2] = { algo, data };
-        ctx->exception_reason = term_invalid_term();
+        context_clear_exception(ctx);
         term ret = nif->nif_ptr(ctx, 2, argv);
         if (term_is_invalid_term(ret)) {
-            term reason = ctx->exception_reason;
-            const uint8_t *reason_data = NULL;
-            size_t reason_len = 0;
-            if (term_is_atom(reason)) {
-                reason_data = atom_table_get_atom_string(
-                    glb->atom_table, term_to_atom_index(reason), &reason_len);
-            }
-            ok = avm_shim_desc_write_u8(&writer, 0)
-                && avm_shim_desc_write_u64le(&writer, (uint64_t) reason_len)
-                && (reason_len == 0
-                    || avm_shim_desc_write(&writer, reason_data, reason_len));
+            ok = avm_shim_write_exc_desc(&writer, ctx, glb);
         } else {
-            size_t digest_len = term_binary_size(ret);
-            ok = avm_shim_desc_write_u8(&writer, 1)
-                && avm_shim_desc_write_u64le(&writer, (uint64_t) digest_len)
-                && avm_shim_desc_write(&writer, term_binary_data(ret), digest_len);
+            ok = avm_shim_write_bin_result(&writer, ctx, ret);
         }
-        ctx->exception_reason = term_invalid_term();
     }
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
@@ -13302,6 +13306,9 @@ bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
 #define AVM_SHIM_CRYPTO_STREAM_INIT 0
 #define AVM_SHIM_CRYPTO_STREAM_UPDATE 1
 #define AVM_SHIM_CRYPTO_STREAM_FINAL 2
+#define AVM_SHIM_CRYPTO_STREAM_INIT_BAD_ALGO 3
+#define AVM_SHIM_CRYPTO_STREAM_UPDATE_BAD 4
+#define AVM_SHIM_CRYPTO_STREAM_FINAL_BAD 5
 
 // Slot terms are rooted in the process dictionary under synthetic atom
 // keys, so GCs triggered inside later NIF calls keep them (and their
@@ -14289,12 +14296,21 @@ bool avm_shim_crypto_pbkdf2_run(const uint8_t *ops, size_t ops_len, uint8_t *out
     size_t heap_bound = 0;
     size_t op_count = 0;
     while (scan < end) {
-        uint16_t len;
-        if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
-            || (size_t) (end - scan) < len) {
+        uint8_t tag = *scan++;
+        if (tag == 0) {
+            uint16_t len;
+            if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                || (size_t) (end - scan) < len) {
+                return false;
+            }
+            scan += len;
+        } else if (tag == 1) {
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                return false;
+            }
+        } else {
             return false;
         }
-        scan += len;
         for (int i = 0; i < 4; i++) {
             if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
                 return false;
@@ -14331,14 +14347,23 @@ bool avm_shim_crypto_pbkdf2_run(const uint8_t *ops, size_t ops_len, uint8_t *out
     const uint8_t *p = ops;
     bool ok = true;
     while (ok && p < end) {
-        uint16_t digest_len;
-        if (!avm_shim_take_u16le(&p, end, &digest_len) || digest_len > 254
-            || (size_t) (end - p) < digest_len) {
+        uint8_t tag = *p++;
+        term digest = term_invalid_term();
+        if (tag == 0) {
+            uint16_t digest_len;
+            if (!avm_shim_take_u16le(&p, end, &digest_len) || digest_len > 254
+                || (size_t) (end - p) < digest_len) {
+                ok = false;
+                break;
+            }
+            digest = globalcontext_insert_atom_maybe_copy(glb, p, digest_len, true);
+            p += digest_len;
+        } else if (tag == 1) {
+            digest = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        } else {
             ok = false;
             break;
         }
-        term digest = globalcontext_insert_atom_maybe_copy(glb, p, digest_len, true);
-        p += digest_len;
         term password = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
         term salt = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
         term iterations = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
@@ -14350,19 +14375,12 @@ bool avm_shim_crypto_pbkdf2_run(const uint8_t *ops, size_t ops_len, uint8_t *out
             break;
         }
         term argv[5] = { digest, password, salt, iterations, key_len };
-        ctx->exception_reason = term_invalid_term();
+        context_clear_exception(ctx);
         term ret = nif->nif_ptr(ctx, 5, argv);
         if (term_is_invalid_term(ret)) {
-            term reason = ctx->exception_reason;
-            ctx->exception_reason = term_invalid_term();
-            ok = avm_shim_desc_write_u8(&writer, 0)
-                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            ok = avm_shim_write_exc_desc(&writer, ctx, glb);
         } else {
-            ctx->exception_reason = term_invalid_term();
-            size_t result_len = term_binary_size(ret);
-            ok = avm_shim_desc_write_u8(&writer, 1)
-                && avm_shim_desc_write_u64le(&writer, (uint64_t) result_len)
-                && avm_shim_desc_write(&writer, term_binary_data(ret), result_len);
+            ok = avm_shim_write_bin_result(&writer, ctx, ret);
         }
     }
     memory_destroy_heap(&heap, glb);
@@ -14388,6 +14406,9 @@ bool avm_shim_crypto_pbkdf2_run(const uint8_t *ops, size_t ops_len, uint8_t *out
 #define AVM_SHIM_CRYPTO_MAC_STREAM_UPDATE 1
 #define AVM_SHIM_CRYPTO_MAC_STREAM_FINAL 2
 #define AVM_SHIM_CRYPTO_MAC_STREAM_FINALN 3
+#define AVM_SHIM_CRYPTO_MAC_STREAM_UPDATE_BAD 4
+#define AVM_SHIM_CRYPTO_MAC_STREAM_FINAL_BAD 5
+#define AVM_SHIM_CRYPTO_MAC_STREAM_FINALN_BAD 6
 
 static term avm_shim_crypto_mac_stream_slot_key(GlobalContext *glb, size_t slot)
 {
@@ -14458,6 +14479,14 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
                 }
                 scan += 1;
                 break;
+            case AVM_SHIM_CRYPTO_MAC_STREAM_UPDATE_BAD:
+            case AVM_SHIM_CRYPTO_MAC_STREAM_FINALN_BAD:
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            case AVM_SHIM_CRYPTO_MAC_STREAM_FINAL_BAD:
+                break;
             default:
                 return false;
         }
@@ -14522,19 +14551,20 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
                 break;
             }
             term argv[3] = { type_terms[0], type_terms[1], key };
-            ctx->exception_reason = term_invalid_term();
+            context_clear_exception(ctx);
             term ret = init_nif->nif_ptr(ctx, 3, argv);
-            ctx->exception_reason = term_invalid_term();
-            bool success = !term_is_invalid_term(ret);
-            if (success) {
-                if (slot_count >= 255
+            if (term_is_invalid_term(ret)) {
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+            } else {
+                if (context_has_pending_exception(ctx) || slot_count >= 255
                     || !avm_shim_crypto_mac_stream_store_slot(ctx, slot_count, ret)) {
                     ok = false;
                     break;
                 }
+                context_clear_exception(ctx);
                 slot_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1);
             }
-            ok = avm_shim_desc_write_u8(&writer, success ? 1 : 0);
         } else if (opcode == AVM_SHIM_CRYPTO_MAC_STREAM_UPDATE) {
             uint8_t slot = *p++;
             term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
@@ -14545,10 +14575,67 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
                 break;
             }
             term argv[2] = { state, data };
-            ctx->exception_reason = term_invalid_term();
+            context_clear_exception(ctx);
             term ret = update_nif->nif_ptr(ctx, 2, argv);
-            ctx->exception_reason = term_invalid_term();
-            ok = avm_shim_desc_write_u8(&writer, term_is_invalid_term(ret) ? 0 : 1);
+            if (term_is_invalid_term(ret)) {
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+            } else {
+                if (context_has_pending_exception(ctx) || ret != state) {
+                    ok = false;
+                    break;
+                }
+                context_clear_exception(ctx);
+                ok = avm_shim_desc_write_u8(&writer, 1);
+            }
+        } else if (opcode == AVM_SHIM_CRYPTO_MAC_STREAM_UPDATE_BAD) {
+            term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            term bad = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) "bad", 3, true);
+            if (UNLIKELY(term_is_invalid_term(data) || term_is_invalid_term(bad))) {
+                ok = false;
+                break;
+            }
+            term argv[2] = { bad, data };
+            context_clear_exception(ctx);
+            term ret = update_nif->nif_ptr(ctx, 2, argv);
+            if (term_is_invalid_term(ret)) {
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+            } else {
+                ok = false;
+            }
+        } else if (opcode == AVM_SHIM_CRYPTO_MAC_STREAM_FINAL_BAD
+            || opcode == AVM_SHIM_CRYPTO_MAC_STREAM_FINALN_BAD) {
+            term bad = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) "bad", 3, true);
+            if (UNLIKELY(term_is_invalid_term(bad))) {
+                ok = false;
+                break;
+            }
+            term argv[2];
+            int argc;
+            const struct Nif *nif;
+            if (opcode == AVM_SHIM_CRYPTO_MAC_STREAM_FINAL_BAD) {
+                argv[0] = bad;
+                argc = 1;
+                nif = final_nif;
+            } else {
+                term len = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+                if (UNLIKELY(term_is_invalid_term(len))) {
+                    ok = false;
+                    break;
+                }
+                argv[0] = bad;
+                argv[1] = len;
+                argc = 2;
+                nif = finaln_nif;
+            }
+            context_clear_exception(ctx);
+            term ret = nif->nif_ptr(ctx, argc, argv);
+            if (term_is_invalid_term(ret)) {
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+            } else {
+                ok = false;
+            }
         } else {
             uint8_t slot = *p++;
             term state = avm_shim_crypto_mac_stream_load_slot(ctx, slot);
@@ -14574,19 +14661,12 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
                 argc = 2;
                 nif = finaln_nif;
             }
-            ctx->exception_reason = term_invalid_term();
+            context_clear_exception(ctx);
             term ret = nif->nif_ptr(ctx, argc, argv);
             if (term_is_invalid_term(ret)) {
-                term reason = ctx->exception_reason;
-                ctx->exception_reason = term_invalid_term();
-                ok = avm_shim_desc_write_u8(&writer, 0)
-                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
             } else {
-                ctx->exception_reason = term_invalid_term();
-                size_t mac_len = term_binary_size(ret);
-                ok = avm_shim_desc_write_u8(&writer, 1)
-                    && avm_shim_desc_write_u64le(&writer, (uint64_t) mac_len)
-                    && avm_shim_desc_write(&writer, term_binary_data(ret), mac_len);
+                ok = avm_shim_write_bin_result(&writer, ctx, ret);
             }
         }
     }
@@ -14612,6 +14692,7 @@ bool avm_shim_crypto_mac_stream_run(const uint8_t *ops, size_t ops_len, uint8_t 
 #define AVM_SHIM_ECDSA_GENKEY 0
 #define AVM_SHIM_ECDSA_SIGN 1
 #define AVM_SHIM_ECDSA_VERIFY 2
+#define AVM_SHIM_ECDSA_VERIFY_SLOT 6
 
 static term avm_shim_ecdsa_slot_key(GlobalContext *glb, const char *prefix, size_t slot)
 {
@@ -21511,6 +21592,246 @@ bool avm_shim_crypto_mlkem768_run(const uint8_t *ops, size_t ops_len, int32_t fa
     (void) leaked_out;
     return false;
 #endif
+}
+
+// Generic single-operation OOM sweep for remaining crypto NIFs and zlib:compress/1.
+// `kind`:
+//   0 = crypto:hash/2 (sha256, iolist)
+//   1 = crypto:hash_init/1 (sha256)
+//   2 = crypto:crypto_one_time/5 (aes_128_cbc, encrypt, pkcs7, iolist)
+//   3 = crypto:pbkdf2_hmac/5 (sha256, iolist, iolist, 2, 32)
+//   4 = crypto:mac_init/3 (hmac, sha256, iolist)
+//   5 = crypto:crypto_init/4 (aes_128_cbc, key, iv, [{encrypt, true}, {padding, pkcs_padding}])
+//   6 = crypto:crypto_one_time_aead/7 (aes_128_gcm, key, iv, iolist, iolist, 16, true)
+//   7 = crypto:generate_key/2 (ecdh, secp256r1)
+//   8 = zlib:compress/1 (iolist)
+//   9 = crypto:mac/4 (cmac, aes_128_cbc, 16B iolist key, iolist data)
+//  10 = crypto:hash_update/2 (after warmup hash_init)
+//  11 = crypto:sign/4 (after warmup generate_key)
+//  12 = crypto:compute_key/4 (after warmup generate_key x2)
+bool avm_shim_crypto_oom_sweep_run(uint8_t kind, int32_t fail_at, bool *saw_oom_out,
+    bool *saw_ok_out, bool *leaked_out)
+{
+    if (IS_NULL_PTR(saw_oom_out) || IS_NULL_PTR(saw_ok_out) || IS_NULL_PTR(leaked_out)) {
+        return false;
+    }
+    *saw_oom_out = false;
+    *saw_ok_out = false;
+    *leaked_out = false;
+
+    const struct Nif *hash_nif = otp_crypto_nif_get_nif("crypto:hash/2");
+    const struct Nif *hinit_nif = otp_crypto_nif_get_nif("crypto:hash_init/1");
+    const struct Nif *hupd_nif = otp_crypto_nif_get_nif("crypto:hash_update/2");
+    const struct Nif *one5_nif = otp_crypto_nif_get_nif("crypto:crypto_one_time/5");
+    const struct Nif *pbkdf2_nif = otp_crypto_nif_get_nif("crypto:pbkdf2_hmac/5");
+    const struct Nif *minit_nif = otp_crypto_nif_get_nif("crypto:mac_init/3");
+    const struct Nif *cinit_nif = otp_crypto_nif_get_nif("crypto:crypto_init/4");
+    const struct Nif *aead_nif = otp_crypto_nif_get_nif("crypto:crypto_one_time_aead/7");
+    const struct Nif *gen_nif = otp_crypto_nif_get_nif("crypto:generate_key/2");
+    const struct Nif *sign_nif = otp_crypto_nif_get_nif("crypto:sign/4");
+    const struct Nif *comp_nif = otp_crypto_nif_get_nif("crypto:compute_key/4");
+    const struct Nif *mac_nif = otp_crypto_nif_get_nif("crypto:mac/4");
+    const struct Nif *zlib_nif = nifs_get("zlib:compress/1");
+
+    // Warm up global PSA/crypto state (including key slots) on a throwaway context first.
+    {
+        GlobalContext *wglb = globalcontext_new();
+        Context *wctx = wglb ? context_new(wglb) : NULL;
+        if (wglb && wctx && memory_ensure_free(wctx, 16) == MEMORY_GC_OK) {
+            term sha256 = globalcontext_insert_atom_maybe_copy(
+                wglb, (const uint8_t *) "sha256", 6, true);
+            if (hinit_nif) {
+                term h = hinit_nif->nif_ptr(wctx, 1, &sha256);
+                (void) h;
+            }
+            if (mac_nif) {
+                term hmac_w = globalcontext_insert_atom_maybe_copy(
+                    wglb, (const uint8_t *) "hmac", 4, true);
+                term k = term_from_literal_binary("k", 1, &wctx->heap, wglb);
+                term d = term_from_literal_binary("d", 1, &wctx->heap, wglb);
+                term margs[4] = { hmac_w, sha256, k, d };
+                (void) mac_nif->nif_ptr(wctx, 4, margs);
+            }
+            if (gen_nif) {
+                term ecdh_w = globalcontext_insert_atom_maybe_copy(
+                    wglb, (const uint8_t *) "ecdh", 4, true);
+                term p256_w = globalcontext_insert_atom_maybe_copy(
+                    wglb, (const uint8_t *) "secp256r1", 9, true);
+                term gargs[2] = { ecdh_w, p256_w };
+                (void) gen_nif->nif_ptr(wctx, 2, gargs);
+            }
+            context_clean_registers(wctx, 0);
+        }
+        if (wctx) {
+            context_destroy(wctx);
+        }
+        if (wglb) {
+            globalcontext_destroy(wglb);
+        }
+    }
+
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = glb ? context_new(glb) : NULL;
+    Heap heap;
+    bool heap_ok = glb && ctx && memory_init_heap(&heap, 4096) == MEMORY_GC_OK;
+    if (!heap_ok) {
+        if (ctx) {
+            context_destroy(ctx);
+        }
+        if (glb) {
+            globalcontext_destroy(glb);
+        }
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+
+    term sha256 = globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) "sha256", 6, true);
+    term aes_cbc = globalcontext_insert_atom_maybe_copy(
+        glb, (const uint8_t *) "aes_128_cbc", 11, true);
+    term aes_gcm = globalcontext_insert_atom_maybe_copy(
+        glb, (const uint8_t *) "aes_128_gcm", 11, true);
+    term hmac_a = globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) "hmac", 4, true);
+    term cmac_a = globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) "cmac", 4, true);
+    term ecdh_a = globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) "ecdh", 4, true);
+    term ecdsa_a = globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) "ecdsa", 5, true);
+    term p256_a = globalcontext_insert_atom_maybe_copy(
+        glb, (const uint8_t *) "secp256r1", 9, true);
+    term b1 = term_from_literal_binary("hello ", 6, &heap, glb);
+    term b2 = term_from_literal_binary("world!!!", 8, &heap, glb);
+    term iolist = term_list_prepend(b1, term_list_prepend(b2, term_nil(), &heap), &heap);
+    uint8_t key16[16] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    uint8_t iv12[12] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    term key_bin = term_from_literal_binary(key16, 16, &heap, glb);
+    term key_iolist = term_list_prepend(
+        term_from_literal_binary(key16, 8, &heap, glb),
+        term_list_prepend(term_from_literal_binary(key16 + 8, 8, &heap, glb), term_nil(), &heap),
+        &heap);
+    term iv16_bin = term_from_literal_binary(key16, 16, &heap, glb);
+    term iv12_bin = term_from_literal_binary(iv12, 12, &heap, glb);
+    term enc_pair = term_alloc_tuple(2, &heap);
+    term_put_tuple_element(
+        enc_pair, 0, globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) "encrypt", 7, true));
+    term_put_tuple_element(enc_pair, 1, TRUE_ATOM);
+    term opts = term_list_prepend(enc_pair, term_nil(), &heap);
+
+    term pre_state = term_invalid_term();
+    term pre_kp = term_invalid_term();
+    term pre_kp2 = term_invalid_term();
+    if (kind == 10 && hinit_nif) {
+        pre_state = hinit_nif->nif_ptr(ctx, 1, &sha256);
+    } else if ((kind == 11 || kind == 12) && gen_nif) {
+        term gargs[2] = { ecdh_a, p256_a };
+        pre_kp = gen_nif->nif_ptr(ctx, 2, gargs);
+        if (kind == 12) {
+            pre_kp2 = gen_nif->nif_ptr(ctx, 2, gargs);
+        }
+    }
+
+    if (kind == 0) {
+        (void) memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK);
+        size_t avail = context_avail_free_memory(ctx);
+        if (avail > 0) {
+            (void) memory_heap_alloc(&ctx->heap, avail);
+        }
+    }
+
+    context_clear_exception(ctx);
+    term ret = term_invalid_term();
+    avm_shim_set_malloc_fail_at(fail_at);
+    switch (kind) {
+        case 0: {
+            term argv[2] = { sha256, iolist };
+            ret = hash_nif ? hash_nif->nif_ptr(ctx, 2, argv) : term_invalid_term();
+            break;
+        }
+        case 1: {
+            term argv[1] = { sha256 };
+            ret = hinit_nif ? hinit_nif->nif_ptr(ctx, 1, argv) : term_invalid_term();
+            break;
+        }
+        case 2: {
+            term argv[5] = { aes_cbc, key_iolist, iv16_bin, iolist, opts };
+            ret = one5_nif ? one5_nif->nif_ptr(ctx, 5, argv) : term_invalid_term();
+            break;
+        }
+        case 3: {
+            term argv[5] = { sha256, iolist, iolist, term_from_int(2), term_from_int(32) };
+            ret = pbkdf2_nif ? pbkdf2_nif->nif_ptr(ctx, 5, argv) : term_invalid_term();
+            break;
+        }
+        case 4: {
+            term argv[3] = { hmac_a, sha256, key_iolist };
+            ret = minit_nif ? minit_nif->nif_ptr(ctx, 3, argv) : term_invalid_term();
+            break;
+        }
+        case 5: {
+            term argv[4] = { aes_cbc, key_bin, iv16_bin, opts };
+            ret = cinit_nif ? cinit_nif->nif_ptr(ctx, 4, argv) : term_invalid_term();
+            break;
+        }
+        case 6: {
+            term argv[7] = { aes_gcm, key_bin, iv12_bin, iolist, iolist, term_from_int(16), TRUE_ATOM };
+            ret = aead_nif ? aead_nif->nif_ptr(ctx, 7, argv) : term_invalid_term();
+            break;
+        }
+        case 7: {
+            term argv[2] = { ecdh_a, p256_a };
+            ret = gen_nif ? gen_nif->nif_ptr(ctx, 2, argv) : term_invalid_term();
+            break;
+        }
+        case 8: {
+            term argv[1] = { iolist };
+            ret = zlib_nif ? zlib_nif->nif_ptr(ctx, 1, argv) : term_invalid_term();
+            break;
+        }
+        case 9: {
+            term argv[4] = { cmac_a, aes_cbc, key_iolist, iolist };
+            ret = mac_nif ? mac_nif->nif_ptr(ctx, 4, argv) : term_invalid_term();
+            break;
+        }
+        case 10: {
+            term argv[2] = { pre_state, iolist };
+            ret = (hupd_nif && !term_is_invalid_term(pre_state)) ? hupd_nif->nif_ptr(ctx, 2, argv) : term_invalid_term();
+            break;
+        }
+        case 11: {
+            if (sign_nif && !term_is_invalid_term(pre_kp)) {
+                term kl = avm_shim_ecdsa_key_list(&heap, term_get_tuple_element(pre_kp, 1), p256_a);
+                term argv[4] = { ecdsa_a, sha256, iolist, kl };
+                ret = sign_nif->nif_ptr(ctx, 4, argv);
+            }
+            break;
+        }
+        case 12: {
+            if (comp_nif && !term_is_invalid_term(pre_kp) && !term_is_invalid_term(pre_kp2)) {
+                term argv[4] = { ecdh_a, term_get_tuple_element(pre_kp2, 0),
+                    term_get_tuple_element(pre_kp, 1), p256_a };
+                ret = comp_nif->nif_ptr(ctx, 4, argv);
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    avm_shim_clear_malloc_fail();
+
+    if (term_is_invalid_term(ret)) {
+        *saw_oom_out = (ctx->exception_class != 0 && ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+    } else {
+        *saw_ok_out = (ctx->exception_class == 0);
+    }
+    (void) pre_state;
+    (void) pre_kp;
+    (void) pre_kp2;
+    context_clean_registers(ctx, 0);
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    avm_shim_count_blocks(NULL);
+    *leaked_out = (block_count != 0);
+    return true;
 }
 
 // mode 0: external_term_to_binary (input = term desc)

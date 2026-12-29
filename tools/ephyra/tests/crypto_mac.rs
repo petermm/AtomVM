@@ -295,3 +295,21 @@ fn hmac_data_iolist_oom_propagates_out_of_memory() {
     }
     assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
 }
+
+#[test]
+fn cmac_oom_sweep() {
+    let mut saw_oom = false;
+    let mut saw_ok = false;
+    for fail_at in 1..=16 {
+        let mut oom = false;
+        let mut ok_res = false;
+        let mut leaked = false;
+        assert!(unsafe {
+            ffi::avm_shim_crypto_oom_sweep_run(9, fail_at, &mut oom, &mut ok_res, &mut leaked)
+        });
+        assert!(!leaked, "cmac leaked at fail_at={fail_at}");
+        saw_oom |= oom;
+        saw_ok |= ok_res;
+    }
+    assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
+}
