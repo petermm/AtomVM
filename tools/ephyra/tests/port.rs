@@ -399,3 +399,8 @@ fn reopen_slot_after_close() {
         Run { slot: 1 },
     ]);
 }
+
+#[test]
+fn port_open_and_drivers_oom_sweep() {
+    assert!(unsafe { ffi::avm_shim_port_oom_sweep_run() });
+}

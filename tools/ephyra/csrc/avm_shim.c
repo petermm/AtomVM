@@ -14633,8 +14633,8 @@ static bool avm_shim_bif_create_dist_connection(Context *ctx)
     return true;
 }
 
-static bool avm_shim_bif_step(
-    Context *ctx, const uint8_t **p, const uint8_t *end, struct AvmShimDescWriter *writer)
+static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *end,
+    struct AvmShimDescWriter *writer, bool *used_code_load)
 {
     GlobalContext *glb = ctx->global;
     uint8_t name_len;
@@ -14647,6 +14647,9 @@ static bool avm_shim_bif_step(
     memcpy(name, *p, name_len);
     name[name_len] = '\0';
     *p += name_len;
+    if (strcmp(name, "code:load_binary/3") == 0) {
+        *used_code_load = true;
+    }
     const struct ExportedFunction *func = bif_registry_get_handler(name);
     if (IS_NULL_PTR(func)) {
         const struct Nif *nif = nifs_get(name);
@@ -14898,7 +14901,7 @@ static bool avm_shim_bif_step(
     }
     // Other calls can allocate atoms, or a binary that is not on the heap
     bool leaked = block_count > 0
-        && (kind == 1 || strstr(name, "_existing_atom") || strncmp(name, "lists:", 6) == 0);
+        && (kind == 1 || kind == 2 || strstr(name, "_existing_atom") || strncmp(name, "lists:", 6) == 0);
     return avm_shim_desc_write_u8(writer, kind)
         && (kind != 1 || (avm_shim_bif_write_term(writer, context_exception_class(ctx), glb)
                              && avm_shim_bif_write_term(writer, ctx->x[2], glb)))
@@ -14934,11 +14937,24 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     const uint8_t *p = ops;
     const uint8_t *end = ops + ops_len;
     bool ok = true;
+    bool used_code_load = false;
     while (ok && p < end) {
-        ok = avm_shim_bif_step(ctx, &p, end, &writer);
+        ok = avm_shim_bif_step(ctx, &p, end, &writer, &used_code_load);
     }
     avm_shim_bif_dist_connection = NULL;
     context_destroy(ctx);
+#ifdef AVM_TASK_DRIVER_ENABLED
+    globalcontext_process_task_driver_queues(glb);
+#endif
+    if (!used_code_load
+        && list_is_empty(&glb->processes_table.head)
+        && glb->loaded_modules_count == 0
+        && list_is_empty(&glb->avmpack_data.head)
+        && list_is_empty(&glb->dist_connections.head)
+        && !list_is_empty(&glb->refc_binaries.head)) {
+        fprintf(stderr, "avm_shim_bif_run: leftover refc_binaries after context_destroy\n");
+        ok = false;
+    }
     globalcontext_destroy(glb);
     *out_len = writer.pos;
     return ok;
@@ -17287,6 +17303,229 @@ bool avm_shim_resources_extra_fuzz_run(const uint8_t *ops, size_t ops_len, uint8
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// Runs a BIF stream like avm_shim_bif_run, then inspects any spawned child
+// process (pid >= 2) for min_heap_size, link symmetry, monitor symmetry, and
+// caller active_alias_count.
+bool avm_shim_spawn_inspect_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    dlopen("./avm_ephyra_missing_port_driver.so", RTLD_NOW);
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    glb->ref_ticks = ref_ticks;
+    globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang"));
+    globalcontext_make_atom(glb, ATOM_STR("\x5", "apply"));
+    avm_shim_bif_dist_connection = NULL;
+    ctx->heap_growth_strategy = MinimumHeapGrowth;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    bool used_code_load = false;
+    while (ok && p < end) {
+        ok = avm_shim_bif_step(ctx, &p, end, &writer, &used_code_load);
+    }
+    // Inspect all spawned child processes (pid > ctx->process_id).
+    uint8_t child_count = 0;
+    struct ListHead *item;
+    struct ListHead *procs = synclist_rdlock(&glb->processes_table);
+    LIST_FOR_EACH (item, procs) {
+        Context *c = GET_LIST_ENTRY(item, Context, processes_table_head);
+        if (c != ctx) {
+            child_count++;
+        }
+    }
+    ok = ok && avm_shim_desc_write_u8(&writer, child_count);
+    LIST_FOR_EACH (item, procs) {
+        Context *c = GET_LIST_ENTRY(item, Context, processes_table_head);
+        if (c == ctx) {
+            continue;
+        }
+        bool caller_linked = false;
+        bool child_linked = false;
+        bool caller_monitors = false;
+        bool child_monitored_by = false;
+        struct ListHead *mitem;
+        LIST_FOR_EACH (mitem, &ctx->monitors_head) {
+            struct Monitor *m = GET_LIST_ENTRY(mitem, struct Monitor, monitor_list_head);
+            if (m->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
+                struct LinkLocalMonitor *lm = CONTAINER_OF(m, struct LinkLocalMonitor, monitor);
+                if (term_to_local_process_id(lm->link_local_process_id) == c->process_id) {
+                    caller_linked = true;
+                }
+            } else if (m->monitor_type == CONTEXT_MONITOR_MONITORING_LOCAL) {
+                struct MonitorLocalMonitor *mm = CONTAINER_OF(m, struct MonitorLocalMonitor, monitor);
+                if (term_to_local_process_id(mm->monitor_obj) == c->process_id) {
+                    caller_monitors = true;
+                }
+            } else if (m->monitor_type == CONTEXT_MONITOR_MONITORING_LOCAL_REGISTEREDNAME) {
+                struct MonitorLocalRegisteredNameMonitor *rm
+                    = CONTAINER_OF(m, struct MonitorLocalRegisteredNameMonitor, monitor);
+                if (rm->monitor_process_id == c->process_id) {
+                    caller_monitors = true;
+                }
+            }
+        }
+        LIST_FOR_EACH (mitem, &c->monitors_head) {
+            struct Monitor *m = GET_LIST_ENTRY(mitem, struct Monitor, monitor_list_head);
+            if (m->monitor_type == CONTEXT_MONITOR_LINK_LOCAL) {
+                struct LinkLocalMonitor *lm = CONTAINER_OF(m, struct LinkLocalMonitor, monitor);
+                if (term_to_local_process_id(lm->link_local_process_id) == ctx->process_id) {
+                    child_linked = true;
+                }
+            } else if (m->monitor_type == CONTEXT_MONITOR_MONITORED_LOCAL
+                || m->monitor_type == CONTEXT_MONITOR_MONITORED_LOCAL_ALIAS) {
+                struct MonitorLocalMonitor *mm = CONTAINER_OF(m, struct MonitorLocalMonitor, monitor);
+                if (term_to_local_process_id(mm->monitor_obj) == ctx->process_id) {
+                    child_monitored_by = true;
+                }
+            }
+        }
+        ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) c->process_id)
+            && avm_shim_desc_write_u8(&writer, c->has_min_heap_size ? 1 : 0)
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) c->min_heap_size)
+            && avm_shim_desc_write_u8(&writer, caller_linked ? 1 : 0)
+            && avm_shim_desc_write_u8(&writer, child_linked ? 1 : 0)
+            && avm_shim_desc_write_u8(&writer, caller_monitors ? 1 : 0)
+            && avm_shim_desc_write_u8(&writer, child_monitored_by ? 1 : 0);
+    }
+    synclist_unlock(&glb->processes_table);
+    ok = ok && avm_shim_desc_write_u8(&writer, (uint8_t) ctx->active_alias_count);
+    avm_shim_bif_dist_connection = NULL;
+    context_destroy(ctx);
+#ifdef AVM_TASK_DRIVER_ENABLED
+    globalcontext_process_task_driver_queues(glb);
+#endif
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+bool avm_shim_port_oom_sweep_run(void)
+{
+    const char *drivers[2] = { "echo", "console" };
+    bool ok = true;
+    for (int d = 0; ok && d < 2; d++) {
+        bool saw_fail = false;
+        bool saw_ok = false;
+        for (int fail_at = 1; fail_at <= 12 && !saw_ok; fail_at++) {
+            int block_count = 0;
+            avm_shim_count_blocks(&block_count);
+            GlobalContext *glb = globalcontext_new();
+            Context *main_ctx = glb ? context_new(glb) : NULL;
+            const struct Nif *open_port = nifs_get("erlang:open_port/2");
+            if (glb && main_ctx && open_port
+                && memory_ensure_free(main_ctx, 32) == MEMORY_GC_OK) {
+                term spawn_atom = globalcontext_make_atom(glb, ATOM_STR("\x5", "spawn"));
+                term name = term_from_literal_binary(
+                    drivers[d], strlen(drivers[d]), &main_ctx->heap, glb);
+                term pname = avm_shim_port_tuple(
+                    &main_ctx->heap, 2, (const term[]) { spawn_atom, name });
+                main_ctx->x[0] = pname;
+                main_ctx->x[1] = term_nil();
+                context_clear_exception(main_ctx);
+                avm_shim_set_malloc_fail_at(fail_at);
+                term result = open_port->nif_ptr(main_ctx, 2, main_ctx->x);
+                avm_shim_clear_malloc_fail();
+                context_clean_registers(main_ctx, 0);
+                if (term_is_local_port(result)) {
+                    saw_ok = true;
+                } else {
+                    saw_fail = true;
+                }
+            } else {
+                ok = false;
+            }
+            if (main_ctx) {
+                context_destroy(main_ctx);
+            }
+            if (glb) {
+                globalcontext_destroy(glb);
+            }
+            avm_shim_count_blocks(NULL);
+            ok = ok && block_count == 0;
+        }
+        ok = ok && saw_fail && saw_ok;
+    }
+
+    // OOM sweep on echo driver send+handle and console driver send+handle.
+    for (int d = 0; ok && d < 2; d++) {
+        for (int fail_at = 1; ok && fail_at <= 8; fail_at++) {
+            int block_count = 0;
+            avm_shim_count_blocks(&block_count);
+            GlobalContext *glb = globalcontext_new();
+            Context *main_ctx = glb ? context_new(glb) : NULL;
+            const struct Nif *open_port = nifs_get("erlang:open_port/2");
+            if (glb && main_ctx && open_port
+                && memory_ensure_free(main_ctx, 64) == MEMORY_GC_OK) {
+                term spawn_atom = globalcontext_make_atom(glb, ATOM_STR("\x5", "spawn"));
+                term name = term_from_literal_binary(
+                    drivers[d], strlen(drivers[d]), &main_ctx->heap, glb);
+                term pname = avm_shim_port_tuple(
+                    &main_ctx->heap, 2, (const term[]) { spawn_atom, name });
+                main_ctx->x[0] = pname;
+                main_ctx->x[1] = term_nil();
+                context_clear_exception(main_ctx);
+                term port_term = open_port->nif_ptr(main_ctx, 2, main_ctx->x);
+                context_clean_registers(main_ctx, 0);
+                if (term_is_local_port(port_term)) {
+                    int32_t pid = term_to_local_process_id(port_term);
+                    term msg;
+                    if (d == 0) {
+                        msg = avm_shim_port_tuple(&main_ctx->heap, 3,
+                            (const term[]) {
+                                term_from_local_process_id(main_ctx->process_id),
+                                term_from_ref_ticks(1, &main_ctx->heap),
+                                term_from_int(7),
+                            });
+                    } else {
+                        term from = avm_shim_port_tuple(&main_ctx->heap, 2,
+                            (const term[]) {
+                                term_from_local_process_id(main_ctx->process_id),
+                                term_from_ref_ticks(2, &main_ctx->heap),
+                            });
+                        msg = avm_shim_port_tuple(&main_ctx->heap, 3,
+                            (const term[]) { CALL_ATOM, from, FLUSH_ATOM });
+                    }
+                    avm_shim_set_malloc_fail_at(fail_at);
+                    globalcontext_send_message(glb, pid, msg);
+                    Context *port = globalcontext_get_process_lock(glb, pid);
+                    if (port) {
+                        globalcontext_get_process_unlock(glb, port);
+                        if (mailbox_process_outer_list_native(&port->mailbox) == NULL
+                            && mailbox_has_next(&port->mailbox)) {
+                            (void) port->native_handler(port);
+                        }
+                    }
+                    avm_shim_clear_malloc_fail();
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+            if (main_ctx) {
+                context_destroy(main_ctx);
+            }
+            if (glb) {
+                globalcontext_destroy(glb);
+            }
+            avm_shim_count_blocks(NULL);
+            ok = ok && block_count == 0;
+        }
     }
     return ok;
 }

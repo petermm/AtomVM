@@ -606,8 +606,28 @@ fn spawn_monitor_out_of_memory_when_heap_cannot_grow() {
     );
     call.deny_growth = true;
     calls.push(call);
+    calls.push(BifCall::new(
+        "erlang:process_info/2",
+        vec![BifArg::Term(CompareTerm::Pid(1)), BifArg::atom(b"links")],
+    ));
+    calls.push(BifCall::new(
+        "erlang:process_info/2",
+        vec![BifArg::Term(CompareTerm::Pid(1)), BifArg::atom(b"monitored_by")],
+    ));
     let results = run(&BifCase { ref_ticks: 0, calls });
-    let result = results.last().unwrap();
+    assert!(!results[0].leaked);
+    assert!(!results[1].leaked);
+    match &results[0].outcome {
+        Outcome::Value(val) => assert_eq!(val, &atom("ok")),
+        other => panic!("expected ok from add_avm_pack_binary, got {other:?}"),
+    }
+    match &results[1].outcome {
+        Outcome::Value(val) => {
+            assert_eq!(val, &CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")]))
+        }
+        other => panic!("expected loaded module from ensure_loaded, got {other:?}"),
+    }
+    let result = &results[2];
     assert!(!result.leaked);
     match &result.outcome {
         Outcome::Raise { class, reason } => {
@@ -621,6 +641,20 @@ fn spawn_monitor_out_of_memory_when_heap_cannot_grow() {
             );
         }
         other => panic!("expected out_of_memory, got {other:?}"),
+    }
+    assert!(!results[3].leaked);
+    match &results[3].outcome {
+        Outcome::Value(val) => {
+            assert_eq!(val, &CompareTerm::Tuple(vec![atom("links"), CompareTerm::Nil]))
+        }
+        other => panic!("expected links info, got {other:?}"),
+    }
+    assert!(!results[4].leaked);
+    match &results[4].outcome {
+        Outcome::Value(val) => {
+            assert_eq!(val, &CompareTerm::Tuple(vec![atom("monitored_by"), CompareTerm::Nil]))
+        }
+        other => panic!("expected monitored_by info, got {other:?}"),
     }
 }
 
@@ -879,4 +913,208 @@ fn spawn_opt_oom_matches_model(case: SpawnOomCase) {
         case.min_heap_size,
         case.fail_at,
     );
+}
+
+#[ephyra::test(gen = spawn_cases())]
+fn spawn_opt_sets_child_links_monitors_and_heap(case: BifCase) {
+    // Only inspect cases that do a single successful spawn_opt call with known options.
+    let ops = encode_bif_calls(&case);
+    let mut out = vec![0u8; 1 << 18];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_spawn_inspect_run(
+            ops.as_ptr(),
+            ops.len(),
+            case.ref_ticks,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "spawn_inspect shim failed for case={case:?}");
+    let mut rest = &out[..out_len];
+    let mut take = |len: usize| {
+        let (taken, after) = rest.split_at(len);
+        rest = after;
+        taken.to_vec()
+    };
+    let take_term = |take: &mut dyn FnMut(usize) -> Vec<u8>| {
+        let len = take(2);
+        let len = u16::from_le_bytes([len[0], len[1]]) as usize;
+        let bytes = take(len);
+        parse_compare_desc_prefix(&bytes)
+            .expect("invalid descriptor")
+            .0
+    };
+    let mut state = State::new(case.ref_ticks);
+    let mut expected_children: Vec<(bool, bool, bool)> = Vec::new(); // (link, monitor, has_min_heap)
+    for call in &case.calls {
+        let _outcome = match take(1)[0] {
+            0 => Outcome::Value(take_term(&mut take)),
+            1 => Outcome::Raise {
+                class: take_term(&mut take),
+                reason: {
+                    let _stack = take_term(&mut take);
+                    take_term(&mut take)
+                },
+            },
+            2 => Outcome::Fail,
+            _ => Outcome::FailAndRaise,
+        };
+        let _leaked = take(1)[0];
+        let _args = take_term(&mut take);
+        state.prepare(call);
+        let exp = state.model(call);
+        if exp.is_ok() && matches!(call.name.as_str(), "erlang:spawn_opt/2" | "erlang:spawn_opt/4") {
+            let opt_idx = if call.name == "erlang:spawn_opt/2" { 1 } else { 3 };
+            if let Some(BifArg::Term(opts_term)) = call.args.get(opt_idx) {
+                if let Ok(opts) = spawn_options(opts_term) {
+                    if let Ok(CompareTerm::Pid(_)) | Ok(CompareTerm::Tuple(_)) = exp {
+                        let opt_items = proper_list(opts_term).unwrap_or_default();
+                        let link = opt_items.iter().any(|item| *item == atom("link"));
+                        let min_heap = opt_items.iter().any(|item| {
+                            matches!(item, CompareTerm::Tuple(p) if p.len() == 2 && p[0] == atom("min_heap_size"))
+                        });
+                        expected_children.push((link, opts.monitor, min_heap));
+                    }
+                }
+            }
+        }
+    }
+    let child_count = take(1)[0] as usize;
+    assert_eq!(child_count, expected_children.len(), "child_count mismatch for case={case:?}");
+    for (ci, &(exp_link, exp_mon, exp_min_heap)) in expected_children.iter().enumerate() {
+        let _pid = u64::from_le_bytes(take(8).try_into().unwrap());
+        let has_min_heap = take(1)[0] != 0;
+        let _min_heap_size = u64::from_le_bytes(take(8).try_into().unwrap());
+        let caller_linked = take(1)[0] != 0;
+        let child_linked = take(1)[0] != 0;
+        let caller_monitors = take(1)[0] != 0;
+        let child_monitored_by = take(1)[0] != 0;
+        assert_eq!(caller_linked, exp_link, "child={ci} caller_linked case={case:?}");
+        assert_eq!(child_linked, exp_link, "child={ci} child_linked case={case:?}");
+        assert_eq!(caller_monitors, exp_mon, "child={ci} caller_monitors case={case:?}");
+        assert_eq!(child_monitored_by, exp_mon, "child={ci} child_monitored_by case={case:?}");
+        if exp_min_heap {
+            assert!(has_min_heap, "child={ci} expected min_heap_size set");
+        }
+    }
+    let _alias_count = take(1)[0];
+    assert!(rest.is_empty(), "trailing bytes in spawn_inspect output");
+}
+
+#[ephyra::test(gen = atomvm_ephyra::spawn4_oom_cases())]
+fn spawn_opt4_oom_matches_model(case: atomvm_ephyra::Spawn4OomCase) {
+    let mut opts = Vec::new();
+    if case.link {
+        opts.push(atom("link"));
+    }
+    if case.monitor_alias {
+        opts.push(tuple(vec![
+            atom("monitor"),
+            list(vec![tuple(vec![atom("alias"), atom("reply_demonitor")])]),
+        ]));
+    } else if case.monitor {
+        opts.push(atom("monitor"));
+    }
+    if case.min_heap_size > 0 {
+        opts.push(tuple(vec![
+            atom("min_heap_size"),
+            CompareTerm::Int(case.min_heap_size as i64),
+        ]));
+    }
+    if case.remote_monitor {
+        opts.push(tuple(vec![
+            atom("request"),
+            tuple(vec![
+                CompareTerm::DistHandle,
+                CompareTerm::ExternalRef,
+                CompareTerm::ExternalPid,
+                CompareTerm::Pid(1),
+                list(vec![atom("monitor")]),
+            ]),
+        ]));
+    }
+    let opts_term = if opts.is_empty() {
+        CompareTerm::Nil
+    } else {
+        list(opts)
+    };
+    let bin = if case.arg_has_refc {
+        CompareTerm::Binary(vec![0x5Au8; 72])
+    } else {
+        CompareTerm::Binary(vec![1, 2, 3, 4])
+    };
+    let args_term = list(vec![tuple(vec![CompareTerm::Int(7), bin])]);
+    let mut calls = vec![
+        BifCall::new(
+            "atomvm:add_avm_pack_binary/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(nif_probe_pack(false))),
+                BifArg::Term(CompareTerm::Nil),
+            ],
+        ),
+        BifCall::new(
+            "code:ensure_loaded/1",
+            vec![BifArg::atom(b"ephyra_probe")],
+        ),
+    ];
+    let mut spawn_call = BifCall::new(
+        "erlang:spawn_opt/4",
+        vec![
+            BifArg::atom(b"ephyra_probe"),
+            BifArg::atom(b"probe"),
+            BifArg::Term(args_term),
+            BifArg::Term(opts_term),
+        ],
+    );
+    spawn_call.malloc_fail_at = case.fail_at;
+    calls.push(spawn_call);
+    calls.push(BifCall::new(
+        "erlang:process_info/2",
+        vec![
+            BifArg::Term(CompareTerm::Pid(1)),
+            BifArg::Term(list(vec![atom("links")])),
+        ],
+    ));
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert!(
+        results.iter().all(|r| !r.leaked),
+        "spawn_opt/4 leaked memory for case={case:?}"
+    );
+    let empty_links = list(vec![tuple(vec![atom("links"), CompareTerm::Nil])]);
+    match &results[2].outcome {
+        Outcome::Raise { class, reason } => {
+            assert!(
+                exact_equal(class, &atom("error")) && exact_equal(reason, &atom("out_of_memory")),
+                "unexpected raise {class:?}:{reason:?} case={case:?}"
+            );
+            assert!(
+                matches!(&results[3].outcome, Outcome::Value(v) if exact_equal(v, &empty_links)),
+                "expected links rolled back on OOM for case={case:?}, got {:?}",
+                results[3].outcome
+            );
+        }
+        Outcome::Value(v) => {
+            if case.monitor {
+                assert!(
+                    matches!(v, CompareTerm::Tuple(p) if p.len() == 2 && matches!(p[0], CompareTerm::Pid(2)) && matches!(p[1], CompareTerm::Ref(_))),
+                    "expected {{Pid, Ref}}, got {v:?}"
+                );
+            } else {
+                assert!(exact_equal(v, &CompareTerm::Pid(2)), "expected Pid(2), got {v:?}");
+            }
+            let exp_links = if case.link {
+                list(vec![tuple(vec![atom("links"), list(vec![CompareTerm::Pid(2)])])])
+            } else {
+                empty_links
+            };
+            assert!(
+                matches!(&results[3].outcome, Outcome::Value(lv) if exact_equal(lv, &exp_links)),
+                "links mismatch after spawn_opt/4 success: {:?} vs {exp_links:?}",
+                results[3].outcome
+            );
+        }
+        other => panic!("unexpected outcome {other:?} for case={case:?}"),
+    }
 }

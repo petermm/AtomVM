@@ -1059,6 +1059,15 @@ pub mod ffi {
             on_id: i64,
             insert_id: u32,
         );
+        pub fn avm_shim_spawn_inspect_run(
+            ops: *const u8,
+            ops_len: usize,
+            ref_ticks: u64,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_port_oom_sweep_run() -> bool;
         pub fn avm_shim_atom_table_count(table: *mut core::ffi::c_void) -> usize;
         pub fn avm_shim_atom_table_ensure_atom(
             table: *mut core::ffi::c_void,
@@ -22370,6 +22379,80 @@ pub fn resources_extra_cases() -> impl Gen<Value = ResourcesExtraCase> {
         ResourcesExtraCase { ops }
     })
     .with_shrink(shrink_resources_extra_case)
+}
+
+// --- spawn4_oom_cases ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spawn4OomCase {
+    pub link: bool,
+    pub monitor: bool,
+    pub monitor_alias: bool,
+    pub remote_monitor: bool,
+    pub min_heap_size: u16,
+    pub arg_has_refc: bool,
+    pub fail_at: u16,
+}
+
+#[cfg(test)]
+fn spawn4_oom_support(case: &Spawn4OomCase) -> bool {
+    !(case.monitor_alias && !case.monitor)
+        && case.min_heap_size <= 128
+        && case.fail_at >= 1
+        && case.fail_at <= 24
+}
+
+#[cfg(test)]
+fn spawn4_oom_metrics(case: &Spawn4OomCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("fail_at", case.fail_at as f64),
+        ("refc", usize::from(case.arg_has_refc) as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_spawn4_oom_case(case: &Spawn4OomCase) -> Vec<Spawn4OomCase> {
+    let mut out = Vec::new();
+    if case.fail_at > 1 {
+        out.push(Spawn4OomCase {
+            fail_at: case.fail_at - 1,
+            ..*case
+        });
+    }
+    if case.remote_monitor {
+        out.push(Spawn4OomCase {
+            remote_monitor: false,
+            ..*case
+        });
+    }
+    if case.arg_has_refc {
+        out.push(Spawn4OomCase {
+            arg_has_refc: false,
+            ..*case
+        });
+    }
+    out
+}
+
+#[ephyra::generator(spawn4_oom_support, metrics = spawn4_oom_metrics)]
+pub fn spawn4_oom_cases() -> impl Gen<Value = Spawn4OomCase> {
+    (|g: &mut Source| {
+        let monitor = g.bool_with(0.5);
+        Spawn4OomCase {
+            link: g.bool_with(0.5),
+            monitor,
+            monitor_alias: monitor && g.bool_with(0.4),
+            remote_monitor: g.bool_with(0.4),
+            min_heap_size: match g.index(3) {
+                0 => 0,
+                1 => 32,
+                _ => 64,
+            },
+            arg_has_refc: g.bool_with(0.5),
+            fail_at: g.int(1u16..=20),
+        }
+    })
+    .with_shrink(shrink_spawn4_oom_case)
 }
 
 // --- Phase 4C-1: hash_equals, strong_rand_bytes, ML-KEM-768 ---
