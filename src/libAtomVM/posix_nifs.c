@@ -1476,6 +1476,11 @@ static term nif_atomvm_posix_readdir(Context *ctx, int argc, term argv[])
     }
 
     size_t name_len = strlen(dir_result->d_name);
+    term dirent_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "dirent"));
+    if (UNLIKELY(term_is_invalid_term(dirent_atom))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+
     if (UNLIKELY(
             memory_ensure_free_opt(ctx,
                 BOXED_INT64_SIZE + term_binary_heap_size(name_len) + TUPLE_SIZE(3) + TUPLE_SIZE(2),
@@ -1487,9 +1492,10 @@ static term nif_atomvm_posix_readdir(Context *ctx, int argc, term argv[])
     term ino_no = to_boxed_safe(dir_result->d_ino, ctx);
 
     term name_term = term_create_uninitialized_binary(name_len, &ctx->heap, glb);
+    if (UNLIKELY(term_is_invalid_term(name_term))) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
     memcpy((void *) term_binary_data(name_term), dir_result->d_name, name_len);
-
-    term dirent_atom = globalcontext_make_atom(glb, ATOM_STR("\x6", "dirent"));
 
     // {dirent, Inode, Name}
     term dirent_term = term_alloc_tuple(3, &ctx->heap);
@@ -1663,19 +1669,25 @@ static term nif_atomvm_posix_tcgetattr(Context *ctx, int argc, term argv[])
         return errno_to_error_tuple_maybe_gc(ctx);
     }
 
-    // Map with 6 keys: ispeed, ospeed, iflag, oflag, cflag, lflag
-    if (UNLIKELY(memory_ensure_free_opt(ctx, TUPLE_SIZE(2) + TERM_MAP_SIZE(6), MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-
     term keys[6];
-    term values[6];
     keys[0] = globalcontext_make_atom(glb, ATOM_STR("\x5", "cflag"));
     keys[1] = globalcontext_make_atom(glb, ATOM_STR("\x5", "iflag"));
     keys[2] = globalcontext_make_atom(glb, ATOM_STR("\x6", "ispeed"));
     keys[3] = globalcontext_make_atom(glb, ATOM_STR("\x5", "lflag"));
     keys[4] = globalcontext_make_atom(glb, ATOM_STR("\x5", "oflag"));
     keys[5] = globalcontext_make_atom(glb, ATOM_STR("\x6", "ospeed"));
+    for (int i = 0; i < 6; i++) {
+        if (UNLIKELY(term_is_invalid_term(keys[i]))) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
+    }
+
+    // Map with 6 keys: ispeed, ospeed, iflag, oflag, cflag, lflag
+    if (UNLIKELY(memory_ensure_free_opt(ctx, TUPLE_SIZE(2) + TERM_MAP_SIZE(6), MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+
+    term values[6];
     values[0] = term_from_int(tio.c_cflag);
     values[1] = term_from_int(tio.c_iflag);
     values[2] = term_from_int(baud_to_int(cfgetispeed(&tio)));
