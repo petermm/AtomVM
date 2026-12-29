@@ -524,7 +524,7 @@ fn main() {
     }
     let features = probe.expand();
     let features = String::from_utf8_lossy(&features);
-    for feature in ["has_ecdsa", "has_x448", "has_mlkem768"] {
+    for feature in ["has_ecdsa", "has_x448", "has_mlkem768", "mbedtls_v2"] {
         println!("cargo:rustc-check-cfg=cfg({feature})");
         if features.lines().any(|line| line.trim() == feature) {
             println!("cargo:rustc-cfg={feature}");

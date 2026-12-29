@@ -511,12 +511,10 @@ fn expected(op: &CryptoAeadOp) -> ExpectedAead {
         AeadFamily::Ccm => (7..=13).contains(&iv.len()),
         AeadFamily::ChaCha => iv.len() == 12,
     };
-    // Match MbedTLS PSA error codes for ChaCha20-Poly1305:
-    // nonce length 8 or 12 passes MbedTLS nonce-length validation and then
-    // returns NOT_SUPPORTED for unsupported nonce=8 or shortened tag != 16;
-    // any other nonce length returns INVALID_ARGUMENT.
+    // Mbed TLS 2.28 rejects shortened ChaCha tags before checking nonce length.
+    // 3.x validates the nonce first. Both reject the 8-byte nonce as unsupported.
     if family == AeadFamily::ChaCha {
-        if iv.len() != 8 && iv.len() != 12 {
+        if iv.len() != 8 && !nonce_ok && !(cfg!(mbedtls_v2) && requested_tag_len != 16) {
             return ExpectedAead::Error3Tuple("Invalid argument");
         }
         if !nonce_ok || requested_tag_len != 16 {

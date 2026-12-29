@@ -610,7 +610,9 @@ fn ssl_state_machine_matches_model(case: SslStateCase) {
                     [ssl_arg, conf_arg].into_iter(),
                     &mut ops,
                 );
-                if has_ssl && !has_setup && *valid && has_conf && conf_has_rng && conf_defaults {
+                // Mbed TLS 2.28 accepts a freshly initialized config at setup.
+                let config_ready = cfg!(mbedtls_v2) || (conf_has_rng && conf_defaults);
+                if has_ssl && !has_setup && *valid && has_conf && config_ready {
                     has_setup = true;
                     expected.push(Outcome::Value(atom("ok")));
                 } else {
