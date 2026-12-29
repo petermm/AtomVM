@@ -193,6 +193,12 @@ fn model_format_bytes(term: &CompareTerm, ephyra_idx: u32) -> Vec<u8> {
         CompareTerm::Ref(ticks) => {
             format!("#Ref<0.{}.{}>", ticks >> 32, *ticks as u32).into_bytes()
         }
+        CompareTerm::BigInt { neg, digits } => atomvm_ephyra::big::Big {
+            neg: *neg,
+            mag: digits.clone(),
+        }
+        .to_string_in_base(10)
+        .into_bytes(),
         CompareTerm::Fun(arity) => format!("fun erlang:self/{arity}").into_bytes(),
         CompareTerm::ExternalPid => format!("<{ephyra_idx}.77.1>").into_bytes(),
         CompareTerm::ExternalRef => format!("#Ref<{ephyra_idx}.3.2.1>").into_bytes(),

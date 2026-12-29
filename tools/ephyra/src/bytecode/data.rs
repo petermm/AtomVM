@@ -179,7 +179,8 @@ pub fn encode_etf(term: &CompareTerm, out: &mut Vec<u8>) {
                 encode_etf(value, out);
             }
         }
-        CompareTerm::Ref(_)
+        CompareTerm::BigInt { .. }
+        | CompareTerm::Ref(_)
         | CompareTerm::Fun(_)
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_)

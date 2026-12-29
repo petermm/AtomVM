@@ -61,6 +61,9 @@ fn estimate_model(term: &CompareTerm) -> u64 {
                 2
             }
         }
+        CompareTerm::BigInt { digits, .. } => {
+            atomvm_ephyra::compare_bigint_heap_words(digits.len(), std::mem::size_of::<usize>())
+        }
         CompareTerm::Float(_) => 2,
         CompareTerm::Ref(_) => 2,
         CompareTerm::Fun(_) => 4,

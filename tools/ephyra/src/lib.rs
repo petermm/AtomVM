@@ -7,7 +7,7 @@
 //! Keep all generators in this crate, marked with `#[ephyra::generator]`, so
 //! `ephyra check` can verify their support, shrinkers and mutators.
 
-use big::Big;
+use big::{Big, normalize};
 use ephyra::{Gen, GenExt, Source};
 
 pub mod bif_fuzz;
@@ -747,8 +747,8 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
-        pub fn avm_shim_term_inline_helpers_run() -> bool;
-        pub fn avm_shim_header_inline_extra_run() -> bool;
+        pub fn avm_shim_term_inline_helpers_run() -> u32;
+        pub fn avm_shim_header_inline_extra_run() -> u32;
         pub fn avm_shim_interop_direct_run() -> bool;
         pub fn avm_shim_context_dump_run(
             beam: *const u8,
@@ -803,6 +803,7 @@ pub mod ffi {
             init_len: usize,
         ) -> bool;
         pub fn avm_shim_scheduler_extra_run() -> bool;
+        pub fn avm_shim_term_query_catch_label_check() -> bool;
         pub fn avm_shim_term_query_run(
             ops: *const u8,
             ops_len: usize,
@@ -2979,6 +2980,8 @@ const COMPARE_DESC_EXTERNAL_REF: u8 = 15;
 pub enum CompareTerm {
     Nil,
     Int(i64),
+    /// Multi-limb integer outside `i64` range (normalized, `1..=8` limbs).
+    BigInt { neg: bool, digits: Vec<u32> },
     Float(u64),
     Atom(Vec<u8>),
     Ref(u64),
@@ -3002,7 +3005,7 @@ pub enum CompareTerm {
 impl CompareTerm {
     fn type_rank(&self) -> u8 {
         match self {
-            CompareTerm::Int(_) => 1,
+            CompareTerm::Int(_) | CompareTerm::BigInt { .. } => 1,
             CompareTerm::Float(_) => 2,
             CompareTerm::Atom(_) => 3,
             CompareTerm::Ref(_) | CompareTerm::ExternalRef => 4,
@@ -3019,7 +3022,32 @@ impl CompareTerm {
     }
 
     fn is_numeric(&self) -> bool {
-        matches!(self, CompareTerm::Int(_) | CompareTerm::Float(_))
+        matches!(
+            self,
+            CompareTerm::Int(_) | CompareTerm::BigInt { .. } | CompareTerm::Float(_)
+        )
+    }
+}
+
+pub fn compare_bigint_heap_words(digits_len: usize, term_bytes: usize) -> u64 {
+    let bytes = digits_len * 4;
+    let rounded = (bytes + 7) & !7;
+    let mut data_size = rounded / term_bytes;
+    let int64_terms = 8 / term_bytes;
+    if data_size == int64_terms {
+        data_size += 1;
+    }
+    1 + data_size as u64
+}
+
+fn compare_term_to_big(term: &CompareTerm) -> Big {
+    match term {
+        CompareTerm::Int(v) => Big::from_i128(*v as i128),
+        CompareTerm::BigInt { neg, digits } => Big {
+            neg: *neg,
+            mag: normalize(digits.clone()),
+        },
+        _ => unreachable!("not an integer"),
     }
 }
 
@@ -3033,10 +3061,6 @@ fn compare_float_bits(a: u64, b: u64, exact: bool) -> std::cmp::Ordering {
     } else {
         a.partial_cmp(&b).unwrap()
     }
-}
-
-fn compare_int_with_float(a: i64, b: u64) -> std::cmp::Ordering {
-    Big::from_i128(a as i128).cmp_f64(f64::from_bits(b))
 }
 
 fn compare_bits(a: &[u8], a_bits: usize, b: &[u8], b_bits: usize) -> std::cmp::Ordering {
@@ -3123,11 +3147,25 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
             (CompareTerm::Float(a), CompareTerm::Float(b)) => {
                 return compare_float_bits(*a, *b, exact)
             }
-            (CompareTerm::Int(a), CompareTerm::Float(b)) if !exact => {
-                return compare_int_with_float(*a, *b)
+            (
+                a_int @ (CompareTerm::Int(_) | CompareTerm::BigInt { .. }),
+                b_int @ (CompareTerm::Int(_) | CompareTerm::BigInt { .. }),
+            ) => {
+                return compare_term_to_big(a_int)
+                    .cmp_signed(&compare_term_to_big(b_int))
+                    .cmp(&0);
             }
-            (CompareTerm::Float(a), CompareTerm::Int(b)) if !exact => {
-                return compare_int_with_float(*b, *a).reverse()
+            (a_int @ (CompareTerm::Int(_) | CompareTerm::BigInt { .. }), CompareTerm::Float(b))
+                if !exact =>
+            {
+                return compare_term_to_big(a_int).cmp_f64(f64::from_bits(*b));
+            }
+            (CompareTerm::Float(a), b_int @ (CompareTerm::Int(_) | CompareTerm::BigInt { .. }))
+                if !exact =>
+            {
+                return compare_term_to_big(b_int)
+                    .cmp_f64(f64::from_bits(*a))
+                    .reverse();
             }
             _ => {}
         }
@@ -3229,6 +3267,34 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
     match tag {
         EXT_DESC_NIL => Some(CompareTerm::Nil),
         EXT_DESC_INT => Some(CompareTerm::Int(read_compare_u64(bytes, pos)? as i64)),
+        EXT_DESC_BIGINT => {
+            let len = *bytes.get(*pos)? as usize;
+            let sign = *bytes.get(*pos + 1)?;
+            *pos += 2;
+            if len == 0 || len > 32 || sign > 1 {
+                return None;
+            }
+            let raw = bytes.get(*pos..*pos + len)?;
+            *pos += len;
+            let mut digits = vec![0u32; (len + 3) / 4];
+            for (i, &b) in raw.iter().enumerate() {
+                digits[i / 4] |= (b as u32) << (8 * (i % 4));
+            }
+            let digits = normalize(digits);
+            if digits.is_empty() || digits.len() > INTN_MAX_IN_LEN {
+                return None;
+            }
+            let neg = sign != 0;
+            let big = Big {
+                neg,
+                mag: digits.clone(),
+            };
+            if let Some(i) = big.to_i64() {
+                Some(CompareTerm::Int(i))
+            } else {
+                Some(CompareTerm::BigInt { neg, digits })
+            }
+        }
         EXT_DESC_FLOAT => {
             let bits = read_compare_u64(bytes, pos)?;
             if !f64::from_bits(bits).is_finite() {
@@ -3536,6 +3602,20 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
             out.push(EXT_DESC_INT);
             out.extend_from_slice(&value.to_le_bytes());
         }
+        CompareTerm::BigInt { neg, digits } => {
+            let mut bytes = Vec::with_capacity(digits.len() * 4);
+            for &d in digits {
+                bytes.extend_from_slice(&d.to_le_bytes());
+            }
+            while bytes.len() > 1 && bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            debug_assert!(!bytes.is_empty() && bytes.len() <= 32);
+            out.push(EXT_DESC_BIGINT);
+            out.push(bytes.len() as u8);
+            out.push(u8::from(*neg));
+            out.extend_from_slice(&bytes);
+        }
         CompareTerm::Float(bits) => {
             out.push(EXT_DESC_FLOAT);
             out.extend_from_slice(&bits.to_le_bytes());
@@ -3634,8 +3714,49 @@ fn gen_compare_atom(g: &mut Source) -> CompareTerm {
     CompareTerm::Atom(bytes)
 }
 
+fn gen_compare_bigint(g: &mut Source) -> CompareTerm {
+    let neg = g.bool();
+    let limbs = match g.index(5) {
+        0 => 2,
+        1 => 3,
+        2 => 4,
+        3 => 8,
+        _ => g.int(2usize..=8),
+    };
+    let mut digits = match g.index(5) {
+        0 => {
+            // Near 2^63 / 2^64 (float-equal boundaries).
+            let mut d = vec![0u32; limbs];
+            d[limbs - 1] = 1u32 << g.int(0u32..=31);
+            if g.bool_with(0.5) {
+                d[0] |= 1;
+            }
+            d
+        }
+        1 => vec![u32::MAX; limbs],
+        _ => {
+            let mut d: Vec<u32> = (0..limbs).map(|_| g.int(0u32..=u32::MAX)).collect();
+            if d[limbs - 1] == 0 {
+                d[limbs - 1] = 1;
+            }
+            d
+        }
+    };
+    digits = normalize(digits);
+    let big = Big {
+        neg,
+        mag: digits.clone(),
+    };
+    if let Some(i) = big.to_i64() {
+        CompareTerm::Int(i)
+    } else {
+        CompareTerm::BigInt { neg, digits }
+    }
+}
+
 fn gen_compare_leaf(g: &mut Source) -> CompareTerm {
-    match g.index(9) {
+    match g.index(10) {
+        9 => gen_compare_bigint(g),
         0 => {
             let value = match g.index(6) {
                 0 => *g.pick(&[
@@ -4140,6 +4261,7 @@ pub fn compare_term_heap_words(term: &CompareTerm, term_bytes: usize) -> u64 {
                 3
             }
         }
+        CompareTerm::BigInt { digits, .. } => compare_bigint_heap_words(digits.len(), term_bytes),
         CompareTerm::Float(_) => {
             if term_bytes == 8 {
                 2
@@ -4309,7 +4431,7 @@ fn compare_term_platform_independent(term: &CompareTerm) -> bool {
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_)
         | CompareTerm::DistHandle => true,
-        CompareTerm::Int(_) => {
+        CompareTerm::Int(_) | CompareTerm::BigInt { .. } => {
             compare_term_heap_words(term, 4) == compare_term_heap_words(term, 8)
         }
         CompareTerm::Float(_)
@@ -6903,6 +7025,20 @@ pub const TQ_LIST_LENGTH: u8 = 35;
 pub const TQ_CONV_TO_FLOAT: u8 = 36;
 pub const TQ_TO_INT64: u8 = 37;
 pub const TQ_TUPLE_ARITY: u8 = 38;
+pub const TQ_IS_EXTERNAL_PID: u8 = 39;
+pub const TQ_IS_EXTERNAL_PORT: u8 = 40;
+pub const TQ_IS_EXTERNAL_REFERENCE: u8 = 41;
+pub const TQ_IS_PROCESS_REFERENCE: u8 = 42;
+pub const TQ_IS_RESOURCE_REFERENCE: u8 = 43;
+pub const TQ_IS_FUN: u8 = 44;
+pub const TQ_IS_EXTERNAL_FUN: u8 = 45;
+pub const TQ_IS_ANY_POS_INTEGER: u8 = 46;
+pub const TQ_IS_ANY_NEG_INTEGER: u8 = 47;
+pub const TQ_IS_ANY_NON_NEG_INTEGER: u8 = 48;
+pub const TQ_TO_INT32: u8 = 49;
+pub const TQ_TO_UINT32: u8 = 50;
+pub const TQ_TO_UINT64: u8 = 51;
+pub const TQ_MAYBE_UNBOX_INT64: u8 = 52;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TermQueryOp {
@@ -6910,6 +7046,10 @@ pub enum TermQueryOp {
     ListLength { term: CompareTerm },
     ConvToFloat { term: CompareTerm },
     ToInt64 { term: CompareTerm },
+    ToInt32 { term: CompareTerm },
+    ToUint32 { term: CompareTerm },
+    ToUint64 { term: CompareTerm },
+    MaybeUnboxInt64 { term: CompareTerm },
     TupleArity { term: CompareTerm },
 }
 
@@ -6938,6 +7078,22 @@ pub fn encode_term_query_ops(case: &TermQueryCase) -> Vec<u8> {
                 out.push(TQ_TO_INT64);
                 encode_compare_term(term, &mut out);
             }
+            TermQueryOp::ToInt32 { term } => {
+                out.push(TQ_TO_INT32);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::ToUint32 { term } => {
+                out.push(TQ_TO_UINT32);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::ToUint64 { term } => {
+                out.push(TQ_TO_UINT64);
+                encode_compare_term(term, &mut out);
+            }
+            TermQueryOp::MaybeUnboxInt64 { term } => {
+                out.push(TQ_MAYBE_UNBOX_INT64);
+                encode_compare_term(term, &mut out);
+            }
             TermQueryOp::TupleArity { term } => {
                 out.push(TQ_TUPLE_ARITY);
                 encode_compare_term(term, &mut out);
@@ -6951,12 +7107,31 @@ pub fn encode_term_query_ops(case: &TermQueryCase) -> Vec<u8> {
 pub fn term_query_case_support(case: &TermQueryCase) -> bool {
     case.ops.len() <= 256
         && case.ops.iter().all(|op| match op {
-            TermQueryOp::Predicate { kind, .. } => *kind <= TQ_IS_MAP,
+            TermQueryOp::Predicate { kind, .. } => {
+                *kind <= TQ_IS_MAP
+                    || (TQ_IS_EXTERNAL_PID..=TQ_IS_ANY_NON_NEG_INTEGER).contains(kind)
+            }
             TermQueryOp::ListLength { .. } => true,
             TermQueryOp::ConvToFloat { term } => {
-                matches!(term, CompareTerm::Int(_) | CompareTerm::Float(_))
+                matches!(
+                    term,
+                    CompareTerm::Int(_) | CompareTerm::BigInt { .. } | CompareTerm::Float(_)
+                )
             }
-            TermQueryOp::ToInt64 { term } => matches!(term, CompareTerm::Int(_)),
+            TermQueryOp::ToInt64 { term } | TermQueryOp::MaybeUnboxInt64 { term } => {
+                matches!(term, CompareTerm::Int(_))
+            }
+            TermQueryOp::ToInt32 { term } => {
+                matches!(term, CompareTerm::Int(v) if i32::try_from(*v).is_ok())
+            }
+            TermQueryOp::ToUint32 { term } => {
+                matches!(term, CompareTerm::Int(v) if u32::try_from(*v).is_ok())
+            }
+            TermQueryOp::ToUint64 { term } => match term {
+                CompareTerm::Int(v) => *v >= 0,
+                CompareTerm::BigInt { neg, digits } => !neg && digits.len() == 2,
+                _ => false,
+            },
             TermQueryOp::TupleArity { term } => matches!(term, CompareTerm::Tuple(_)),
         })
 }
@@ -6984,7 +7159,7 @@ pub fn term_query_cases() -> impl Gen<Value = TermQueryCase> {
             _ => g.int(0usize..=24),
         };
         let ops = (0..count)
-            .map(|_| match g.index(8) {
+            .map(|_| match g.index(13) {
                 0 => TermQueryOp::Predicate {
                     kind: g.int(0u8..=TQ_IS_MAP),
                     term: gen_compare_term(g, 0),
@@ -6994,7 +7169,9 @@ pub fn term_query_cases() -> impl Gen<Value = TermQueryCase> {
                 },
                 2 => TermQueryOp::ConvToFloat {
                     term: match gen_compare_leaf(g) {
-                        t @ (CompareTerm::Int(_) | CompareTerm::Float(_)) => t,
+                        t @ (CompareTerm::Int(_)
+                        | CompareTerm::BigInt { .. }
+                        | CompareTerm::Float(_)) => t,
                         _ => CompareTerm::Int(g.int(i64::MIN..=i64::MAX)),
                     },
                 },
@@ -7009,6 +7186,70 @@ pub fn term_query_cases() -> impl Gen<Value = TermQueryCase> {
                         t @ CompareTerm::Tuple(_) => t,
                         _ => CompareTerm::Tuple(vec![gen_compare_leaf(g)]),
                     },
+                },
+                5 => TermQueryOp::Predicate {
+                    kind: *g.pick(&[
+                        TQ_IS_EXTERNAL,
+                        TQ_IS_EXTERNAL_PID,
+                        TQ_IS_EXTERNAL_PORT,
+                        TQ_IS_EXTERNAL_REFERENCE,
+                        TQ_IS_PROCESS_REFERENCE,
+                        TQ_IS_RESOURCE_REFERENCE,
+                        TQ_IS_FUN,
+                        TQ_IS_EXTERNAL_FUN,
+                        TQ_IS_CATCH_LABEL,
+                        TQ_IS_PID,
+                        TQ_IS_REFERENCE,
+                        TQ_IS_BOXED,
+                    ]),
+                    term: match g.index(4) {
+                        0 => CompareTerm::ExternalPid,
+                        1 => CompareTerm::ExternalRef,
+                        2 => CompareTerm::Fun(g.int(0u8..=4)),
+                        _ => gen_compare_leaf(g),
+                    },
+                },
+                6 => TermQueryOp::Predicate {
+                    kind: *g.pick(&[
+                        TQ_IS_ANY_POS_INTEGER,
+                        TQ_IS_ANY_NEG_INTEGER,
+                        TQ_IS_ANY_NON_NEG_INTEGER,
+                        TQ_IS_ANY_INTEGER,
+                        TQ_IS_BOXED_INTEGER,
+                        TQ_IS_POS_BOXED_INTEGER,
+                        TQ_IS_NEG_BOXED_INTEGER,
+                        TQ_IS_INT64,
+                    ]),
+                    term: if g.bool() {
+                        gen_compare_bigint(g)
+                    } else {
+                        CompareTerm::Int(g.int(i64::MIN..=i64::MAX))
+                    },
+                },
+                7 => TermQueryOp::ToInt32 {
+                    term: CompareTerm::Int(g.int(i32::MIN as i64..=i32::MAX as i64)),
+                },
+                8 => TermQueryOp::ToUint32 {
+                    term: CompareTerm::Int(g.int(0i64..=u32::MAX as i64)),
+                },
+                9 => {
+                    if g.bool_with(0.4) {
+                        let hi = g.int(0x8000_0000u32..=u32::MAX);
+                        let lo = g.int(0u32..=u32::MAX);
+                        TermQueryOp::ToUint64 {
+                            term: CompareTerm::BigInt {
+                                neg: false,
+                                digits: vec![lo, hi],
+                            },
+                        }
+                    } else {
+                        TermQueryOp::ToUint64 {
+                            term: CompareTerm::Int(g.int(0i64..=i64::MAX)),
+                        }
+                    }
+                }
+                10 => TermQueryOp::MaybeUnboxInt64 {
+                    term: CompareTerm::Int(g.int(i64::MIN..=i64::MAX)),
                 },
                 _ => TermQueryOp::Predicate {
                     kind: g.int(0u8..=TQ_IS_MAP),
@@ -22799,6 +23040,10 @@ pub fn crypto_strong_rand_bytes_cases() -> impl Gen<Value = CryptoStrongRandCase
                 0 => CompareTerm::Int(0),
                 1..=2 => CompareTerm::Int(g.int(1i64..=128)),
                 3 => CompareTerm::Int(*g.pick(&[-1i64, -16, -100])),
+                4 => CompareTerm::BigInt {
+                    neg: g.bool(),
+                    digits: vec![0, 0, 1],
+                },
                 _ => match g.index(3) {
                     0 => CompareTerm::Atom(b"bad".to_vec()),
                     1 => CompareTerm::Binary(vec![1, 2]),

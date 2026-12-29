@@ -2923,6 +2923,22 @@ static EventListener *avm_shim_listener_keep(GlobalContext *glb, EventListener *
     return listener;
 }
 
+static EventListener *avm_shim_listener_remove(GlobalContext *glb, EventListener *listener)
+{
+    UNUSED(glb);
+    UNUSED(listener);
+    return NULL;
+}
+
+static EventListener *avm_shim_listener_replacement = NULL;
+
+static EventListener *avm_shim_listener_replace(GlobalContext *glb, EventListener *listener)
+{
+    UNUSED(glb);
+    UNUSED(listener);
+    return avm_shim_listener_replacement;
+}
+
 struct AvmShimSpinReleaseArg
 {
     SpinLock *lock;
@@ -2936,73 +2952,137 @@ static void *avm_shim_spin_release_thread(void *raw)
     return NULL;
 }
 
-bool avm_shim_header_inline_extra_run(void)
+uint32_t avm_shim_header_inline_extra_run(void)
 {
     GlobalContext *glb = globalcontext_new();
     if (IS_NULL_PTR(glb)) {
-        return false;
+        return 1;
     }
     Context *ctx = context_new(glb);
     if (IS_NULL_PTR(ctx)) {
         globalcontext_destroy(glb);
-        return false;
+        return 2;
     }
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, 1024) != MEMORY_GC_OK)) {
         context_destroy(ctx);
         globalcontext_destroy(glb);
-        return false;
+        return 3;
     }
-    bool ok = true;
+    uint32_t fail = 0;
 
     // term.h: boxed int conversion branches.
     term boxed = term_make_boxed_int(5, &heap);
-    ok = ok && term_unbox_int64(boxed) == 5;
-    ok = ok && term_to_int32(boxed) == 5;
-    ok = ok && term_is_uint64(term_from_int(7));
-    ok = ok && term_is_uint64(boxed);
-    ok = ok && !term_is_uint64(term_from_int(-1));
-    ok = ok && term_to_uint64(boxed) == 5;
+    if (fail == 0 && term_unbox_int64(boxed) != 5) {
+        fail = 10;
+    }
+    if (fail == 0 && term_to_int32(boxed) != 5) {
+        fail = 11;
+    }
+    if (fail == 0 && !term_is_uint64(term_from_int(7))) {
+        fail = 12;
+    }
+    if (fail == 0 && !term_is_uint64(boxed)) {
+        fail = 13;
+    }
+    if (fail == 0 && term_is_uint64(term_from_int(-1))) {
+        fail = 14;
+    }
+    if (fail == 0 && term_to_uint64(boxed) != 5) {
+        fail = 15;
+    }
     term *wide = memory_heap_alloc(&heap, 3);
     wide[0] = (2 << 6) | TERM_BOXED_POSITIVE_INTEGER;
     wide[1] = 42;
     wide[2] = 0;
     term wide_boxed = ((term) wide) | TERM_PRIMARY_BOXED;
-    ok = ok && term_maybe_unbox_int64(wide_boxed) == 42;
+    if (fail == 0 && term_maybe_unbox_int64(wide_boxed) != 42) {
+        fail = 16;
+    }
 
-    // bitstring.h: out-of-range insert capacity check.
+    // bitstring.h: out-of-range insert capacity check leaves buffer unchanged.
     term bin = term_from_literal_binary((const uint8_t *) "x", 1, &heap, glb);
-    ok = ok && !bitstring_insert_integer(bin, 9, 0, 8, 0);
+    if (fail == 0
+        && (bitstring_insert_integer(bin, 9, 0, 8, 0) || term_binary_size(bin) != 1
+            || term_binary_data(bin)[0] != 'x')) {
+        fail = 20;
+    }
 
     // utils.h: function/object pointer cast helper.
     void *fn_ptr = (void *) (uintptr_t) &avm_shim_dummy_func;
     func_ptr_t cast_fn = cast_void_to_func_ptr(fn_ptr);
-    ok = ok && CAST_FUNC_TO_VOID_PTR(cast_fn) == fn_ptr;
+    if (fail == 0 && CAST_FUNC_TO_VOID_PTR(cast_fn) != fn_ptr) {
+        fail = 30;
+    }
 
-    // listeners.h: process_listener_handler with explicit cursor pointers.
+    // listeners.h: process_listener_handler keep, replace, and remove paths.
     EventListener *listener = calloc(1, sizeof(EventListener));
-    list_init(&listener->listeners_list_head);
-    listener->fd = 7;
-    listener->handler = avm_shim_listener_keep;
-    struct ListHead head;
-    list_init(&head);
-    list_append(&head, &listener->listeners_list_head);
-    struct ListHead *item = head.next;
-    struct ListHead *previous = &head;
-    ok = ok && process_listener_handler(glb, 7, &head, &item, &previous);
-    UNUSED(item);
-    UNUSED(previous);
-    list_remove(&listener->listeners_list_head);
-    free(listener);
+    EventListener *replacement = calloc(1, sizeof(EventListener));
+    if (IS_NULL_PTR(listener) || IS_NULL_PTR(replacement)) {
+        free(listener);
+        free(replacement);
+        fail = fail ? fail : 40;
+    } else {
+        list_init(&listener->listeners_list_head);
+        listener->fd = 7;
+        listener->handler = avm_shim_listener_keep;
+        list_init(&replacement->listeners_list_head);
+        replacement->fd = 7;
+        replacement->handler = avm_shim_listener_remove;
+        struct ListHead head;
+        list_init(&head);
+        list_append(&head, &listener->listeners_list_head);
+        struct ListHead *item = head.next;
+        struct ListHead *previous = &head;
+        if (fail == 0
+            && (!process_listener_handler(glb, 7, &head, &item, &previous)
+                || item != &listener->listeners_list_head || previous != &head
+                || list_first(&head) != &listener->listeners_list_head)) {
+            fail = 41;
+        }
+        listener->handler = avm_shim_listener_replace;
+        avm_shim_listener_replacement = replacement;
+        item = head.next;
+        previous = &head;
+        if (fail == 0
+            && (!process_listener_handler(glb, 7, &head, &item, &previous)
+                || item != &replacement->listeners_list_head || previous != &head
+                || list_first(&head) != &replacement->listeners_list_head)) {
+            fail = 42;
+        }
+        avm_shim_listener_replacement = NULL;
+        item = head.next;
+        previous = &head;
+        if (fail == 0
+            && (!process_listener_handler(glb, 7, &head, &item, &previous)
+                || item != &head || previous != &head || !list_is_empty(&head))) {
+            fail = 43;
+        }
+        free(listener);
+        free(replacement);
+    }
 
-    // listeners.h: sys_listener_destroy frees the enclosing listener.
+    // listeners.h: sys_listener_destroy frees the enclosing listener without leaking.
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
     EventListener *victim = calloc(1, sizeof(EventListener));
-    sys_listener_destroy(&victim->listeners_list_head);
+    if (IS_NULL_PTR(victim)) {
+        avm_shim_count_blocks(NULL);
+        fail = fail ? fail : 50;
+    } else {
+        sys_listener_destroy(&victim->listeners_list_head);
+        avm_shim_count_blocks(NULL);
+        if (fail == 0 && block_count != 0) {
+            fail = 51;
+        }
+    }
 
     // module.h: module without a FunT chunk.
     Module empty_module;
     memset(&empty_module, 0, sizeof(empty_module));
-    ok = ok && module_get_funs_count(&empty_module) == 0;
+    if (fail == 0 && module_get_funs_count(&empty_module) != 0) {
+        fail = 60;
+    }
 
     // smp.h: contended spinlock reaches the yield interval.
     SpinLock slock;
@@ -3011,17 +3091,23 @@ bool avm_shim_header_inline_extra_run(void)
     struct AvmShimSpinReleaseArg release_arg = { .lock = &slock };
     pthread_t tid;
     if (pthread_create(&tid, NULL, avm_shim_spin_release_thread, &release_arg) != 0) {
-        ok = false;
+        fail = fail ? fail : 70;
     } else {
         smp_spinlock_lock(&slock);
+        if (fail == 0 && slock.lock != 1) {
+            fail = 71;
+        }
         pthread_join(tid, NULL);
         smp_spinlock_unlock(&slock);
+        if (fail == 0 && slock.lock != 0) {
+            fail = 72;
+        }
     }
 
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
     globalcontext_destroy(glb);
-    return ok;
+    return fail;
 }
 
 bool avm_shim_match_state_size_run(void)
@@ -3036,18 +3122,40 @@ bool avm_shim_match_state_size_run(void)
         return false;
     }
     bool ok = true;
-    if (memory_ensure_free(ctx, 64) != MEMORY_GC_OK) {
-        ok = false;
+    if (memory_ensure_free(ctx, 256) != MEMORY_GC_OK) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
     }
-    static const uint8_t bytes[] = { 0xAA, 0xF0 };
-    term base = term_from_literal_binary(bytes, sizeof(bytes), &ctx->heap, glb);
-    term state = term_alloc_bin_match_state(base, 1, &ctx->heap);
-    term_set_match_state_offset(state, 3);
-    if (bif_erlang_byte_size_1(ctx, 0, 0, state) != term_from_int(2)) {
-        ok = false;
-    }
-    if (bif_erlang_bit_size_1(ctx, 0, 0, state) != term_from_int(13)) {
-        ok = false;
+    static const uint8_t bytes3[] = { 0xAA, 0xF0, 0x55 };
+    struct
+    {
+        size_t byte_len;
+        avm_int_t offset;
+        uint32_t fail_label;
+        avm_int_t expected_bytes;
+        avm_int_t expected_bits;
+    } cases[] = {
+        { 2, 0, 0, 2, 16 },
+        { 2, 3, 0, 2, 13 },
+        { 2, 8, 1, 1, 8 },
+        { 2, 16, 1, 0, 0 },
+        { 3, 17, 0, 1, 7 },
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        term base = term_from_literal_binary(bytes3, cases[i].byte_len, &ctx->heap, glb);
+        term state = term_alloc_bin_match_state(base, 1, &ctx->heap);
+        term_set_match_state_offset(state, cases[i].offset);
+        context_clear_exception(ctx);
+        term got_bytes = bif_erlang_byte_size_1(ctx, cases[i].fail_label, 0, state);
+        if (got_bytes != term_from_int(cases[i].expected_bytes) || ctx->exception_class != 0) {
+            ok = false;
+        }
+        context_clear_exception(ctx);
+        term got_bits = bif_erlang_bit_size_1(ctx, cases[i].fail_label, 0, state);
+        if (got_bits != term_from_int(cases[i].expected_bits) || ctx->exception_class != 0) {
+            ok = false;
+        }
     }
     context_destroy(ctx);
     globalcontext_destroy(glb);
@@ -6037,69 +6145,115 @@ bool avm_shim_term_inline_helpers_run(void)
     if (UNLIKELY(memory_init_heap(&heap, 2048) != MEMORY_GC_OK)) {
         context_destroy(ctx);
         globalcontext_destroy(glb);
-        return false;
+        return 3;
     }
-    bool ok = true;
-    // term_from_string with an empty string
-    ok = ok && term_is_nil(term_from_string((const uint8_t *) "", 0, &heap));
+    uint32_t fail = 0;
+    // term_from_string with an empty string and exact elements for "ab".
+    if (fail == 0 && !term_is_nil(term_from_string((const uint8_t *) "", 0, &heap))) {
+        fail = 10;
+    }
     term str = term_from_string((const uint8_t *) "ab", 2, &heap);
-    ok = ok && term_is_nonempty_list(str) && term_is_string(str);
-    ok = ok && !term_is_string(term_list_prepend(term_from_int(300), term_nil(), &heap));
-    ok = ok && !term_is_string(term_list_prepend(term_from_int(97), term_from_int(1), &heap));
+    if (fail == 0
+        && (!term_is_nonempty_list(str) || !term_is_string(str)
+            || term_get_list_head(str) != term_from_int('a')
+            || !term_is_nonempty_list(term_get_list_tail(str))
+            || term_get_list_head(term_get_list_tail(str)) != term_from_int('b')
+            || !term_is_nil(term_get_list_tail(term_get_list_tail(str))))) {
+        fail = 11;
+    }
+    if (fail == 0
+        && term_is_string(term_list_prepend(term_from_int(300), term_nil(), &heap))) {
+        fail = 12;
+    }
+    if (fail == 0
+        && term_is_string(term_list_prepend(term_from_int(97), term_from_int(1), &heap))) {
+        fail = 13;
+    }
     term pos = term_from_int(5);
     term neg = term_from_int(-5);
-    ok = ok && term_is_any_pos_integer(pos) && !term_is_any_pos_integer(neg)
-        && term_is_any_neg_integer(neg) && !term_is_any_neg_integer(pos);
+    if (fail == 0
+        && (!term_is_any_pos_integer(pos) || term_is_any_pos_integer(neg)
+            || !term_is_any_neg_integer(neg) || term_is_any_neg_integer(pos))) {
+        fail = 14;
+    }
     term boxed = term_make_boxed_int(5, &heap);
-    ok = ok && term_is_boxed(boxed) && term_to_uint32(boxed) == 5;
-    ok = ok && term_to_uint64(term_from_int(7)) == 7;
+    if (fail == 0 && (!term_is_boxed(boxed) || term_to_uint32(boxed) != 5)) {
+        fail = 15;
+    }
+    if (fail == 0 && term_to_uint64(term_from_int(7)) != 7) {
+        fail = 16;
+    }
     // A bigint that fits in uint64 uses the bigint conversion branch.
     const uint8_t big_desc[] = { 2, 8, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
     const uint8_t *bp = big_desc;
     term big = avm_shim_build_external_desc(&bp, big_desc + sizeof(big_desc), &heap, glb, 0);
-    ok = ok && !term_is_invalid_term(big) && term_is_uint64(big)
-        && term_to_uint64(big) == UINT64_MAX;
+    if (fail == 0
+        && (term_is_invalid_term(big) || !term_is_uint64(big)
+            || term_to_uint64(big) != UINT64_MAX)) {
+        fail = 17;
+    }
     term bin = term_from_literal_binary((const uint8_t *) "abc", 3, &heap, glb);
     term sub = term_alloc_sub_binary_bits(bin, 0, 1, 3, &heap);
-    ok = ok && term_get_sub_binary_num_trailing_bits(sub) == 3;
+    if (fail == 0 && term_get_sub_binary_num_trailing_bits(sub) != 3) {
+        fail = 18;
+    }
     term ms = term_alloc_bin_match_state(bin, 2, &heap);
+    term_set_match_state_offset(ms, 5);
     term nested = term_alloc_bin_match_state(ms, 2, &heap);
-    ok = ok && term_is_match_state(nested);
+    if (fail == 0
+        && (!term_is_match_state(nested) || term_get_match_state_binary(nested) != bin
+            || term_get_match_state_offset(nested) != 5)) {
+        fail = 19;
+    }
 
     ErlNifEnv env;
     erl_nif_env_partial_init_from_globalcontext(&env, glb);
     ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
     ErlNifResourceType *type = enif_init_resource_type(
         &env, "ephyra_term_helper", &init, ERL_NIF_RT_CREATE, NULL);
-    ok = ok && !IS_NULL_PTR(type);
-    if (ok) {
+    if (fail == 0 && IS_NULL_PTR(type)) {
+        fail = 20;
+    }
+    if (fail == 0) {
         void *obj = enif_alloc_resource(type, 8);
-        ok = ok && !IS_NULL_PTR(obj);
-        if (ok) {
+        if (IS_NULL_PTR(obj)) {
+            fail = 21;
+        } else {
             uint64_t key = resource_serialize(obj, type);
             term res = term_from_resource_type_and_serialize_ref(
                 (uint64_t) (uintptr_t) type, key, &heap, glb);
-            ok = ok && term_is_resource_reference(res);
+            if (!term_is_resource_reference(res) || resource_unserialize(type, key) != obj) {
+                fail = 22;
+            }
             resource_unmark_serialized(obj, type);
             enif_release_resource(obj);
         }
     }
-    if (ok) {
+    if (fail == 0) {
         void *managed = enif_alloc_resource(type, 8);
-        ok = ok && !IS_NULL_PTR(managed);
-        if (ok) {
+        if (IS_NULL_PTR(managed)) {
+            fail = 23;
+        } else {
             static const uint8_t data[] = "data";
             term resource_bin = term_from_resource_binary(managed, data, 4, &heap, glb);
-            ok = ok && term_is_binary(resource_bin)
-                && term_binary_size(resource_bin) == 4
-                && memcmp(term_binary_data(resource_bin), "data", 4) == 0;
+            term normal_refc = term_create_uninitialized_binary(64, &heap, glb);
+            if (!term_is_binary(resource_bin) || term_binary_size(resource_bin) != 4
+                || memcmp(term_binary_data(resource_bin), "data", 4) != 0
+                || !term_refc_binary_is_resource_managed(resource_bin)
+                || term_is_invalid_term(normal_refc)
+                || term_refc_binary_is_resource_managed(normal_refc)) {
+                fail = 24;
+            }
             enif_release_resource(managed);
         }
     }
     memory_destroy_heap(&heap, glb);
+    if (fail == 0 && !synclist_is_empty(&glb->refc_binaries)) {
+        fail = 25;
+    }
     context_destroy(ctx);
     globalcontext_destroy(glb);
-    return ok;
+    return fail;
 }
 
 // Direct coverage for stacktrace.c with a line-info module and synthetic
@@ -9730,6 +9884,20 @@ bool avm_shim_interop_direct_run(void)
 #define AVM_SHIM_TQ_CONV_TO_FLOAT 36
 #define AVM_SHIM_TQ_TO_INT64 37
 #define AVM_SHIM_TQ_TUPLE_ARITY 38
+#define AVM_SHIM_TQ_IS_EXTERNAL_PID 39
+#define AVM_SHIM_TQ_IS_EXTERNAL_PORT 40
+#define AVM_SHIM_TQ_IS_EXTERNAL_REFERENCE 41
+#define AVM_SHIM_TQ_IS_PROCESS_REFERENCE 42
+#define AVM_SHIM_TQ_IS_RESOURCE_REFERENCE 43
+#define AVM_SHIM_TQ_IS_FUN 44
+#define AVM_SHIM_TQ_IS_EXTERNAL_FUN 45
+#define AVM_SHIM_TQ_IS_ANY_POS_INTEGER 46
+#define AVM_SHIM_TQ_IS_ANY_NEG_INTEGER 47
+#define AVM_SHIM_TQ_IS_ANY_NON_NEG_INTEGER 48
+#define AVM_SHIM_TQ_TO_INT32 49
+#define AVM_SHIM_TQ_TO_UINT32 50
+#define AVM_SHIM_TQ_TO_UINT64 51
+#define AVM_SHIM_TQ_MAYBE_UNBOX_INT64 52
 
 static bool avm_shim_term_query_predicate(uint8_t opcode, term t)
 {
@@ -9804,9 +9972,41 @@ static bool avm_shim_term_query_predicate(uint8_t opcode, term t)
             return term_is_external(t);
         case AVM_SHIM_TQ_IS_MAP:
             return term_is_map(t);
+        case AVM_SHIM_TQ_IS_EXTERNAL_PID:
+            return term_is_external_pid(t);
+        case AVM_SHIM_TQ_IS_EXTERNAL_PORT:
+            return term_is_external_port(t);
+        case AVM_SHIM_TQ_IS_EXTERNAL_REFERENCE:
+            return term_is_external_reference(t);
+        case AVM_SHIM_TQ_IS_PROCESS_REFERENCE:
+            return term_is_process_reference(t);
+        case AVM_SHIM_TQ_IS_RESOURCE_REFERENCE:
+            return term_is_resource_reference(t);
+        case AVM_SHIM_TQ_IS_FUN:
+            return term_is_fun(t);
+        case AVM_SHIM_TQ_IS_EXTERNAL_FUN:
+            return term_is_external_fun(t);
+        case AVM_SHIM_TQ_IS_ANY_POS_INTEGER:
+            return term_is_any_pos_integer(t);
+        case AVM_SHIM_TQ_IS_ANY_NEG_INTEGER:
+            return term_is_any_neg_integer(t);
+        case AVM_SHIM_TQ_IS_ANY_NON_NEG_INTEGER:
+            return term_is_any_non_neg_integer(t);
         default:
             return false;
     }
+}
+
+bool avm_shim_term_query_catch_label_check(void)
+{
+    term catch_term = term_from_catch_label(0, 1);
+    return term_is_catch_label(catch_term)
+        && !term_is_atom(catch_term)
+        && !term_is_integer(catch_term)
+        && !term_is_boxed(catch_term)
+        && !term_is_external(catch_term)
+        && !term_is_catch_label(term_nil())
+        && !term_is_catch_label(term_from_int(1));
 }
 
 bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
@@ -9820,7 +10020,7 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t heap_bound = 0;
     size_t op_count = 0;
     while (scan < end) {
-        if (*scan++ > AVM_SHIM_TQ_TUPLE_ARITY
+        if (*scan++ > AVM_SHIM_TQ_MAYBE_UNBOX_INT64
             || !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
             return false;
         }
@@ -9848,7 +10048,8 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             ok = false;
             break;
         }
-        if (opcode <= AVM_SHIM_TQ_IS_MAP) {
+        if (opcode <= AVM_SHIM_TQ_IS_MAP
+            || (opcode >= AVM_SHIM_TQ_IS_EXTERNAL_PID && opcode <= AVM_SHIM_TQ_IS_ANY_NON_NEG_INTEGER)) {
             ok = avm_shim_desc_write_u8(
                 &writer, avm_shim_term_query_predicate(opcode, t) ? 1 : 0);
         } else if (opcode == AVM_SHIM_TQ_LIST_LENGTH) {
@@ -9863,6 +10064,14 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             ok = avm_shim_desc_write_u64le(&writer, bits);
         } else if (opcode == AVM_SHIM_TQ_TO_INT64) {
             ok = avm_shim_desc_write_u64le(&writer, (uint64_t) term_to_int64(t));
+        } else if (opcode == AVM_SHIM_TQ_TO_INT32) {
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) (int64_t) term_to_int32(t));
+        } else if (opcode == AVM_SHIM_TQ_TO_UINT32) {
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) term_to_uint32(t));
+        } else if (opcode == AVM_SHIM_TQ_TO_UINT64) {
+            ok = avm_shim_desc_write_u64le(&writer, term_to_uint64(t));
+        } else if (opcode == AVM_SHIM_TQ_MAYBE_UNBOX_INT64) {
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) term_maybe_unbox_int64(t));
         } else {
             int64_t arity = term_is_tuple(t) ? term_get_tuple_arity(t) : -1;
             ok = avm_shim_desc_write_u64le(&writer, (uint64_t) arity);
