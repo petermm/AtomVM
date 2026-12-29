@@ -480,6 +480,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `jit_stream_mmap` NIFs accepting negative or overflowing sizes and offsets or operating on a consumed stream
 - Fixed `gen_tcp:recv/2,3` with a non-zero length on the legacy `inet` backend returning prematurely or failing with `eagain` on non-blocking sockets when data arrives in multiple chunks
 - Fixed `socket_driver` accepting negative `{buffer, N}` values and leaking `addrinfo` or double-closing sockets on initialization errors
+- Fixed `ssl:nif_read/2` crashing with a NULL pointer dereference when called with length `0` before `ssl:nif_setup/2`, rejected duplicate `ssl:nif_setup/2` and `ssl:nif_ctr_drbg_seed/3` calls, and released replaced RNG resources in `ssl:nif_conf_rng/2`
 
 ## [0.7.0-beta.0] - 2026-09-28
 

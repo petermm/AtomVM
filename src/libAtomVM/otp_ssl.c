@@ -284,8 +284,15 @@ static term nif_ssl_ctr_drbg_seed(Context *ctx, int argc, term argv[])
     }
     struct EntropyContextResource *entropy_obj = (struct EntropyContextResource *) rsrc_obj_ptr;
 
+    if (UNLIKELY(ctrdrbg_obj->context.MBEDTLS_PRIVATE(p_entropy) != NULL)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
     int err = mbedtls_ctr_drbg_seed(&ctrdrbg_obj->context, mbedtls_entropy_func, &entropy_obj->context, (const unsigned char *) term_binary_data(argv[2]), term_binary_size(argv[2]));
     if (UNLIKELY(err)) {
+        // After a failed call to mbedtls_ctr_drbg_seed(), MbedTLS requires
+        // mbedtls_ctr_drbg_free() before reusing or freeing the context.
+        mbedtls_ctr_drbg_free(&ctrdrbg_obj->context);
+        mbedtls_ctr_drbg_init(&ctrdrbg_obj->context);
         RAISE_ERROR(BADARG_ATOM);
     }
 
@@ -484,10 +491,15 @@ static term nif_ssl_conf_rng(Context *ctx, int argc, term argv[])
     }
     struct CtrDrbgResource *ctr_drbg_obj = (struct CtrDrbgResource *) rsrc_obj_ptr;
 
+    const mbedtls_ctr_drbg_context *prev_rng = conf_obj->config.MBEDTLS_PRIVATE(p_rng);
     struct RefcBinary *ctr_drbg_refc = refc_binary_from_data(ctr_drbg_obj);
     refc_binary_increment_refcount(ctr_drbg_refc);
 
     mbedtls_ssl_conf_rng(&conf_obj->config, mbedtls_ctr_drbg_random, &ctr_drbg_obj->context);
+    if (prev_rng) {
+        struct CtrDrbgResource *prev_obj = CONTAINER_OF(prev_rng, struct CtrDrbgResource, context);
+        enif_release_resource(prev_obj);
+    }
 
     return OK_ATOM;
 }
@@ -508,6 +520,9 @@ static term nif_ssl_setup(Context *ctx, int argc, term argv[])
     }
     struct SSLConfigResource *config_rsrc = (struct SSLConfigResource *) rsrc_obj_ptr;
 
+    if (UNLIKELY(context_rsrc->context.MBEDTLS_PRIVATE(conf) != NULL)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
     int err = mbedtls_ssl_setup(&context_rsrc->context, &config_rsrc->config);
     if (UNLIKELY(err)) {
         // mbedtls_ssl_setup stores the config pointer before validating it and
@@ -650,7 +665,7 @@ static term nif_ssl_read(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 #if MBEDTLS_VERSION_NUMBER >= 0x03000000
-    if (len == 0) {
+    if (len == 0 && context_rsrc->context.MBEDTLS_PRIVATE(conf) != NULL) {
         len = mbedtls_ssl_get_max_in_record_payload(&context_rsrc->context);
     }
 #endif

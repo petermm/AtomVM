@@ -48,6 +48,7 @@ is_ssl_available() ->
     end.
 
 test_ssl() ->
+    ok = test_nif_read_before_setup_and_rebind(),
     ok = ssl:start(),
     ok = test_start_twice(),
     ok = test_negotiated_tls_version(),
@@ -168,3 +169,43 @@ test_send_recv_zero() ->
     {ok, <<"HTTP/1.1 200 OK", _/binary>>} = ssl:recv(SSLSocket, 0),
     ok = ssl:close(SSLSocket),
     ok.
+
+test_nif_read_before_setup_and_rebind() ->
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            Ctx = ssl:nif_init(),
+            {error, _} = ssl:nif_read(Ctx, 0),
+            E1 = ssl:nif_entropy_init(),
+            E2 = ssl:nif_entropy_init(),
+            D1 = ssl:nif_ctr_drbg_init(),
+            D2 = ssl:nif_ctr_drbg_init(),
+            ok = ssl:nif_ctr_drbg_seed(D1, E1, <<"a">>),
+            try ssl:nif_ctr_drbg_seed(D1, E2, <<"b">>) of
+                _ -> error(expected_badarg)
+            catch
+                error:badarg -> ok
+            end,
+            D3 = ssl:nif_ctr_drbg_init(),
+            try ssl:nif_ctr_drbg_seed(D3, E1, binary:copy(<<0>>, 400)) of
+                _ -> error(expected_badarg)
+            catch
+                error:badarg -> ok
+            end,
+            ok = ssl:nif_ctr_drbg_seed(D2, E2, <<"c">>),
+            C1 = ssl:nif_config_init(),
+            C2 = ssl:nif_config_init(),
+            ok = ssl:nif_config_defaults(C1, client, stream),
+            ok = ssl:nif_config_defaults(C2, client, stream),
+            ok = ssl:nif_conf_rng(C1, D1),
+            ok = ssl:nif_conf_rng(C1, D2),
+            ok = ssl:nif_conf_rng(C2, D2),
+            ok = ssl:nif_setup(Ctx, C1),
+            try ssl:nif_setup(Ctx, C2) of
+                _ -> error(expected_badarg)
+            catch
+                error:badarg -> ok
+            end,
+            ok;
+        _ ->
+            ok
+    end.
