@@ -10433,7 +10433,7 @@ bool avm_shim_ets_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 if (result != EtsOk) {
                     ret = term_nil();
                 }
-                ok = avm_shim_desc_write_u8(&writer, result == EtsOk ? 1 : 0)
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
                     && avm_shim_write_term_desc(&writer, ret, glb, 0);
                 break;
             }
@@ -19250,6 +19250,276 @@ bool avm_shim_resource_oom_run(void)
         }
         avm_shim_count_blocks(NULL);
         ok = ok && block_count == 0;
+    }
+    return ok;
+}
+
+// 2-process ETS fuzzer supporting InsertMany (proper/improper), access control,
+// ets_delete_owned_tables, and exact refc tracking via per-op heaps.
+bool avm_shim_ets_two_proc_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if ((ops_len > 0 && IS_NULL_PTR(ops)) || ops_len > 262144 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctxs[2] = { context_new(glb), context_new(glb) };
+    if (IS_NULL_PTR(ctxs[0]) || IS_NULL_PTR(ctxs[1])) {
+        if (ctxs[0]) {
+            context_destroy(ctxs[0]);
+        }
+        if (ctxs[1]) {
+            context_destroy(ctxs[1]);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term table_names[16];
+    uint64_t table_ticks[16];
+    bool table_named[16];
+    memset(table_names, 0, sizeof(table_names));
+    memset(table_ticks, 0, sizeof(table_ticks));
+    memset(table_named, 0, sizeof(table_named));
+    size_t table_count = 0;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t opcode;
+        if (!avm_shim_take_u8(&p, end, &opcode)) {
+            ok = false;
+            break;
+        }
+        Heap op_heap;
+        if (memory_init_heap(&op_heap, 4096) != MEMORY_GC_OK) {
+            ok = false;
+            break;
+        }
+        switch (opcode) {
+            case 0: { // Create { proc, name, named, type, access, key_index }
+                uint8_t proc;
+                if (!avm_shim_take_u8(&p, end, &proc) || proc > 1) {
+                    ok = false;
+                    break;
+                }
+                term name = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                uint8_t named, ttype, access;
+                uint32_t key_index;
+                if (term_is_invalid_term(name) || !avm_shim_take_u8(&p, end, &named)
+                    || !avm_shim_take_u8(&p, end, &ttype) || !avm_shim_take_u8(&p, end, &access)
+                    || !avm_shim_take_u32le(&p, end, &key_index) || ttype > 3 || access > 2) {
+                    ok = false;
+                    break;
+                }
+                term ret = term_nil();
+                ets_result_t res = ets_create_table_maybe_gc(
+                    name, named != 0, (ets_table_type_t) ttype, (ets_table_access_t) access,
+                    key_index, &ret, ctxs[proc]);
+                if (res == EtsOk) {
+                    if (table_count >= 16) {
+                        ok = false;
+                        break;
+                    }
+                    if (named) {
+                        table_names[table_count] = name;
+                        table_named[table_count] = true;
+                    } else {
+                        table_ticks[table_count] = term_to_ref_ticks(ret);
+                        table_named[table_count] = false;
+                    }
+                    table_count++;
+                } else {
+                    ret = term_nil();
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                break;
+            }
+            case 1: { // Insert { proc, slot, entry, as_new }
+                uint8_t proc, slot, as_new;
+                if (!avm_shim_take_u8(&p, end, &proc) || !avm_shim_take_u8(&p, end, &slot)
+                    || proc > 1 || slot >= table_count) {
+                    ok = false;
+                    break;
+                }
+                term entry = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                if (term_is_invalid_term(entry) || !avm_shim_take_u8(&p, end, &as_new)) {
+                    ok = false;
+                    break;
+                }
+                term tbl = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &op_heap);
+                ets_result_t res = ets_insert(tbl, entry, as_new != 0, ctxs[proc]);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res);
+                break;
+            }
+            case 2: { // InsertMany { proc, slot, as_new, count, entries..., has_improper, [tail] }
+                uint8_t proc, slot, as_new, count;
+                if (!avm_shim_take_u8(&p, end, &proc) || !avm_shim_take_u8(&p, end, &slot)
+                    || !avm_shim_take_u8(&p, end, &as_new) || !avm_shim_take_u8(&p, end, &count)
+                    || proc > 1 || slot >= table_count || count > 16) {
+                    ok = false;
+                    break;
+                }
+                term items[16];
+                for (uint8_t i = 0; i < count; i++) {
+                    items[i] = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                    if (term_is_invalid_term(items[i])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                uint8_t has_tail = 0;
+                term tail = term_nil();
+                if (ok && (!avm_shim_take_u8(&p, end, &has_tail))) {
+                    ok = false;
+                }
+                if (ok && has_tail) {
+                    tail = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                    if (term_is_invalid_term(tail)) {
+                        ok = false;
+                    }
+                }
+                if (!ok) {
+                    break;
+                }
+                term list = tail;
+                for (int i = (int) count - 1; i >= 0; i--) {
+                    list = term_list_prepend(items[i], list, &op_heap);
+                }
+                term tbl = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &op_heap);
+                ets_result_t res = ets_insert(tbl, list, as_new != 0, ctxs[proc]);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res);
+                break;
+            }
+            case 3:
+            case 4: { // Lookup / Take { proc, slot, key }
+                uint8_t proc, slot;
+                if (!avm_shim_take_u8(&p, end, &proc) || !avm_shim_take_u8(&p, end, &slot)
+                    || proc > 1 || slot >= table_count) {
+                    ok = false;
+                    break;
+                }
+                term key = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                if (term_is_invalid_term(key)) {
+                    ok = false;
+                    break;
+                }
+                term tbl = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &op_heap);
+                term ret = term_nil();
+                ets_result_t res = opcode == 3
+                    ? ets_lookup_maybe_gc(tbl, key, &ret, ctxs[proc])
+                    : ets_take_maybe_gc(tbl, key, &ret, ctxs[proc]);
+                if (res != EtsOk) {
+                    ret = term_nil();
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                break;
+            }
+            case 5:
+            case 6: { // Member / Delete { proc, slot, key }
+                uint8_t proc, slot;
+                if (!avm_shim_take_u8(&p, end, &proc) || !avm_shim_take_u8(&p, end, &slot)
+                    || proc > 1 || slot >= table_count) {
+                    ok = false;
+                    break;
+                }
+                term key = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                if (term_is_invalid_term(key)) {
+                    ok = false;
+                    break;
+                }
+                term tbl = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &op_heap);
+                ets_result_t res = opcode == 5
+                    ? ets_member(tbl, key, ctxs[proc])
+                    : ets_delete(tbl, key, ctxs[proc]);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res);
+                break;
+            }
+            case 7: { // DeleteTable { proc, slot }
+                uint8_t proc, slot;
+                if (!avm_shim_take_u8(&p, end, &proc) || !avm_shim_take_u8(&p, end, &slot)
+                    || proc > 1 || slot >= table_count) {
+                    ok = false;
+                    break;
+                }
+                term tbl = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &op_heap);
+                ets_result_t res = ets_delete_table(tbl, ctxs[proc]);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res);
+                break;
+            }
+            case 8: { // DeleteOwnedTables { proc }
+                uint8_t proc;
+                if (!avm_shim_take_u8(&p, end, &proc) || proc > 1) {
+                    ok = false;
+                    break;
+                }
+                ets_delete_owned_tables(&glb->ets, ctxs[proc]->process_id, glb);
+                break;
+            }
+            case 9: { // CheckRefc (GC both procs first so only ETS copies remain)
+                for (int i = 0; i < 2; i++) {
+                    if (memory_ensure_free_with_roots(ctxs[i], 0, 0, NULL, MEMORY_FORCE_SHRINK)
+                        != MEMORY_GC_OK) {
+                        ok = false;
+                        break;
+                    }
+                }
+                ok = ok && avm_shim_desc_write_u64le(&writer, avm_shim_count_refc_binaries(glb));
+                break;
+            }
+            case 10: { // UpdateCounter { proc, slot, key, op, has_default, [default] }
+                uint8_t proc, slot, has_default;
+                if (!avm_shim_take_u8(&p, end, &proc) || !avm_shim_take_u8(&p, end, &slot)
+                    || proc > 1 || slot >= table_count) {
+                    ok = false;
+                    break;
+                }
+                term key = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                term uop = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                if (term_is_invalid_term(key) || term_is_invalid_term(uop)
+                    || !avm_shim_take_u8(&p, end, &has_default)) {
+                    ok = false;
+                    break;
+                }
+                term def = term_invalid_term();
+                if (has_default) {
+                    def = avm_shim_build_external_desc(&p, end, &op_heap, glb, 0);
+                    if (term_is_invalid_term(def)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                term tbl = avm_shim_ets_slot_term(table_names, table_ticks, table_named, slot, &op_heap);
+                term ret = term_nil();
+                ets_result_t res = ets_update_counter_maybe_gc(tbl, key, uop, def, &ret, ctxs[proc]);
+                if (res != EtsOk) {
+                    ret = term_nil();
+                }
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) res)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+        memory_destroy_heap(&op_heap, glb);
+    }
+
+    ets_delete_owned_tables(&glb->ets, ctxs[0]->process_id, glb);
+    ets_delete_owned_tables(&glb->ets, ctxs[1]->process_id, glb);
+    context_destroy(ctxs[0]);
+    context_destroy(ctxs[1]);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
     }
     return ok;
 }

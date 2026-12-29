@@ -792,6 +792,13 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_resource_oom_run() -> bool;
+        pub fn avm_shim_ets_two_proc_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_term_reuse_binary_run(
             input: *const u8,
             input_len: usize,
@@ -7715,12 +7722,21 @@ pub fn ets_cases() -> impl Gen<Value = EtsCase> {
         for _ in 0..count {
             let create = tables.is_empty() || (tables.len() < 8 && g.index(10) == 0);
             if create {
-                // Names are never reused for named tables: a named slot
-                // resolves by name, so recreating a deleted name would make
-                // old slots alias the new table.
-                creates += 1;
-                let name = format!("t{creates}").into_bytes();
                 let named = g.bool_with(0.6);
+                let alive_named: Vec<Vec<u8>> = tables
+                    .iter()
+                    .filter(|t| t.alive && t.named)
+                    .map(|t| t.name.clone())
+                    .collect();
+                // Occasionally reuse an alive named table's name to exercise
+                // ETS_TABLE_NAME_EXISTS, without ever reusing a deleted name
+                // (so old named slots cannot alias a new table).
+                let name = if named && !alive_named.is_empty() && g.bool_with(0.3) {
+                    alive_named[g.int(0usize..alive_named.len())].clone()
+                } else {
+                    creates += 1;
+                    format!("t{creates}").into_bytes()
+                };
                 let table_type = g.index(4) as u8;
                 let access = g.index(3) as u8;
                 let key_index = match g.index(4) {
@@ -23342,6 +23358,405 @@ pub fn resources_extra_cases() -> impl Gen<Value = ResourcesExtraCase> {
         ResourcesExtraCase { ops }
     })
     .with_shrink(shrink_resources_extra_case)
+}
+
+// --- ets_two_proc_cases ---
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EtsTwoProcOp {
+    Create {
+        proc: u8,
+        name: Vec<u8>,
+        named: bool,
+        table_type: u8,
+        access: u8,
+        key_index: u32,
+    },
+    Insert {
+        proc: u8,
+        slot: u8,
+        entry: CompareTerm,
+        as_new: bool,
+    },
+    InsertMany {
+        proc: u8,
+        slot: u8,
+        entries: Vec<CompareTerm>,
+        improper_tail: Option<CompareTerm>,
+        as_new: bool,
+    },
+    Lookup {
+        proc: u8,
+        slot: u8,
+        key: CompareTerm,
+    },
+    Take {
+        proc: u8,
+        slot: u8,
+        key: CompareTerm,
+    },
+    Member {
+        proc: u8,
+        slot: u8,
+        key: CompareTerm,
+    },
+    Delete {
+        proc: u8,
+        slot: u8,
+        key: CompareTerm,
+    },
+    DeleteTable {
+        proc: u8,
+        slot: u8,
+    },
+    DeleteOwnedTables {
+        proc: u8,
+    },
+    CheckRefc,
+    UpdateCounter {
+        proc: u8,
+        slot: u8,
+        key: CompareTerm,
+        op: CompareTerm,
+        default: Option<CompareTerm>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EtsTwoProcCase {
+    pub ops: Vec<EtsTwoProcOp>,
+}
+
+pub fn encode_ets_two_proc_ops(case: &EtsTwoProcCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match op {
+            EtsTwoProcOp::Create {
+                proc,
+                name,
+                named,
+                table_type,
+                access,
+                key_index,
+            } => {
+                out.push(0);
+                out.push(*proc);
+                out.extend_from_slice(&encode_compare_desc(&CompareTerm::Atom(name.clone())));
+                out.push(u8::from(*named));
+                out.push(*table_type);
+                out.push(*access);
+                out.extend_from_slice(&key_index.to_le_bytes());
+            }
+            EtsTwoProcOp::Insert {
+                proc,
+                slot,
+                entry,
+                as_new,
+            } => {
+                out.push(1);
+                out.push(*proc);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(entry));
+                out.push(u8::from(*as_new));
+            }
+            EtsTwoProcOp::InsertMany {
+                proc,
+                slot,
+                entries,
+                improper_tail,
+                as_new,
+            } => {
+                out.push(2);
+                out.push(*proc);
+                out.push(*slot);
+                out.push(u8::from(*as_new));
+                out.push(entries.len() as u8);
+                for e in entries {
+                    out.extend_from_slice(&encode_compare_desc(e));
+                }
+                match improper_tail {
+                    Some(t) => {
+                        out.push(1);
+                        out.extend_from_slice(&encode_compare_desc(t));
+                    }
+                    None => out.push(0),
+                }
+            }
+            EtsTwoProcOp::Lookup { proc, slot, key } => {
+                out.push(3);
+                out.push(*proc);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(key));
+            }
+            EtsTwoProcOp::Take { proc, slot, key } => {
+                out.push(4);
+                out.push(*proc);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(key));
+            }
+            EtsTwoProcOp::Member { proc, slot, key } => {
+                out.push(5);
+                out.push(*proc);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(key));
+            }
+            EtsTwoProcOp::Delete { proc, slot, key } => {
+                out.push(6);
+                out.push(*proc);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(key));
+            }
+            EtsTwoProcOp::DeleteTable { proc, slot } => {
+                out.push(7);
+                out.push(*proc);
+                out.push(*slot);
+            }
+            EtsTwoProcOp::DeleteOwnedTables { proc } => {
+                out.push(8);
+                out.push(*proc);
+            }
+            EtsTwoProcOp::CheckRefc => out.push(9),
+            EtsTwoProcOp::UpdateCounter {
+                proc,
+                slot,
+                key,
+                op,
+                default,
+            } => {
+                out.push(10);
+                out.push(*proc);
+                out.push(*slot);
+                out.extend_from_slice(&encode_compare_desc(key));
+                out.extend_from_slice(&encode_compare_desc(op));
+                match default {
+                    Some(d) => {
+                        out.push(1);
+                        out.extend_from_slice(&encode_compare_desc(d));
+                    }
+                    None => out.push(0),
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn ets_two_proc_case_support(case: &EtsTwoProcCase) -> bool {
+    if case.ops.len() > 32 {
+        return false;
+    }
+    let mut created = 0usize;
+    let mut live_names: Vec<Vec<u8>> = Vec::new();
+    for op in &case.ops {
+        match op {
+            EtsTwoProcOp::Create {
+                proc,
+                name,
+                named,
+                table_type,
+                access,
+                key_index,
+            } => {
+                if *proc > 1
+                    || created >= 16
+                    || name.is_empty()
+                    || !matches!(table_type, 0 | 2 | 3)
+                    || *access > 2
+                    || *key_index > 1
+                {
+                    return false;
+                }
+                if !(*named && live_names.contains(name)) {
+                    created += 1;
+                    if *named {
+                        live_names.push(name.clone());
+                    }
+                }
+            }
+            EtsTwoProcOp::Insert { proc, slot, .. }
+            | EtsTwoProcOp::Lookup { proc, slot, .. }
+            | EtsTwoProcOp::Take { proc, slot, .. }
+            | EtsTwoProcOp::Member { proc, slot, .. }
+            | EtsTwoProcOp::Delete { proc, slot, .. }
+            | EtsTwoProcOp::DeleteTable { proc, slot }
+            | EtsTwoProcOp::UpdateCounter { proc, slot, .. } => {
+                if *proc > 1 || (*slot as usize) >= created {
+                    return false;
+                }
+            }
+            EtsTwoProcOp::InsertMany {
+                proc,
+                slot,
+                entries,
+                ..
+            } => {
+                if *proc > 1 || (*slot as usize) >= created || entries.len() > 6 {
+                    return false;
+                }
+            }
+            EtsTwoProcOp::DeleteOwnedTables { proc } => {
+                if *proc > 1 {
+                    return false;
+                }
+            }
+            EtsTwoProcOp::CheckRefc => {}
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn ets_two_proc_case_metrics(case: &EtsTwoProcCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_ets_two_proc_case(case: &EtsTwoProcCase) -> Vec<EtsTwoProcCase> {
+    let mut out = Vec::new();
+    if !case.ops.is_empty() {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+fn gen_ets_two_proc_key(g: &mut Source) -> CompareTerm {
+    match g.index(4) {
+        0 => CompareTerm::Int(g.int(0i64..=3)),
+        1 => CompareTerm::Atom(vec![b'a' + g.int(0u8..=2)]),
+        2 => CompareTerm::Binary(vec![0x41; g.int(0usize..=4)]),
+        _ => CompareTerm::Int(0),
+    }
+}
+
+fn gen_ets_val(g: &mut Source) -> CompareTerm {
+    match g.index(4) {
+        0 => CompareTerm::Int(g.int(-5i64..=5)),
+        1 => CompareTerm::Binary(vec![g.int(1u8..=250); 72]),
+        2 => CompareTerm::Atom(b"v".to_vec()),
+        _ => CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Binary(vec![0x33; 68])]),
+    }
+}
+
+#[ephyra::generator(ets_two_proc_case_support, metrics = ets_two_proc_case_metrics)]
+pub fn ets_two_proc_cases() -> impl Gen<Value = EtsTwoProcCase> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=24);
+        let mut ops = Vec::with_capacity(n);
+        let mut created = 0usize;
+        let names = [b"t0".as_slice(), b"t1".as_slice(), b"t2".as_slice()];
+        let mut live_names: Vec<Vec<u8>> = Vec::new();
+        for _ in 0..n {
+            let proc = g.int(0u8..=1);
+            if created == 0 || (created < 6 && g.bool_with(0.2)) {
+                let name = names[g.index(names.len())].to_vec();
+                let named = g.bool_with(0.5);
+                let table_type = [0u8, 2, 3][g.index(3)];
+                let access = g.int(0u8..=2);
+                let key_index = g.int(0u32..=1);
+                if !(named && live_names.contains(&name)) {
+                    created += 1;
+                    if named {
+                        live_names.push(name.clone());
+                    }
+                }
+                ops.push(EtsTwoProcOp::Create {
+                    proc,
+                    name,
+                    named,
+                    table_type,
+                    access,
+                    key_index,
+                });
+                continue;
+            }
+            let slot = g.index(created) as u8;
+            let op = match g.index(10) {
+                0 => {
+                    let k = gen_ets_two_proc_key(g);
+                    let v = gen_ets_val(g);
+                    let entry = if g.bool_with(0.15) {
+                        CompareTerm::Atom(b"bad".to_vec())
+                    } else {
+                        CompareTerm::Tuple(vec![k, v])
+                    };
+                    EtsTwoProcOp::Insert {
+                        proc,
+                        slot,
+                        entry,
+                        as_new: g.bool_with(0.4),
+                    }
+                }
+                1 => {
+                    let cnt = g.int(0usize..=5);
+                    let entries = (0..cnt)
+                        .map(|_| {
+                            if g.bool_with(0.15) {
+                                CompareTerm::Int(99)
+                            } else {
+                                CompareTerm::Tuple(vec![gen_ets_two_proc_key(g), gen_ets_val(g)])
+                            }
+                        })
+                        .collect();
+                    let improper_tail = if g.bool_with(0.2) {
+                        Some(CompareTerm::Atom(b"imp".to_vec()))
+                    } else {
+                        None
+                    };
+                    EtsTwoProcOp::InsertMany {
+                        proc,
+                        slot,
+                        entries,
+                        improper_tail,
+                        as_new: g.bool_with(0.4),
+                    }
+                }
+                2 => EtsTwoProcOp::Lookup {
+                    proc,
+                    slot,
+                    key: gen_ets_two_proc_key(g),
+                },
+                3 => EtsTwoProcOp::Take {
+                    proc,
+                    slot,
+                    key: gen_ets_two_proc_key(g),
+                },
+                4 => EtsTwoProcOp::Member {
+                    proc,
+                    slot,
+                    key: gen_ets_two_proc_key(g),
+                },
+                5 => EtsTwoProcOp::Delete {
+                    proc,
+                    slot,
+                    key: gen_ets_two_proc_key(g),
+                },
+                6 => EtsTwoProcOp::DeleteTable { proc, slot },
+                7 => EtsTwoProcOp::DeleteOwnedTables { proc },
+                8 => EtsTwoProcOp::UpdateCounter {
+                    proc,
+                    slot,
+                    key: gen_ets_two_proc_key(g),
+                    op: if g.bool_with(0.5) {
+                        CompareTerm::Int(g.int(-2i64..=3))
+                    } else {
+                        CompareTerm::Tuple(vec![CompareTerm::Int(2), CompareTerm::Int(g.int(-2i64..=3))])
+                    },
+                    default: if g.bool_with(0.4) {
+                        Some(CompareTerm::Tuple(vec![CompareTerm::Int(0), CompareTerm::Int(0)]))
+                    } else {
+                        None
+                    },
+                },
+                _ => EtsTwoProcOp::CheckRefc,
+            };
+            ops.push(op);
+        }
+        EtsTwoProcCase { ops }
+    })
+    .with_shrink(shrink_ets_two_proc_case)
 }
 
 // --- spawn4_oom_cases ---

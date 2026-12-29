@@ -21,6 +21,7 @@ const ETS_TABLE_NAME_EXISTS: u8 = 2;
 const ETS_TUPLE_NOT_EXISTS: u8 = 3;
 const ETS_BAD_ENTRY: u8 = 4;
 const ETS_BAD_ACCESS: u8 = 5;
+const ETS_BAD_INDEX: u8 = 6;
 
 #[derive(Debug, PartialEq)]
 enum EtsResult {
@@ -104,14 +105,7 @@ fn run_ops(case: &EtsCase) -> Vec<EtsResult> {
                 let (term, consumed) =
                     parse_compare_desc_prefix(&out[pos..]).expect("result term must parse");
                 pos += consumed;
-                let term = normalize_external(term);
-                if code == 1 {
-                    EtsResult::WithRet(ETS_OK, term)
-                } else {
-                    // The shim reports only success/failure here; failure
-                    // codes collapse to the BadEntry sentinel in the model.
-                    EtsResult::WithRet(4, term)
-                }
+                EtsResult::WithRet(code, normalize_external(term))
             }
             EtsOp::Create { .. }
             | EtsOp::Lookup { .. }
@@ -172,6 +166,7 @@ fn as_list(items: Vec<CompareTerm>) -> CompareTerm {
 fn ets_matches_model(case: EtsCase) {
     let results = run_ops(&case);
     let mut tables: Vec<TableModel> = Vec::new();
+    let mut next_ref_ticks = 1u64;
 
     for (op, result) in case.ops.iter().zip(results.iter()) {
         match op {
@@ -193,6 +188,8 @@ fn ets_matches_model(case: EtsCase) {
                         "op={op:?}"
                     );
                 } else {
+                    let ticks = next_ref_ticks;
+                    next_ref_ticks += 1;
                     if *named {
                         assert_eq!(
                             result,
@@ -200,10 +197,11 @@ fn ets_matches_model(case: EtsCase) {
                             "op={op:?}"
                         );
                     } else {
-                        match result {
-                            EtsResult::WithRet(ETS_OK, CompareTerm::Ref(_)) => {}
-                            other => panic!("create expected Ok ref, got {other:?} op={op:?}"),
-                        }
+                        assert_eq!(
+                            result,
+                            &EtsResult::WithRet(ETS_OK, CompareTerm::Ref(ticks)),
+                            "op={op:?}"
+                        );
                     }
                     tables.push(TableModel {
                         table_type: *table_type,
@@ -566,17 +564,19 @@ fn lookup_element_expected(
     key: &CompareTerm,
     index_term: &CompareTerm,
 ) -> EtsResult {
-    let fail = EtsResult::WithRet(4, CompareTerm::Nil);
     let Some(pos) = immediate_int(index_term) else {
-        return fail;
+        return EtsResult::WithRet(ETS_BAD_INDEX, CompareTerm::Nil);
     };
-    if pos < 1 || !table.alive {
-        return fail;
+    if pos < 1 {
+        return EtsResult::WithRet(ETS_BAD_INDEX, CompareTerm::Nil);
+    }
+    if !table.alive {
+        return EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil);
     }
     let idx = (pos - 1) as usize;
     let matched: Vec<&CompareTerm> = matching(table, key);
     if matched.is_empty() {
-        return fail;
+        return EtsResult::WithRet(ETS_TUPLE_NOT_EXISTS, CompareTerm::Nil);
     }
     let mut elements = Vec::new();
     for entry in &matched {
@@ -584,7 +584,7 @@ fn lookup_element_expected(
             CompareTerm::Tuple(items) if idx < items.len() => {
                 elements.push(items[idx].clone());
             }
-            _ => return fail,
+            _ => return EtsResult::WithRet(ETS_BAD_INDEX, CompareTerm::Nil),
         }
     }
     let ret = if matches!(table.table_type, 2 | 3) {
@@ -707,18 +707,28 @@ fn ets_table_type_semantics() {
         vec![entry_a.clone(), entry_a.clone(), entry_b.clone()],
     ];
     let results = run_ops(&EtsCase { ops: ops.clone() });
-    let lookups: Vec<&EtsResult> = results
-        .iter()
-        .zip(ops.iter())
-        .filter(|(_, op)| matches!(op, EtsOp::Lookup { .. }))
-        .map(|(r, _)| r)
-        .collect();
-    for (actual, expected_entries) in lookups.iter().zip(expected.iter()) {
-        assert_eq!(
-            *actual,
-            &EtsResult::WithRet(ETS_OK, as_list(expected_entries.clone()))
-        );
+    let mut next_ref = 1u64;
+    let mut lookup_idx = 0usize;
+    for (op, actual) in ops.iter().zip(results.iter()) {
+        match op {
+            EtsOp::Create { .. } => {
+                assert_eq!(actual, &EtsResult::WithRet(ETS_OK, CompareTerm::Ref(next_ref)));
+                next_ref += 1;
+            }
+            EtsOp::Insert { .. } => {
+                assert_eq!(actual, &EtsResult::Code(ETS_OK));
+            }
+            EtsOp::Lookup { .. } => {
+                assert_eq!(
+                    actual,
+                    &EtsResult::WithRet(ETS_OK, as_list(expected[lookup_idx].clone()))
+                );
+                lookup_idx += 1;
+            }
+            other => panic!("unexpected op {other:?}"),
+        }
     }
+    assert_eq!(lookup_idx, expected.len());
 }
 
 #[test]
@@ -862,7 +872,7 @@ fn ets_update_element_and_counter() {
         ),
     ];
     let results = run_ops(&EtsCase { ops });
-    assert!(matches!(results[0], EtsResult::WithRet(ETS_OK, _)));
+    assert_eq!(results[0], EtsResult::WithRet(ETS_OK, CompareTerm::Ref(1)));
     assert_eq!(results[1], EtsResult::WithRet(ETS_OK, CompareTerm::Int(42)));
     assert_eq!(
         results[2],
@@ -885,4 +895,463 @@ fn ets_update_element_and_counter() {
     assert_eq!(results[5], EtsResult::Code(4), "key position is immutable");
     assert_eq!(results[6], EtsResult::WithRet(ETS_OK, CompareTerm::Int(0)));
     assert_eq!(results[7], EtsResult::WithRet(4, CompareTerm::Nil));
+}
+
+struct TwoProcTable {
+    owner: u8,
+    access: u8,
+    table_type: u8,
+    key_index: u32,
+    named: bool,
+    name: Vec<u8>,
+    alive: bool,
+    entries: Vec<CompareTerm>,
+}
+
+impl TwoProcTable {
+    fn as_table_model(&self) -> TableModel {
+        TableModel {
+            table_type: self.table_type,
+            key_index: self.key_index,
+            named: self.named,
+            name: self.name.clone(),
+            alive: self.alive,
+            entries: self.entries.clone(),
+        }
+    }
+    fn can_read(&self, proc: u8) -> bool {
+        self.alive && (self.access != 0 || self.owner == proc)
+    }
+    fn can_write(&self, proc: u8) -> bool {
+        self.alive && (self.access == 2 || self.owner == proc)
+    }
+    fn can_delete(&self, proc: u8) -> bool {
+        self.alive && (self.access == 2 || self.owner == proc)
+    }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::ets_two_proc_cases())]
+fn ets_two_process_and_batch_matches_model(case: atomvm_ephyra::EtsTwoProcCase) {
+    use atomvm_ephyra::EtsTwoProcOp;
+    let encoded = atomvm_ephyra::encode_ets_two_proc_ops(&case);
+    let mut out = vec![0u8; 1 << 18];
+    let mut out_len = 0usize;
+    assert!(
+        unsafe {
+            ffi::avm_shim_ets_two_proc_run(
+                encoded.as_ptr(),
+                encoded.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+            )
+        },
+        "ets_two_proc shim failed: {case:?}"
+    );
+    out.truncate(out_len);
+
+    let term_bytes = std::mem::size_of::<usize>();
+    let mut tables: Vec<TwoProcTable> = Vec::new();
+    let mut next_ref = 1u64;
+    let mut pos = 0usize;
+
+    let resolve_slot = |tables: &[TwoProcTable], slot: usize| -> Option<usize> {
+        let t = &tables[slot];
+        if !t.named {
+            Some(slot)
+        } else {
+            tables.iter().position(|cand| cand.alive && cand.named && cand.name == t.name)
+        }
+    };
+
+    for (step, op) in case.ops.iter().enumerate() {
+        match op {
+            EtsTwoProcOp::Create {
+                proc,
+                name,
+                named,
+                table_type,
+                access,
+                key_index,
+            } => {
+                let code = out[pos];
+                pos += 1;
+                let (ret, used) = parse_compare_desc_prefix(&out[pos..]).expect("create ret");
+                pos += used;
+                let dup = *named && tables.iter().any(|t| t.alive && t.named && t.name == *name);
+                if dup {
+                    assert_eq!((code, ret), (ETS_TABLE_NAME_EXISTS, CompareTerm::Nil), "step={step}");
+                } else {
+                    let ticks = next_ref;
+                    next_ref += 1;
+                    let exp_ret = if *named {
+                        CompareTerm::Atom(name.clone())
+                    } else {
+                        CompareTerm::Ref(ticks)
+                    };
+                    assert_eq!((code, ret), (ETS_OK, exp_ret), "step={step}");
+                    tables.push(TwoProcTable {
+                        owner: *proc,
+                        access: *access,
+                        table_type: *table_type,
+                        key_index: *key_index,
+                        named: *named,
+                        name: name.clone(),
+                        alive: true,
+                        entries: Vec::new(),
+                    });
+                }
+            }
+            EtsTwoProcOp::Insert {
+                proc,
+                slot,
+                entry,
+                as_new,
+            } => {
+                let code = out[pos];
+                pos += 1;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => ETS_BAD_ACCESS,
+                    Some(idx) => {
+                        let t = &mut tables[idx];
+                        if !t.can_write(*proc) {
+                            ETS_BAD_ACCESS
+                        } else {
+                            let mut m = t.as_table_model();
+                            let r = insert_expected(&m, entry, *as_new);
+                            if r == ETS_OK {
+                                apply_insert(&mut m, entry);
+                                t.entries = m.entries;
+                            }
+                            r
+                        }
+                    }
+                };
+                assert_eq!(code, exp, "insert step={step} op={op:?}");
+            }
+            EtsTwoProcOp::InsertMany {
+                proc,
+                slot,
+                entries,
+                improper_tail,
+                as_new,
+            } => {
+                let code = out[pos];
+                pos += 1;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => ETS_BAD_ACCESS,
+                    Some(idx) => {
+                        let t = &mut tables[idx];
+                        if !t.can_write(*proc) {
+                            ETS_BAD_ACCESS
+                        } else if entries.is_empty() && improper_tail.is_none() {
+                            ETS_OK
+                        } else if entries
+                            .iter()
+                            .any(|e| entry_key(e, t.key_index).is_none())
+                            || improper_tail.is_some()
+                        {
+                            ETS_BAD_ENTRY
+                        } else if *as_new
+                            && entries.iter().any(|e| {
+                                let k = entry_key(e, t.key_index).unwrap();
+                                t.entries
+                                    .iter()
+                                    .any(|old| entry_key(old, t.key_index).is_some_and(|ok| exact_equal(ok, k)))
+                            })
+                        {
+                            ETS_KEY_EXISTS
+                        } else {
+                            let mut m = t.as_table_model();
+                            for e in entries {
+                                apply_insert(&mut m, e);
+                            }
+                            t.entries = m.entries;
+                            ETS_OK
+                        }
+                    }
+                };
+                assert_eq!(code, exp, "insert_many step={step} op={op:?}");
+            }
+            EtsTwoProcOp::Lookup { proc, slot, key } => {
+                let code = out[pos];
+                pos += 1;
+                let (ret, used) = parse_compare_desc_prefix(&out[pos..]).expect("lookup ret");
+                pos += used;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil),
+                    Some(idx) => {
+                        let t = &tables[idx];
+                        let m = t.as_table_model();
+                        if !t.can_read(*proc) {
+                            EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil)
+                        } else {
+                            let found: Vec<CompareTerm> = matching(&m, key).into_iter().cloned().collect();
+                            if found.is_empty() {
+                                EtsResult::WithRet(ETS_TUPLE_NOT_EXISTS, CompareTerm::Nil)
+                            } else {
+                                EtsResult::WithRet(ETS_OK, as_list(found))
+                            }
+                        }
+                    }
+                };
+                let act = EtsResult::WithRet(code, normalize_external(ret));
+                assert!(
+                    matches!((&act, &exp), (EtsResult::WithRet(a, ar), EtsResult::WithRet(e, er)) if a == e && exact_equal(ar, er)),
+                    "lookup step={step} act={act:?} exp={exp:?}"
+                );
+            }
+            EtsTwoProcOp::Take { proc, slot, key } => {
+                let code = out[pos];
+                pos += 1;
+                let (ret, used) = parse_compare_desc_prefix(&out[pos..]).expect("take ret");
+                pos += used;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil),
+                    Some(idx) => {
+                        let t = &mut tables[idx];
+                        if !t.can_write(*proc) {
+                            EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil)
+                        } else {
+                            let m = t.as_table_model();
+                            let found: Vec<CompareTerm> = matching(&m, key).into_iter().cloned().collect();
+                            if found.is_empty() {
+                                EtsResult::WithRet(ETS_TUPLE_NOT_EXISTS, CompareTerm::Nil)
+                            } else {
+                                let ki = t.key_index;
+                                t.entries.retain(|e| entry_key(e, ki).is_none_or(|k| !exact_equal(k, key)));
+                                EtsResult::WithRet(ETS_OK, as_list(found))
+                            }
+                        }
+                    }
+                };
+                let act = EtsResult::WithRet(code, normalize_external(ret));
+                assert!(
+                    matches!((&act, &exp), (EtsResult::WithRet(a, ar), EtsResult::WithRet(e, er)) if a == e && exact_equal(ar, er)),
+                    "take step={step} act={act:?} exp={exp:?}"
+                );
+            }
+            EtsTwoProcOp::Member { proc, slot, key } => {
+                let code = out[pos];
+                pos += 1;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => ETS_BAD_ACCESS,
+                    Some(idx) => {
+                        let t = &tables[idx];
+                        let m = t.as_table_model();
+                        if !t.can_read(*proc) {
+                            ETS_BAD_ACCESS
+                        } else if matching(&m, key).is_empty() {
+                            ETS_TUPLE_NOT_EXISTS
+                        } else {
+                            ETS_OK
+                        }
+                    }
+                };
+                assert_eq!(code, exp, "member step={step}");
+            }
+            EtsTwoProcOp::Delete { proc, slot, key } => {
+                let code = out[pos];
+                pos += 1;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => ETS_BAD_ACCESS,
+                    Some(idx) => {
+                        let t = &mut tables[idx];
+                        if !t.can_write(*proc) {
+                            ETS_BAD_ACCESS
+                        } else {
+                            let ki = t.key_index;
+                            t.entries.retain(|e| entry_key(e, ki).is_none_or(|k| !exact_equal(k, key)));
+                            ETS_OK
+                        }
+                    }
+                };
+                assert_eq!(code, exp, "delete step={step}");
+            }
+            EtsTwoProcOp::DeleteTable { proc, slot } => {
+                let code = out[pos];
+                pos += 1;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => ETS_BAD_ACCESS,
+                    Some(idx) => {
+                        let t = &mut tables[idx];
+                        if t.can_delete(*proc) {
+                            t.alive = false;
+                            ETS_OK
+                        } else {
+                            ETS_BAD_ACCESS
+                        }
+                    }
+                };
+                assert_eq!(code, exp, "delete_table step={step}");
+            }
+            EtsTwoProcOp::DeleteOwnedTables { proc } => {
+                for t in tables.iter_mut() {
+                    if t.alive && t.owner == *proc {
+                        t.alive = false;
+                    }
+                }
+            }
+            EtsTwoProcOp::CheckRefc => {
+                let actual = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                let expected: u64 = tables
+                    .iter()
+                    .filter(|t| t.alive)
+                    .flat_map(|t| t.entries.iter())
+                    .map(|e| atomvm_ephyra::compare_term_refc_count(e, term_bytes))
+                    .sum();
+                assert_eq!(actual, expected, "check_refc step={step} case={case:?}");
+            }
+            EtsTwoProcOp::UpdateCounter {
+                proc,
+                slot,
+                key,
+                op: uop,
+                default,
+            } => {
+                let code = out[pos];
+                pos += 1;
+                let (ret, used) = parse_compare_desc_prefix(&out[pos..]).expect("uc ret");
+                pos += used;
+                let exp = match resolve_slot(&tables, *slot as usize) {
+                    None => EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil),
+                    Some(idx) => {
+                        let t = &mut tables[idx];
+                        if !t.can_write(*proc) {
+                            EtsResult::WithRet(ETS_BAD_ACCESS, CompareTerm::Nil)
+                        } else {
+                            let mut m = t.as_table_model();
+                            let r = update_counter_expected(&mut m, key, uop, default.as_ref());
+                            t.entries = m.entries;
+                            r
+                        }
+                    }
+                };
+                let act = EtsResult::WithRet(code, normalize_external(ret));
+                assert!(
+                    matches!((&act, &exp), (EtsResult::WithRet(a, ar), EtsResult::WithRet(e, er)) if a == e && exact_equal(ar, er)),
+                    "update_counter step={step} act={act:?} exp={exp:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(pos, out.len());
+}
+
+#[test]
+fn ets_overflow_boundaries_and_multi_op_atomicity() {
+    let bits = usize::BITS - 5;
+    let max_immed = (1i64 << bits) - 1;
+    let min_immed = -(1i64 << bits);
+    let ops = vec![
+        EtsOp::Create {
+            name: atom("ovf"),
+            named: false,
+            table_type: 0,
+            access: 2,
+            key_index: 0,
+        },
+        EtsOp::Insert {
+            slot: 0,
+            entry: tuple(vec![
+                CompareTerm::Int(1),
+                CompareTerm::Int(max_immed),
+                CompareTerm::Int(min_immed),
+            ]),
+            as_new: false,
+        },
+        // Integer increment overflow on element 2
+        EtsOp::UpdateCounter {
+            slot: 0,
+            key: CompareTerm::Int(1),
+            op: CompareTerm::Int(1),
+            default: None,
+        },
+        // Tuple op overflow on max_immed + 1
+        EtsOp::UpdateCounter {
+            slot: 0,
+            key: CompareTerm::Int(1),
+            op: tuple(vec![CompareTerm::Int(2), CompareTerm::Int(1)]),
+            default: None,
+        },
+        // Tuple op underflow on min_immed - 1
+        EtsOp::UpdateCounter {
+            slot: 0,
+            key: CompareTerm::Int(1),
+            op: tuple(vec![CompareTerm::Int(3), CompareTerm::Int(-1)]),
+            default: None,
+        },
+        // Multi-op list where second op overflows: element 2 must remain unchanged!
+        EtsOp::Insert {
+            slot: 0,
+            entry: tuple(vec![
+                CompareTerm::Int(2),
+                CompareTerm::Int(10),
+                CompareTerm::Int(max_immed),
+            ]),
+            as_new: false,
+        },
+        EtsOp::UpdateCounter {
+            slot: 0,
+            key: CompareTerm::Int(2),
+            op: CompareTerm::List(
+                vec![
+                    tuple(vec![CompareTerm::Int(2), CompareTerm::Int(1)]),
+                    tuple(vec![CompareTerm::Int(3), CompareTerm::Int(1)]),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            default: None,
+        },
+        EtsOp::Lookup {
+            slot: 0,
+            key: CompareTerm::Int(2),
+        },
+        // Multi-op list where second op is bad entry (non-int target)
+        EtsOp::UpdateCounter {
+            slot: 0,
+            key: CompareTerm::Int(2),
+            op: CompareTerm::List(
+                vec![
+                    tuple(vec![CompareTerm::Int(2), CompareTerm::Int(5)]),
+                    tuple(vec![CompareTerm::Int(1), CompareTerm::Int(1)]),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+            default: None,
+        },
+        EtsOp::Lookup {
+            slot: 0,
+            key: CompareTerm::Int(2),
+        },
+    ];
+    let results = run_ops(&EtsCase { ops });
+    assert_eq!(results[2], EtsResult::WithRet(8, CompareTerm::Nil));
+    assert_eq!(results[3], EtsResult::WithRet(8, CompareTerm::Nil));
+    assert_eq!(results[4], EtsResult::WithRet(8, CompareTerm::Nil));
+    assert_eq!(results[6], EtsResult::WithRet(8, CompareTerm::Nil));
+    assert_eq!(
+        results[7],
+        EtsResult::WithRet(
+            ETS_OK,
+            as_list(vec![tuple(vec![
+                CompareTerm::Int(2),
+                CompareTerm::Int(10),
+                CompareTerm::Int(max_immed),
+            ])])
+        )
+    );
+    assert_eq!(results[8], EtsResult::WithRet(4, CompareTerm::Nil));
+    assert_eq!(
+        results[9],
+        EtsResult::WithRet(
+            ETS_OK,
+            as_list(vec![tuple(vec![
+                CompareTerm::Int(2),
+                CompareTerm::Int(10),
+                CompareTerm::Int(max_immed),
+            ])])
+        )
+    );
 }
