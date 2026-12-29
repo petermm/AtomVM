@@ -394,7 +394,16 @@ test_seek() ->
     {ok, 2} = atomvm:posix_seek(Fd, 2, seek_cur),
     {ok, <<"llo">>} = atomvm:posix_read(Fd, 10),
     ok = atomvm:posix_close(Fd),
-    ok = atomvm:posix_unlink(Path).
+    ok = atomvm:posix_unlink(Path),
+    {ok, NullFd} = atomvm:posix_open("/dev/null", [o_rdwr]),
+    {error, enoent} = atomvm:posix_open("/nonexistent/atomvm_seek_probe", [o_rdonly]),
+    case atomvm:posix_seek(NullFd, -1, seek_set) of
+        {ok, 0} -> ok;
+        {ok, -1} -> ok;
+        {error, einval} -> ok;
+        Other -> erlang:error({unexpected_null_seek, Other})
+    end,
+    ok = atomvm:posix_close(NullFd).
 
 test_pread_pwrite() ->
     Path = "/tmp/atomvm.tmp." ++ integer_to_list(erlang:system_time(millisecond)),

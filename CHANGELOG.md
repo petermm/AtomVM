@@ -484,6 +484,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed overflow checks in `binary_to_integer/1,2`, `list_to_integer/1,2`, and `intn_from_integer_bytes` for integers exceeding 256 bits, and handled zero/empty inputs in `intn_to_string` and `intn_from_integer_bytes`
 - Fixed `enif_demonitor_process` removing another resource's monitor when called with a different resource of the same type
 - Fixed a use-after-free in `ssl` when a socket resource passed to `ssl:nif_set_bio/2` was garbage collected before the SSL context
+- Fixed `atomvm:posix_seek/3` treating a successful `-1` offset on `/dev/null` on macOS as an error with stale `errno`
 
 ## [0.7.0-beta.0] - 2026-09-28
 

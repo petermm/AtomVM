@@ -627,8 +627,9 @@ static term nif_atomvm_posix_seek(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
+    errno = 0;
     off_t res = lseek(fd_obj->fd, offset, whence);
-    if (res == (off_t) -1) {
+    if (res == (off_t) -1 && errno != 0) {
         return errno_to_error_tuple_maybe_gc(ctx);
     }
 
