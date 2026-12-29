@@ -290,12 +290,18 @@ Message *mailbox_message_create_normal_message_from_term(term t)
 void mailbox_send(Context *c, term t)
 {
     MailboxMessage *msg = mailbox_message_create_from_term(NormalMessage, t);
+    if (UNLIKELY(IS_NULL_PTR(msg))) {
+        return;
+    }
     mailbox_post_message(c, msg);
 }
 
 void mailbox_send_term_signal(Context *c, enum MessageType type, term t)
 {
     MailboxMessage *signal = mailbox_message_create_from_term(type, t);
+    if (UNLIKELY(IS_NULL_PTR(signal))) {
+        return;
+    }
     mailbox_post_message(c, signal);
 }
 
