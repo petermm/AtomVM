@@ -188,6 +188,10 @@ int main(int argc, char **argv)
     }
 
     GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        fprintf(stderr, "Failed to allocate memory for global context.\n");
+        return EXIT_FAILURE;
+    }
     int status = EXIT_FAILURE;
     Module *startup_module = NULL;
 
@@ -207,6 +211,10 @@ int main(int argc, char **argv)
         avmpack_data->data = embedded_data;
         // Set the name for the embedded AVM pack so it can be found by atomvm:get_start_beam/1
         term escript_atom = globalcontext_make_atom(glb, ATOM_STR("\x7", "escript"));
+        if (UNLIKELY(term_is_invalid_term(escript_atom))) {
+            free(avmpack_data);
+            goto cleanup;
+        }
         avmpack_data->name_atom_id = term_to_atom_index(escript_atom);
 
         synclist_append(&glb->avmpack_data, &avmpack_data->avmpack_head);
