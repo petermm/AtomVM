@@ -81,7 +81,9 @@ enum UnicodeTransformDecodeResult unicode_utf8_decode(
 
         if (state == UTF8_ACCEPT) {
             *c = codepoint;
-            *out_size = i;
+            if (out_size) {
+                *out_size = i;
+            }
             return UnicodeTransformDecodeSuccess;
         } else if (UNLIKELY(state == UTF8_REJECT)) {
             return UnicodeTransformDecodeFail;

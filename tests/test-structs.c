@@ -569,6 +569,19 @@ static void test_exported_function(void)
     assert(EXPORTED_FUNCTION_TO_MODULE_FUNCTION(functions[4]) == &module);
 }
 
+static void test_unicode_utf8_decode_null_out_size(void)
+{
+    uint32_t c = 0;
+    assert(unicode_utf8_decode((const uint8_t *) "A", 1, &c, NULL) == UnicodeTransformDecodeSuccess);
+    assert(c == 0x41);
+    assert(unicode_utf8_decode((const uint8_t *) "\xC3\xA9", 2, &c, NULL) == UnicodeTransformDecodeSuccess);
+    assert(c == 0xE9);
+    assert(unicode_utf8_decode((const uint8_t *) "\xE2\x82\xAC", 3, &c, NULL) == UnicodeTransformDecodeSuccess);
+    assert(c == 0x20AC);
+    assert(unicode_utf8_decode((const uint8_t *) "\xF0\x9F\x98\x80", 4, &c, NULL) == UnicodeTransformDecodeSuccess);
+    assert(c == 0x1F600);
+}
+
 static void test_unicode_is_valid_codepoint(void)
 {
     assert(unicode_is_valid_codepoint(0x0000));
@@ -592,6 +605,7 @@ int main(int argc, char **argv)
     test_valueshashtable();
     test_atom_table();
     test_atom_table_bulk_grow();
+    test_unicode_utf8_decode_null_out_size();
     test_unicode_is_valid_codepoint();
 
     return EXIT_SUCCESS;
