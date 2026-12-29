@@ -16698,3 +16698,317 @@ bool avm_shim_memory_fragments_and_overflow_run(void)
     avm_shim_count_blocks(NULL);
     return ok && block_count == 0;
 }
+
+// Stateful fuzzer for resources.c: monitors, demonitors, process destruction,
+// enif_select / read / write / cancel / stop, select_event_notify, and closed sweep.
+bool avm_shim_resources_extra_fuzz_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if ((ops_len > 0 && IS_NULL_PTR(ops)) || ops_len > 4096 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    avm_shim_res_dtor_count = 0;
+    avm_shim_res_stop_count = 0;
+    avm_shim_res_down_count = 0;
+    avm_shim_res_down_direct = 0;
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *owner = context_new(glb);
+    if (IS_NULL_PTR(owner)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    owner->leader = 1;
+    Context *procs[3] = { NULL, NULL, NULL };
+    for (int i = 0; i < 3; i++) {
+        procs[i] = context_new(glb);
+        if (procs[i]) {
+            procs[i]->leader = 1;
+        }
+    }
+    int fds[2] = { -1, -1 };
+    if (pipe(fds) != 0) {
+        for (int i = 0; i < 3; i++) {
+            if (procs[i]) {
+                context_destroy(procs[i]);
+            }
+        }
+        context_destroy(owner);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ErlNifEnv *env = erl_nif_env_from_context(owner);
+    ErlNifResourceTypeInit full_init = {
+        .members = 3,
+        .dtor = avm_shim_res_dtor,
+        .stop = avm_shim_res_stop,
+        .down = avm_shim_res_down,
+    };
+    ErlNifResourceTypeInit plain_init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *types[3] = {
+        enif_init_resource_type(env, "rf_full", &full_init, ERL_NIF_RT_CREATE, NULL),
+        enif_init_resource_type(env, "rf_plain", &plain_init, ERL_NIF_RT_CREATE, NULL),
+        enif_init_resource_type(env, "rf_other", &full_init, ERL_NIF_RT_CREATE, NULL),
+    };
+    Heap scratch;
+    if (IS_NULL_PTR(types[0]) || IS_NULL_PTR(types[1]) || IS_NULL_PTR(types[2])
+        || memory_init_heap(&scratch, 512) != MEMORY_GC_OK) {
+        close(fds[0]);
+        close(fds[1]);
+        for (int i = 0; i < 3; i++) {
+            if (procs[i]) {
+                context_destroy(procs[i]);
+            }
+        }
+        context_destroy(owner);
+        globalcontext_destroy(glb);
+        return false;
+    }
+
+    void *r_objs[4] = { NULL, NULL, NULL, NULL };
+    int r_counts[4] = { 0, 0, 0, 0 };
+    uint8_t r_kinds[4] = { 0, 0, 0, 0 };
+    ErlNifMonitor mons[16];
+    bool mon_valid[16];
+    memset(mons, 0, sizeof(mons));
+    memset(mon_valid, 0, sizeof(mon_valid));
+    size_t mon_count = 0;
+    size_t r_count = 0;
+    term sel_ref = term_from_ref_ticks(777, &scratch);
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t op = *p++;
+        switch (op) {
+            case 0: { // Alloc { kind }
+                uint8_t kind;
+                if (!avm_shim_take_u8(&p, end, &kind) || kind > 2 || r_count >= 4) {
+                    ok = false;
+                    break;
+                }
+                void *obj = enif_alloc_resource(types[kind], 16);
+                if (IS_NULL_PTR(obj)) {
+                    ok = false;
+                    break;
+                }
+                r_objs[r_count] = obj;
+                r_counts[r_count] = 1;
+                r_kinds[r_count] = kind;
+                r_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case 1: { // Keep { r }
+                uint8_t r;
+                if (!avm_shim_take_u8(&p, end, &r) || r >= r_count || r_counts[r] <= 0) {
+                    ok = false;
+                    break;
+                }
+                enif_keep_resource(r_objs[r]);
+                r_counts[r]++;
+                break;
+            }
+            case 2: { // Release { r }
+                uint8_t r;
+                if (!avm_shim_take_u8(&p, end, &r) || r >= r_count || r_counts[r] <= 0) {
+                    ok = false;
+                    break;
+                }
+                enif_release_resource(r_objs[r]);
+                r_counts[r]--;
+                if (r_counts[r] == 0) {
+                    r_objs[r] = NULL;
+                }
+                break;
+            }
+            case 3: { // Monitor { r, proc_idx (0..2 live/dead, 3 invalid) }
+                uint8_t r, pi;
+                if (!avm_shim_take_u8(&p, end, &r) || !avm_shim_take_u8(&p, end, &pi)
+                    || r >= r_count || r_counts[r] <= 0 || pi > 3 || mon_count >= 16) {
+                    ok = false;
+                    break;
+                }
+                ErlNifPid pid = (pi < 3 && procs[pi] != NULL) ? procs[pi]->process_id : 999999;
+                ErlNifMonitor mon;
+                memset(&mon, 0, sizeof(mon));
+                int rc = enif_monitor_process(env, r_objs[r], &pid, &mon);
+                if (rc == 0) {
+                    mons[mon_count] = mon;
+                    mon_valid[mon_count] = true;
+                }
+                mon_count++;
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) (int8_t) rc);
+                break;
+            }
+            case 4: { // IngestSignals { proc_idx }
+                uint8_t pi;
+                if (!avm_shim_take_u8(&p, end, &pi) || pi > 2) {
+                    ok = false;
+                    break;
+                }
+                if (procs[pi] != NULL) {
+                    avm_shim_resources_ingest_monitor_signal(procs[pi]);
+                }
+                break;
+            }
+            case 5: { // Demonitor { r, mon_idx, wrong_type }
+                uint8_t r, mi, wrong;
+                if (!avm_shim_take_u8(&p, end, &r) || !avm_shim_take_u8(&p, end, &mi)
+                    || !avm_shim_take_u8(&p, end, &wrong)
+                    || r >= r_count || r_counts[r] <= 0 || mi >= mon_count) {
+                    ok = false;
+                    break;
+                }
+                ErlNifMonitor mon = mon_valid[mi]
+                    ? mons[mi]
+                    : (ErlNifMonitor) { .resource_type = types[r_kinds[r]], .ref_ticks = 888888 };
+                if (wrong) {
+                    mon.resource_type = types[(r_kinds[r] + 2) % 3];
+                }
+                int rc = enif_demonitor_process(env, r_objs[r], &mon);
+                ok = avm_shim_desc_write_u8(&writer, (uint8_t) (int8_t) rc);
+                break;
+            }
+            case 6: { // DestroyProcess { proc_idx }
+                uint8_t pi;
+                if (!avm_shim_take_u8(&p, end, &pi) || pi > 2) {
+                    ok = false;
+                    break;
+                }
+                if (procs[pi] != NULL) {
+                    context_destroy(procs[pi]);
+                    procs[pi] = NULL;
+                }
+                break;
+            }
+            case 7: { // Select { r, fd_slot, kind }
+                uint8_t r, fd_slot, kind;
+                if (!avm_shim_take_u8(&p, end, &r) || !avm_shim_take_u8(&p, end, &fd_slot)
+                    || !avm_shim_take_u8(&p, end, &kind)
+                    || r >= r_count || r_counts[r] <= 0 || fd_slot > 1 || kind > 9) {
+                    ok = false;
+                    break;
+                }
+                int fd = fds[fd_slot];
+                ErlNifPid pid = owner->process_id;
+                int rc;
+                switch (kind) {
+                    case 0:
+                        rc = enif_select(env, fd, ERL_NIF_SELECT_READ, r_objs[r], &pid, sel_ref);
+                        break;
+                    case 1:
+                        rc = enif_select(env, fd, ERL_NIF_SELECT_WRITE, r_objs[r], &pid, sel_ref);
+                        break;
+                    case 2:
+                        rc = enif_select(env, fd,
+                            (enum ErlNifSelectFlags) (ERL_NIF_SELECT_READ | ERL_NIF_SELECT_WRITE),
+                            r_objs[r], &pid, UNDEFINED_ATOM);
+                        break;
+                    case 3:
+                        rc = enif_select_read(env, fd, r_objs[r], &pid, term_from_int(31), NULL);
+                        break;
+                    case 4:
+                        rc = enif_select_write(env, fd, r_objs[r], &pid, term_from_int(42), NULL);
+                        break;
+                    case 5:
+                        rc = enif_select(env, fd,
+                            (enum ErlNifSelectFlags) (ERL_NIF_SELECT_CANCEL | ERL_NIF_SELECT_READ),
+                            r_objs[r], &pid, UNDEFINED_ATOM);
+                        break;
+                    case 6:
+                        rc = enif_select(env, fd,
+                            (enum ErlNifSelectFlags) (ERL_NIF_SELECT_CANCEL | ERL_NIF_SELECT_WRITE),
+                            r_objs[r], &pid, UNDEFINED_ATOM);
+                        break;
+                    case 7:
+                        rc = enif_select(env, fd,
+                            (enum ErlNifSelectFlags) (ERL_NIF_SELECT_CANCEL | ERL_NIF_SELECT_READ | ERL_NIF_SELECT_WRITE),
+                            r_objs[r], &pid, UNDEFINED_ATOM);
+                        break;
+                    case 8:
+                        rc = enif_select(env, fd, ERL_NIF_SELECT_STOP, r_objs[r], &pid, UNDEFINED_ATOM);
+                        break;
+                    default:
+                        rc = enif_select(env, fd, (enum ErlNifSelectFlags) 0, r_objs[r], &pid, UNDEFINED_ATOM);
+                        break;
+                }
+                uint32_t rcu = (uint32_t) rc;
+                ok = avm_shim_desc_write_u16le(&writer, (uint16_t) (rcu & 0xFFFFu))
+                    && avm_shim_desc_write_u16le(&writer, (uint16_t) (rcu >> 16));
+                break;
+            }
+            case 8: { // Notify { fd_slot, is_read, is_write }
+                uint8_t fd_slot, is_read, is_write;
+                if (!avm_shim_take_u8(&p, end, &fd_slot) || !avm_shim_take_u8(&p, end, &is_read)
+                    || !avm_shim_take_u8(&p, end, &is_write) || fd_slot > 1) {
+                    ok = false;
+                    break;
+                }
+                bool notified = select_event_notify(fds[fd_slot], is_read != 0, is_write != 0, glb);
+#ifdef AVM_TASK_DRIVER_ENABLED
+                globalcontext_process_task_driver_queues(glb);
+#endif
+                ok = avm_shim_desc_write_u8(&writer, notified ? 1 : 0);
+                break;
+            }
+            case 9: { // SweepClosed
+                struct ListHead *events = synclist_wrlock(&glb->select_events);
+                size_t rc = 0, wc = 0, ec = 0;
+                select_event_count_and_destroy_closed(events, &rc, &wc, &ec, glb);
+                synclist_unlock(&glb->select_events);
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) rc)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) wc)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) ec);
+                break;
+            }
+            case 10: { // Stats
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) avm_shim_res_dtor_count)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) avm_shim_res_down_count)
+                    && avm_shim_desc_write_u64le(&writer, (uint64_t) avm_shim_res_stop_count)
+                    && avm_shim_desc_write_u64le(&writer, avm_shim_count_refc_binaries(glb));
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+
+    // Teardown: close remaining select events, release live resources, destroy processes.
+    struct ListHead *events = synclist_wrlock(&glb->select_events);
+    struct ListHead *item, *tmp;
+    MUTABLE_LIST_FOR_EACH (item, tmp, events) {
+        struct SelectEvent *se = GET_LIST_ENTRY(item, struct SelectEvent, head);
+        se->close = true;
+    }
+    select_event_count_and_destroy_closed(events, NULL, NULL, NULL, glb);
+    synclist_unlock(&glb->select_events);
+
+    for (size_t i = 0; i < r_count; i++) {
+        while (r_counts[i] > 0) {
+            enif_release_resource(r_objs[i]);
+            r_counts[i]--;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        if (procs[i] != NULL) {
+            context_destroy(procs[i]);
+        }
+    }
+    close(fds[0]);
+    close(fds[1]);
+    memory_destroy_heap(&scratch, glb);
+    context_destroy(owner);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}

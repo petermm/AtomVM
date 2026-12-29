@@ -709,6 +709,13 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_memory_fragments_and_overflow_run() -> bool;
+        pub fn avm_shim_resources_extra_fuzz_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_term_reuse_binary_run(
             input: *const u8,
             input_len: usize,
@@ -22037,4 +22044,233 @@ pub fn module_oom_cases() -> impl Gen<Value = ModuleOomCase> {
         exports: g.int(0u8..=3),
     })
     .with_shrink(shrink_module_oom_case)
+}
+// --- resources_extra_cases ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResourcesExtraOp {
+    Alloc { kind: u8 },
+    Keep { r: u8 },
+    Release { r: u8 },
+    Monitor { r: u8, p: u8 },
+    IngestSignals { p: u8 },
+    Demonitor { r: u8, mon_idx: u8, wrong_type: bool },
+    DestroyProcess { p: u8 },
+    Select { r: u8, fd_slot: u8, kind: u8 },
+    Notify { fd_slot: u8, is_read: bool, is_write: bool },
+    SweepClosed,
+    Stats,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResourcesExtraCase {
+    pub ops: Vec<ResourcesExtraOp>,
+}
+
+pub fn encode_resources_extra_ops(case: &ResourcesExtraCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match *op {
+            ResourcesExtraOp::Alloc { kind } => {
+                out.push(0);
+                out.push(kind);
+            }
+            ResourcesExtraOp::Keep { r } => {
+                out.push(1);
+                out.push(r);
+            }
+            ResourcesExtraOp::Release { r } => {
+                out.push(2);
+                out.push(r);
+            }
+            ResourcesExtraOp::Monitor { r, p } => {
+                out.push(3);
+                out.push(r);
+                out.push(p);
+            }
+            ResourcesExtraOp::IngestSignals { p } => {
+                out.push(4);
+                out.push(p);
+            }
+            ResourcesExtraOp::Demonitor { r, mon_idx, wrong_type } => {
+                out.push(5);
+                out.push(r);
+                out.push(mon_idx);
+                out.push(u8::from(wrong_type));
+            }
+            ResourcesExtraOp::DestroyProcess { p } => {
+                out.push(6);
+                out.push(p);
+            }
+            ResourcesExtraOp::Select { r, fd_slot, kind } => {
+                out.push(7);
+                out.push(r);
+                out.push(fd_slot);
+                out.push(kind);
+            }
+            ResourcesExtraOp::Notify { fd_slot, is_read, is_write } => {
+                out.push(8);
+                out.push(fd_slot);
+                out.push(u8::from(is_read));
+                out.push(u8::from(is_write));
+            }
+            ResourcesExtraOp::SweepClosed => out.push(9),
+            ResourcesExtraOp::Stats => out.push(10),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn resources_extra_case_support(case: &ResourcesExtraCase) -> bool {
+    if case.ops.len() > 64 {
+        return false;
+    }
+    let mut r_counts: Vec<u32> = Vec::new();
+    let mut mon_count: usize = 0;
+    for op in &case.ops {
+        match *op {
+            ResourcesExtraOp::Alloc { kind } => {
+                if kind > 2 || r_counts.len() >= 4 {
+                    return false;
+                }
+                r_counts.push(1);
+            }
+            ResourcesExtraOp::Keep { r } => {
+                if (r as usize) >= r_counts.len() || r_counts[r as usize] == 0 {
+                    return false;
+                }
+                r_counts[r as usize] += 1;
+            }
+            ResourcesExtraOp::Release { r } => {
+                if (r as usize) >= r_counts.len() || r_counts[r as usize] == 0 {
+                    return false;
+                }
+                r_counts[r as usize] -= 1;
+            }
+            ResourcesExtraOp::Monitor { r, p } => {
+                if (r as usize) >= r_counts.len()
+                    || r_counts[r as usize] == 0
+                    || p > 3
+                    || mon_count >= 16
+                {
+                    return false;
+                }
+                mon_count += 1;
+            }
+            ResourcesExtraOp::IngestSignals { p } | ResourcesExtraOp::DestroyProcess { p } => {
+                if p > 2 {
+                    return false;
+                }
+            }
+            ResourcesExtraOp::Demonitor { r, mon_idx, .. } => {
+                if (r as usize) >= r_counts.len()
+                    || r_counts[r as usize] == 0
+                    || (mon_idx as usize) >= mon_count
+                {
+                    return false;
+                }
+            }
+            ResourcesExtraOp::Select { r, fd_slot, kind } => {
+                if (r as usize) >= r_counts.len()
+                    || r_counts[r as usize] == 0
+                    || fd_slot > 1
+                    || kind > 9
+                {
+                    return false;
+                }
+            }
+            ResourcesExtraOp::Notify { fd_slot, .. } => {
+                if fd_slot > 1 {
+                    return false;
+                }
+            }
+            ResourcesExtraOp::SweepClosed | ResourcesExtraOp::Stats => {}
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn resources_extra_case_metrics(case: &ResourcesExtraCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_resources_extra_case(case: &ResourcesExtraCase) -> Vec<ResourcesExtraCase> {
+    let mut out = Vec::new();
+    if !case.ops.is_empty() {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+#[ephyra::generator(resources_extra_case_support, metrics = resources_extra_case_metrics)]
+pub fn resources_extra_cases() -> impl Gen<Value = ResourcesExtraCase> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=40);
+        let mut ops = Vec::with_capacity(n);
+        let mut r_counts: Vec<u32> = Vec::new();
+        let mut mon_count: usize = 0;
+        for _ in 0..n {
+            let live: Vec<u8> = r_counts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &c)| (c > 0).then_some(i as u8))
+                .collect();
+            let op = if live.is_empty() && r_counts.len() < 4 {
+                let kind = g.int(0u8..=2);
+                r_counts.push(1);
+                ResourcesExtraOp::Alloc { kind }
+            } else {
+                match g.index(11) {
+                    0 if r_counts.len() < 4 => {
+                        let kind = g.int(0u8..=2);
+                        r_counts.push(1);
+                        ResourcesExtraOp::Alloc { kind }
+                    }
+                    1 if !live.is_empty() => {
+                        let r = live[g.index(live.len())];
+                        r_counts[r as usize] += 1;
+                        ResourcesExtraOp::Keep { r }
+                    }
+                    2 if !live.is_empty() => {
+                        let r = live[g.index(live.len())];
+                        r_counts[r as usize] -= 1;
+                        ResourcesExtraOp::Release { r }
+                    }
+                    3 if !live.is_empty() && mon_count < 16 => {
+                        let r = live[g.index(live.len())];
+                        let p = g.int(0u8..=3);
+                        mon_count += 1;
+                        ResourcesExtraOp::Monitor { r, p }
+                    }
+                    4 => ResourcesExtraOp::IngestSignals { p: g.int(0u8..=2) },
+                    5 if !live.is_empty() && mon_count > 0 => ResourcesExtraOp::Demonitor {
+                        r: live[g.index(live.len())],
+                        mon_idx: g.index(mon_count) as u8,
+                        wrong_type: g.bool_with(0.25),
+                    },
+                    6 => ResourcesExtraOp::DestroyProcess { p: g.int(0u8..=2) },
+                    7 if !live.is_empty() => ResourcesExtraOp::Select {
+                        r: live[g.index(live.len())],
+                        fd_slot: g.int(0u8..=1),
+                        kind: g.int(0u8..=9),
+                    },
+                    8 => ResourcesExtraOp::Notify {
+                        fd_slot: g.int(0u8..=1),
+                        is_read: g.bool_with(0.5),
+                        is_write: g.bool_with(0.5),
+                    },
+                    9 => ResourcesExtraOp::SweepClosed,
+                    _ => ResourcesExtraOp::Stats,
+                }
+            };
+            ops.push(op);
+        }
+        ResourcesExtraCase { ops }
+    })
+    .with_shrink(shrink_resources_extra_case)
 }
