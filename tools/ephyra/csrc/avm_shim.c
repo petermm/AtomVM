@@ -11317,6 +11317,141 @@ bool avm_shim_module_load(void *glb_ptr, const uint8_t *beam, size_t len,
     return ok;
 }
 
+bool avm_shim_module_load_detailed(void *glb_ptr, const uint8_t *beam, size_t len,
+    int32_t fail_at, const uint32_t *line_queries, size_t line_query_count,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || (line_query_count > 0 && IS_NULL_PTR(line_queries)) || line_query_count > 256
+        || fail_at < 0) {
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+
+    unsigned long offsets[MAX_OFFS];
+    unsigned long sizes[MAX_SIZES];
+    scan_iff(beam, (int) len, offsets, sizes);
+
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    bool owns_glb = IS_NULL_PTR(glb_ptr);
+    GlobalContext *glb = owns_glb ? globalcontext_new() : (GlobalContext *) glb_ptr;
+    if (IS_NULL_PTR(glb)) {
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+    avm_shim_set_malloc_fail_at(fail_at);
+    Module *mod = module_new_from_iff_binary(glb, beam, len);
+    bool triggered = fail_at > 0 && avm_shim_malloc_fail_at == 0;
+    int32_t alloc_calls = (int32_t) avm_shim_malloc_total_calls;
+    avm_shim_clear_malloc_fail();
+
+    if (IS_NULL_PTR(mod)) {
+        if (owns_glb) {
+            globalcontext_destroy(glb);
+        }
+        avm_shim_count_blocks(NULL);
+        bool ok = avm_shim_desc_write_u8(&writer, 0)
+            && avm_shim_desc_write_u8(&writer, triggered ? 1 : 0)
+            && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) alloc_calls)
+            && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+        if (ok) {
+            *out_len = writer.pos;
+        }
+        return ok;
+    }
+
+    bool ok = avm_shim_desc_write_u8(&writer, 1)
+        && avm_shim_desc_write_u8(&writer, triggered ? 1 : 0)
+        && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) alloc_calls)
+        && avm_shim_desc_write_u8(&writer, 0) // leaked patched below after destroy
+        && avm_shim_module_write_atom(&writer, glb, module_get_name(mod));
+    size_t leaked_pos = 1 + 1 + 8;
+
+    int32_t atoms_count = 0;
+    if (offsets[AT8U] != 0) {
+        atoms_count = (int32_t) READ_32_UNALIGNED(beam + offsets[AT8U] + 8);
+        if (atoms_count < 0) {
+            atoms_count = -atoms_count;
+        }
+    }
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) atoms_count);
+    for (int32_t i = 1; ok && i <= atoms_count; i++) {
+        ok = avm_shim_module_write_atom(&writer, glb, module_get_atom_term_by_id(mod, i));
+    }
+
+    uint32_t imports_count = offsets[IMPT] != 0 ? READ_32_UNALIGNED(beam + offsets[IMPT] + 8) : 0;
+    ok = ok && avm_shim_desc_write_u64le(&writer, imports_count);
+    for (uint32_t i = 0; ok && i < imports_count; i++) {
+        term module_atom;
+        term function_atom;
+        module_get_imported_function_module_and_name_atoms(mod, (int) i, &module_atom, &function_atom);
+        ok = avm_shim_module_write_atom(&writer, glb, module_atom)
+            && avm_shim_module_write_atom(&writer, glb, function_atom);
+    }
+
+    size_t exports_count = module_get_exported_functions_count(mod);
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) exports_count);
+    for (size_t i = 0; ok && i < exports_count; i++) {
+        const uint8_t *entry = (const uint8_t *) mod->export_table + i * 12 + 8;
+        int32_t local_atom_id = (int32_t) READ_32_UNALIGNED(entry + 4);
+        int32_t arity = (int32_t) READ_32_UNALIGNED(entry + 8);
+        atom_index_t global_index = mod->local_atoms_to_global_table[local_atom_id];
+        uint32_t label = module_search_exported_function(mod, global_index, arity);
+        ok = avm_shim_desc_write_u64le(&writer, label);
+    }
+
+    bool has_native = false;
+#ifndef AVM_NO_JIT
+    has_native = mod->native_code != NULL;
+#endif
+    ok = ok && avm_shim_desc_write_u8(&writer, has_native ? 1 : 0)
+        && avm_shim_desc_write_u8(&writer, module_has_line_chunk(mod) ? 1 : 0)
+        && avm_shim_desc_write_u64le(&writer, (uint64_t) mod->line_refs_offsets_count)
+        && avm_shim_desc_write_u64le(&writer, (uint64_t) mod->end_instruction_ii)
+        && avm_shim_desc_write_u64le(&writer, (uint64_t) mod->literals_count);
+
+    Context *tmp_ctx = context_new(glb);
+    if (IS_NULL_PTR(tmp_ctx)) {
+        ok = false;
+    } else {
+        for (size_t i = 0; ok && i < mod->literals_count; i++) {
+            term lit = module_load_literal(mod, (int) i, tmp_ctx);
+            if (term_is_invalid_term(lit)) {
+                ok = avm_shim_desc_write_u8(&writer, 0);
+            } else {
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_write_term_desc(&writer, lit, glb, 0);
+            }
+        }
+        context_destroy(tmp_ctx);
+    }
+
+    for (size_t i = 0; ok && i < line_query_count; i++) {
+        uint32_t line = 0;
+        size_t filename_len = 0;
+        const uint8_t *filename = NULL;
+        bool found = module_find_line(mod, (size_t) line_queries[i], &line, &filename_len, &filename);
+        ok = avm_shim_desc_write_u8(&writer, found ? 1 : 0);
+        if (ok && found) {
+            ok = avm_shim_desc_write_u64le(&writer, (uint64_t) line)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) filename_len)
+                && (filename_len == 0 || avm_shim_desc_write(&writer, filename, filename_len));
+        }
+    }
+
+    module_destroy(mod);
+    if (owns_glb) {
+        globalcontext_destroy(glb);
+    }
+    avm_shim_count_blocks(NULL);
+    if (ok) {
+        writer.out[leaked_pos] = block_count != 0 ? 1 : 0;
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 static uint8_t avm_shim_module_fake_labels[] = {
     0, 3, // three labels (big-endian)
     0, 0, 0, 0, 0, 0, // label 0 at offset 0

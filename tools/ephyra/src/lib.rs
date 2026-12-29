@@ -780,6 +780,17 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_module_load_detailed(
+            glb: *mut core::ffi::c_void,
+            beam: *const u8,
+            len: usize,
+            fail_at: i32,
+            line_queries: *const u32,
+            line_query_count: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_module_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_code_load_binary(
             beam: *const u8,
@@ -21494,4 +21505,493 @@ pub fn int_shift_cases() -> impl Gen<Value = IntShiftCase> {
         IntShiftCase { value, shift }
     })
     .with_shrink(shrink_int_shift_case)
+}
+
+/// Generated chardata conversion case emphasizing prefixes before errors,
+/// invalid codepoints, improper tails, and truncated UTF-8 sequences.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChardataErrorCase {
+    pub term: CompareTerm,
+    pub in_encoding: u8,
+    pub out_encoding: u8,
+}
+
+impl ChardataErrorCase {
+    pub fn size(&self) -> u64 {
+        let mut buf = Vec::new();
+        encode_compare_term(&self.term, &mut buf);
+        buf.len() as u64
+    }
+}
+
+fn chardata_term_valid(term: &CompareTerm) -> bool {
+    match term {
+        CompareTerm::List(items, tail) => {
+            !items.is_empty()
+                && items.len() <= 4096
+                && items.iter().all(chardata_term_valid)
+                && chardata_term_valid(tail)
+        }
+        _ => true,
+    }
+}
+
+#[ephyra::generator]
+pub fn chardata_error_case_support(case: &ChardataErrorCase) -> bool {
+    case.in_encoding <= 1 && case.out_encoding <= 2 && chardata_term_valid(&case.term)
+}
+
+pub fn chardata_error_case_metrics(
+    case: &ChardataErrorCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("in_enc", case.in_encoding as f64),
+        ("out_enc", case.out_encoding as f64),
+        ("bytes", case.size() as f64),
+    ]
+}
+
+fn shrink_chardata_term(term: &CompareTerm) -> Vec<CompareTerm> {
+    let mut out = Vec::new();
+    match term {
+        CompareTerm::List(items, tail) => {
+            if !items.is_empty() {
+                if items.len() == 1 {
+                    out.push((**tail).clone());
+                } else {
+                    for i in 0..items.len() {
+                        let mut smaller = items.clone();
+                        smaller.remove(i);
+                        out.push(CompareTerm::List(smaller, tail.clone()));
+                    }
+                }
+                for (i, item) in items.iter().enumerate() {
+                    for s in shrink_chardata_term(item) {
+                        let mut next = items.clone();
+                        next[i] = s;
+                        out.push(CompareTerm::List(next, tail.clone()));
+                    }
+                }
+            }
+            if !matches!(**tail, CompareTerm::Nil) {
+                out.push(CompareTerm::List(items.clone(), Box::new(CompareTerm::Nil)));
+                for s in shrink_chardata_term(tail) {
+                    out.push(CompareTerm::List(items.clone(), Box::new(s)));
+                }
+            }
+        }
+        CompareTerm::Binary(bytes) => {
+            if !bytes.is_empty() {
+                out.push(CompareTerm::Binary(Vec::new()));
+                if bytes.len() > 1 {
+                    out.push(CompareTerm::Binary(bytes[1..].to_vec()));
+                    out.push(CompareTerm::Binary(bytes[..bytes.len() - 1].to_vec()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[ephyra::shrinker]
+fn shrink_chardata_error_case(case: &ChardataErrorCase) -> Vec<ChardataErrorCase> {
+    shrink_chardata_term(&case.term)
+        .into_iter()
+        .map(|term| ChardataErrorCase {
+            term,
+            in_encoding: case.in_encoding,
+            out_encoding: case.out_encoding,
+        })
+        .collect()
+}
+
+fn gen_chardata_prefix(g: &mut Source, depth: usize) -> CompareTerm {
+    if depth >= 2 {
+        return match g.index(3) {
+            0 => CompareTerm::Binary(Vec::new()),
+            1 => CompareTerm::Binary(b"ab".to_vec()),
+            _ => CompareTerm::Binary("é".as_bytes().to_vec()),
+        };
+    }
+    match g.index(5) {
+        0 => CompareTerm::Binary(b"hi".to_vec()),
+        1 => CompareTerm::Binary("é€".as_bytes().to_vec()),
+        2 => CompareTerm::Int(*g.pick(&[b'a' as i64, 0xE9, 0x20AC])),
+        3 => CompareTerm::Nil,
+        _ => {
+            let n = g.int(0usize..=2);
+            if n == 0 {
+                CompareTerm::Nil
+            } else {
+                let items = (0..n).map(|_| gen_chardata_prefix(g, depth + 1)).collect();
+                CompareTerm::List(items, Box::new(CompareTerm::Nil))
+            }
+        }
+    }
+}
+
+fn gen_chardata_bad(g: &mut Source) -> CompareTerm {
+    match g.index(8) {
+        0 => CompareTerm::Binary(vec![0xFF, 0x41]),
+        1 => CompareTerm::Binary(vec![0xC3]),
+        2 => CompareTerm::Binary(vec![0xE2, 0x82]),
+        3 => CompareTerm::Int(-1),
+        4 => CompareTerm::Int(300),
+        5 => CompareTerm::Int(0xD800),
+        6 => CompareTerm::Int(0x11_0000),
+        _ => CompareTerm::Atom(b"bad".to_vec()),
+    }
+}
+
+fn gen_chardata_node(g: &mut Source, depth: usize) -> CompareTerm {
+    if depth >= 2 {
+        return if g.index(2) == 0 {
+            gen_chardata_prefix(g, depth)
+        } else {
+            gen_chardata_bad(g)
+        };
+    }
+    let count = g.int(1usize..=4);
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        let elem = match g.index(5) {
+            0 | 1 => gen_chardata_prefix(g, depth + 1),
+            2 | 3 => gen_chardata_bad(g),
+            _ => gen_chardata_node(g, depth + 1),
+        };
+        items.push(elem);
+    }
+    let tail = match g.index(5) {
+        0..=2 => CompareTerm::Nil,
+        3 => gen_chardata_prefix(g, depth + 1),
+        _ => gen_chardata_bad(g),
+    };
+    CompareTerm::List(items, Box::new(tail))
+}
+
+#[ephyra::generator(chardata_error_case_support, metrics = chardata_error_case_metrics)]
+pub fn chardata_error_cases() -> impl Gen<Value = ChardataErrorCase> {
+    (|g: &mut Source| {
+        let in_encoding = g.index(2) as u8;
+        let out_encoding = g.index(3) as u8;
+        let term = match g.index(4) {
+            0 => gen_chardata_bad(g),
+            _ => gen_chardata_node(g, 0),
+        };
+        ChardataErrorCase {
+            term,
+            in_encoding,
+            out_encoding,
+        }
+    })
+    .with_shrink(shrink_chardata_error_case)
+}
+
+/// Generated `erlang:spawn_opt/2` OOM sweep configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpawnOomCase {
+    pub link: bool,
+    pub monitor: bool,
+    pub monitor_alias: bool,
+    pub bad_monitor_opt: bool,
+    pub min_heap_size: u16,
+    pub fail_at: u16,
+}
+
+impl SpawnOomCase {
+    pub fn size(&self) -> u64 {
+        (self.link as u64)
+            + (self.monitor as u64)
+            + (self.monitor_alias as u64)
+            + (self.min_heap_size as u64)
+            + (self.fail_at as u64)
+    }
+}
+
+#[ephyra::generator]
+pub fn spawn_oom_case_support(case: &SpawnOomCase) -> bool {
+    case.min_heap_size <= 8
+        && case.fail_at >= 1
+        && case.fail_at <= 14
+        && (!case.monitor_alias || case.monitor)
+        && (!case.bad_monitor_opt || case.monitor)
+        && !(case.monitor_alias && case.bad_monitor_opt)
+}
+
+pub fn spawn_oom_case_metrics(case: &SpawnOomCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("link", case.link as u8 as f64),
+        ("monitor", case.monitor as u8 as f64),
+        ("alias", case.monitor_alias as u8 as f64),
+        ("min_heap", case.min_heap_size as f64),
+        ("fail_at", case.fail_at as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_spawn_oom_case(case: &SpawnOomCase) -> Vec<SpawnOomCase> {
+    let mut out = Vec::new();
+    if case.link {
+        out.push(SpawnOomCase {
+            link: false,
+            ..case.clone()
+        });
+    }
+    if case.monitor_alias {
+        out.push(SpawnOomCase {
+            monitor_alias: false,
+            ..case.clone()
+        });
+    }
+    if case.bad_monitor_opt {
+        out.push(SpawnOomCase {
+            bad_monitor_opt: false,
+            ..case.clone()
+        });
+    }
+    if case.monitor && !case.monitor_alias && !case.bad_monitor_opt {
+        out.push(SpawnOomCase {
+            monitor: false,
+            ..case.clone()
+        });
+    }
+    if case.min_heap_size > 0 {
+        out.push(SpawnOomCase {
+            min_heap_size: 0,
+            ..case.clone()
+        });
+    }
+    if case.fail_at > 1 {
+        out.push(SpawnOomCase {
+            fail_at: case.fail_at - 1,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(spawn_oom_case_support, metrics = spawn_oom_case_metrics)]
+pub fn spawn_oom_cases() -> impl Gen<Value = SpawnOomCase> {
+    (|g: &mut Source| {
+        let link = g.index(2) == 1;
+        let monitor = g.index(2) == 1;
+        let (monitor_alias, bad_monitor_opt) = if monitor {
+            match g.index(3) {
+                0 => (false, false),
+                1 => (true, false),
+                _ => (false, true),
+            }
+        } else {
+            (false, false)
+        };
+        let min_heap_size = match g.index(3) {
+            0 => 0,
+            1 => 4,
+            _ => g.int(0u16..=8),
+        };
+        let fail_at = g.int(1u16..=14);
+        SpawnOomCase {
+            link,
+            monitor,
+            monitor_alias,
+            bad_monitor_opt,
+            min_heap_size,
+            fail_at,
+        }
+    })
+    .with_shrink(shrink_spawn_oom_case)
+}
+
+/// Generated `avmN` native chunk case for testing bounds/version/arch checks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModuleNativeCase {
+    Structured {
+        version: u16,
+        archs: Vec<(u16, u16, u32)>,
+        code_len: usize,
+        info_size_override: Option<u32>,
+    },
+    Raw(Vec<u8>),
+}
+
+impl ModuleNativeCase {
+    pub fn size(&self) -> u64 {
+        match self {
+            ModuleNativeCase::Structured { archs, code_len, .. } => (archs.len() + *code_len) as u64,
+            ModuleNativeCase::Raw(bytes) => bytes.len() as u64,
+        }
+    }
+}
+
+#[ephyra::generator]
+pub fn module_native_case_support(case: &ModuleNativeCase) -> bool {
+    match case {
+        ModuleNativeCase::Structured { archs, code_len, .. } => archs.len() <= 4 && *code_len <= 32,
+        ModuleNativeCase::Raw(bytes) => bytes.len() <= 64,
+    }
+}
+
+pub fn module_native_case_metrics(case: &ModuleNativeCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("size", case.size() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_native_case(case: &ModuleNativeCase) -> Vec<ModuleNativeCase> {
+    match case {
+        ModuleNativeCase::Raw(bytes) if !bytes.is_empty() => {
+            vec![ModuleNativeCase::Raw(bytes[..bytes.len() - 1].to_vec())]
+        }
+        ModuleNativeCase::Structured { archs, code_len, version, info_size_override } => {
+            let mut out = Vec::new();
+            if archs.len() > 1 {
+                let mut smaller = archs.clone();
+                smaller.pop();
+                out.push(ModuleNativeCase::Structured {
+                    version: *version,
+                    archs: smaller,
+                    code_len: *code_len,
+                    info_size_override: *info_size_override,
+                });
+            }
+            if *code_len > 4 {
+                out.push(ModuleNativeCase::Structured {
+                    version: *version,
+                    archs: archs.clone(),
+                    code_len: 4,
+                    info_size_override: *info_size_override,
+                });
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[ephyra::generator(module_native_case_support, metrics = module_native_case_metrics)]
+pub fn module_native_cases() -> impl Gen<Value = ModuleNativeCase> {
+    (|g: &mut Source| {
+        let host_arch: u16 = if cfg!(target_arch = "aarch64") {
+            2
+        } else if cfg!(target_arch = "x86_64") {
+            1
+        } else {
+            0
+        };
+        if g.index(5) == 0 {
+            let len = g.int(0usize..=24);
+            let bytes = (0..len).map(|_| g.int(0u8..=255)).collect();
+            return ModuleNativeCase::Raw(bytes);
+        }
+        let version = match g.index(4) {
+            0 | 1 => 1,
+            2 => 0,
+            _ => 2,
+        };
+        let n_archs = g.int(0usize..=3);
+        let code_len = *g.pick(&[0usize, 4, 8, 16]);
+        let mut archs = Vec::with_capacity(n_archs);
+        for i in 0..n_archs {
+            let arch = match g.index(3) {
+                0 => host_arch,
+                1 => host_arch.wrapping_add(97),
+                _ => g.int(0u16..=5),
+            };
+            let variant = if g.index(2) == 0 { 1 } else { 0 };
+            let offset = match g.index(4) {
+                0 => 0,
+                1 => (i * 4) as u32,
+                2 => code_len as u32,
+                _ => (code_len as u32).saturating_add(8),
+            };
+            archs.push((arch, variant, offset));
+        }
+        let info_size_override = match g.index(5) {
+            0 => Some(0),
+            1 => Some(u32::MAX),
+            2 => Some(4),
+            _ => None,
+        };
+        ModuleNativeCase::Structured {
+            version,
+            archs,
+            code_len,
+            info_size_override,
+        }
+    })
+    .with_shrink(shrink_module_native_case)
+}
+
+/// Generated minimal BEAM module configuration for OOM sweep testing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleOomCase {
+    pub has_literals: bool,
+    pub has_lines: bool,
+    pub imports: u8,
+    pub exports: u8,
+}
+
+impl ModuleOomCase {
+    pub fn size(&self) -> u64 {
+        (self.has_literals as u64)
+            + (self.has_lines as u64)
+            + (self.imports as u64)
+            + (self.exports as u64)
+    }
+}
+
+#[ephyra::generator]
+pub fn module_oom_case_support(case: &ModuleOomCase) -> bool {
+    case.imports <= 3 && case.exports <= 3
+}
+
+pub fn module_oom_case_metrics(case: &ModuleOomCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("literals", case.has_literals as u8 as f64),
+        ("lines", case.has_lines as u8 as f64),
+        ("imports", case.imports as f64),
+        ("exports", case.exports as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_oom_case(case: &ModuleOomCase) -> Vec<ModuleOomCase> {
+    let mut out = Vec::new();
+    if case.has_literals {
+        out.push(ModuleOomCase {
+            has_literals: false,
+            ..case.clone()
+        });
+    }
+    if case.has_lines {
+        out.push(ModuleOomCase {
+            has_lines: false,
+            ..case.clone()
+        });
+    }
+    if case.imports > 0 {
+        out.push(ModuleOomCase {
+            imports: case.imports - 1,
+            ..case.clone()
+        });
+    }
+    if case.exports > 0 {
+        out.push(ModuleOomCase {
+            exports: case.exports - 1,
+            ..case.clone()
+        });
+    }
+    out
+}
+
+#[ephyra::generator(module_oom_case_support, metrics = module_oom_case_metrics)]
+pub fn module_oom_cases() -> impl Gen<Value = ModuleOomCase> {
+    (|g: &mut Source| ModuleOomCase {
+        has_literals: g.index(2) == 1,
+        has_lines: g.index(2) == 1,
+        imports: g.int(0u8..=3),
+        exports: g.int(0u8..=3),
+    })
+    .with_shrink(shrink_module_oom_case)
 }

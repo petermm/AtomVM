@@ -11,8 +11,9 @@ use atomvm_ephyra::{
     encode_module_beam_with_type, encode_module_table_case, ffi, module_line_cases,
     module_line_lookup_cases, module_line_lookup_expected, module_literal_cases,
     module_table_cases, module_type_cases, module_type_expected, parse_compare_desc_prefix,
-    BeamCase, CompareTerm, IffCase, IffChunk, LiteralChunkKind, ModuleCorruption, ModuleLineCase,
-    ModuleLineEntry, ModuleLineLookupCase, ModuleLiteralCase, ModuleTable, ModuleTableCase,
+    module_native_cases, module_oom_cases, BeamCase, CompareTerm, IffCase, IffChunk,
+    LiteralChunkKind, ModuleCorruption, ModuleLineCase, ModuleLineEntry, ModuleLineLookupCase,
+    ModuleLiteralCase, ModuleNativeCase, ModuleOomCase, ModuleTable, ModuleTableCase,
     ModuleTypeCase,
 };
 use std::ffi::c_void;
@@ -334,12 +335,158 @@ fn module_load_rejects_export_label_past_the_labels_count() {
     });
 }
 
+#[derive(Debug)]
+struct DetailedLoad {
+    loaded: bool,
+    malloc_triggered: bool,
+    alloc_calls: u32,
+    leaked: bool,
+    name: Vec<u8>,
+    atoms: Vec<Vec<u8>>,
+    imports: Vec<(Vec<u8>, Vec<u8>)>,
+    labels: Vec<u64>,
+    has_native_code: bool,
+    has_line_chunk: bool,
+    line_refs_offsets_count: u64,
+    end_instruction_ii: u64,
+    literals_count: u64,
+    literals: Vec<Option<CompareTerm>>,
+    line_results: Vec<Option<(u64, Vec<u8>)>>,
+}
+
+fn load_beam_detailed(beam: &[u8], fail_at: i32, line_queries: &[u32]) -> DetailedLoad {
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_load_detailed(
+            std::ptr::null_mut(),
+            beam.as_ptr(),
+            beam.len(),
+            fail_at,
+            line_queries.as_ptr(),
+            line_queries.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module_load_detailed shim failed for fail_at={fail_at}");
+    let out = &out[..out_len];
+    let mut pos = 0usize;
+    let read_u8 = |pos: &mut usize| -> u8 {
+        let v = out[*pos];
+        *pos += 1;
+        v
+    };
+    let read_u64 = |pos: &mut usize| -> u64 {
+        let v = u64::from_le_bytes(out[*pos..*pos + 8].try_into().unwrap());
+        *pos += 8;
+        v
+    };
+    let read_bytes = |pos: &mut usize| -> Vec<u8> {
+        let len = read_u64(pos) as usize;
+        let b = out[*pos..*pos + len].to_vec();
+        *pos += len;
+        b
+    };
+
+    let loaded = read_u8(&mut pos) != 0;
+    let malloc_triggered = read_u8(&mut pos) != 0;
+    let alloc_calls = read_u64(&mut pos) as u32;
+    let leaked = read_u8(&mut pos) != 0;
+    if !loaded {
+        assert_eq!(pos, out.len(), "trailing bytes on failed detailed load");
+        return DetailedLoad {
+            loaded: false,
+            malloc_triggered,
+            alloc_calls,
+            leaked,
+            name: Vec::new(),
+            atoms: Vec::new(),
+            imports: Vec::new(),
+            labels: Vec::new(),
+            has_native_code: false,
+            has_line_chunk: false,
+            line_refs_offsets_count: 0,
+            end_instruction_ii: 0,
+            literals_count: 0,
+            literals: Vec::new(),
+            line_results: Vec::new(),
+        };
+    }
+    let name = read_bytes(&mut pos);
+    let natoms = read_u64(&mut pos) as usize;
+    let atoms = (0..natoms).map(|_| read_bytes(&mut pos)).collect();
+    let nimports = read_u64(&mut pos) as usize;
+    let imports = (0..nimports)
+        .map(|_| {
+            let m = read_bytes(&mut pos);
+            let f = read_bytes(&mut pos);
+            (m, f)
+        })
+        .collect();
+    let nexports = read_u64(&mut pos) as usize;
+    let labels = (0..nexports).map(|_| read_u64(&mut pos)).collect();
+    let has_native_code = read_u8(&mut pos) != 0;
+    let has_line_chunk = read_u8(&mut pos) != 0;
+    let line_refs_offsets_count = read_u64(&mut pos);
+    let end_instruction_ii = read_u64(&mut pos);
+    let literals_count = read_u64(&mut pos);
+    let mut literals = Vec::with_capacity(literals_count as usize);
+    for _ in 0..literals_count {
+        if read_u8(&mut pos) == 0 {
+            literals.push(None);
+        } else {
+            let (term, used) = parse_compare_desc_prefix(&out[pos..]).expect("literal term");
+            pos += used;
+            literals.push(Some(term));
+        }
+    }
+    let mut line_results = Vec::with_capacity(line_queries.len());
+    for _ in line_queries {
+        if read_u8(&mut pos) == 0 {
+            line_results.push(None);
+        } else {
+            let line = read_u64(&mut pos);
+            let fname = read_bytes(&mut pos);
+            line_results.push(Some((line, fname)));
+        }
+    }
+    assert_eq!(pos, out.len(), "trailing bytes on detailed load");
+    DetailedLoad {
+        loaded: true,
+        malloc_triggered,
+        alloc_calls,
+        leaked,
+        name,
+        atoms,
+        imports,
+        labels,
+        has_native_code,
+        has_line_chunk,
+        line_refs_offsets_count,
+        end_instruction_ii,
+        literals_count,
+        literals,
+        line_results,
+    }
+}
+
 #[ephyra::test(gen = module_line_cases())]
 fn module_load_handles_line_chunks_safely(case: ModuleLineCase) {
     let beam = encode_module_beam_with_line(&case.chunk);
-    let loaded = load_beam(&beam)
-        .unwrap_or_else(|| panic!("valid module with Line chunk must load: {case:?}"));
-    assert_eq!(loaded.name, b"m".to_vec(), "case={case:?}");
+    let det = load_beam_detailed(&beam, 0, &[0, 1]);
+    assert!(det.loaded, "valid module with Line chunk must load: {case:?}");
+    assert!(!det.leaked);
+    assert_eq!(det.name, b"m".to_vec(), "case={case:?}");
+    assert!(
+        det.line_results.iter().all(|r| r.is_none()),
+        "module without OP_LINE must return no line lookups: {case:?} got {:?}",
+        det.line_results
+    );
+    if !det.has_line_chunk {
+        assert_eq!(det.line_refs_offsets_count, 0);
+    }
 }
 
 fn run_type_queries(case: &ModuleTypeCase) -> Vec<Option<CompareTerm>> {
@@ -671,64 +818,27 @@ fn module_load_long_atom_encoding() {
 }
 
 #[test]
-fn module_load_fail_at_worker() {
-    if let Ok(value) = std::env::var("EPH_MFAT") {
-        let fail_at: i32 = value.parse().unwrap();
-        let beam = encode_module_table_case(&table_case(None));
-        let global = Global::new();
-        let mut out = vec![0u8; 1 << 16];
-        let mut out_len = 0usize;
-        unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
-        let ok = unsafe {
-            ffi::avm_shim_module_load(
-                global.0,
-                beam.as_ptr(),
-                beam.len(),
-                out.as_mut_ptr(),
-                out.len(),
-                &mut out_len,
-            )
-        };
-        unsafe { ffi::avm_shim_clear_malloc_fail() };
-        let result = if !ok {
-            "SHIMFAIL"
-        } else if out_len == 0 || out[0] == 0 {
-            "FAILED"
-        } else {
-            "LOADED"
-        };
-        println!("RESULT={result}");
-    }
-}
-
-fn load_beam_with_fail(beam: &[u8], fail_at: i32) -> bool {
-    let global = Global::new();
-    let mut out = vec![0u8; 1 << 16];
-    let mut out_len = 0usize;
-    unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
-    let ok = unsafe {
-        ffi::avm_shim_module_load(
-            global.0,
-            beam.as_ptr(),
-            beam.len(),
-            out.as_mut_ptr(),
-            out.len(),
-            &mut out_len,
-        )
-    };
-    unsafe { ffi::avm_shim_clear_malloc_fail() };
-    assert!(ok, "shim failed for fail_at={fail_at}");
-    out_len > 0 && out[0] != 0
-}
-
-#[test]
 fn module_load_reports_allocation_failures() {
     let beam = encode_module_table_case(&table_case(None));
-    for fail_at in 1..=6 {
-        assert!(
-            !load_beam_with_fail(&beam, fail_at),
-            "fail_at={fail_at} should fail module load"
-        );
+    let base = load_beam_detailed(&beam, 0, &[]);
+    assert!(base.loaded && !base.leaked && !base.malloc_triggered);
+    assert!(base.alloc_calls >= 6);
+    for fail_at in 1..=(base.alloc_calls as i32 + 1) {
+        let det = load_beam_detailed(&beam, fail_at, &[]);
+        assert!(!det.leaked, "fail_at={fail_at} leaked");
+        if fail_at <= base.alloc_calls as i32 {
+            assert!(
+                !det.loaded && det.malloc_triggered,
+                "fail_at={fail_at}/{} expected failed+triggered, got {det:?}",
+                base.alloc_calls
+            );
+        } else {
+            assert!(det.loaded && !det.malloc_triggered);
+            assert_eq!(det.name, base.name);
+            assert_eq!(det.atoms, base.atoms);
+            assert_eq!(det.imports, base.imports);
+            assert_eq!(det.labels, base.labels);
+        }
     }
 }
 
@@ -818,14 +928,16 @@ fn module_load_native_chunk_version_and_architecture_errors() {
         &[(arch, 1, 0)],
         &[0, 0, 0, 0],
     ));
-    assert!(load_beam(&bad_version).is_none());
+    let det = load_beam_detailed(&bad_version, 0, &[]);
+    assert!(!det.loaded && !det.leaked);
     // No architecture entry matches the host runtime.
     let bad_arch = native_only_beam(native_chunk_payload(
         1,
         &[(arch.wrapping_add(97), 1, 0)],
         &[0, 0, 0, 0],
     ));
-    assert!(load_beam(&bad_arch).is_none());
+    let det = load_beam_detailed(&bad_arch, 0, &[]);
+    assert!(!det.loaded && !det.leaked);
     // A matching first architecture with a following architecture entry
     // checks the next entry's offset when sizing the code section.
     let two_arch = native_only_beam(native_chunk_payload(
@@ -833,7 +945,43 @@ fn module_load_native_chunk_version_and_architecture_errors() {
         &[(arch, 1, 0), (arch.wrapping_add(97), 1, 4)],
         &[0, 0, 0, 0],
     ));
-    assert!(load_beam(&two_arch).is_some());
+    let det = load_beam_detailed(&two_arch, 0, &[]);
+    assert!(det.loaded && !det.leaked && det.has_native_code);
+    assert_eq!(det.name, b"m".to_vec());
+}
+
+#[ephyra::test(gen = module_native_cases())]
+fn module_native_chunks_match_model(case: ModuleNativeCase) {
+    let payload = match &case {
+        ModuleNativeCase::Raw(bytes) => bytes.clone(),
+        ModuleNativeCase::Structured {
+            version,
+            archs,
+            code_len,
+            info_size_override,
+        } => {
+            let info_size = info_size_override.unwrap_or((8 + archs.len() * 8) as u32);
+            let mut p = Vec::new();
+            p.extend_from_slice(&info_size.to_be_bytes());
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(&version.to_be_bytes());
+            p.extend_from_slice(&(archs.len() as u16).to_be_bytes());
+            for &(arch, variant, offset) in archs {
+                p.extend_from_slice(&arch.to_be_bytes());
+                p.extend_from_slice(&variant.to_be_bytes());
+                p.extend_from_slice(&offset.to_be_bytes());
+            }
+            p.extend(std::iter::repeat(0u8).take(*code_len));
+            p
+        }
+    };
+    let beam = native_only_beam(payload);
+    let det = load_beam_detailed(&beam, 0, &[]);
+    assert!(!det.leaked, "native chunk leaked for {case:?}");
+    if det.loaded {
+        assert!(det.has_native_code, "native-only module loaded without native_code: {case:?}");
+        assert_eq!(det.name, b"m".to_vec());
+    }
 }
 
 #[test]
@@ -846,10 +994,17 @@ fn module_load_validates_large_line_ref_and_nbits_integer_operands() {
     line_chunk.extend_from_slice(&1u32.to_be_bytes());
     line_chunk.extend_from_slice(&0u32.to_be_bytes());
     line_chunk.push(0x1A);
-    assert!(load_beam(&encode_module_beam_with_line(&line_chunk)).is_some());
+    let det = load_beam_detailed(&encode_module_beam_with_line(&line_chunk), 0, &[0, 1]);
+    assert!(det.loaded && !det.leaked && !det.has_line_chunk);
+    assert_eq!(det.line_refs_offsets_count, 0);
+    assert_eq!(det.line_results, vec![None, None]);
+
     let mut bad_large_int = line_chunk[..line_chunk.len() - 1].to_vec();
     bad_large_int.push(0x09);
-    assert!(load_beam(&encode_module_beam_with_line(&bad_large_int)).is_some());
+    let det = load_beam_detailed(&encode_module_beam_with_line(&bad_large_int), 0, &[0, 1]);
+    assert!(det.loaded && !det.leaked && !det.has_line_chunk);
+    assert_eq!(det.line_refs_offsets_count, 0);
+    assert_eq!(det.line_results, vec![None, None]);
 
     // OP_IS_INTEGER with fail label 0 and a compact operand that forces
     // decode_nbits_integer for a >64-bit integer encoding.
@@ -857,7 +1012,10 @@ fn module_load_validates_large_line_ref_and_nbits_integer_operands() {
     code.extend_from_slice(&[0u8; 10]);
     code.push(3);
     let beam = beam_with_code(&code, Vec::new());
-    assert!(load_beam(&beam).is_some());
+    let det = load_beam_detailed(&beam, 0, &[]);
+    assert!(det.loaded && !det.leaked);
+    assert_eq!(det.name, b"m".to_vec());
+    assert!(det.end_instruction_ii > 0);
 }
 
 #[test]
@@ -868,9 +1026,25 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
         name: *b"LitT",
         data: lit_payload,
     }]);
+    let lit_base = load_beam_detailed(&lit_beam, 0, &[]);
+    assert!(lit_base.loaded && !lit_base.leaked);
+    assert_eq!(lit_base.literals_count, 1);
+    assert_eq!(lit_base.literals, vec![Some(CompareTerm::Int(7))]);
+
+    for fail_at in 1..=(lit_base.alloc_calls as i32 + 1) {
+        let det = load_beam_detailed(&lit_beam, fail_at, &[]);
+        assert!(!det.leaked, "lit_beam leaked at fail_at={fail_at}");
+        if fail_at <= lit_base.alloc_calls as i32 {
+            assert!(det.malloc_triggered, "lit_beam fail_at={fail_at} did not trigger");
+            assert!(!det.loaded, "lit_beam fail_at={fail_at}/{} unexpectedly loaded", lit_base.alloc_calls);
+        } else {
+            assert!(det.loaded && !det.malloc_triggered);
+            assert_eq!(det.literals, vec![Some(CompareTerm::Int(7))]);
+        }
+    }
 
     // A valid Line table plus an OP_LINE instruction exercises line-ref and
-    // line-offset allocations.
+    // line-offset allocations (which gracefully degrade to no line info on OOM).
     let mut line_chunk = Vec::new();
     line_chunk.extend_from_slice(&0u32.to_be_bytes());
     line_chunk.extend_from_slice(&0u32.to_be_bytes());
@@ -886,31 +1060,110 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
             data: line_chunk,
         }],
     );
+    let line_base = load_beam_detailed(&line_beam, 0, &[1, 3]);
+    assert!(line_base.loaded && !line_base.leaked && line_base.has_line_chunk);
+    assert_eq!(line_base.line_refs_offsets_count, 2);
+    assert_eq!(
+        line_base.line_results,
+        vec![Some((1, Vec::new())), Some((2, Vec::new()))]
+    );
+    for fail_at in 1..=(line_base.alloc_calls as i32 + 1) {
+        let det = load_beam_detailed(&line_beam, fail_at, &[1, 3]);
+        assert!(!det.leaked, "line_beam leaked at fail_at={fail_at}");
+        if fail_at <= line_base.alloc_calls as i32 {
+            assert!(det.malloc_triggered, "line_beam fail_at={fail_at} did not trigger");
+            if det.loaded {
+                assert!(
+                    !det.has_line_chunk && det.line_results == vec![None, None],
+                    "line_beam fail_at={fail_at} degraded load kept line chunk"
+                );
+            }
+        } else {
+            assert!(det.loaded && !det.malloc_triggered && det.has_line_chunk);
+            assert_eq!(det.line_refs_offsets_count, 2);
+            assert_eq!(
+                det.line_results,
+                vec![Some((1, Vec::new())), Some((2, Vec::new()))]
+            );
+        }
+    }
+}
 
-    for beam in [&lit_beam, &line_beam] {
-        let mut succeeded = false;
-        for fail_at in 1..=32i32 {
-            let global = Global::new();
-            let mut out = vec![0u8; 1 << 16];
-            let mut out_len = 0usize;
-            unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
-            let ok = unsafe {
-                ffi::avm_shim_module_load(
-                    global.0,
-                    beam.as_ptr(),
-                    beam.len(),
-                    out.as_mut_ptr(),
-                    out.len(),
-                    &mut out_len,
-                )
-            };
-            unsafe { ffi::avm_shim_clear_malloc_fail() };
-            assert!(ok, "shim failed for fail_at={fail_at}");
-            if out_len > 0 && out[0] != 0 {
-                succeeded = true;
+#[ephyra::test(gen = module_oom_cases())]
+fn module_load_oom_sweep_matches_model(case: ModuleOomCase) {
+    let mut atoms = vec![b"oommod".to_vec()];
+    for i in 0..case.imports.max(case.exports) {
+        atoms.push(format!("f{i}").into_bytes());
+    }
+    let mut chunks = Vec::new();
+    let mut at_data = (atoms.len() as u32).to_be_bytes().to_vec();
+    for a in &atoms {
+        at_data.push(a.len() as u8);
+        at_data.extend_from_slice(a);
+    }
+    chunks.push(IffChunk { name: *b"AtU8", data: at_data });
+    let mut imp_data = (case.imports as u32).to_be_bytes().to_vec();
+    for i in 0..case.imports {
+        imp_data.extend_from_slice(&1u32.to_be_bytes());
+        imp_data.extend_from_slice(&((i + 2) as u32).to_be_bytes());
+        imp_data.extend_from_slice(&0u32.to_be_bytes());
+    }
+    chunks.push(IffChunk { name: *b"ImpT", data: imp_data });
+    let mut exp_data = (case.exports as u32).to_be_bytes().to_vec();
+    for i in 0..case.exports {
+        exp_data.extend_from_slice(&((i + 2) as u32).to_be_bytes());
+        exp_data.extend_from_slice(&0u32.to_be_bytes());
+        exp_data.extend_from_slice(&0u32.to_be_bytes());
+    }
+    chunks.push(IffChunk { name: *b"ExpT", data: exp_data });
+    let mut code_data = vec![0u8; 20];
+    if case.exports > 0 {
+        code_data[12..16].copy_from_slice(&1u32.to_be_bytes());
+    }
+    if case.has_lines {
+        code_data.extend_from_slice(&[153, 0x10, 3]);
+        let mut lc = Vec::new();
+        lc.extend_from_slice(&0u32.to_be_bytes());
+        lc.extend_from_slice(&0u32.to_be_bytes());
+        lc.extend_from_slice(&0u32.to_be_bytes());
+        lc.extend_from_slice(&1u32.to_be_bytes());
+        lc.extend_from_slice(&0u32.to_be_bytes());
+        lc.push(0x11);
+        chunks.push(IffChunk { name: *b"Line", data: lc });
+    } else {
+        code_data.push(3);
+    }
+    chunks.push(IffChunk { name: *b"Code", data: code_data });
+    if case.has_literals {
+        let table = encode_literal_table(&[vec![131, 97, 9]]);
+        let payload = encode_literal_chunk_payload(LiteralChunkKind::LitTCompressed, &table);
+        chunks.push(IffChunk { name: *b"LitT", data: payload });
+    }
+    let beam = encode_beam(&IffCase { chunks });
+    let base = load_beam_detailed(&beam, 0, &[1]);
+    assert!(
+        base.loaded && !base.leaked,
+        "case={case:?} loaded={} leaked={} alloc_calls={}",
+        base.loaded,
+        base.leaked,
+        base.alloc_calls
+    );
+    for fail_at in 1..=(base.alloc_calls as i32 + 1) {
+        let det = load_beam_detailed(&beam, fail_at, &[1]);
+        assert!(!det.leaked, "case={case:?} fail_at={fail_at} leaked");
+        if fail_at > base.alloc_calls as i32 {
+            assert!(det.loaded && !det.malloc_triggered);
+            assert_eq!(det.has_line_chunk, case.has_lines);
+            assert_eq!(det.literals_count, u64::from(case.has_literals));
+        } else {
+            assert!(det.malloc_triggered);
+            if det.loaded {
+                assert!(
+                    case.has_lines && !det.has_line_chunk,
+                    "unexpected success on OOM for case={case:?} fail_at={fail_at}"
+                );
             }
         }
-        assert!(succeeded, "allocation failures must not reject every load");
     }
 }
 
@@ -936,7 +1189,11 @@ fn module_line_chunks_reject_bad_tags() {
         chunk.extend_from_slice(&0u32.to_be_bytes());
         chunk.push(tag);
         let beam = encode_module_beam_with_line(&chunk);
-        assert!(load_beam(&beam).is_some(), "tag={tag:#x}");
+        let det = load_beam_detailed(&beam, 0, &[0, 1]);
+        assert!(det.loaded && !det.leaked, "tag={tag:#x}");
+        assert!(!det.has_line_chunk, "tag={tag:#x} must reject line chunk");
+        assert_eq!(det.line_refs_offsets_count, 0, "tag={tag:#x}");
+        assert_eq!(det.line_results, vec![None, None], "tag={tag:#x}");
     }
 }
 
