@@ -182,7 +182,6 @@ impl Drop for Slot {
 enum Expected {
     One(Outcome),
     Two(Outcome, Outcome),
-    Any,
     /// `{ok, Map}`
     Stat(Box<libc::stat>),
     /// Names, in any order
@@ -308,17 +307,19 @@ impl System {
                     let (Some(fd), Some(offset)) = (file, off_t(*offset)) else { return badarg() };
                     // Only -1 is an error: devices can have negative offsets,
                     // and then it may be a valid offset too
+                    #[cfg(target_os = "macos")]
+                    {
+                        *libc::__error() = 0;
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        *libc::__errno_location() = 0;
+                    }
                     let result = libc::lseek(fd, offset, whence);
-                    if result != -1 {
-                        Outcome::Value(ok(int(result)))
+                    if result == -1 && std::io::Error::last_os_error().raw_os_error().unwrap_or(0) != 0 {
+                        Outcome::Value(error())
                     } else {
-                        let errno = error();
-                        let mut st: libc::stat = std::mem::zeroed();
-                        libc::fstat(fd, &mut st);
-                        if st.st_mode & libc::S_IFMT == libc::S_IFCHR {
-                            return Expected::Any;
-                        }
-                        Outcome::Value(errno)
+                        Outcome::Value(ok(int(result)))
                     }
                 }
                 Op::Fsync => match file {
@@ -471,7 +472,6 @@ fn check(case: &PosixCase) {
                 assert_eq!(outcomes, [first], "{context}");
                 assert_eq!(calls.next().expect("missing result"), [second], "{context}");
             }
-            Expected::Any => {}
             Expected::Stat(st) => check_stat(&outcomes, &st, &context),
             Expected::Entries(mut expected) => {
                 let (last, entries) = outcomes.split_last().unwrap();
