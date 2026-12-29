@@ -15396,16 +15396,17 @@ bool avm_shim_zlib_compress_run(const uint8_t *ops, size_t ops_len, uint8_t *out
             break;
         }
         term argv[1] = { data };
-        ctx->exception_reason = term_invalid_term();
+        context_clear_exception(ctx);
         term ret = nif->nif_ptr(ctx, 1, argv);
         if (term_is_invalid_term(ret)) {
-            term reason = ctx->exception_reason;
-            ctx->exception_reason = term_invalid_term();
-            ok = avm_shim_desc_write_u8(&writer, 0)
-                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            ok = avm_shim_write_exc_desc(&writer, ctx, glb);
             continue;
         }
-        ctx->exception_reason = term_invalid_term();
+        if (context_has_pending_exception(ctx) || !term_is_binary(ret)) {
+            ok = false;
+            break;
+        }
+        context_clear_exception(ctx);
         size_t compressed_len = term_binary_size(ret);
         const uint8_t *compressed = (const uint8_t *) term_binary_data(ret);
 

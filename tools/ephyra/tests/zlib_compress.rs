@@ -8,13 +8,14 @@
 //! `zlib.compress` at the default level).
 
 use atomvm_ephyra::{
-    encode_zlib_ops, ffi, parse_compare_desc_prefix, zlib_cases, CompareTerm, ZlibCase,
+    assert_crypto_error_atom, encode_zlib_ops, ffi, parse_compare_desc_prefix, zlib_cases,
+    CompareTerm, CryptoException, ZlibCase,
 };
 
 #[derive(Debug, PartialEq)]
 enum ZlibResult {
     Compressed(Vec<u8>, Vec<u8>),
-    Fail,
+    Raise(CryptoException),
 }
 
 fn run_ops(case: &ZlibCase) -> Vec<ZlibResult> {
@@ -38,21 +39,28 @@ fn run_ops(case: &ZlibCase) -> Vec<ZlibResult> {
     for _data in &case.datas {
         let status = out[pos];
         pos += 1;
-        let result = if status == 1 {
-            let clen = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            let compressed = out[pos..pos + clen].to_vec();
-            pos += clen;
-            let ilen = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            let inflated = out[pos..pos + ilen].to_vec();
-            pos += ilen;
-            ZlibResult::Compressed(compressed, inflated)
-        } else {
-            let (_term, consumed) =
-                parse_compare_desc_prefix(&out[pos..]).expect("exception must parse");
-            pos += consumed;
-            ZlibResult::Fail
+        let result = match status {
+            1 => {
+                let clen = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let compressed = out[pos..pos + clen].to_vec();
+                pos += clen;
+                let ilen = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let inflated = out[pos..pos + ilen].to_vec();
+                pos += ilen;
+                ZlibResult::Compressed(compressed, inflated)
+            }
+            0 => {
+                let (class, c1) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception class must parse");
+                pos += c1;
+                let (reason, c2) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception reason must parse");
+                pos += c2;
+                ZlibResult::Raise(CryptoException { class, reason })
+            }
+            other => panic!("unexpected zlib status byte {other}"),
         };
         results.push(result);
     }
@@ -120,7 +128,10 @@ fn zlib_compress_matches_model(case: ZlibCase) {
                 }
                 other => panic!("expected compressed output, got {other:?} data={data:?}"),
             },
-            None => assert_eq!(actual, &ZlibResult::Fail, "data={data:?}"),
+            None => match actual {
+                ZlibResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+                other => panic!("expected badarg raise, got {other:?} data={data:?}"),
+            },
         }
     }
 }
@@ -167,4 +178,22 @@ fn zlib_known_vectors() {
         run_ops(&case)[0],
         ZlibResult::Compressed(hex_bytes("789ccb48cdc9c90700062c0215"), b"hello".to_vec())
     );
+}
+
+#[test]
+fn zlib_compress_oom_sweep() {
+    let mut saw_oom = false;
+    let mut saw_ok = false;
+    for fail_at in 1..=12 {
+        let mut oom = false;
+        let mut ok_res = false;
+        let mut leaked = false;
+        assert!(unsafe {
+            ffi::avm_shim_crypto_oom_sweep_run(8, fail_at, &mut oom, &mut ok_res, &mut leaked)
+        });
+        assert!(!leaked, "zlib_compress leaked at fail_at={fail_at}");
+        saw_oom |= oom;
+        saw_ok |= ok_res;
+    }
+    assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
 }
