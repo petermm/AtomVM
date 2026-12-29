@@ -995,3 +995,249 @@ fn external_term_extra_malformed_and_decode_paths() {
     let missing_free = wire_new_fun(0, 0, 0, 40, &valid_prefix);
     assert!(!validate_raw(&missing_free).0);
 }
+
+#[test]
+fn external_term_to_binary_oom_sweep() {
+    let cases = [
+        CompareTerm::Tuple(vec![
+            CompareTerm::Atom(b"hello_oom".to_vec()),
+            CompareTerm::Int(42),
+        ]),
+        CompareTerm::Binary(vec![0x5Au8; 96]),
+        CompareTerm::Map(vec![
+            (CompareTerm::Atom(b"a".to_vec()), CompareTerm::Int(1)),
+            (CompareTerm::Atom(b"b".to_vec()), CompareTerm::Binary(vec![7u8; 80])),
+        ]),
+    ];
+    for term in &cases {
+        let desc = encode_compare_desc(term);
+        let raw = roundtrip_desc(&desc);
+        let mut expected = vec![131u8];
+        expected.extend_from_slice(&raw);
+        let mut saw_hit = false;
+        let mut saw_invalid = false;
+        let mut saw_ok = false;
+        for fail_at in 1..=24 {
+            let mut out = vec![0u8; 1 << 16];
+            let mut out_len = 0usize;
+            let mut fail_hit = false;
+            let mut block_delta = 0i64;
+            let ok = unsafe {
+                ffi::avm_shim_external_term_oom_sweep_run(
+                    0,
+                    desc.as_ptr(),
+                    desc.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    fail_at,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                    &mut fail_hit,
+                    &mut block_delta,
+                )
+            };
+            assert!(ok, "mode 0 shim failed fail_at={fail_at} term={term:?}");
+            assert_eq!(block_delta, 0, "leak fail_at={fail_at} term={term:?}");
+            saw_hit |= fail_hit;
+            if out[0] == 0 {
+                saw_invalid = true;
+            } else {
+                saw_ok = true;
+                let mut pos = 1usize;
+                let size = read_u64le(&out[..out_len], &mut pos) as usize;
+                assert_eq!(&out[pos..pos + size], expected.as_slice());
+            }
+        }
+        assert!(saw_hit, "OOM never triggered for term={term:?}");
+        assert!(saw_invalid, "expected invalid result on OOM for term={term:?}");
+        assert!(saw_ok, "expected ok result on non-OOM fail_at for term={term:?}");
+    }
+}
+
+#[test]
+fn external_term_from_const_literal_oom_sweep() {
+    let mut deep_list = vec![131u8];
+    for _ in 0..20 {
+        deep_list.extend_from_slice(&[108, 0, 0, 0, 1]);
+    }
+    deep_list.push(106);
+    for _ in 0..20 {
+        deep_list.push(106);
+    }
+
+    let mut bit_bin = vec![131u8, 77];
+    bit_bin.extend_from_slice(&70u32.to_be_bytes());
+    bit_bin.push(5);
+    bit_bin.extend_from_slice(&vec![0xE0u8; 70]);
+
+    let mut large_tuple = vec![131u8, 105];
+    large_tuple.extend_from_slice(&4u32.to_be_bytes());
+    large_tuple.extend_from_slice(&[97, 1, 97, 2, 97, 3, 97, 4]);
+
+    let mut map_etf = vec![131u8, 116];
+    map_etf.extend_from_slice(&2u32.to_be_bytes());
+    map_etf.extend_from_slice(&[97, 1, 119, 3, b'o', b'n', b'e', 97, 2, 119, 3, b't', b'w', b'o']);
+
+    let mut bin_etf = vec![131u8, 109];
+    bin_etf.extend_from_slice(&80u32.to_be_bytes());
+    bin_etf.extend_from_slice(&vec![0x33u8; 80]);
+
+    let mut fun_body = vec![1u8];
+    fun_body.extend_from_slice(&[0u8; 16]);
+    fun_body.extend_from_slice(&1u32.to_be_bytes());
+    fun_body.extend_from_slice(&1u32.to_be_bytes());
+    fun_body.extend_from_slice(&wire_small_atom(b"const_fun_mod"));
+    fun_body.extend_from_slice(&[97, 0, 97, 0]);
+    fun_body.extend_from_slice(&wire_pid(&wire_small_atom(b"nonode@nohost"), 0, 0, 0));
+    fun_body.extend_from_slice(&[97, 9]);
+    let mut new_fun = vec![131u8, 112];
+    new_fun.extend_from_slice(&((4 + fun_body.len()) as u32).to_be_bytes());
+    new_fun.extend_from_slice(&fun_body);
+
+    let payloads: &[(&str, &[u8])] = &[
+        ("binary", &bin_etf),
+        ("bit_binary", &bit_bin),
+        ("large_tuple", &large_tuple),
+        ("map", &map_etf),
+        ("new_fun", &new_fun),
+        ("deep_list", &deep_list),
+    ];
+
+    for &(label, etf) in payloads {
+        let mut saw_hit = false;
+        let mut saw_ok = false;
+        for fail_at in 1..=20 {
+            let mut out = vec![0u8; 1 << 16];
+            let mut out_len = 0usize;
+            let mut fail_hit = false;
+            let mut block_delta = 0i64;
+            let ok = unsafe {
+                ffi::avm_shim_external_term_oom_sweep_run(
+                    1,
+                    etf.as_ptr(),
+                    etf.len(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    fail_at,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                    &mut fail_hit,
+                    &mut block_delta,
+                )
+            };
+            assert!(ok, "mode 1 shim failed label={label} fail_at={fail_at}");
+            assert_eq!(block_delta, 0, "leak label={label} fail_at={fail_at}");
+            saw_hit |= fail_hit;
+            if out[0] == 1 {
+                saw_ok = true;
+            }
+        }
+        assert!(saw_hit, "OOM never triggered for label={label}");
+        assert!(saw_ok, "expected ok for label={label}");
+    }
+}
+
+#[test]
+fn external_term_from_binary_with_roots_multi_root_oom_sweep() {
+    let extra1 = CompareTerm::Tuple(vec![
+        CompareTerm::Atom(b"root_one".to_vec()),
+        CompareTerm::List(vec![CompareTerm::Int(1), CompareTerm::Int(2)], Box::new(CompareTerm::Nil)),
+    ]);
+    let extra2 = CompareTerm::Map(vec![
+        (CompareTerm::Atom(b"k".to_vec()), CompareTerm::Binary(vec![0xABu8; 20])),
+    ]);
+    let extra1_desc = encode_compare_desc(&extra1);
+    let extra2_desc = encode_compare_desc(&extra2);
+
+    let mut payload = vec![131u8, 108, 0, 0, 0, 3];
+    payload.extend_from_slice(&[119, 10]);
+    payload.extend_from_slice(b"fresh_atom");
+    payload.extend_from_slice(&[109]);
+    payload.extend_from_slice(&72u32.to_be_bytes());
+    payload.extend_from_slice(&vec![0x22u8; 72]);
+    payload.extend_from_slice(&[104, 2, 97, 7, 97, 8, 106]);
+
+    for binary_ix in 0u8..3 {
+        let mut saw_hit = false;
+        let mut saw_oom = false;
+        let mut saw_ok = false;
+        for fail_at in 1..=24 {
+            let mut out = vec![0u8; 1 << 16];
+            let mut out_len = 0usize;
+            let mut fail_hit = false;
+            let mut block_delta = 0i64;
+            let ok = unsafe {
+                ffi::avm_shim_external_term_oom_sweep_run(
+                    2,
+                    payload.as_ptr(),
+                    payload.len(),
+                    extra1_desc.as_ptr(),
+                    extra1_desc.len(),
+                    extra2_desc.as_ptr(),
+                    extra2_desc.len(),
+                    binary_ix,
+                    0,
+                    fail_at,
+                    out.as_mut_ptr(),
+                    out.len(),
+                    &mut out_len,
+                    &mut fail_hit,
+                    &mut block_delta,
+                )
+            };
+            assert!(ok, "mode 2 shim failed binary_ix={binary_ix} fail_at={fail_at}");
+            assert_eq!(block_delta, 0, "leak binary_ix={binary_ix} fail_at={fail_at}");
+            saw_hit |= fail_hit;
+            out.truncate(out_len);
+            let mut pos = 0usize;
+            let valid = out[pos] != 0;
+            let exc_is_oom = out[pos + 1] != 0;
+            pos += 2;
+            let _bytes_read = read_u64le(&out, &mut pos);
+            if valid {
+                saw_ok = true;
+                assert!(!exc_is_oom);
+                let (_res, used) = parse_compare_desc_prefix(&out[pos..]).expect("res desc");
+                pos += used;
+            } else {
+                // Either memory_ensure_free_with_roots raised out_of_memory or
+                // parse_external_terms failed temp_stack_init_with_capacity on OOM.
+                assert!(
+                    fail_hit,
+                    "unexpected invalid result without fail_hit binary_ix={binary_ix} fail_at={fail_at}"
+                );
+                saw_oom |= exc_is_oom;
+            }
+            let (r0, u0) = parse_compare_desc_prefix(&out[pos..]).expect("r0");
+            pos += u0;
+            let (r1, u1) = parse_compare_desc_prefix(&out[pos..]).expect("r1");
+            pos += u1;
+            let (r2, u2) = parse_compare_desc_prefix(&out[pos..]).expect("r2");
+            pos += u2;
+            assert_eq!(pos, out.len());
+
+            let expected_bin = CompareTerm::Binary(payload.clone());
+            let expected_roots = match binary_ix {
+                0 => [&expected_bin, &extra1, &extra2],
+                1 => [&extra1, &expected_bin, &extra2],
+                _ => [&extra1, &extra2, &expected_bin],
+            };
+            assert_eq!(r0, *expected_roots[0], "root0 corrupted binary_ix={binary_ix} fail_at={fail_at}");
+            assert_eq!(r1, *expected_roots[1], "root1 corrupted binary_ix={binary_ix} fail_at={fail_at}");
+            assert_eq!(r2, *expected_roots[2], "root2 corrupted binary_ix={binary_ix} fail_at={fail_at}");
+        }
+        assert!(saw_hit, "OOM never triggered binary_ix={binary_ix}");
+        assert!(saw_oom, "OOM exception never observed binary_ix={binary_ix}");
+        assert!(saw_ok, "success never observed binary_ix={binary_ix}");
+    }
+}

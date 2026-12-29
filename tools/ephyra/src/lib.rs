@@ -248,6 +248,23 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_external_term_oom_sweep_run(
+            mode: u8,
+            input: *const u8,
+            input_len: usize,
+            extra1_desc: *const u8,
+            extra1_len: usize,
+            extra2_desc: *const u8,
+            extra2_len: usize,
+            binary_ix: u8,
+            offset: u32,
+            fail_at: i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+            fail_hit_out: *mut bool,
+            block_delta_out: *mut i64,
+        ) -> bool;
         pub fn avm_shim_global_new() -> *mut core::ffi::c_void;
         pub fn avm_shim_global_destroy(glb: *mut core::ffi::c_void);
         pub fn avm_shim_global_new_with_fail(

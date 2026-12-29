@@ -107,6 +107,12 @@ static _Thread_local size_t avm_shim_realloc_count;
 
 static void avm_shim_count_blocks(int *count);
 
+bool avm_shim_get_malloc_fail_hit(void)
+{
+    return avm_shim_track_malloc_calls && avm_shim_malloc_calls > 0
+        && avm_shim_malloc_fail_at == 0;
+}
+
 void avm_shim_set_malloc_fail_at(int fail_at)
 {
     avm_shim_malloc_calls = 0;
@@ -17708,6 +17714,185 @@ bool avm_shim_crypto_strong_rand_bytes_run(const uint8_t *ops, size_t ops_len, i
         avm_shim_count_blocks(NULL);
         *leaked_out = (block_count != 0);
     }
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// mode 0: external_term_to_binary (input = term desc)
+// mode 1: external_term_from_const_literal (input = ETF bytes)
+// mode 2: external_term_from_binary_with_roots with 3 roots (input = binary bytes)
+bool avm_shim_external_term_oom_sweep_run(uint8_t mode, const uint8_t *input, size_t input_len,
+    const uint8_t *extra1_desc, size_t extra1_len, const uint8_t *extra2_desc, size_t extra2_len,
+    uint8_t binary_ix, uint32_t offset, int32_t fail_at, uint8_t *out, size_t out_cap,
+    size_t *out_len, bool *fail_hit_out, int64_t *block_delta_out)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len) || IS_NULL_PTR(fail_hit_out)
+        || IS_NULL_PTR(block_delta_out) || (input_len > 0 && IS_NULL_PTR(input))
+        || input_len > 65536 || mode > 2) {
+        return false;
+    }
+
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = glb ? context_new(glb) : NULL;
+    if (IS_NULL_PTR(glb) || IS_NULL_PTR(ctx)) {
+        if (ctx) {
+            context_destroy(ctx);
+        }
+        if (glb) {
+            globalcontext_destroy(glb);
+        }
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = true;
+    bool fail_hit = false;
+
+    if (mode == 0) {
+        if (input_len == 0) {
+            ok = false;
+        } else {
+            const uint8_t *scan = input;
+            const uint8_t *end = input + input_len;
+            size_t heap_bound = 0;
+            if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+                || scan != end) {
+                ok = false;
+            } else if (memory_ensure_free(ctx, heap_bound + 4) != MEMORY_GC_OK) {
+                ok = false;
+            } else {
+                const uint8_t *p = input;
+                term t = avm_shim_build_external_desc(&p, end, &ctx->heap, glb, 0);
+                if (term_is_invalid_term(t) || p != end) {
+                    ok = false;
+                } else {
+                    ctx->heap_growth_strategy = MinimumHeapGrowth;
+                    if (memory_ensure_free_with_roots(ctx, 0, 1, &t, MEMORY_FORCE_SHRINK)
+                        != MEMORY_GC_OK) {
+                        ok = false;
+                    } else {
+                        size_t avail = context_avail_free_memory(ctx);
+                        if (avail > 0) {
+                            term *fill = memory_heap_alloc(&ctx->heap, avail);
+                            for (size_t i = 0; i < avail; i++) {
+                                fill[i] = term_nil();
+                            }
+                        }
+                        avm_shim_set_malloc_fail_at(fail_at);
+                        term bin = external_term_to_binary(ctx, t);
+                        fail_hit = avm_shim_get_malloc_fail_hit();
+                        avm_shim_clear_malloc_fail();
+                        if (term_is_invalid_term(bin)) {
+                            ok = avm_shim_desc_write_u8(&writer, 0);
+                        } else if (!term_is_binary(bin)) {
+                            ok = false;
+                        } else {
+                            size_t size = term_binary_size(bin);
+                            const uint8_t *bytes = (const uint8_t *) term_binary_data(bin);
+                            ok = avm_shim_desc_write_u8(&writer, 1)
+                                && avm_shim_desc_write_u64le(&writer, (uint64_t) size)
+                                && avm_shim_desc_write(&writer, bytes, size);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (mode == 1) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        term result = external_term_from_const_literal(input, input_len, ctx);
+        fail_hit = avm_shim_get_malloc_fail_hit();
+        avm_shim_clear_malloc_fail();
+        if (term_is_invalid_term(result)) {
+            ok = avm_shim_desc_write_u8(&writer, 0);
+        } else {
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_write_term_desc(&writer, result, glb, 0);
+        }
+    } else {
+        if (binary_ix >= 3 || extra1_len == 0 || extra2_len == 0 || IS_NULL_PTR(extra1_desc)
+            || IS_NULL_PTR(extra2_desc)) {
+            ok = false;
+        } else {
+            const uint8_t *s1 = extra1_desc;
+            const uint8_t *e1 = extra1_desc + extra1_len;
+            const uint8_t *s2 = extra2_desc;
+            const uint8_t *e2 = extra2_desc + extra2_len;
+            size_t b1 = 0, b2 = 0;
+            if (!avm_shim_external_desc_heap_bound(&s1, e1, 0, &b1, true) || s1 != e1
+                || !avm_shim_external_desc_heap_bound(&s2, e2, 0, &b2, true) || s2 != e2) {
+                ok = false;
+            } else if (memory_ensure_free(ctx, term_binary_heap_size(input_len) + b1 + b2 + 16)
+                != MEMORY_GC_OK) {
+                ok = false;
+            } else {
+                term roots[3];
+                const uint8_t *p1 = extra1_desc;
+                const uint8_t *p2 = extra2_desc;
+                term bin_root = term_from_literal_binary(input, input_len, &ctx->heap, glb);
+                term r1 = avm_shim_build_external_desc(&p1, e1, &ctx->heap, glb, 0);
+                term r2 = avm_shim_build_external_desc(&p2, e2, &ctx->heap, glb, 0);
+                if (term_is_invalid_term(bin_root) || term_is_invalid_term(r1)
+                    || term_is_invalid_term(r2)) {
+                    ok = false;
+                } else {
+                    size_t oi = 0;
+                    term others[2] = { r1, r2 };
+                    for (uint8_t i = 0; i < 3; i++) {
+                        roots[i] = (i == binary_ix) ? bin_root : others[oi++];
+                    }
+                    ctx->heap_growth_strategy = MinimumHeapGrowth;
+                    if (memory_ensure_free_with_roots(ctx, 0, 3, roots, MEMORY_FORCE_SHRINK)
+                        != MEMORY_GC_OK) {
+                        ok = false;
+                    } else {
+                        size_t avail = context_avail_free_memory(ctx);
+                        if (avail > 0) {
+                            term *fill = memory_heap_alloc(&ctx->heap, avail);
+                            for (size_t i = 0; i < avail; i++) {
+                                fill[i] = term_nil();
+                            }
+                        }
+                        size_t bytes_read = SIZE_MAX;
+                        avm_shim_set_malloc_fail_at(fail_at);
+                        term result = external_term_from_binary_with_roots(
+                            ctx, binary_ix, offset, &bytes_read, 3, roots);
+                        fail_hit = avm_shim_get_malloc_fail_hit();
+                        avm_shim_clear_malloc_fail();
+                        bool valid = !term_is_invalid_term(result);
+                        bool exc_is_oom = (ctx->exception_class != 0
+                            && ctx->exception_reason == OUT_OF_MEMORY_ATOM);
+                        if (ctx->exception_class != 0 && !exc_is_oom) {
+                            ok = false;
+                        } else {
+                            ok = avm_shim_desc_write_u8(&writer, valid ? 1 : 0)
+                                && avm_shim_desc_write_u8(&writer, exc_is_oom ? 1 : 0)
+                                && avm_shim_write_canonical_size(&writer, bytes_read);
+                            if (ok && valid) {
+                                ok = avm_shim_write_term_desc(&writer, result, glb, 0);
+                            }
+                            for (size_t i = 0; ok && i < 3; i++) {
+                                ok = avm_shim_write_term_desc(&writer, roots[i], glb, 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    context_clean_registers(ctx, 0);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    avm_shim_count_blocks(NULL);
+
+    *fail_hit_out = fail_hit;
+    *block_delta_out = (int64_t) block_count;
     if (ok) {
         *out_len = writer.pos;
     }
