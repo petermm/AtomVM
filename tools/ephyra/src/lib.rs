@@ -1063,6 +1063,15 @@ pub mod ffi {
             out_len: *mut usize,
             leaked_out: *mut bool,
         ) -> bool;
+        pub fn avm_shim_crypto_mlkem768_run(
+            ops: *const u8,
+            ops_len: usize,
+            fail_at: i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+            leaked_out: *mut bool,
+        ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
             item_count: u32,
@@ -12762,15 +12771,17 @@ pub fn crypto_compute_cases() -> impl Gen<Value = CryptoComputeCase> {
         for _ in 0..count {
             match g.index(6) {
                 0..=1 => {
-                    let curve = match g.index(9) {
+                    let curve = match g.index(11) {
                         0 => b"secp256r1".to_vec(),
                         1 => b"secp384r1".to_vec(),
                         2 => b"secp521r1".to_vec(),
                         3 => b"secp256k1".to_vec(),
                         4 => b"brainpoolP256r1".to_vec(),
-                        5 => b"x25519".to_vec(),
-                        6 => b"x448".to_vec(),
-                        7 => b"ed25519".to_vec(),
+                        5 => b"brainpoolP384r1".to_vec(),
+                        6 => b"brainpoolP512r1".to_vec(),
+                        7 => b"x25519".to_vec(),
+                        8 => b"x448".to_vec(),
+                        9 => b"ed25519".to_vec(),
                         _ => b"bogus".to_vec(),
                     };
                     let valid = matches!(
@@ -12780,6 +12791,8 @@ pub fn crypto_compute_cases() -> impl Gen<Value = CryptoComputeCase> {
                             | b"secp521r1"
                             | b"secp256k1"
                             | b"brainpoolP256r1"
+                            | b"brainpoolP384r1"
+                            | b"brainpoolP512r1"
                             | b"x25519"
                             | b"x448"
                     );
@@ -22608,4 +22621,185 @@ pub fn crypto_strong_rand_bytes_cases() -> impl Gen<Value = CryptoStrongRandCase
         CryptoStrongRandCase { counts }
     })
     .with_shrink(shrink_crypto_strong_rand)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mlkem768Op {
+    KeyGen {
+        algo: Vec<u8>,
+        params: CompareTerm,
+    },
+    Encapsulate {
+        algo: Vec<u8>,
+        key_slot: u8,
+        bad_pk_mode: u8,
+    },
+    Decapsulate {
+        algo: Vec<u8>,
+        key_slot: u8,
+        encap_slot: u8,
+        tamper_mode: u8,
+        other_key_slot: u8,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mlkem768Case {
+    pub ops: Vec<Mlkem768Op>,
+}
+
+#[cfg(test)]
+fn mlkem768_support(case: &Mlkem768Case) -> bool {
+    if case.ops.len() > 24 {
+        return false;
+    }
+    let mut keys = 0usize;
+    let mut encaps = 0usize;
+    for op in &case.ops {
+        match op {
+            Mlkem768Op::KeyGen { algo, params } => {
+                if algo.len() > 254 {
+                    return false;
+                }
+                if algo == b"mlkem768" && *params == CompareTerm::Nil {
+                    keys += 1;
+                }
+            }
+            Mlkem768Op::Encapsulate {
+                algo,
+                key_slot,
+                bad_pk_mode,
+            } => {
+                if algo.len() > 254 || (*key_slot as usize) >= keys || *bad_pk_mode > 2 {
+                    return false;
+                }
+                if algo == b"mlkem768" && *bad_pk_mode == 0 {
+                    encaps += 1;
+                }
+            }
+            Mlkem768Op::Decapsulate {
+                algo,
+                key_slot,
+                encap_slot,
+                tamper_mode,
+                other_key_slot,
+            } => {
+                if algo.len() > 254
+                    || (*key_slot as usize) >= keys
+                    || (*encap_slot as usize) >= encaps
+                    || *tamper_mode > 4
+                {
+                    return false;
+                }
+                if *tamper_mode == 4 && (*other_key_slot as usize) >= keys {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn mlkem768_metrics(case: &Mlkem768Case, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_mlkem768(case: &Mlkem768Case) -> Vec<Mlkem768Case> {
+    if case.ops.is_empty() {
+        Vec::new()
+    } else {
+        vec![Mlkem768Case {
+            ops: case.ops[..case.ops.len() - 1].to_vec(),
+        }]
+    }
+}
+
+#[ephyra::generator(mlkem768_support, metrics = mlkem768_metrics)]
+pub fn crypto_mlkem768_cases() -> impl Gen<Value = Mlkem768Case> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=10);
+        let mut keys = 0usize;
+        let mut encaps: Vec<u8> = Vec::new(); // key_slot that created each encap
+        let mut ops = Vec::with_capacity(n);
+        for _ in 0..n {
+            let roll = if keys == 0 { 0 } else { g.index(6) };
+            match roll {
+                0..=1 => {
+                    let algo = if g.bool_with(0.8) {
+                        b"mlkem768".to_vec()
+                    } else {
+                        b"bogus".to_vec()
+                    };
+                    let params = if g.bool_with(0.85) {
+                        CompareTerm::Nil
+                    } else {
+                        CompareTerm::Atom(b"bad".to_vec())
+                    };
+                    if algo == b"mlkem768" && params == CompareTerm::Nil {
+                        keys += 1;
+                    }
+                    ops.push(Mlkem768Op::KeyGen { algo, params });
+                }
+                2..=3 => {
+                    let key_slot = g.int(0usize..keys) as u8;
+                    let algo = if g.bool_with(0.85) {
+                        b"mlkem768".to_vec()
+                    } else {
+                        b"bogus".to_vec()
+                    };
+                    let bad_pk_mode = match g.index(6) {
+                        0 => 1,
+                        1 => 2,
+                        _ => 0,
+                    };
+                    if algo == b"mlkem768" && bad_pk_mode == 0 {
+                        encaps.push(key_slot);
+                    }
+                    ops.push(Mlkem768Op::Encapsulate {
+                        algo,
+                        key_slot,
+                        bad_pk_mode,
+                    });
+                }
+                _ if !encaps.is_empty() => {
+                    let eslot = g.int(0usize..encaps.len());
+                    let kslot = encaps[eslot];
+                    let algo = if g.bool_with(0.9) {
+                        b"mlkem768".to_vec()
+                    } else {
+                        b"bogus".to_vec()
+                    };
+                    let (tamper_mode, other_key_slot) = match g.index(6) {
+                        0..=1 => (0, kslot),
+                        2 => (1, kslot), // flip ct
+                        3 => (2, kslot), // flip H(ek) in sk
+                        4 => (3, kslot), // short ct
+                        _ if keys >= 2 => {
+                            let other = ((kslot as usize + 1) % keys) as u8;
+                            (4, other)
+                        }
+                        _ => (0, kslot),
+                    };
+                    ops.push(Mlkem768Op::Decapsulate {
+                        algo,
+                        key_slot: kslot,
+                        encap_slot: eslot as u8,
+                        tamper_mode,
+                        other_key_slot,
+                    });
+                }
+                _ => {
+                    keys += 1;
+                    ops.push(Mlkem768Op::KeyGen {
+                        algo: b"mlkem768".to_vec(),
+                        params: CompareTerm::Nil,
+                    });
+                }
+            }
+        }
+        Mlkem768Case { ops }
+    })
+    .with_shrink(shrink_mlkem768)
 }

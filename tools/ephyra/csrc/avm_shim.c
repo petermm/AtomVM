@@ -17720,6 +17720,251 @@ bool avm_shim_crypto_strong_rand_bytes_run(const uint8_t *ops, size_t ops_len, i
     return ok;
 }
 
+#ifdef HAVE_LIBSODIUM
+#include <sodium.h>
+#endif
+
+// ML-KEM-768 shim:
+//   0 keygen: algo atom (u16le+bytes), params desc
+//   1 encap:  algo atom (u16le+bytes), key_slot u8, bad_pk_mode u8 (0=valid, 1=short, 2=atom)
+//   2 decap:  algo atom (u16le+bytes), key_slot u8, encap_slot u8, tamper_mode u8
+//             (0=valid, 1=flip ct, 2=flip H(ek) in sk, 3=bad len, 4=other_key_slot u8 follows)
+bool avm_shim_crypto_mlkem768_run(const uint8_t *ops, size_t ops_len, int32_t fail_at,
+    uint8_t *out, size_t out_cap, size_t *out_len, bool *leaked_out)
+{
+#if defined(HAVE_LIBSODIUM) && defined(crypto_kem_mlkem768_PUBLICKEYBYTES)
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || IS_NULL_PTR(leaked_out)) {
+        return false;
+    }
+    *leaked_out = false;
+    const struct Nif *gen_nif = otp_crypto_nif_get_nif("crypto:generate_key/2");
+    const struct Nif *enc_nif = otp_crypto_nif_get_nif("crypto:encapsulate_key/2");
+    const struct Nif *dec_nif = otp_crypto_nif_get_nif("crypto:decapsulate_key/3");
+    if (IS_NULL_PTR(gen_nif) || IS_NULL_PTR(enc_nif) || IS_NULL_PTR(dec_nif)) {
+        return false;
+    }
+    (void) sodium_init();
+    int block_count = 0;
+    if (fail_at > 0) {
+        avm_shim_count_blocks(&block_count);
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        if (fail_at > 0) {
+            avm_shim_count_blocks(NULL);
+        }
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        if (fail_at > 0) {
+            avm_shim_count_blocks(NULL);
+        }
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 16384) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        if (fail_at > 0) {
+            avm_shim_count_blocks(NULL);
+        }
+        return false;
+    }
+    size_t key_slots = 0;
+    size_t enc_slots = 0;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t op = *p++;
+        uint16_t algo_len;
+        if (!avm_shim_take_u16le(&p, end, &algo_len) || algo_len > 254
+            || (size_t) (end - p) < algo_len) {
+            ok = false;
+            break;
+        }
+        term algo = globalcontext_insert_atom_maybe_copy(glb, p, algo_len, true);
+        p += algo_len;
+        if (UNLIKELY(term_is_invalid_term(algo))) {
+            ok = false;
+            break;
+        }
+        if (op == 0) {
+            term params = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            if (UNLIKELY(term_is_invalid_term(params))) {
+                ok = false;
+                break;
+            }
+            term argv[2] = { algo, params };
+            context_clear_exception(ctx);
+            bool apply_fail = (fail_at > 0 && p == end);
+            if (apply_fail) {
+                avm_shim_set_malloc_fail_at(fail_at);
+            }
+            term ret = gen_nif->nif_ptr(ctx, 2, argv);
+            if (apply_fail) {
+                avm_shim_clear_malloc_fail();
+            }
+            if (term_is_invalid_term(ret)) {
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+            } else {
+                term old;
+                term key = avm_shim_ecdsa_slot_key(glb, "mkemk", key_slots);
+                if (key_slots >= 64
+                    || dictionary_put(&ctx->dictionary, key, ret, &old, glb) != DictionaryOk) {
+                    ok = false;
+                    break;
+                }
+                key_slots++;
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+            }
+        } else if (op == 1) {
+            if (end - p < 2) {
+                ok = false;
+                break;
+            }
+            uint8_t kslot = *p++;
+            uint8_t bad_pk = *p++;
+            term kp = term_invalid_term();
+            term kkey = avm_shim_ecdsa_slot_key(glb, "mkemk", kslot);
+            if (kslot >= key_slots
+                || dictionary_get(&ctx->dictionary, kkey, &kp, glb) != DictionaryOk) {
+                ok = false;
+                break;
+            }
+            term pk = term_get_tuple_element(kp, 0);
+            if (bad_pk == 1) {
+                uint8_t small[16] = { 0 };
+                pk = term_from_literal_binary(small, sizeof(small), &heap, glb);
+            } else if (bad_pk == 2) {
+                pk = globalcontext_insert_atom_maybe_copy(
+                    glb, (const uint8_t *) "bad", 3, true);
+            }
+            term argv[2] = { algo, pk };
+            context_clear_exception(ctx);
+            bool apply_fail = (fail_at > 0 && p == end);
+            if (apply_fail) {
+                avm_shim_set_malloc_fail_at(fail_at);
+            }
+            term ret = enc_nif->nif_ptr(ctx, 2, argv);
+            if (apply_fail) {
+                avm_shim_clear_malloc_fail();
+            }
+            if (term_is_invalid_term(ret)) {
+                ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+            } else {
+                term old;
+                term ekey = avm_shim_ecdsa_slot_key(glb, "mkeme", enc_slots);
+                if (enc_slots >= 64
+                    || dictionary_put(&ctx->dictionary, ekey, ret, &old, glb) != DictionaryOk) {
+                    ok = false;
+                    break;
+                }
+                enc_slots++;
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+            }
+        } else if (op == 2) {
+            if (end - p < 3) {
+                ok = false;
+                break;
+            }
+            uint8_t kslot = *p++;
+            uint8_t eslot = *p++;
+            uint8_t tamper = *p++;
+            if (tamper == 4) {
+                if (end - p < 1) {
+                    ok = false;
+                    break;
+                }
+                kslot = *p++;
+            }
+            term kp = term_invalid_term();
+            term ep = term_invalid_term();
+            term kkey = avm_shim_ecdsa_slot_key(glb, "mkemk", kslot);
+            term ekey = avm_shim_ecdsa_slot_key(glb, "mkeme", eslot);
+            if (kslot >= key_slots || eslot >= enc_slots
+                || dictionary_get(&ctx->dictionary, kkey, &kp, glb) != DictionaryOk
+                || dictionary_get(&ctx->dictionary, ekey, &ep, glb) != DictionaryOk) {
+                ok = false;
+                break;
+            }
+            term sk = term_get_tuple_element(kp, 1);
+            term ct = term_get_tuple_element(ep, 1);
+            if (tamper == 1) {
+                size_t ct_len = term_binary_size(ct);
+                uint8_t *buf = malloc(ct_len);
+                if (!buf) {
+                    ok = false;
+                    break;
+                }
+                memcpy(buf, term_binary_data(ct), ct_len);
+                buf[0] ^= 0x01;
+                ct = term_from_literal_binary(buf, ct_len, &heap, glb);
+                free(buf);
+            } else if (tamper == 2) {
+                size_t sk_len = term_binary_size(sk);
+                uint8_t *buf = malloc(sk_len);
+                if (!buf) {
+                    ok = false;
+                    break;
+                }
+                memcpy(buf, term_binary_data(sk), sk_len);
+                // Flip a bit in the stored H(ek) region: sk[len - 64 .. len - 32].
+                buf[sk_len - 40] ^= 0x01;
+                sk = term_from_literal_binary(buf, sk_len, &heap, glb);
+                free(buf);
+            } else if (tamper == 3) {
+                uint8_t bad[8] = { 0 };
+                ct = term_from_literal_binary(bad, sizeof(bad), &heap, glb);
+            }
+            int32_t eff_fail = (fail_at > 0 && p == end) ? fail_at : 0;
+            if (eff_fail > 0 && tamper == 0) {
+                (void) memory_ensure_free_opt(ctx, 0, MEMORY_FORCE_SHRINK);
+                size_t avail = context_avail_free_memory(ctx);
+                if (avail > 0) {
+                    (void) memory_heap_alloc(&ctx->heap, avail);
+                }
+                if (dictionary_get(&ctx->dictionary, kkey, &kp, glb) == DictionaryOk
+                    && dictionary_get(&ctx->dictionary, ekey, &ep, glb) == DictionaryOk) {
+                    sk = term_get_tuple_element(kp, 1);
+                    ct = term_get_tuple_element(ep, 1);
+                }
+            }
+            term argv[3] = { algo, sk, ct };
+            ok = avm_shim_crypto_oom_invoke(ctx, glb, dec_nif, 3, argv, eff_fail, true, &writer);
+        } else {
+            ok = false;
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (fail_at > 0) {
+        avm_shim_count_blocks(NULL);
+        *leaked_out = (block_count != 0);
+    }
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+#else
+    (void) ops;
+    (void) ops_len;
+    (void) fail_at;
+    (void) out;
+    (void) out_cap;
+    (void) out_len;
+    (void) leaked_out;
+    return false;
+#endif
+}
+
 // mode 0: external_term_to_binary (input = term desc)
 // mode 1: external_term_from_const_literal (input = ETF bytes)
 // mode 2: external_term_from_binary_with_roots with 3 roots (input = binary bytes)

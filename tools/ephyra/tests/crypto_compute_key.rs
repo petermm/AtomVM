@@ -86,16 +86,35 @@ fn run_ops(case: &CryptoComputeCase) -> Vec<ComputeResult> {
     results
 }
 
+fn expected_keypair_shape(curve: &[u8]) -> (usize, usize, Option<u8>) {
+    match curve {
+        b"secp256r1" | b"prime256v1" | b"secp256k1" | b"brainpoolP256r1" => (65, 32, Some(0x04)),
+        b"secp384r1" | b"brainpoolP384r1" => (97, 48, Some(0x04)),
+        b"secp521r1" => (133, 66, Some(0x04)),
+        b"brainpoolP512r1" => (129, 64, Some(0x04)),
+        b"x25519" | b"ed25519" => (32, 32, None),
+        b"x448" => (56, 56, None),
+        b"ed448" => (57, 57, None),
+        other => panic!("unexpected curve in assert_keypair: {other:?}"),
+    }
+}
+
 fn assert_keypair(result: &ComputeResult, curve: &[u8]) {
+    let (pub_len, priv_len, prefix) = expected_keypair_shape(curve);
     match result {
         ComputeResult::Ok(CompareTerm::Tuple(items)) if items.len() == 2 => {
+            match &items[0] {
+                CompareTerm::Binary(b) if b.len() == pub_len => {
+                    if let Some(p) = prefix {
+                        assert_eq!(b[0], p, "bad SEC1 prefix for {curve:?}: {b:?}");
+                    }
+                }
+                other => panic!("bad pubkey for {curve:?} (expected {pub_len} bytes): {other:?}"),
+            }
             assert!(
-                matches!(&items[0], CompareTerm::Binary(b) if !b.is_empty()),
-                "bad pubkey for {curve:?}: {items:?}"
-            );
-            assert!(
-                matches!(&items[1], CompareTerm::Binary(b) if !b.is_empty()),
-                "bad privkey for {curve:?}: {items:?}"
+                matches!(&items[1], CompareTerm::Binary(b) if b.len() == priv_len),
+                "bad privkey for {curve:?} (expected {priv_len} bytes): {:?}",
+                items[1]
             );
         }
         other => panic!("expected keypair tuple for {curve:?}, got {other:?}"),
@@ -108,6 +127,8 @@ const GENKEY_CURVES: &[&[u8]] = &[
     b"secp521r1",
     b"secp256k1",
     b"brainpoolP256r1",
+    b"brainpoolP384r1",
+    b"brainpoolP512r1",
     b"x25519",
     b"x448",
 ];
@@ -116,6 +137,7 @@ fn field_size(curve: &[u8]) -> usize {
     match curve {
         b"secp384r1" | b"brainpoolP384r1" => 48,
         b"secp521r1" => 66,
+        b"brainpoolP512r1" => 64,
         b"x448" => 56,
         _ => 32,
     }
@@ -186,6 +208,10 @@ fn crypto_compute_matches_model(case: CryptoComputeCase) {
                 } else {
                     match actual {
                         ComputeResult::Raise(exc) if !type_ok => {
+                            assert_crypto_error_atom(exc, "badarg");
+                        }
+                        #[cfg(has_libsodium)]
+                        ComputeResult::Raise(exc) if curve == b"x25519" => {
                             assert_crypto_error_atom(exc, "badarg");
                         }
                         ComputeResult::Raise(exc) => {
@@ -305,12 +331,21 @@ fn compute_key_rejects_curve_type_and_key_errors() {
             other => panic!("op {index}: expected badarg, got {other:?}"),
         }
     }
-    for index in [4, 5] {
-        match &results[index] {
-            ComputeResult::Raise(exc) => {
-                assert_crypto_error_3tuple(exc, "badarg", "Unexpected error");
-            }
-            other => panic!("op {index}: expected Unexpected error, got {other:?}"),
+    match &results[4] {
+        ComputeResult::Raise(exc) => {
+            assert_crypto_error_3tuple(exc, "badarg", "Unexpected error");
         }
+        other => panic!("op 4: expected Unexpected error, got {other:?}"),
+    }
+    match &results[5] {
+        #[cfg(has_libsodium)]
+        ComputeResult::Raise(exc) => {
+            assert_crypto_error_atom(exc, "badarg");
+        }
+        #[cfg(not(has_libsodium))]
+        ComputeResult::Raise(exc) => {
+            assert_crypto_error_3tuple(exc, "badarg", "Unexpected error");
+        }
+        other => panic!("op 5: expected error, got {other:?}"),
     }
 }
