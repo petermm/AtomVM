@@ -1253,10 +1253,18 @@ static term nif_erlang_open_port_2(Context *ctx, int argc, term argv[])
 
     if (!strcmp("echo", driver_name)) {
         new_ctx = context_new(ctx->global);
+        if (UNLIKELY(!new_ctx)) {
+            free(driver_name);
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         new_ctx->native_handler = process_echo_mailbox;
 
     } else if (!strcmp("console", driver_name)) {
         new_ctx = context_new(ctx->global);
+        if (UNLIKELY(!new_ctx)) {
+            free(driver_name);
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         new_ctx->native_handler = process_console_mailbox;
     }
 
@@ -1628,9 +1636,8 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
     }
     size += memory_estimate_usage(group_leader);
     if (UNLIKELY(memory_ensure_free_opt(new_ctx, size, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        // TODO: new process should be terminated, however a new pid is returned anyway
-        fprintf(stderr, "Unable to allocate sufficient memory to spawn process.\n");
-        AVM_ABORT();
+        context_destroy(new_ctx);
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     new_ctx->group_leader = memory_copy_term_tree(&new_ctx->heap, group_leader);
     for (uint32_t i = 0; i < arity; i++) {
@@ -1707,6 +1714,16 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         }
     }
 
+    bool is_request_monitor = false;
+    if (!is_spawn_monitor && UNLIKELY(valid_request)) {
+        term request_monitor_term = interop_proplist_get_value(request_opts, MONITOR_ATOM);
+        is_request_monitor = request_monitor_term != term_nil();
+        if (is_request_monitor
+            && UNLIKELY(term_is_invalid_term(dist_monitor(conn_obj, request_from, new_pid, request_ref, ctx)))) {
+            goto spawn_oom;
+        }
+    }
+
     // Nothing can fail from here on. Publish in order so the entries keep their relative position
     // in the monitor lists. context_add_monitor on new_ctx is safe because it is not started yet.
     if (new_link != NULL) {
@@ -1735,17 +1752,10 @@ static term do_spawn(Context *ctx, Context *new_ctx, size_t arity, size_t n_free
         // Handling of spawn_request
         // spawn_request requires that the reply is enqueued before
         // any message from the spawned process
-
-        monitor_term = interop_proplist_get_value(request_opts, MONITOR_ATOM);
         // TODO handle link with external nodes
         // link_term = interop_proplist_get_value(request_opts, LINK_ATOM);
 
-        dist_spawn_reply(request_ref, request_from, false, monitor_term != term_nil(), new_pid, conn_obj, ctx->global);
-
-        // Also setup monitor, if any.
-        if (monitor_term != term_nil()) {
-            dist_monitor(conn_obj, request_from, new_pid, request_ref, ctx);
-        }
+        dist_spawn_reply(request_ref, request_from, false, is_request_monitor, new_pid, conn_obj, ctx->global);
 
         scheduler_init_ready(new_ctx);
         return new_pid;

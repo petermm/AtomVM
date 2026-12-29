@@ -29,6 +29,7 @@ test() ->
     ok = test_spawn_badarg(),
     ok = test_spawn_link(),
     ok = test_external_funs(),
+    ok = test_spawn_opt_max_heap_size_oom(),
     ok.
 
 %% spawn/1, spawn/3, spawn_link/1, spawn_link/3 are not nifs but implemented
@@ -159,3 +160,15 @@ external_error() -> error(child_error).
 
 f(Parent) ->
     Parent ! {self(), erlang:process_info(self(), links)}.
+
+test_spawn_opt_max_heap_size_oom() ->
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            try spawn_opt(?MODULE, f, [lists:seq(1, 200)], [{max_heap_size, 1}]) of
+                Pid -> erlang:error({expected_oom, Pid})
+            catch
+                error:out_of_memory -> ok
+            end;
+        _ ->
+            ok
+    end.
