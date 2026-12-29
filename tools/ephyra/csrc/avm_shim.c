@@ -11415,13 +11415,15 @@ static term avm_shim_port_message(struct AvmShimPort *s, uint8_t kind, uint8_t v
 
 static bool avm_shim_port_received(Context *ctx, term expected)
 {
-    mailbox_process_outer_list_native(&ctx->mailbox);
+    if (mailbox_process_outer_list_native(&ctx->mailbox) != NULL) {
+        return false;
+    }
     term message = term_invalid_term();
     if (!mailbox_peek(ctx, &message) || message != expected) {
         return false;
     }
     mailbox_remove_message(&ctx->mailbox, &ctx->heap);
-    return true;
+    return !mailbox_has_next(&ctx->mailbox);
 }
 
 bool avm_shim_port_helpers_run(void)
@@ -11466,6 +11468,47 @@ bool avm_shim_port_helpers_run(void)
 
         size_t available = context_avail_free_memory(sender);
         port_ensure_available(sender, available + 16);
+        ok = ok && context_avail_free_memory(sender) >= available + 16;
+
+        // Additional port_heap_create_* checks including tuple_n(0) and tuple_n(4).
+        term empty_t = port_heap_create_tuple_n(&sender->heap, 0, NULL);
+        ok = ok && term_is_tuple(empty_t) && term_get_tuple_arity(empty_t) == 0;
+        term elems4[4] = { term_from_int(1), term_from_int(2), term_from_int(3), term_from_int(4) };
+        term tup4 = port_heap_create_tuple_n(&sender->heap, 4, elems4);
+        ok = ok && term_is_tuple(tup4) && term_get_tuple_arity(tup4) == 4
+            && term_get_tuple_element(tup4, 3) == term_from_int(4);
+        term ok_t = port_heap_create_ok_tuple(&sender->heap, term_from_int(5));
+        ok = ok && term_is_tuple(ok_t) && term_get_tuple_arity(ok_t) == 2
+            && term_get_tuple_element(ok_t, 0) == OK_ATOM
+            && term_get_tuple_element(ok_t, 1) == term_from_int(5);
+        term err_t = port_heap_create_error_tuple(&sender->heap, term_from_int(6));
+        ok = ok && term_is_tuple(err_t) && term_get_tuple_arity(err_t) == 2
+            && term_get_tuple_element(err_t, 0) == ERROR_ATOM
+            && term_get_tuple_element(err_t, 1) == term_from_int(6);
+        term rep_t = port_heap_create_reply(&sender->heap, term_from_int(10), term_from_int(20));
+        ok = ok && term_is_tuple(rep_t) && term_get_tuple_arity(rep_t) == 2
+            && term_get_tuple_element(rep_t, 0) == term_from_int(10)
+            && term_get_tuple_element(rep_t, 1) == term_from_int(20);
+
+        // port_send_reply delivers {ref, payload} to receiver mailbox.
+        port_send_reply(sender, term_from_local_process_id(receiver->process_id),
+            term_from_int(111), term_from_int(222));
+        MailboxMessage *sigs = mailbox_process_outer_list_native(&receiver->mailbox);
+        ok = ok && sigs == NULL;
+        term peeked = term_nil();
+        ok = ok && mailbox_peek(receiver, &peeked) && term_is_tuple(peeked)
+            && term_get_tuple_arity(peeked) == 2
+            && term_get_tuple_element(peeked, 0) == term_from_int(111)
+            && term_get_tuple_element(peeked, 1) == term_from_int(222);
+        mailbox_remove_message(&receiver->mailbox, &receiver->heap);
+
+        // port_send_message to dead pid with refc binary does not crash or leak.
+        uint8_t payload[80];
+        memset(payload, 0x42, sizeof(payload));
+        term refc_bin = term_from_literal_binary(payload, sizeof(payload), &sender->heap, glb);
+        ok = ok && avm_shim_count_refc_binaries(glb) == 1;
+        port_send_message(glb, term_from_local_process_id(99999), refc_bin);
+        ok = ok && avm_shim_count_refc_binaries(glb) == 1;
     }
     if (!IS_NULL_PTR(receiver)) {
         context_destroy(receiver);
@@ -11473,6 +11516,7 @@ bool avm_shim_port_helpers_run(void)
     if (!IS_NULL_PTR(sender)) {
         context_destroy(sender);
     }
+    ok = ok && avm_shim_count_refc_binaries(glb) == 0;
     globalcontext_destroy(glb);
     return ok;
 }
@@ -11576,7 +11620,8 @@ bool avm_shim_port_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t 
                     break;
                 }
                 NativeHandlerResult result = port->native_handler(port);
-                if (mailbox_process_outer_list_native(&s.main->mailbox) != NULL
+                if ((result != NativeContinue && result != NativeTerminate)
+                    || mailbox_process_outer_list_native(&s.main->mailbox) != NULL
                     || !avm_shim_desc_write_u8(&writer, result == NativeTerminate ? 1 : 0)) {
                     ok = false;
                     break;
@@ -11621,6 +11666,124 @@ bool avm_shim_port_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t 
     if (ok) {
         *out_len = writer.pos;
     }
+    return ok;
+}
+
+
+bool avm_shim_port_console_capture_run(uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || out_cap == 0 || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *main_ctx = context_new(glb);
+    if (IS_NULL_PTR(main_ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const struct Nif *open_port = nifs_get("erlang:open_port/2");
+    bool ok = !IS_NULL_PTR(open_port)
+        && memory_ensure_free_opt(main_ctx, 256, MEMORY_CAN_SHRINK) == MEMORY_GC_OK;
+    Context *port = NULL;
+    int32_t port_id = 0;
+    if (ok) {
+        term spawn_atom = globalcontext_make_atom(glb, ATOM_STR("\x5", "spawn"));
+        term name = term_from_literal_binary("console", 7, &main_ctx->heap, glb);
+        term port_name = avm_shim_port_tuple(&main_ctx->heap, 2, (const term[]) { spawn_atom, name });
+        main_ctx->x[0] = port_name;
+        main_ctx->x[1] = term_nil();
+        context_clear_exception(main_ctx);
+        term res = open_port->nif_ptr(main_ctx, 2, main_ctx->x);
+        if (!term_is_local_port(res)) {
+            ok = false;
+        } else {
+            port_id = term_to_local_process_id(res);
+            port = globalcontext_get_process_lock(glb, port_id);
+            if (IS_NULL_PTR(port)) {
+                ok = false;
+            } else {
+                globalcontext_get_process_unlock(glb, port);
+            }
+        }
+    }
+    int pipefd[2] = { -1, -1 };
+    int saved_stdout = -1;
+    if (ok) {
+        term self_pid = term_from_local_process_id(main_ctx->process_id);
+        term ref1 = term_from_ref_ticks(1, &main_ctx->heap);
+        term ref2 = term_from_ref_ticks(2, &main_ctx->heap);
+        term unicode = globalcontext_make_atom(glb, ATOM_STR("\x7", "unicode"));
+        term hello = term_from_literal_binary("hello ", 6, &main_ctx->heap, glb);
+        term world = term_from_literal_binary("world", 5, &main_ctx->heap, glb);
+        term req1 = avm_shim_port_tuple(&main_ctx->heap, 3, (const term[]) { PUT_CHARS_ATOM, unicode, hello });
+        term msg1 = avm_shim_port_tuple(&main_ctx->heap, 4, (const term[]) { IO_REQUEST_ATOM, self_pid, ref1, req1 });
+        term from2 = avm_shim_port_tuple(&main_ctx->heap, 2, (const term[]) { self_pid, ref2 });
+        term req2 = avm_shim_port_tuple(&main_ctx->heap, 2, (const term[]) { PUTS_ATOM, world });
+        term msg2 = avm_shim_port_tuple(&main_ctx->heap, 3, (const term[]) { CALL_ATOM, from2, req2 });
+        globalcontext_send_message(glb, port_id, msg1);
+        globalcontext_send_message(glb, port_id, msg2);
+
+        fflush(stdout);
+        if (pipe(pipefd) != 0) {
+            ok = false;
+        } else {
+            saved_stdout = dup(STDOUT_FILENO);
+            if (saved_stdout < 0 || dup2(pipefd[1], STDOUT_FILENO) < 0) {
+                ok = false;
+            } else {
+                close(pipefd[1]);
+                pipefd[1] = -1;
+                if (mailbox_process_outer_list_native(&port->mailbox) != NULL
+                    || port->native_handler(port) != NativeContinue) {
+                    ok = false;
+                }
+                fflush(stdout);
+                dup2(saved_stdout, STDOUT_FILENO);
+                close(saved_stdout);
+                saved_stdout = -1;
+                ssize_t n = read(pipefd[0], out, out_cap);
+                if (n < 0) {
+                    ok = false;
+                } else {
+                    *out_len = (size_t) n;
+                }
+            }
+        }
+        if (saved_stdout >= 0) {
+            dup2(saved_stdout, STDOUT_FILENO);
+            close(saved_stdout);
+        }
+        if (pipefd[1] >= 0) {
+            close(pipefd[1]);
+        }
+        if (pipefd[0] >= 0) {
+            close(pipefd[0]);
+        }
+    }
+    if (ok) {
+        if (mailbox_process_outer_list_native(&main_ctx->mailbox) != NULL) {
+            ok = false;
+        } else {
+            mailbox_reset(&main_ctx->mailbox);
+            int replies = 0;
+            term msg;
+            while (mailbox_peek(main_ctx, &msg)) {
+                replies++;
+                mailbox_remove_message(&main_ctx->mailbox, &main_ctx->heap);
+            }
+            if (replies != 2) {
+                ok = false;
+            }
+        }
+    }
+    if (!IS_NULL_PTR(port)) {
+        scheduler_terminate(port);
+    }
+    context_destroy(main_ctx);
+    globalcontext_destroy(glb);
     return ok;
 }
 
@@ -20660,6 +20823,53 @@ bool avm_shim_spawn_inspect_run(const uint8_t *ops, size_t ops_len, uint64_t ref
 #ifdef AVM_TASK_DRIVER_ENABLED
     globalcontext_process_task_driver_queues(glb);
 #endif
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+bool avm_shim_port_parse_gen_message(const uint8_t *desc, size_t desc_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    const uint8_t *p = desc;
+    const uint8_t *end = desc + desc_len;
+    size_t bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&p, end, 0, &bound, true) || p != end) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (memory_init_heap(&heap, bound == 0 ? 1 : bound) != MEMORY_GC_OK) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    p = desc;
+    term msg = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+    if (term_is_invalid_term(msg) || p != end) {
+        memory_destroy_heap(&heap, glb);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    GenMessage gm;
+    enum GenMessageParseResult res = port_parse_gen_message(msg, &gm);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = avm_shim_desc_write_u8(&writer, (uint8_t) res);
+    if (ok && res == GenCallMessage) {
+        ok = avm_shim_write_term_desc(&writer, gm.pid, glb, 0)
+            && avm_shim_write_term_desc(&writer, gm.ref, glb, 0)
+            && avm_shim_write_term_desc(&writer, gm.req, glb, 0);
+    }
+    memory_destroy_heap(&heap, glb);
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;

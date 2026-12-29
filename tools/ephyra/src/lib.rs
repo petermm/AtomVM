@@ -901,6 +901,11 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_port_helpers_run() -> bool;
+        pub fn avm_shim_port_console_capture_run(
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_port_run(
             ops: *const u8,
             ops_len: usize,
@@ -1201,6 +1206,13 @@ pub mod ffi {
             ops: *const u8,
             ops_len: usize,
             ref_ticks: u64,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_port_parse_gen_message(
+            desc: *const u8,
+            desc_len: usize,
             out: *mut u8,
             out_cap: usize,
             out_len: *mut usize,
@@ -24617,6 +24629,62 @@ pub fn spawn4_oom_cases() -> impl Gen<Value = Spawn4OomCase> {
         }
     })
     .with_shrink(shrink_spawn4_oom_case)
+}
+
+// --- port_gen_message_cases ---
+
+#[cfg(test)]
+fn port_gen_msg_support(term: &CompareTerm) -> bool {
+    let _ = encode_compare_desc(term);
+    true
+}
+
+#[cfg(test)]
+fn port_gen_msg_metrics(term: &CompareTerm, _size: usize) -> Vec<(&'static str, f64)> {
+    let is_call = matches!(term, CompareTerm::Tuple(items) if items.len() == 3 && items[0] == CompareTerm::Atom(b"$call".to_vec()));
+    vec![("is_call", usize::from(is_call) as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_port_gen_msg(term: &CompareTerm) -> Vec<CompareTerm> {
+    match term {
+        CompareTerm::Tuple(items) if !items.is_empty() => vec![items[0].clone()],
+        _ => Vec::new(),
+    }
+}
+
+#[ephyra::generator(port_gen_msg_support, metrics = port_gen_msg_metrics)]
+pub fn port_gen_message_cases() -> impl Gen<Value = CompareTerm> {
+    (|g: &mut Source| match g.index(4) {
+        0 => {
+            let pid = if g.bool_with(0.75) {
+                CompareTerm::Pid(g.int(1u32..=10))
+            } else {
+                CompareTerm::ExternalPid
+            };
+            let rf = if g.bool_with(0.75) {
+                CompareTerm::Ref(g.int(1u64..=50))
+            } else {
+                CompareTerm::ExternalRef
+            };
+            let tag = match g.index(4) {
+                0 | 1 | 2 => CompareTerm::Atom(b"$call".to_vec()),
+                _ => CompareTerm::Atom(b"$gen_call".to_vec()),
+            };
+            CompareTerm::Tuple(vec![tag, CompareTerm::Tuple(vec![pid, rf]), CompareTerm::Int(g.int(0i64..=9))])
+        }
+        1 => {
+            let from = match g.index(4) {
+                0 => CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Ref(1)]),
+                1 => CompareTerm::Tuple(vec![CompareTerm::Pid(1), CompareTerm::Int(1)]),
+                2 => CompareTerm::Tuple(vec![CompareTerm::Pid(1)]),
+                _ => CompareTerm::Atom(b"bad".to_vec()),
+            };
+            CompareTerm::Tuple(vec![CompareTerm::Atom(b"$call".to_vec()), from, CompareTerm::Nil])
+        }
+        _ => gen_compare_leaf(g),
+    })
+    .with_shrink(shrink_port_gen_msg)
 }
 
 // --- Phase 4C-1: hash_equals, strong_rand_bytes, ML-KEM-768 ---
