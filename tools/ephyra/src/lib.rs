@@ -920,6 +920,15 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_crypto_mac_run_with_fail(
+            ops: *const u8,
+            ops_len: usize,
+            fail_at: i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+            leaked_out: *mut bool,
+        ) -> bool;
         pub fn avm_shim_crypto_one_time_run(
             ops: *const u8,
             ops_len: usize,
@@ -1011,6 +1020,22 @@ pub mod ffi {
             out: *mut u8,
             out_cap: usize,
             out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_crypto_hash_equals_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_crypto_strong_rand_bytes_run(
+            ops: *const u8,
+            ops_len: usize,
+            fail_at: i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+            leaked_out: *mut bool,
         ) -> bool;
         pub fn avm_shim_timer_list_new(
             expiries: *const u64,
@@ -11202,10 +11227,32 @@ pub fn crypto_mac_cases() -> impl Gen<Value = CryptoMacCase> {
                 };
                 let mut key = gen_iolist(g, 0);
                 if mac_type == b"cmac" {
-                    // Force a bad-key-size CMAC failure (the oracle has no
-                    // AES); valid CMAC behavior is out of scope here.
-                    sub_type = b"aes_128".to_vec();
-                    key = CompareTerm::Binary(vec![1, 2, 3]);
+                    let (sub, key_len) = match g.index(8) {
+                        0 => (b"aes_128_cbc".to_vec(), 16usize),
+                        1 => (b"aes_128_ecb".to_vec(), 16),
+                        2 => (b"aes_192_cbc".to_vec(), 24),
+                        3 => (b"aes_192_ecb".to_vec(), 24),
+                        4 => (b"aes_256_cbc".to_vec(), 32),
+                        5 => (b"aes_256_ecb".to_vec(), 32),
+                        6 => (b"aes_128".to_vec(), 16),
+                        _ => (b"bogus".to_vec(), 16),
+                    };
+                    sub_type = sub;
+                    key = match g.index(4) {
+                        0 => CompareTerm::Binary(draw_bytes(g, key_len)),
+                        1 => {
+                            let half = key_len / 2;
+                            CompareTerm::List(
+                                vec![
+                                    CompareTerm::Binary(draw_bytes(g, half)),
+                                    CompareTerm::Binary(draw_bytes(g, key_len - half)),
+                                ],
+                                Box::new(CompareTerm::Nil),
+                            )
+                        }
+                        2 => CompareTerm::Binary(vec![1, 2, 3]), // invalid key size
+                        _ => gen_iolist(g, 0),
+                    };
                 }
                 CryptoMacOp {
                     mac_type,
@@ -11643,6 +11690,55 @@ pub fn aes_decrypt_block(key: &[u8], block: &[u8; 16]) -> [u8; 16] {
     }
     add_round_key(&mut state, &words, 0);
     state
+}
+
+// RFC 4493 AES-CMAC oracle shared by crypto_mac and crypto_mac_stream.
+pub fn oracle_cmac(key: &[u8], data: &[u8]) -> Vec<u8> {
+    fn dbl(block: [u8; 16]) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        let mut carry = 0u8;
+        for i in (0..16).rev() {
+            let new_carry = block[i] >> 7;
+            out[i] = (block[i] << 1) | carry;
+            carry = new_carry;
+        }
+        if block[0] & 0x80 != 0 {
+            out[15] ^= 0x87;
+        }
+        out
+    }
+    let l = aes_encrypt_block(key, &[0u8; 16]);
+    let k1 = dbl(l);
+    let k2 = dbl(k1);
+    let mut x = [0u8; 16];
+    let mut chunks: Vec<&[u8]> = data.chunks(16).collect();
+    if data.is_empty() {
+        chunks.push(&[]);
+    }
+    let last_index = chunks.len() - 1;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let mut block = [0u8; 16];
+        if i == last_index {
+            if chunk.len() == 16 {
+                for j in 0..16 {
+                    block[j] = chunk[j] ^ k1[j];
+                }
+            } else {
+                block[..chunk.len()].copy_from_slice(chunk);
+                block[chunk.len()] = 0x80;
+                for j in 0..16 {
+                    block[j] ^= k2[j];
+                }
+            }
+        } else {
+            block[..chunk.len()].copy_from_slice(chunk);
+        }
+        for j in 0..16 {
+            x[j] ^= block[j];
+        }
+        x = aes_encrypt_block(key, &x);
+    }
+    x.to_vec()
 }
 
 // HMAC construction over the hash oracle above, shared by the mac and pbkdf2 suites.
@@ -22274,4 +22370,133 @@ pub fn resources_extra_cases() -> impl Gen<Value = ResourcesExtraCase> {
         ResourcesExtraCase { ops }
     })
     .with_shrink(shrink_resources_extra_case)
+}
+
+// --- Phase 4C-1: hash_equals, strong_rand_bytes, ML-KEM-768 ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoHashEqualsCase {
+    pub pairs: Vec<(CompareTerm, CompareTerm)>,
+}
+
+#[cfg(test)]
+fn crypto_hash_equals_support(case: &CryptoHashEqualsCase) -> bool {
+    case.pairs.len() <= 32
+}
+
+#[cfg(test)]
+fn crypto_hash_equals_metrics(
+    case: &CryptoHashEqualsCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("pairs", case.pairs.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_hash_equals(case: &CryptoHashEqualsCase) -> Vec<CryptoHashEqualsCase> {
+    if case.pairs.is_empty() {
+        Vec::new()
+    } else {
+        vec![CryptoHashEqualsCase {
+            pairs: case.pairs[..case.pairs.len() - 1].to_vec(),
+        }]
+    }
+}
+
+#[ephyra::generator(crypto_hash_equals_support, metrics = crypto_hash_equals_metrics)]
+pub fn crypto_hash_equals_cases() -> impl Gen<Value = CryptoHashEqualsCase> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=16);
+        let mut pairs = Vec::with_capacity(n);
+        for _ in 0..n {
+            match g.index(5) {
+                0 => {
+                    let len = g.int(0usize..=96);
+                    let b = draw_bytes(g, len);
+                    pairs.push((CompareTerm::Binary(b.clone()), CompareTerm::Binary(b)));
+                }
+                1 => {
+                    let len = g.int(1usize..=96);
+                    let a = draw_bytes(g, len);
+                    let mut b = a.clone();
+                    let idx = g.index(len);
+                    b[idx] ^= 1u8 << g.index(8);
+                    pairs.push((CompareTerm::Binary(a), CompareTerm::Binary(b)));
+                }
+                2 => {
+                    let l1 = g.int(0usize..=48);
+                    let mut l2 = g.int(0usize..=48);
+                    if l2 == l1 {
+                        l2 = l1 + 1;
+                    }
+                    pairs.push((
+                        CompareTerm::Binary(draw_bytes(g, l1)),
+                        CompareTerm::Binary(draw_bytes(g, l2)),
+                    ));
+                }
+                3 => {
+                    pairs.push((gen_compare_leaf(g), CompareTerm::Binary(draw_bytes(g, 8))));
+                }
+                _ => {
+                    pairs.push((CompareTerm::Binary(draw_bytes(g, 8)), gen_compare_leaf(g)));
+                }
+            }
+        }
+        CryptoHashEqualsCase { pairs }
+    })
+    .with_shrink(shrink_crypto_hash_equals)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CryptoStrongRandCase {
+    pub counts: Vec<CompareTerm>,
+}
+
+#[cfg(test)]
+fn crypto_strong_rand_support(case: &CryptoStrongRandCase) -> bool {
+    case.counts.len() <= 24
+        && case.counts.iter().all(|c| match c {
+            CompareTerm::Int(n) => *n <= 256 && *n >= -256,
+            _ => true,
+        })
+}
+
+#[cfg(test)]
+fn crypto_strong_rand_metrics(
+    case: &CryptoStrongRandCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("counts", case.counts.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_strong_rand(case: &CryptoStrongRandCase) -> Vec<CryptoStrongRandCase> {
+    if case.counts.is_empty() {
+        Vec::new()
+    } else {
+        vec![CryptoStrongRandCase {
+            counts: case.counts[..case.counts.len() - 1].to_vec(),
+        }]
+    }
+}
+
+#[ephyra::generator(crypto_strong_rand_support, metrics = crypto_strong_rand_metrics)]
+pub fn crypto_strong_rand_bytes_cases() -> impl Gen<Value = CryptoStrongRandCase> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=12);
+        let counts = (0..n)
+            .map(|_| match g.index(6) {
+                0 => CompareTerm::Int(0),
+                1..=2 => CompareTerm::Int(g.int(1i64..=128)),
+                3 => CompareTerm::Int(*g.pick(&[-1i64, -16, -100])),
+                _ => match g.index(3) {
+                    0 => CompareTerm::Atom(b"bad".to_vec()),
+                    1 => CompareTerm::Binary(vec![1, 2]),
+                    _ => CompareTerm::Tuple(vec![CompareTerm::Int(4)]),
+                },
+            })
+            .collect();
+        CryptoStrongRandCase { counts }
+    })
+    .with_shrink(shrink_crypto_strong_rand)
 }

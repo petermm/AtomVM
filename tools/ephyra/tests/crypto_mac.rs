@@ -8,14 +8,15 @@
 //! an `{error, ...}` tuple built by `make_crypto_error`.
 
 use atomvm_ephyra::{
-    crypto_mac_cases, encode_crypto_mac_ops, ffi, oracle_hmac, parse_compare_desc_prefix,
-    CompareTerm, CryptoMacCase, CryptoMacOp,
+    assert_crypto_error_3tuple, crypto_mac_cases, encode_crypto_mac_ops, ffi, oracle_cmac,
+    oracle_hmac, parse_compare_desc_prefix, CompareTerm, CryptoException, CryptoMacCase,
+    CryptoMacOp,
 };
 
 #[derive(Debug, PartialEq)]
 enum MacResult {
     Mac(Vec<u8>),
-    Fail,
+    Raise(CryptoException),
 }
 
 fn run_ops(case: &CryptoMacCase) -> Vec<MacResult> {
@@ -39,17 +40,24 @@ fn run_ops(case: &CryptoMacCase) -> Vec<MacResult> {
     for _op in &case.ops {
         let status = out[pos];
         pos += 1;
-        let result = if status == 1 {
-            let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            let bytes = out[pos..pos + len].to_vec();
-            pos += len;
-            MacResult::Mac(bytes)
-        } else {
-            let (_term, consumed) =
-                parse_compare_desc_prefix(&out[pos..]).expect("exception must parse");
-            pos += consumed;
-            MacResult::Fail
+        let result = match status {
+            1 => {
+                let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let bytes = out[pos..pos + len].to_vec();
+                pos += len;
+                MacResult::Mac(bytes)
+            }
+            0 => {
+                let (class, c1) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception class must parse");
+                pos += c1;
+                let (reason, c2) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception reason must parse");
+                pos += c2;
+                MacResult::Raise(CryptoException { class, reason })
+            }
+            other => panic!("unexpected crypto_mac status byte {other}"),
         };
         results.push(result);
     }
@@ -86,17 +94,34 @@ fn flatten(term: &CompareTerm) -> Option<Vec<u8>> {
     }
 }
 
-fn expected(op: &CryptoMacOp) -> MacResult {
-    if op.mac_type.as_slice() != b"hmac" {
-        // Unknown types and CMAC (generated only with a bad key size) fail.
-        return MacResult::Fail;
-    }
-    let (Some(key), Some(data)) = (flatten(&op.key), flatten(&op.data)) else {
-        return MacResult::Fail;
+fn expected(op: &CryptoMacOp) -> Result<Vec<u8>, &'static str> {
+    let Some(key) = flatten(&op.key) else {
+        return Err("Expected a binary or a list");
     };
-    match oracle_hmac(&op.sub_type, &key, &data) {
-        Some(mac) => MacResult::Mac(mac),
-        None => MacResult::Fail,
+    match op.mac_type.as_slice() {
+        b"cmac" => match op.sub_type.as_slice() {
+            b"aes_128_cbc" | b"aes_128_ecb" if key.len() != 16 => Err("Bad key size"),
+            b"aes_192_cbc" | b"aes_192_ecb" if key.len() != 24 => Err("Bad key size"),
+            b"aes_256_cbc" | b"aes_256_ecb" if key.len() != 32 => Err("Bad key size"),
+            b"aes_128_cbc" | b"aes_128_ecb" | b"aes_192_cbc" | b"aes_192_ecb"
+            | b"aes_256_cbc" | b"aes_256_ecb" => {
+                let Some(data) = flatten(&op.data) else {
+                    return Err("Expected a binary or a list");
+                };
+                Ok(oracle_cmac(&key, &data))
+            }
+            _ => Err("Unknown cipher"),
+        },
+        b"hmac" => {
+            if oracle_hmac(&op.sub_type, &[], &[]).is_none() {
+                return Err("Bad digest algorithm for HMAC");
+            }
+            let Some(data) = flatten(&op.data) else {
+                return Err("Expected a binary or a list");
+            };
+            Ok(oracle_hmac(&op.sub_type, &key, &data).unwrap())
+        }
+        _ => Err("Unknown mac algorithm"),
     }
 }
 
@@ -104,7 +129,11 @@ fn expected(op: &CryptoMacOp) -> MacResult {
 fn crypto_mac_matches_model(case: CryptoMacCase) {
     let results = run_ops(&case);
     for (op, actual) in case.ops.iter().zip(results.iter()) {
-        assert_eq!(actual, &expected(op), "op={op:?} case={case:?}");
+        match (actual, expected(op)) {
+            (MacResult::Mac(got), Ok(exp)) => assert_eq!(got, &exp, "op={op:?} case={case:?}"),
+            (MacResult::Raise(exc), Err(msg)) => assert_crypto_error_3tuple(exc, "badarg", msg),
+            (actual, exp) => panic!("mismatch actual={actual:?} expected={exp:?} op={op:?}"),
+        }
     }
 }
 
@@ -144,7 +173,7 @@ fn hmac_known_vectors() {
         );
         assert_eq!(
             expected(&case.ops[0]),
-            MacResult::Mac(hex_bytes(expected_hex)),
+            Ok(hex_bytes(expected_hex)),
             "oracle algo={algo}"
         );
     }
@@ -205,4 +234,64 @@ fn hmac_known_vectors() {
         results[2],
         MacResult::Mac(hex_bytes("74e6f7298a9c2d168935f58c001bad88"))
     );
+}
+
+#[test]
+fn hmac_data_iolist_oom_propagates_out_of_memory() {
+    let case = CryptoMacCase {
+        ops: vec![CryptoMacOp {
+            mac_type: b"hmac".to_vec(),
+            sub_type: b"sha256".to_vec(),
+            key: CompareTerm::Binary(b"key".to_vec()),
+            data: CompareTerm::List(
+                vec![
+                    CompareTerm::Binary(b"hello ".to_vec()),
+                    CompareTerm::Binary(b"world".to_vec()),
+                ],
+                Box::new(CompareTerm::Nil),
+            ),
+        }],
+    };
+    let ops = encode_crypto_mac_ops(&case);
+    let mut saw_oom = false;
+    let mut saw_ok = false;
+    for fail_at in 1..=8 {
+        let mut out = vec![0u8; 4096];
+        let mut out_len = 0usize;
+        let mut leaked = false;
+        let ok = unsafe {
+            ffi::avm_shim_crypto_mac_run_with_fail(
+                ops.as_ptr(),
+                ops.len(),
+                fail_at,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut out_len,
+                &mut leaked,
+            )
+        };
+        assert!(ok, "shim failed at fail_at={fail_at}");
+        assert!(!leaked, "leaked at fail_at={fail_at}");
+        out.truncate(out_len);
+        if out[0] == 1 {
+            saw_ok = true;
+        } else {
+            assert!(
+                !saw_ok,
+                "unexpected failure at fail_at={fail_at} after earlier success"
+            );
+            assert_eq!(out[0], 0);
+            let (class, c1) = parse_compare_desc_prefix(&out[1..]).expect("class");
+            let (reason, c2) = parse_compare_desc_prefix(&out[1 + c1..]).expect("reason");
+            assert_eq!(1 + c1 + c2, out.len());
+            assert_eq!(class, CompareTerm::Atom(b"error".to_vec()));
+            assert_eq!(
+                reason,
+                CompareTerm::Atom(b"out_of_memory".to_vec()),
+                "fail_at={fail_at} masked OOM"
+            );
+            saw_oom = true;
+        }
+    }
+    assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
 }

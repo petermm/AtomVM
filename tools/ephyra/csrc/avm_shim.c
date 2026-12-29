@@ -12463,6 +12463,32 @@ bool avm_shim_resource_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
 // (u16le length + bytes) followed by a data descriptor (an iolist term).
 // Results: a status byte (1 = digest follows as u64le length + bytes,
 // 0 = exception atom follows as u64le length + bytes).
+static bool avm_shim_write_exc_desc(
+    struct AvmShimDescWriter *writer, Context *ctx, GlobalContext *glb)
+{
+    if (!context_has_pending_exception(ctx)) {
+        return false;
+    }
+    term exc_class = context_exception_class(ctx);
+    term reason = ctx->exception_reason;
+    context_clear_exception(ctx);
+    return avm_shim_desc_write_u8(writer, 0)
+        && avm_shim_write_term_desc(writer, exc_class, glb, 0)
+        && avm_shim_write_term_desc(writer, reason, glb, 0);
+}
+
+static bool avm_shim_write_bin_result(struct AvmShimDescWriter *writer, Context *ctx, term ret)
+{
+    if (context_has_pending_exception(ctx) || !term_is_binary(ret)) {
+        return false;
+    }
+    context_clear_exception(ctx);
+    size_t len = term_binary_size(ret);
+    return avm_shim_desc_write_u8(writer, 1)
+        && avm_shim_desc_write_u64le(writer, (uint64_t) len)
+        && avm_shim_desc_write(writer, term_binary_data(ret), len);
+}
+
 bool avm_shim_crypto_hash_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t out_cap, size_t *out_len)
 {
@@ -12840,15 +12866,93 @@ bool avm_shim_crypto_mac_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             break;
         }
         term argv[4] = { type_terms[0], type_terms[1], key, data };
-        ctx->exception_reason = term_invalid_term();
+        context_clear_exception(ctx);
         term ret = nif->nif_ptr(ctx, 4, argv);
         if (term_is_invalid_term(ret)) {
-            term reason = ctx->exception_reason;
-            ctx->exception_reason = term_invalid_term();
-            ok = avm_shim_desc_write_u8(&writer, 0)
-                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            ok = avm_shim_write_exc_desc(&writer, ctx, glb);
         } else {
-            ctx->exception_reason = term_invalid_term();
+            ok = avm_shim_write_bin_result(&writer, ctx, ret);
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+bool avm_shim_crypto_mac_run_with_fail(const uint8_t *ops, size_t ops_len, int32_t fail_at,
+    uint8_t *out, size_t out_cap, size_t *out_len, bool *leaked_out)
+{
+    *leaked_out = false;
+    const struct Nif *nif = otp_crypto_nif_get_nif("crypto:mac/4");
+    if (IS_NULL_PTR(nif) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 1024) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    term type_terms[2];
+    for (int i = 0; i < 2 && ok; i++) {
+        uint16_t len;
+        if (!avm_shim_take_u16le(&p, end, &len) || len > 254 || (size_t) (end - p) < len) {
+            ok = false;
+            break;
+        }
+        type_terms[i] = globalcontext_insert_atom_maybe_copy(glb, p, len, true);
+        p += len;
+        if (term_is_invalid_term(type_terms[i])) {
+            ok = false;
+        }
+    }
+    term key = ok ? avm_shim_build_external_desc(&p, end, &heap, glb, 0) : term_invalid_term();
+    term data = ok ? avm_shim_build_external_desc(&p, end, &heap, glb, 0) : term_invalid_term();
+    if (ok && (term_is_invalid_term(key) || term_is_invalid_term(data))) {
+        ok = false;
+    }
+    if (ok) {
+        term argv[4] = { type_terms[0], type_terms[1], key, data };
+        ctx->exception_class = 0;
+        ctx->exception_reason = term_invalid_term();
+        // Warm up lazy one-time PSA Crypto initialization before counting blocks.
+        (void) nif->nif_ptr(ctx, 4, argv);
+        context_clear_exception(ctx);
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        avm_shim_set_malloc_fail_at(fail_at);
+        term ret = nif->nif_ptr(ctx, 4, argv);
+        avm_shim_clear_malloc_fail();
+        avm_shim_count_blocks(NULL);
+        *leaked_out = (block_count != 0);
+        if (term_is_invalid_term(ret)) {
+            term exc_class = context_has_pending_exception(ctx) ? context_exception_class(ctx) : 0;
+            term reason = ctx->exception_reason;
+            context_clear_exception(ctx);
+            ok = exc_class != 0
+                && avm_shim_desc_write_u8(&writer, 0)
+                && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
+                && avm_shim_write_term_desc(&writer, reason, glb, 0);
+        } else if (!term_is_binary(ret)) {
+            ok = false;
+        } else {
             size_t mac_len = term_binary_size(ret);
             ok = avm_shim_desc_write_u8(&writer, 1)
                 && avm_shim_desc_write_u64le(&writer, (uint64_t) mac_len)
@@ -17181,6 +17285,190 @@ bool avm_shim_resources_extra_fuzz_run(const uint8_t *ops, size_t ops_len, uint8
     memory_destroy_heap(&scratch, glb);
     context_destroy(owner);
     globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4C-1: hash_equals/2, strong_rand_bytes/1, ML-KEM-768, and OOM sweeps
+// ---------------------------------------------------------------------------
+
+bool avm_shim_crypto_hash_equals_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    size_t op_count = 0;
+    while (scan < end) {
+        if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)
+            || !avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            return false;
+        }
+        if (++op_count > 1024) {
+            return false;
+        }
+    }
+    const struct Nif *nif = otp_crypto_nif_get_nif("crypto:hash_equals/2");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 64) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        term a = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        term b = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(a) || term_is_invalid_term(b))) {
+            ok = false;
+            break;
+        }
+        term argv[2] = { a, b };
+        context_clear_exception(ctx);
+        term ret = nif->nif_ptr(ctx, 2, argv);
+        if (term_is_invalid_term(ret)) {
+            ok = avm_shim_write_exc_desc(&writer, ctx, glb);
+        } else {
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_write_term_desc(&writer, ret, glb, 0);
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+static bool avm_shim_crypto_oom_invoke(Context *ctx, GlobalContext *glb, const struct Nif *nif,
+    int argc, term *argv, int32_t fail_at, bool write_bin, struct AvmShimDescWriter *writer)
+{
+    context_clear_exception(ctx);
+    if (fail_at > 0) {
+        avm_shim_set_malloc_fail_at(fail_at);
+    }
+    term ret = nif->nif_ptr(ctx, argc, argv);
+    if (fail_at > 0) {
+        avm_shim_clear_malloc_fail();
+    }
+    if (term_is_invalid_term(ret)) {
+        return avm_shim_write_exc_desc(writer, ctx, glb);
+    }
+    if (write_bin && term_is_binary(ret)) {
+        return avm_shim_write_bin_result(writer, ctx, ret);
+    }
+    return avm_shim_desc_write_u8(writer, 1)
+        && avm_shim_write_term_desc(writer, ret, glb, 0);
+}
+
+bool avm_shim_crypto_strong_rand_bytes_run(const uint8_t *ops, size_t ops_len, int32_t fail_at,
+    uint8_t *out, size_t out_cap, size_t *out_len, bool *leaked_out)
+{
+    if (IS_NULL_PTR(ops) || ops_len > 262144 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || IS_NULL_PTR(leaked_out)) {
+        return false;
+    }
+    *leaked_out = false;
+    const struct Nif *nif = otp_crypto_nif_get_nif("crypto:strong_rand_bytes/1");
+    if (IS_NULL_PTR(nif)) {
+        return false;
+    }
+    // Warm up global CTR_DRBG once before tracking allocations.
+    {
+        GlobalContext *wglb = globalcontext_new();
+        Context *wctx = wglb ? context_new(wglb) : NULL;
+        if (wglb && wctx && memory_ensure_free(wctx, 16) == MEMORY_GC_OK) {
+            term one = term_from_int(1);
+            (void) nif->nif_ptr(wctx, 1, &one);
+        }
+        if (wctx) {
+            context_destroy(wctx);
+        }
+        if (wglb) {
+            globalcontext_destroy(wglb);
+        }
+    }
+    int block_count = 0;
+    if (fail_at > 0) {
+        avm_shim_count_blocks(&block_count);
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        if (fail_at > 0) {
+            avm_shim_count_blocks(NULL);
+        }
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        if (fail_at > 0) {
+            avm_shim_count_blocks(NULL);
+        }
+        return false;
+    }
+    const uint8_t *end = ops + ops_len;
+    const uint8_t *scan = ops;
+    size_t heap_bound = 0;
+    while (scan < end) {
+        if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+            context_destroy(ctx);
+            globalcontext_destroy(glb);
+            if (fail_at > 0) {
+                avm_shim_count_blocks(NULL);
+            }
+            return false;
+        }
+    }
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, heap_bound + 64) != MEMORY_GC_OK)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        if (fail_at > 0) {
+            avm_shim_count_blocks(NULL);
+        }
+        return false;
+    }
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    bool ok = true;
+    while (ok && p < end) {
+        term arg = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+        if (UNLIKELY(term_is_invalid_term(arg))) {
+            ok = false;
+            break;
+        }
+        ok = avm_shim_crypto_oom_invoke(ctx, glb, nif, 1, &arg, fail_at, true, &writer);
+    }
+    memory_destroy_heap(&heap, glb);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (fail_at > 0) {
+        avm_shim_count_blocks(NULL);
+        *leaked_out = (block_count != 0);
+    }
     if (ok) {
         *out_len = writer.pos;
     }
