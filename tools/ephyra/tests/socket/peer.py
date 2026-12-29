@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tempfile
 
+strict = "--strict" in sys.argv[1:]
+errors = []
+
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 with tempfile.TemporaryDirectory() as directory:
     subprocess.run(
@@ -29,6 +32,11 @@ with socket.socket() as listener:
                 with context.wrap_socket(conn, server_side=True) as tls:
                     while data := tls.recv(16384):
                         tls.sendall(data)
-            except OSError:
-                # A failed case must not prevent replay or shrinking.
+            except OSError as exc:
+                if strict:
+                    print(f"TLS peer error: {exc!r}", file=sys.stderr, flush=True)
+                    errors.append(exc)
                 continue
+
+if errors:
+    sys.exit(1)

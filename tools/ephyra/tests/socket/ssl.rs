@@ -134,9 +134,13 @@ fn exchange(port: u16, data: Vec<u8>, chunk: u8) {
     }
 }
 
-fn spawn_peer() -> (std::process::Child, u16) {
-    let mut peer = Command::new("python3")
-        .arg("tests/socket/peer.py")
+fn spawn_peer(strict: bool) -> (std::process::Child, u16) {
+    let mut cmd = Command::new("python3");
+    cmd.arg("tests/socket/peer.py");
+    if strict {
+        cmd.arg("--strict");
+    }
+    let mut peer = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -187,7 +191,7 @@ fn connect_calls(port: u16) -> Vec<u8> {
 #[test]
 fn tls_echo() {
     let _lock = lock();
-    let (mut peer, port) = spawn_peer();
+    let (mut peer, port) = spawn_peer(true);
     let config = ephyra::Config::default().name("tls_echo").tests(50);
     let report = ephyra::check(&config, ephyra::any::<(Vec<u8>, u8)>(), |(mut data, chunk)| {
         data.push(0);
@@ -201,7 +205,7 @@ fn tls_echo() {
 #[test]
 fn tls_partial_write_and_read() {
     let _lock = lock();
-    let (mut peer, port) = spawn_peer();
+    let (mut peer, port) = spawn_peer(false);
     let slot = |i: u8| vec![DESC_SLOT, i];
     let term = |t: CompareTerm| encode_compare_desc(&t);
     let mut calls = connect_calls(port);
@@ -314,7 +318,7 @@ fn tls_partial_write_and_read() {
 
     // Verify full 100% byte accounting of the written prefix by draining the
     // exact remaining bytes from a second connection.
-    let (mut peer2, port2) = spawn_peer();
+    let (mut peer2, port2) = spawn_peer(true);
     let mut drain_calls = connect_calls(port2);
     let mut ssl2 = |name: &str, dest: u8, args: Vec<Vec<u8>>, wait: Wait| {
         let mfa = format!("ssl:nif_{name}/{}", args.len());
@@ -353,6 +357,122 @@ fn tls_partial_write_and_read() {
     assert_eq!(full_echo, prefix);
     assert_eq!(res2[4 + 12 + n_chunks + 1], vec![Outcome::Value(atom("ok"))]);
     assert!(peer2.wait().unwrap().success());
+}
+
+#[test]
+fn ssl_set_bio_retains_socket_after_drop() {
+    let _lock = lock();
+    let slot = |i: u8| vec![DESC_SLOT, i];
+    let term = |t: CompareTerm| encode_compare_desc(&t);
+    let mut ops = Vec::new();
+    encode_nif(
+        "socket:open/3",
+        0,
+        false,
+        Wait::No,
+        [term(atom("inet")), term(atom("stream")), term(atom("tcp"))].into_iter(),
+        &mut ops,
+    );
+    encode_nif("ssl:nif_init/0", 1, false, Wait::No, [].into_iter(), &mut ops);
+    encode_nif(
+        "ssl:nif_set_bio/2",
+        0,
+        false,
+        Wait::No,
+        [slot(1), slot(0)].into_iter(),
+        &mut ops,
+    );
+    // Overwrite slot 0 with a fresh SSL context so the original socket ref in
+    // slot 0 is dropped and collected; ssl context in slot 1 must retain it.
+    encode_nif("ssl:nif_init/0", 0, false, Wait::No, [].into_iter(), &mut ops);
+    encode_nif(
+        "erlang:garbage_collect/0",
+        0,
+        false,
+        Wait::No,
+        [].into_iter(),
+        &mut ops,
+    );
+    encode_nif(
+        "ssl:nif_entropy_init/0",
+        2,
+        false,
+        Wait::No,
+        [].into_iter(),
+        &mut ops,
+    );
+    encode_nif(
+        "ssl:nif_ctr_drbg_init/0",
+        3,
+        false,
+        Wait::No,
+        [].into_iter(),
+        &mut ops,
+    );
+    encode_nif(
+        "ssl:nif_ctr_drbg_seed/3",
+        0,
+        false,
+        Wait::No,
+        [slot(3), slot(2), term(CompareTerm::Binary(vec![]))].into_iter(),
+        &mut ops,
+    );
+    encode_nif("ssl:nif_config_init/0", 0, false, Wait::No, [].into_iter(), &mut ops);
+    encode_nif(
+        "ssl:nif_config_defaults/3",
+        0,
+        false,
+        Wait::No,
+        [slot(0), term(atom("client")), term(atom("stream"))].into_iter(),
+        &mut ops,
+    );
+    encode_nif(
+        "ssl:nif_conf_rng/2",
+        0,
+        false,
+        Wait::No,
+        [slot(0), slot(3)].into_iter(),
+        &mut ops,
+    );
+    encode_nif(
+        "ssl:nif_setup/2",
+        0,
+        false,
+        Wait::No,
+        [slot(1), slot(0)].into_iter(),
+        &mut ops,
+    );
+    // Advance through mbedTLS client hello steps until send_cb runs on the retained SocketResource.
+    encode_nif(
+        "ssl:nif_handshake_step/1",
+        0,
+        false,
+        Wait::Yes,
+        [slot(1)].into_iter(),
+        &mut ops,
+    );
+    let (results, left, leaked) = run(&ops);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(results[0], vec![Outcome::Value(tuple(vec![atom("ok"), atom("socket")]))]);
+    assert_eq!(results[1], vec![Outcome::Value(atom("resource"))]);
+    assert_eq!(results[2], vec![Outcome::Value(atom("ok"))]);
+    assert_eq!(results[3], vec![Outcome::Value(atom("resource"))]);
+    assert_eq!(results[8], vec![Outcome::Value(atom("resource"))]);
+    assert_eq!(results[11], vec![Outcome::Value(atom("ok"))]);
+    let (last, prefix) = results[12].split_last().expect("handshake_step result");
+    assert!(
+        prefix.iter().all(|o| *o == Outcome::Value(atom("ok"))),
+        "unexpected intermediate handshake_step results: {:?}",
+        results[12]
+    );
+    assert!(
+        matches!(
+            last,
+            Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")
+        ),
+        "unexpected final handshake_step result: {last:?}"
+    );
 }
 
 #[ephyra::test(gen = ssl_state_machine_cases())]
@@ -618,7 +738,7 @@ fn ssl_state_machine_matches_model(case: SslStateCase) {
 #[test]
 fn ssl_partial_exchange_matches_model() {
     let _lock = lock();
-    let (mut peer, port) = spawn_peer();
+    let (mut peer, port) = spawn_peer(true);
     let config = ephyra::Config::default()
         .name("ssl_partial_exchange_matches_model")
         .tests(
