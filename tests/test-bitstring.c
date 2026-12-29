@@ -25,6 +25,10 @@
 #include "bitstring.h"
 #include "context.h"
 #include "globalcontext.h"
+#ifndef AVM_NO_JIT
+#include "jit.h"
+#include "module.h"
+#endif
 #include "memory.h"
 #include "term.h"
 #include "utils.h"
@@ -587,6 +591,41 @@ static void test_offset_past_end_rejected(void)
     globalcontext_destroy(glb);
 }
 
+#ifndef AVM_NO_JIT
+static void test_jit_bitstring_match_module_str(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(memory_ensure_free(ctx, term_binary_heap_size(4)) == MEMORY_GC_OK);
+    term bin = term_from_literal_binary("abcd", 4, &ctx->heap, glb);
+
+    static uint8_t str_chunk[] = { 'S', 't', 'r', 'T', 0, 0, 0, 4, 'a', 'b', 'c', 'd' };
+    Module mod;
+    memset(&mod, 0, sizeof(mod));
+    mod.str_table = str_chunk;
+    mod.str_table_len = 4;
+    JITState jit_state = { .module = &mod };
+
+    Module empty_mod;
+    memset(&empty_mod, 0, sizeof(empty_mod));
+    JITState empty_state = { .module = &empty_mod };
+
+    assert(module_native_interface.bitstring_match_module_str(ctx, &jit_state, bin, 0, 0, 16));
+    assert(module_native_interface.bitstring_match_module_str(ctx, &jit_state, bin, 8, 1, 16));
+    assert(!module_native_interface.bitstring_match_module_str(ctx, &jit_state, bin, 0, 1, 16));
+    assert(module_native_interface.bitstring_match_module_str(ctx, &jit_state, bin, 0, 0, 7));
+
+    assert(!module_native_interface.bitstring_match_module_str(ctx, &jit_state, bin, 0, 4, 16));
+    assert(!module_native_interface.bitstring_match_module_str(ctx, &jit_state, bin, 0, 4, 7));
+    assert(!module_native_interface.bitstring_match_module_str(ctx, &empty_state, bin, 0, 0, 8));
+    assert(!module_native_interface.bitstring_match_module_str(ctx, &empty_state, bin, 0, 0, 7));
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+#endif
+
 static void test_insert_integer_overwrites_nonzero(void)
 {
     GlobalContext *glb = globalcontext_new();
@@ -643,6 +682,9 @@ int main(int argc, char **argv)
     test_bigint_fields();
     test_offset_past_end_rejected();
     test_insert_integer_overwrites_nonzero();
+#ifndef AVM_NO_JIT
+    test_jit_bitstring_match_module_str();
+#endif
 
     return EXIT_SUCCESS;
 }

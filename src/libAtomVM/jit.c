@@ -2201,6 +2201,9 @@ static bool jit_bitstring_match_module_str(Context *ctx, JITState *jit_state, te
     UNUSED(ctx);
     size_t remaining = 0;
     const uint8_t *str = module_get_str(jit_state->module, str_id, &remaining);
+    if (IS_NULL_PTR(str)) {
+        return false;
+    }
 
     size_t capacity_bits = term_bit_size(bs_bin);
     if (bs_offset > capacity_bits || capacity_bits - bs_offset < MIN(remaining * 8, bits)) {
