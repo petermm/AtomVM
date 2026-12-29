@@ -2928,6 +2928,10 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
         RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "EncFlag must be a boolean", ctx));
     }
 
+    if (UNLIKELY(argc == 6 && !encrypting)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
     size_t tag_len = aead_params->default_tag_len;
     const void *tag_data = NULL;
     size_t tag_data_len = 0;
@@ -2939,7 +2943,7 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
                     make_crypto_error(__FILE__, __LINE__, "TagLength must be an integer", ctx));
             }
             avm_int_t requested = term_to_int(tag_or_len_term);
-            if (UNLIKELY(requested < 0)) {
+            if (UNLIKELY(requested <= 0 || requested > aead_params->default_tag_len)) {
                 RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Bad tag length", ctx));
             }
             tag_len = requested;
@@ -2949,6 +2953,9 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
             }
             tag_data = term_binary_data(tag_or_len_term);
             tag_data_len = term_binary_size(tag_or_len_term);
+            if (UNLIKELY(tag_data_len == 0 || tag_data_len > aead_params->default_tag_len)) {
+                RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Bad tag length", ctx));
+            }
             tag_len = tag_data_len;
         }
     }
@@ -3024,8 +3031,8 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
 
     if (encrypting) {
         size_t out_size = PSA_AEAD_ENCRYPT_OUTPUT_SIZE(aead_params->key_type, psa_algo, intext_len);
-        out_buf_size = out_size;
-        out_buf = malloc(out_size);
+        out_buf_size = out_size > 0 ? out_size : 1;
+        out_buf = malloc(out_buf_size);
         if (IS_NULL_PTR(out_buf)) {
             result = OUT_OF_MEMORY_ATOM;
             goto cleanup;
@@ -3070,13 +3077,17 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
     } else {
         size_t ct_len = intext_len;
         size_t combined_len = ct_len + tag_data_len;
-        void *combined_buf = malloc(combined_len);
+        void *combined_buf = malloc(combined_len > 0 ? combined_len : 1);
         if (IS_NULL_PTR(combined_buf)) {
             result = OUT_OF_MEMORY_ATOM;
             goto cleanup;
         }
-        memcpy(combined_buf, intext_data, ct_len);
-        memcpy((uint8_t *) combined_buf + ct_len, tag_data, tag_data_len);
+        if (ct_len > 0) {
+            memcpy(combined_buf, intext_data, ct_len);
+        }
+        if (tag_data_len > 0) {
+            memcpy((uint8_t *) combined_buf + ct_len, tag_data, tag_data_len);
+        }
 
         size_t pt_size
             = PSA_AEAD_DECRYPT_OUTPUT_SIZE(aead_params->key_type, psa_algo, combined_len);

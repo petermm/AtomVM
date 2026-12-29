@@ -473,6 +473,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a leak of received data that was not read when sockets are closed with lwIP: the Raspberry Pi
   Pico W could stop receiving packets
 - Fixed new sockets never being closed when `socket:open/3` or `socket:accept/1,2` ran out of memory
+- Fixed `crypto:crypto_one_time_aead/6,7` accepting 6-arity decryption, zero or oversized tag lengths, and zero-length buffer allocations
 
 ## [0.7.0-beta.0] - 2026-09-28
 

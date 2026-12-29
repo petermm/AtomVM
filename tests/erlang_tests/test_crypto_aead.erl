@@ -44,6 +44,9 @@
     test_bad_text/0,
     test_bad_aad/0,
     test_bad_enc_flag/0,
+    test_aead_arity6_decrypt_badarg/0,
+    test_aead_bad_tag_len/0,
+    test_gcm_empty_plaintext_and_aad/0,
     get_bad/0,
     get_list/0
 ]).
@@ -72,6 +75,9 @@ start() ->
     ok = mbedtls_conditional_run(test_bad_text, 16#03000000),
     ok = mbedtls_conditional_run(test_bad_aad, 16#03000000),
     ok = mbedtls_conditional_run(test_bad_enc_flag, 16#03000000),
+    ok = mbedtls_conditional_run(test_aead_arity6_decrypt_badarg, 16#03000000),
+    ok = mbedtls_conditional_run(test_aead_bad_tag_len, 16#03000000),
+    ok = mbedtls_conditional_run(test_gcm_empty_plaintext_and_aad, 16#03000000),
     0.
 
 mbedtls_conditional_run(F, RVer) ->
@@ -400,6 +406,53 @@ test_bad_enc_flag() ->
             ->
                 exp_err
         end,
+    ok.
+
+test_aead_arity6_decrypt_badarg() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>>,
+    Machine = erlang:system_info(machine),
+    exp_err =
+        try
+            crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, <<>>, <<>>, false)
+        catch
+            error:function_clause when Machine =:= "BEAM" ->
+                exp_err;
+            error:badarg ->
+                exp_err;
+            error:{badarg, {File1, Line1}, _Desc1} when
+                is_list(File1) andalso is_integer(Line1)
+            ->
+                exp_err
+        end,
+    ok.
+
+test_aead_bad_tag_len() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>>,
+    ok = check_bad_tag(Key, IV, 0, true),
+    ok = check_bad_tag(Key, IV, 17, true),
+    ok = check_bad_tag(Key, IV, <<>>, false),
+    ok = check_bad_tag(Key, IV, <<0:136>>, false).
+
+check_bad_tag(Key, IV, Tag, Encrypt) ->
+    Machine = erlang:system_info(machine),
+    try crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, <<"test">>, <<>>, Tag, Encrypt) of
+        error when Machine =:= "BEAM", not Encrypt -> ok
+    catch
+        error:{badarg, {File, Line}, _Desc} when is_list(File), is_integer(Line) -> ok;
+        error:{error, {File, Line}, _Desc} when
+            Machine =:= "BEAM", Encrypt, is_list(File), is_integer(Line)
+        ->
+            ok
+    end.
+
+test_gcm_empty_plaintext_and_aad() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11>>,
+
+    {<<>>, Tag} = crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, <<>>, <<>>, true),
+    <<>> = crypto:crypto_one_time_aead(aes_128_gcm, Key, IV, <<>>, <<>>, Tag, false),
     ok.
 
 get_bad() -> foo.
