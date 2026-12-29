@@ -11782,6 +11782,9 @@ pub enum CryptoStreamOp {
     Init { algo: Vec<u8> },
     Update { slot: u8, data: CompareTerm },
     Final { slot: u8 },
+    InitBadAlgo { algo: CompareTerm },
+    UpdateBad { data: CompareTerm },
+    FinalBad,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11806,6 +11809,17 @@ pub fn encode_crypto_stream_ops(case: &CryptoStreamCase) -> Vec<u8> {
             CryptoStreamOp::Final { slot } => {
                 out.push(2);
                 out.push(*slot);
+            }
+            CryptoStreamOp::InitBadAlgo { algo } => {
+                out.push(3);
+                encode_compare_term(algo, &mut out);
+            }
+            CryptoStreamOp::UpdateBad { data } => {
+                out.push(4);
+                encode_compare_term(data, &mut out);
+            }
+            CryptoStreamOp::FinalBad => {
+                out.push(5);
             }
         }
     }
@@ -11849,7 +11863,7 @@ pub fn crypto_stream_cases() -> impl Gen<Value = CryptoStreamCase> {
         let mut slots: Vec<Vec<u8>> = Vec::new();
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
-            match g.index(8) {
+            match g.index(11) {
                 0..=1 => {
                     let algo = match g.index(8) {
                         0 => b"md5".to_vec(),
@@ -11877,6 +11891,18 @@ pub fn crypto_stream_cases() -> impl Gen<Value = CryptoStreamCase> {
                     }
                     ops.push(CryptoStreamOp::Update { slot, data });
                 }
+                6 => {
+                    let algo = match g.index(3) {
+                        0 => CompareTerm::Int(7),
+                        1 => CompareTerm::Binary(b"sha256".to_vec()),
+                        _ => CompareTerm::Nil,
+                    };
+                    ops.push(CryptoStreamOp::InitBadAlgo { algo });
+                }
+                7 => ops.push(CryptoStreamOp::UpdateBad {
+                    data: gen_iolist(g, 0),
+                }),
+                8 => ops.push(CryptoStreamOp::FinalBad),
                 _ if !slots.is_empty() => {
                     let slot = g.int(0usize..slots.len()) as u8;
                     ops.push(CryptoStreamOp::Final { slot });
@@ -12025,8 +12051,7 @@ pub struct CryptoOneTimeOp {
     pub key: CompareTerm,
     pub iv: CompareTerm,
     pub data: CompareTerm,
-    pub encrypt: bool,
-    pub pkcs7: bool,
+    pub options: CompareTerm,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12043,8 +12068,7 @@ pub fn encode_crypto_one_time_ops(case: &CryptoOneTimeCase) -> Vec<u8> {
         encode_compare_term(&op.key, &mut out);
         encode_compare_term(&op.iv, &mut out);
         encode_compare_term(&op.data, &mut out);
-        out.push(u8::from(op.encrypt));
-        out.push(u8::from(op.pkcs7));
+        encode_compare_term(&op.options, &mut out);
     }
     out
 }
@@ -12079,9 +12103,15 @@ pub fn crypto_one_time_cases() -> impl Gen<Value = CryptoOneTimeCase> {
             1 => g.int(0usize..=3),
             _ => g.int(0usize..=12),
         };
+        let prop = |k: &[u8], v: &[u8]| {
+            CompareTerm::Tuple(vec![
+                CompareTerm::Atom(k.to_vec()),
+                CompareTerm::Atom(v.to_vec()),
+            ])
+        };
         let ops = (0..count)
             .map(|_| {
-                let (cipher, key_bytes, mode): (Vec<u8>, usize, u8) = match g.index(13) {
+                let (cipher, key_bytes, mode): (Vec<u8>, usize, u8) = match g.index(14) {
                     0 => (b"aes_128_ecb".to_vec(), 16, 0),
                     1 => (b"aes_192_ecb".to_vec(), 24, 0),
                     2 => (b"aes_256_ecb".to_vec(), 32, 0),
@@ -12089,11 +12119,12 @@ pub fn crypto_one_time_cases() -> impl Gen<Value = CryptoOneTimeCase> {
                     4 => (b"aes_192_cbc".to_vec(), 24, 1),
                     5 => (b"aes_256_cbc".to_vec(), 32, 1),
                     6 => (b"aes_128_cfb128".to_vec(), 16, 2),
-                    7 => (b"aes_256_cfb128".to_vec(), 32, 2),
-                    8 => (b"aes_128_ctr".to_vec(), 16, 3),
-                    9 => (b"aes_192_ctr".to_vec(), 24, 3),
-                    10 => (b"aes_256_ctr".to_vec(), 32, 3),
-                    11 => (b"bogus".to_vec(), 16, 0),
+                    7 => (b"aes_192_cfb128".to_vec(), 24, 2),
+                    8 => (b"aes_256_cfb128".to_vec(), 32, 2),
+                    9 => (b"aes_128_ctr".to_vec(), 16, 3),
+                    10 => (b"aes_192_ctr".to_vec(), 24, 3),
+                    11 => (b"aes_256_ctr".to_vec(), 32, 3),
+                    12 => (b"bogus".to_vec(), 16, 0),
                     _ => (b"aes_128_gcm".to_vec(), 16, 0),
                 };
                 let key = match g.index(5) {
@@ -12104,7 +12135,11 @@ pub fn crypto_one_time_cases() -> impl Gen<Value = CryptoOneTimeCase> {
                     }),
                     _ => gen_iolist(g, 0),
                 };
-                let has_iv = mode != 0;
+                let has_iv = if g.bool_with(0.15) {
+                    mode == 0 // deliberately mismatched has_iv
+                } else {
+                    mode != 0
+                };
                 let iv = match g.index(5) {
                     0 if has_iv => CompareTerm::Binary(draw_bytes(g, 16)),
                     1 if has_iv => CompareTerm::Binary({
@@ -12113,15 +12148,41 @@ pub fn crypto_one_time_cases() -> impl Gen<Value = CryptoOneTimeCase> {
                     }),
                     _ => CompareTerm::Binary(Vec::new()),
                 };
-                let pkcs7 = (mode <= 1) && g.bool_with(0.35);
+                let enc_atom: &[u8] = if g.bool_with(0.6) { b"true" } else { b"false" };
+                let options = match g.index(10) {
+                    0 => CompareTerm::Atom(enc_atom.to_vec()),
+                    1..=3 => CompareTerm::List(
+                        vec![prop(b"encrypt", enc_atom)],
+                        Box::new(CompareTerm::Nil),
+                    ),
+                    4 => CompareTerm::List(
+                        vec![prop(b"encrypt", enc_atom), prop(b"padding", b"none")],
+                        Box::new(CompareTerm::Nil),
+                    ),
+                    5..=6 => CompareTerm::List(
+                        vec![
+                            prop(b"encrypt", enc_atom),
+                            prop(b"padding", b"pkcs_padding"),
+                        ],
+                        Box::new(CompareTerm::Nil),
+                    ),
+                    7 => CompareTerm::List(
+                        vec![prop(b"encrypt", enc_atom), prop(b"padding", b"bogus")],
+                        Box::new(CompareTerm::Nil),
+                    ),
+                    8 => CompareTerm::List(
+                        vec![prop(b"padding", b"none")],
+                        Box::new(CompareTerm::Nil),
+                    ),
+                    _ => CompareTerm::Int(1),
+                };
                 CryptoOneTimeOp {
                     cipher,
                     has_iv,
                     key,
                     iv,
                     data: gen_iolist(g, 0),
-                    encrypt: g.bool_with(0.6),
-                    pkcs7,
+                    options,
                 }
             })
             .collect();

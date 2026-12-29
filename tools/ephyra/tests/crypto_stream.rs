@@ -8,15 +8,16 @@
 //! pure-Rust oracle in the library.
 
 use atomvm_ephyra::{
-    crypto_stream_cases, encode_crypto_stream_ops, ffi, md5, parse_compare_desc_prefix, sha1,
-    sha256_with_iv, sha512_with_iv, CompareTerm, CryptoStreamCase, CryptoStreamOp, SHA224_IV,
+    assert_crypto_error_3tuple, assert_crypto_error_atom, crypto_stream_cases,
+    encode_crypto_stream_ops, ffi, md5, parse_compare_desc_prefix, sha1, sha256_with_iv,
+    sha512_with_iv, CompareTerm, CryptoException, CryptoStreamCase, CryptoStreamOp, SHA224_IV,
     SHA256_IV, SHA384_IV, SHA512_IV,
 };
 
 #[derive(Debug, PartialEq)]
 enum StreamResult {
     Ok,
-    Fail,
+    Raise(CryptoException),
     Digest(Vec<u8>),
 }
 
@@ -41,30 +42,25 @@ fn run_ops(case: &CryptoStreamCase) -> Vec<StreamResult> {
     for op in &case.ops {
         let status = out[pos];
         pos += 1;
-        let result = match op {
-            CryptoStreamOp::Init { .. } | CryptoStreamOp::Update { .. } => {
-                if status == 1 {
-                    StreamResult::Ok
-                } else {
-                    StreamResult::Fail
-                }
+        let result = match (op, status) {
+            (CryptoStreamOp::Init { .. } | CryptoStreamOp::Update { .. }, 1) => StreamResult::Ok,
+            (CryptoStreamOp::Final { .. }, 1) => {
+                let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let bytes = out[pos..pos + len].to_vec();
+                pos += len;
+                StreamResult::Digest(bytes)
             }
-            CryptoStreamOp::Final { .. } => {
-                if status == 1 {
-                    let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
-                    pos += 8;
-                    let bytes = out[pos..pos + len].to_vec();
-                    pos += len;
-                    StreamResult::Digest(bytes)
-                } else {
-                    // Exception term descriptor follows; parsers consume it
-                    // but the model only distinguishes failure.
-                    let (_term, consumed) =
-                        parse_compare_desc_prefix(&out[pos..]).expect("exception must parse");
-                    pos += consumed;
-                    StreamResult::Fail
-                }
+            (_, 0) => {
+                let (class, c1) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception class must parse");
+                pos += c1;
+                let (reason, c2) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception reason must parse");
+                pos += c2;
+                StreamResult::Raise(CryptoException { class, reason })
             }
+            (_, other) => panic!("unexpected crypto_stream status byte {other}"),
         };
         results.push(result);
     }
@@ -128,7 +124,12 @@ fn crypto_stream_matches_model(case: CryptoStreamCase) {
                     assert_eq!(actual, &StreamResult::Ok, "op={op:?}");
                     slots.push((algo.clone(), Vec::new()));
                 } else {
-                    assert_eq!(actual, &StreamResult::Fail, "op={op:?}");
+                    match actual {
+                        StreamResult::Raise(exc) => {
+                            assert_crypto_error_3tuple(exc, "badarg", "Bad digest type");
+                        }
+                        other => panic!("expected Bad digest type, got {other:?} op={op:?}"),
+                    }
                 }
             }
             CryptoStreamOp::Update { slot, data } => match flatten(data) {
@@ -141,9 +142,10 @@ fn crypto_stream_matches_model(case: CryptoStreamCase) {
                     extended.extend_from_slice(&bytes);
                     slots.push((algo, extended));
                 }
-                None => {
-                    assert_eq!(actual, &StreamResult::Fail, "op={op:?} case={case:?}");
-                }
+                None => match actual {
+                    StreamResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+                    other => panic!("expected badarg, got {other:?} op={op:?}"),
+                },
             },
             CryptoStreamOp::Final { slot } => {
                 let (algo, data) = &slots[*slot as usize];
@@ -154,6 +156,18 @@ fn crypto_stream_matches_model(case: CryptoStreamCase) {
                     "op={op:?} case={case:?}"
                 );
             }
+            CryptoStreamOp::InitBadAlgo { .. } => match actual {
+                StreamResult::Raise(exc) => {
+                    assert_crypto_error_3tuple(exc, "badarg", "Bad digest type");
+                }
+                other => panic!("expected Bad digest type, got {other:?} op={op:?}"),
+            },
+            CryptoStreamOp::UpdateBad { .. } | CryptoStreamOp::FinalBad => match actual {
+                StreamResult::Raise(exc) => {
+                    assert_crypto_error_3tuple(exc, "badarg", "Bad state");
+                }
+                other => panic!("expected Bad state, got {other:?} op={op:?}"),
+            },
         }
     }
 }
@@ -212,6 +226,32 @@ fn crypto_stream_clone_semantics() {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         ))
     );
-    assert_eq!(results[6], StreamResult::Fail, "invalid iodata rejected");
-    assert_eq!(results[7], StreamResult::Fail, "unknown algorithm rejected");
+    match &results[6] {
+        StreamResult::Raise(exc) => assert_crypto_error_atom(exc, "badarg"),
+        other => panic!("expected badarg on invalid iodata, got {other:?}"),
+    }
+    match &results[7] {
+        StreamResult::Raise(exc) => assert_crypto_error_3tuple(exc, "badarg", "Bad digest type"),
+        other => panic!("expected Bad digest type on unknown algo, got {other:?}"),
+    }
+}
+
+#[test]
+fn crypto_stream_oom_sweep() {
+    for (label, kind) in [("hash_init", 1u8), ("hash_update", 10u8)] {
+        let mut saw_oom = false;
+        let mut saw_ok = false;
+        for fail_at in 1..=12 {
+            let mut oom = false;
+            let mut ok_res = false;
+            let mut leaked = false;
+            assert!(unsafe {
+                ffi::avm_shim_crypto_oom_sweep_run(kind, fail_at, &mut oom, &mut ok_res, &mut leaked)
+            });
+            assert!(!leaked, "{label} leaked at fail_at={fail_at}");
+            saw_oom |= oom;
+            saw_ok |= ok_res;
+        }
+        assert!(saw_oom && saw_ok, "{label}: saw_oom={saw_oom} saw_ok={saw_ok}");
+    }
 }

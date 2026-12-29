@@ -10,12 +10,13 @@
 
 use atomvm_ephyra::{
     aes_decrypt_block, aes_encrypt_block, crypto_one_time_cases, encode_crypto_one_time_ops, ffi,
-    parse_compare_desc_prefix, CompareTerm, CryptoOneTimeCase, CryptoOneTimeOp,
+    parse_compare_desc_prefix, CompareTerm, CryptoException, CryptoOneTimeCase, CryptoOneTimeOp,
 };
 
 #[derive(Debug, PartialEq)]
 enum CipherResult {
     Bytes(Vec<u8>),
+    Raise(CryptoException),
     Fail,
 }
 
@@ -40,17 +41,24 @@ fn run_ops(case: &CryptoOneTimeCase) -> Vec<CipherResult> {
     for _op in &case.ops {
         let status = out[pos];
         pos += 1;
-        let result = if status == 1 {
-            let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
-            pos += 8;
-            let bytes = out[pos..pos + len].to_vec();
-            pos += len;
-            CipherResult::Bytes(bytes)
-        } else {
-            let (_term, consumed) =
-                parse_compare_desc_prefix(&out[pos..]).expect("exception must parse");
-            pos += consumed;
-            CipherResult::Fail
+        let result = match status {
+            1 => {
+                let len = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap()) as usize;
+                pos += 8;
+                let bytes = out[pos..pos + len].to_vec();
+                pos += len;
+                CipherResult::Bytes(bytes)
+            }
+            0 => {
+                let (class, c1) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception class must parse");
+                pos += c1;
+                let (reason, c2) =
+                    parse_compare_desc_prefix(&out[pos..]).expect("exception reason must parse");
+                pos += c2;
+                CipherResult::Raise(CryptoException { class, reason })
+            }
+            other => panic!("unexpected crypto_one_time status byte {other}"),
         };
         results.push(result);
     }
@@ -114,6 +122,47 @@ fn parse_cipher(name: &[u8]) -> Option<(usize, Mode)> {
     Some((bits / 8, mode))
 }
 
+fn parse_options(options: &CompareTerm) -> Option<(bool, bool, bool)> {
+    // Returns (encrypt, pkcs7, padding_was_set).
+    match options {
+        CompareTerm::Atom(a) if a == b"true" => Some((true, false, false)),
+        CompareTerm::Atom(a) if a == b"false" => Some((false, false, false)),
+        CompareTerm::List(items, tail) if **tail == CompareTerm::Nil => {
+            let mut encrypt: Option<bool> = None;
+            let mut pkcs7 = false;
+            let mut padding_set = false;
+            for item in items {
+                let CompareTerm::Tuple(pair) = item else {
+                    continue;
+                };
+                if pair.len() != 2 {
+                    continue;
+                }
+                if pair[0] == CompareTerm::Atom(b"encrypt".to_vec()) && encrypt.is_none() {
+                    if pair[1] == CompareTerm::Atom(b"true".to_vec()) {
+                        encrypt = Some(true);
+                    } else if pair[1] == CompareTerm::Atom(b"false".to_vec()) {
+                        encrypt = Some(false);
+                    } else {
+                        return None;
+                    }
+                } else if pair[0] == CompareTerm::Atom(b"padding".to_vec()) && !padding_set {
+                    padding_set = true;
+                    if pair[1] == CompareTerm::Atom(b"none".to_vec()) {
+                        pkcs7 = false;
+                    } else if pair[1] == CompareTerm::Atom(b"pkcs_padding".to_vec()) {
+                        pkcs7 = true;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            Some((encrypt?, pkcs7, padding_set))
+        }
+        _ => None,
+    }
+}
+
 fn expected(op: &CryptoOneTimeOp) -> CipherResult {
     let Some((key_len, mode)) = parse_cipher(&op.cipher) else {
         return CipherResult::Fail;
@@ -121,38 +170,38 @@ fn expected(op: &CryptoOneTimeOp) -> CipherResult {
     let (Some(key), Some(data)) = (flatten(&op.key), flatten(&op.data)) else {
         return CipherResult::Fail;
     };
+    let Some((encrypt, pkcs7, padding_set)) = parse_options(&op.options) else {
+        return CipherResult::Fail;
+    };
     if key.len() != key_len {
         return CipherResult::Fail;
     }
-    let iv: &[u8] = if op.has_iv {
+    let iv: Vec<u8> = if op.has_iv {
         match flatten(&op.iv) {
-            Some(bytes) if mode == Mode::Ecb || bytes.len() == 16 => {
-                // Leak-free enough for a test model copy below via to_vec in
-                // the branches that need it; keep an owned vec instead.
-                return expected_with_iv(op, &key, &data, &bytes, mode);
-            }
+            Some(bytes) if (mode == Mode::Ecb && bytes.len() <= 16) || bytes.len() == 16 => bytes,
             _ => return CipherResult::Fail,
         }
     } else if mode != Mode::Ecb {
         return CipherResult::Fail;
     } else {
-        &[]
+        Vec::new()
     };
-    let _ = iv;
-    expected_with_iv(op, &key, &data, &[], mode)
+    expected_with_iv(encrypt, pkcs7, padding_set, &key, &data, &iv, mode)
 }
 
 fn expected_with_iv(
-    op: &CryptoOneTimeOp,
+    encrypt: bool,
+    pkcs7: bool,
+    padding_set: bool,
     key: &[u8],
     data_in: &[u8],
     iv: &[u8],
     mode: Mode,
 ) -> CipherResult {
     let mut data = data_in.to_vec();
-    if op.pkcs7 && mode == Mode::Ecb {
-        // The NIF sets PKCS7 padding mode on the cipher when the option is
-        // present, which mbedtls rejects for ECB.
+    if padding_set && mode != Mode::Cbc {
+        // otp_crypto.c calls mbedtls_cipher_set_padding_mode when padding is
+        // explicitly provided, which mbedTLS rejects for non-CBC modes.
         return CipherResult::Fail;
     }
     if mode == Mode::Ecb {
@@ -163,14 +212,14 @@ fn expected_with_iv(
             return CipherResult::Bytes(Vec::new());
         }
         let block: [u8; 16] = data.try_into().unwrap();
-        return CipherResult::Bytes(if op.encrypt {
+        return CipherResult::Bytes(if encrypt {
             aes_encrypt_block(key, &block).to_vec()
         } else {
             aes_decrypt_block(key, &block).to_vec()
         });
     }
     // PKCS7 padding on encryption for CBC.
-    if op.pkcs7 && op.encrypt && mode == Mode::Cbc {
+    if pkcs7 && encrypt && mode == Mode::Cbc {
         let pad_len = 16 - (data.len() % 16);
         data.extend(std::iter::repeat(pad_len as u8).take(pad_len));
     }
@@ -190,7 +239,7 @@ fn expected_with_iv(
             let mut prev: [u8; 16] = iv.try_into().unwrap();
             for chunk in data.chunks_exact(16) {
                 let block: [u8; 16] = chunk.try_into().unwrap();
-                if op.encrypt {
+                if encrypt {
                     let mut input = block;
                     for i in 0..16 {
                         input[i] ^= prev[i];
@@ -216,15 +265,11 @@ fn expected_with_iv(
                 for i in 0..chunk.len() {
                     cipher_chunk[i] = chunk[i] ^ stream[i];
                 }
-                if op.encrypt {
-                    out.extend_from_slice(&cipher_chunk);
-                } else {
-                    out.extend_from_slice(&cipher_chunk);
-                }
+                out.extend_from_slice(&cipher_chunk);
                 // Feedback is the ciphertext segment (zero-padded if final
                 // partial segment, matching CFB128 segment handling).
                 let mut next_prev = [0u8; 16];
-                let feedback: &[u8] = if op.encrypt { &cipher_chunk } else { chunk };
+                let feedback: &[u8] = if encrypt { &cipher_chunk } else { chunk };
                 next_prev[..feedback.len()].copy_from_slice(feedback);
                 prev = next_prev;
             }
@@ -248,7 +293,7 @@ fn expected_with_iv(
         }
     }
 
-    if !op.encrypt && op.pkcs7 && mode == Mode::Cbc && cbc_aligned {
+    if !encrypt && pkcs7 && mode == Mode::Cbc && cbc_aligned {
         if out.is_empty() {
             return CipherResult::Bytes(out);
         }
@@ -276,10 +321,26 @@ fn crypto_one_time_matches_model(case: CryptoOneTimeCase) {
     let results = run_ops(&case);
     for (op, actual) in case.ops.iter().zip(results.iter()) {
         let exp = expected(op);
-        if actual != &exp {
-            eprintln!("MISMATCH op={op:?} actual={actual:?} expected={exp:?} flat_key={:?} flat_iv={:?} flat_data={:?}", flatten(&op.key), flatten(&op.iv), flatten(&op.data));
+        match (&exp, actual) {
+            (CipherResult::Bytes(e), CipherResult::Bytes(a)) => {
+                assert_eq!(a, e, "op={op:?} case={case:?}");
+            }
+            (CipherResult::Fail, CipherResult::Raise(exc)) => {
+                assert_eq!(
+                    exc.class,
+                    CompareTerm::Atom(b"error".to_vec()),
+                    "unexpected class in {exc:?} op={op:?}"
+                );
+                let is_badarg = exc.reason == CompareTerm::Atom(b"badarg".to_vec())
+                    || matches!(
+                        &exc.reason,
+                        CompareTerm::Tuple(items)
+                            if items.len() == 3 && items[0] == CompareTerm::Atom(b"badarg".to_vec())
+                    );
+                assert!(is_badarg, "unexpected crypto_one_time error {exc:?} op={op:?}");
+            }
+            _ => panic!("MISMATCH op={op:?} actual={actual:?} expected={exp:?}"),
         }
-        assert_eq!(actual, &exp, "op={op:?} case={case:?}");
     }
 }
 
@@ -322,14 +383,25 @@ fn aes_modes_deterministic() {
     let key = CompareTerm::Binary((0u8..16).collect());
     let iv = CompareTerm::Binary((0u8..16).map(|i| i * 3).collect());
     let data = CompareTerm::Binary(b"hello world, aes!!".to_vec());
+    let prop = |k: &[u8], v: &[u8]| {
+        CompareTerm::Tuple(vec![
+            CompareTerm::Atom(k.to_vec()),
+            CompareTerm::Atom(v.to_vec()),
+        ])
+    };
     let pkcs = |encrypt: bool| CryptoOneTimeOp {
         cipher: b"aes_128_cbc".to_vec(),
         has_iv: true,
         key: key.clone(),
         iv: iv.clone(),
         data: data.clone(),
-        encrypt,
-        pkcs7: true,
+        options: CompareTerm::List(
+            vec![
+                prop(b"encrypt", if encrypt { b"true" } else { b"false" }),
+                prop(b"padding", b"pkcs_padding"),
+            ],
+            Box::new(CompareTerm::Nil),
+        ),
     };
     let encrypted = run_ops(&CryptoOneTimeCase {
         ops: vec![pkcs(true)],
@@ -351,15 +423,14 @@ fn aes_modes_deterministic() {
     let oracle = expected(&pkcs(true));
     assert_eq!(encrypted[0], oracle);
 
-    // CTR encrypt/decrypt round trip through the NIF.
+    // CTR encrypt/decrypt round trip through the NIF (bare boolean flag).
     let ctr_op = CryptoOneTimeOp {
         cipher: b"aes_128_ctr".to_vec(),
         has_iv: true,
         key: key.clone(),
         iv: iv.clone(),
         data: data.clone(),
-        encrypt: true,
-        pkcs7: false,
+        options: CompareTerm::Atom(b"true".to_vec()),
     };
     let ctr_encrypted = run_ops(&CryptoOneTimeCase {
         ops: vec![ctr_op.clone()],
@@ -377,8 +448,7 @@ fn crypto_one_time_with_iv_rejects_bad_iv_iodata() {
     ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Binary(vec![0; 16])));
     ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Atom(b"bad".to_vec())));
     ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Binary(vec![0; 16])));
-    ops.push(1);
-    ops.push(0);
+    ops.extend_from_slice(&atomvm_ephyra::encode_compare_desc(&CompareTerm::Atom(b"true".to_vec())));
     let mut out = vec![0u8; 1 << 12];
     let mut out_len = 0usize;
     let ok = unsafe {
@@ -392,8 +462,29 @@ fn crypto_one_time_with_iv_rejects_bad_iv_iodata() {
     };
     assert!(ok, "one time shim failed");
     assert_eq!(out[0], 0);
-    let (term, used) =
-        parse_compare_desc_prefix(&out[1..out_len]).expect("exception descriptor");
-    assert_eq!(used + 1, out_len);
-    assert_eq!(term, CompareTerm::Atom(b"badarg".to_vec()));
+    let (class, used1) =
+        parse_compare_desc_prefix(&out[1..out_len]).expect("exception class");
+    let (reason, used2) =
+        parse_compare_desc_prefix(&out[1 + used1..out_len]).expect("exception reason");
+    assert_eq!(1 + used1 + used2, out_len);
+    assert_eq!(class, CompareTerm::Atom(b"error".to_vec()));
+    assert_eq!(reason, CompareTerm::Atom(b"badarg".to_vec()));
+}
+
+#[test]
+fn crypto_one_time_oom_sweep() {
+    let mut saw_oom = false;
+    let mut saw_ok = false;
+    for fail_at in 1..=16 {
+        let mut oom = false;
+        let mut ok_res = false;
+        let mut leaked = false;
+        assert!(unsafe {
+            ffi::avm_shim_crypto_oom_sweep_run(2, fail_at, &mut oom, &mut ok_res, &mut leaked)
+        });
+        assert!(!leaked, "crypto_one_time leaked at fail_at={fail_at}");
+        saw_oom |= oom;
+        saw_ok |= ok_res;
+    }
+    assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
 }

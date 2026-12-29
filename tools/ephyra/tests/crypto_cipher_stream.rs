@@ -659,3 +659,21 @@ fn streaming_cipher_false_shorthand_and_invalid_updates() {
     assert_eq!(results[4], Ok(Some(oracle_ofb(&key32_b, iv16_b, sample))));
     assert_eq!(results[5], Ok(Some(Vec::new())));
 }
+
+#[test]
+fn crypto_cipher_stream_oom_sweep() {
+    let mut saw_oom = false;
+    let mut saw_ok = false;
+    for fail_at in 1..=16 {
+        let mut oom = false;
+        let mut ok_res = false;
+        let mut leaked = false;
+        assert!(unsafe {
+            ffi::avm_shim_crypto_oom_sweep_run(5, fail_at, &mut oom, &mut ok_res, &mut leaked)
+        });
+        assert!(!leaked, "crypto_cipher_stream leaked at fail_at={fail_at}");
+        saw_oom |= oom;
+        saw_ok |= ok_res;
+    }
+    assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
+}
