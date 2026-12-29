@@ -11,6 +11,8 @@
 //! a full generate/sign/verify round trip across separate shim runs by
 //! passing the generated key binaries back as descriptor terms.
 
+#![cfg(has_ecdsa)]
+
 use atomvm_ephyra::{
     assert_crypto_error_3tuple, assert_crypto_error_atom, crypto_sign_cases,
     encode_crypto_sign_ops, ffi, parse_compare_desc_prefix, CompareTerm, CryptoException,

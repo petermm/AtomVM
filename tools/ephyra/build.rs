@@ -511,6 +511,25 @@ fn main() {
             shim.include(inc);
         }
     }
+    let mut probe = cc::Build::new();
+    probe.compiler(&compiler).file(manifest_dir.join("csrc/crypto_features.c"));
+    if let Some(prefix) = &mbedtls_prefix {
+        probe.include(prefix.join("include"));
+    }
+    if use_libsodium {
+        probe.define("HAVE_LIBSODIUM", None).includes(&libsodium_includes);
+    }
+    for define in &defines {
+        probe.flag(define);
+    }
+    let features = probe.expand();
+    let features = String::from_utf8_lossy(&features);
+    for feature in ["has_ecdsa", "has_x448", "has_mlkem768"] {
+        println!("cargo:rustc-check-cfg=cfg({feature})");
+        if features.lines().any(|line| line.trim() == feature) {
+            println!("cargo:rustc-cfg={feature}");
+        }
+    }
     let mut generic_unix_shim = cc::Build::new();
     generic_unix_shim
         .file(manifest_dir.join("csrc/generic_unix_shim.c"))

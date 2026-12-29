@@ -156,7 +156,12 @@ fn crypto_compute_matches_model(case: CryptoComputeCase) {
     for (op, actual) in case.ops.iter().zip(results.iter()) {
         match op {
             CryptoComputeOp::GenerateKey { curve } => {
-                if GENKEY_CURVES.contains(&curve.as_slice()) {
+                if curve == b"x448" && !cfg!(has_x448) {
+                    let ComputeResult::Raise(exc) = actual else {
+                        panic!("expected unsupported X448, got {actual:?}");
+                    };
+                    assert_crypto_error_3tuple(exc, "badarg", "Unsupported key type or parameter");
+                } else if GENKEY_CURVES.contains(&curve.as_slice()) {
                     assert_keypair(actual, curve);
                     slots.push(curve.clone());
                 } else {
@@ -288,10 +293,11 @@ fn compute_key_symmetry_deterministic() {
 
 #[test]
 fn compute_key_rejects_curve_type_and_key_errors() {
+    let other_curve: &[u8] = if cfg!(has_x448) { b"x448" } else { b"secp384r1" };
     let case = CryptoComputeCase {
         ops: vec![
             CryptoComputeOp::GenerateKey {
-                curve: b"x448".to_vec(),
+                curve: other_curve.to_vec(),
             },
             CryptoComputeOp::GenerateKey {
                 curve: b"secp256r1".to_vec(),
@@ -323,7 +329,7 @@ fn compute_key_rejects_curve_type_and_key_errors() {
         ],
     };
     let results = run_ops(&case);
-    assert_keypair(&results[0], b"x448");
+    assert_keypair(&results[0], other_curve);
     assert_keypair(&results[1], b"secp256r1");
     for index in [2, 3] {
         match &results[index] {

@@ -13921,8 +13921,7 @@ pub fn crypto_compute_cases() -> impl Gen<Value = CryptoComputeCase> {
                             | b"brainpoolP384r1"
                             | b"brainpoolP512r1"
                             | b"x25519"
-                            | b"x448"
-                    );
+                    ) || (cfg!(has_x448) && curve == b"x448");
                     ops.push(CryptoComputeOp::GenerateKey {
                         curve: curve.clone(),
                     });

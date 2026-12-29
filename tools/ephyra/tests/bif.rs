@@ -10045,28 +10045,6 @@ fn crypto_one_time_rejects_bad_arguments() {
     }
 }
 
-fn has_ecdsa() -> bool {
-    // Match the Mbed TLS raw/DER conversion guard in otp_crypto.c. Older
-    // builds can still expose sign and verify for libsodium's Ed25519.
-    let results = run(&BifCase {
-        ref_ticks: 0,
-        calls: vec![BifCall::new("crypto:info_lib/0", vec![])],
-    });
-    let CompareTerm::List(libs, _) = parse_value(&results[0]) else {
-        panic!("expected crypto library list");
-    };
-    for lib in libs {
-        if let CompareTerm::Tuple(fields) = lib {
-            if let [CompareTerm::Binary(name), CompareTerm::Int(version), _] = fields.as_slice() {
-                if name == b"mbedtls" {
-                    return *version > 0x03060100;
-                }
-            }
-        }
-    }
-    panic!("missing Mbed TLS version");
-}
-
 #[test]
 fn crypto_key_generation_signing_and_stream_errors() {
     // Warm up one-time PSA crypto initialization so the per-call leak check
@@ -10182,7 +10160,7 @@ fn crypto_key_generation_signing_and_stream_errors() {
             ],
         ),
     ];
-    let ecdsa = has_ecdsa();
+    let ecdsa = cfg!(has_ecdsa);
     if !ecdsa && !cfg!(has_libsodium) {
         calls.drain(6..8);
     }
@@ -10349,7 +10327,7 @@ fn crypto_operations_report_out_of_memory_when_heap_cannot_grow() {
             ],
         ),
     ];
-    if !has_ecdsa() {
+    if !cfg!(has_ecdsa) {
         calls.retain(|call| call.name != "crypto:sign/4");
     }
     let results = run(&BifCase {
@@ -12603,7 +12581,7 @@ fn crypto_malloc_failure_sweeps_cover_error_paths() {
             8,
         ),
     ];
-    if !has_ecdsa() {
+    if !cfg!(has_ecdsa) {
         cases.retain(|(_, call, _)| !matches!(call.name.as_str(), "crypto:sign/4" | "crypto:verify/5"));
     }
     sweep_malloc_failures(cases);
@@ -14460,7 +14438,7 @@ fn crypto_validation_and_oom_edge_paths() {
         }
     }
 
-    if !cfg!(has_libsodium) && !has_ecdsa() {
+    if !cfg!(has_libsodium) && !cfg!(has_ecdsa) {
         calls.retain(|(_, call)| !matches!(call.name.as_str(), "crypto:sign/4" | "crypto:verify/5"));
     }
     for chunk in calls.chunks(1) {

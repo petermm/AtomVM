@@ -152,7 +152,7 @@ fn crypto_strong_rand_bytes_oom_sweep() {
     assert!(saw_oom && saw_ok, "saw_oom={saw_oom} saw_ok={saw_ok}");
 }
 
-#[cfg(has_libsodium)]
+#[cfg(has_mlkem768)]
 mod mlkem {
     use super::*;
     use atomvm_ephyra::{crypto_mlkem768_cases, Mlkem768Case, Mlkem768Op};

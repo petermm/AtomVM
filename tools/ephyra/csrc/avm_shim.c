@@ -15022,8 +15022,7 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     const struct Nif *sign_nif = otp_crypto_nif_get_nif("crypto:sign/4");
     const struct Nif *verify_nif = otp_crypto_nif_get_nif("crypto:verify/5");
     const struct Nif *compute_nif = otp_crypto_nif_get_nif("crypto:compute_key/4");
-    if (IS_NULL_PTR(genkey_nif) || IS_NULL_PTR(sign_nif) || IS_NULL_PTR(verify_nif)
-        || IS_NULL_PTR(compute_nif)) {
+    if (IS_NULL_PTR(genkey_nif) || IS_NULL_PTR(compute_nif)) {
         return false;
     }
     GlobalContext *glb = globalcontext_new();
@@ -15049,6 +15048,11 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     bool ok = true;
     while (ok && p < end) {
         uint8_t opcode = *p++;
+        if (opcode != AVM_SHIM_ECDSA_GENKEY && opcode != 5
+            && (IS_NULL_PTR(sign_nif) || IS_NULL_PTR(verify_nif))) {
+            ok = false;
+            break;
+        }
         if (opcode == AVM_SHIM_ECDSA_GENKEY) {
             uint16_t len;
             if (!avm_shim_take_u16le(&p, end, &len) || len > 254
