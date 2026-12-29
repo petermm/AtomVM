@@ -74,3 +74,19 @@ fn generic_unix_main_runs_start_module() {
     assert_eq!(run_main(Some(&module_returning(Arg::Int(0))), "beam"), 0);
     assert_eq!(run_main(Some(&module_returning(Arg::Atom("error"))), "beam"), EXIT_FAILURE);
 }
+
+#[test]
+fn generic_unix_startup_oom_returns_failure() {
+    static MAIN: Mutex<()> = Mutex::new(());
+    let _guard = MAIN.lock().unwrap_or_else(|err| err.into_inner());
+    let path = std::env::temp_dir().join(format!(
+        "ephyra-generic-unix-oom-{}.beam",
+        std::process::id()
+    ));
+    std::fs::write(&path, module_returning(Arg::Atom("ok"))).unwrap();
+    let c_path = CString::new(path.to_str().unwrap()).unwrap();
+    // fail_at = 1 hits globalcontext_new() directly; previously caused a NULL deref.
+    let status = unsafe { ffi::avm_shim_generic_unix_main_with_fail(c_path.as_ptr(), 1) };
+    assert_eq!(status, EXIT_FAILURE);
+    std::fs::remove_file(&path).unwrap();
+}

@@ -882,6 +882,15 @@ pub mod ffi {
         ) -> bool;
         pub fn avm_shim_emscripten_main(path: *const core::ffi::c_char) -> i32;
         pub fn avm_shim_generic_unix_main(path: *const core::ffi::c_char) -> i32;
+        pub fn avm_shim_generic_unix_main_with_fail(
+            path: *const core::ffi::c_char,
+            fail_at: i32,
+        ) -> i32;
+        pub fn avm_shim_generic_unix_main_argv(
+            argc: i32,
+            argv: *mut *mut core::ffi::c_char,
+            fail_at: i32,
+        ) -> i32;
         pub fn avm_shim_module_type_run(
             beam: *const u8,
             beam_len: usize,

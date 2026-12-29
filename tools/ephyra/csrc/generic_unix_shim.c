@@ -20,13 +20,41 @@
  * The main function of the generic_unix platform, for Ephyra.
  */
 
+#include <unistd.h>
+
 #define main avm_shim_generic_unix_platform_main
 #include "platforms/generic_unix/main.c"
 #undef main
 
-// Runs the VM as `AtomVM path`. Not thread safe, getopt has static state.
+void avm_shim_set_malloc_fail_at(int fail_at);
+void avm_shim_clear_malloc_fail(void);
+
+// Runs the VM with arbitrary argc/argv, resetting getopt state so repeated
+// invocations in one process parse options independently. Not thread safe.
+int avm_shim_generic_unix_main_argv(int argc, char **argv, int fail_at)
+{
+    optind = 1;
+#ifdef __APPLE__
+    optreset = 1;
+#endif
+    if (fail_at > 0) {
+        avm_shim_set_malloc_fail_at(fail_at);
+    }
+    int status = avm_shim_generic_unix_platform_main(argc, argv);
+    if (fail_at > 0) {
+        avm_shim_clear_malloc_fail();
+    }
+    return status;
+}
+
 int avm_shim_generic_unix_main(const char *path)
 {
     char *argv[] = { "AtomVM", (char *) path, NULL };
-    return avm_shim_generic_unix_platform_main(2, argv);
+    return avm_shim_generic_unix_main_argv(2, argv, 0);
+}
+
+int avm_shim_generic_unix_main_with_fail(const char *path, int fail_at)
+{
+    char *argv[] = { "AtomVM", (char *) path, NULL };
+    return avm_shim_generic_unix_main_argv(2, argv, fail_at);
 }
