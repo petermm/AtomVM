@@ -11,17 +11,68 @@ fn string(s: &str) -> CompareTerm {
     CompareTerm::List(s.bytes().map(|b| int(b.into())).collect(), Box::new(CompareTerm::Nil))
 }
 
+fn warm_resolver() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        // macOS lazily opens two com.apple.netsrc kernel control sockets on the
+        // first loopback and non-loopback IPv4 getaddrinfo calls.
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::PF_INET;
+        for host in [c"127.0.0.1".as_ptr(), c"192.0.2.1".as_ptr()] {
+            for service in [std::ptr::null(), c"80".as_ptr()] {
+                let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+                let rc = libc::getaddrinfo(host, service, &hints, &mut res);
+                if rc == 0 && !res.is_null() {
+                    libc::freeaddrinfo(res);
+                }
+            }
+        }
+    });
+}
+
 fn call(name: &str, args: &[CompareTerm]) -> Outcome {
+    warm_resolver();
     let mut ops = Vec::new();
     encode_nif(name, 0, false, Wait::No, args.iter().map(encode_compare_desc), &mut ops);
-    let (mut calls, left, _) = run(&ops);
+    let (mut calls, left, leaked) = run(&ops);
     assert!(!left);
-    calls.pop().unwrap().pop().unwrap()
+    assert_eq!(leaked, 0, "files left open by {name}");
+    assert_eq!(calls.len(), 1, "unexpected call count for {name}: {calls:?}");
+    let mut outcomes = calls.pop().unwrap();
+    assert_eq!(outcomes.len(), 1, "unexpected outcome count for {name}: {outcomes:?}");
+    outcomes.pop().unwrap()
+}
+
+fn check_map_keys(map: &CompareTerm, expected_keys: &[&str]) {
+    let CompareTerm::Map(entries) = map else { panic!("not a map: {map:?}") };
+    assert_eq!(entries.len(), expected_keys.len(), "unexpected map entries: {entries:?}");
+    for key in expected_keys {
+        let count = entries.iter().filter(|(k, _)| k == &atom(key)).count();
+        assert_eq!(count, 1, "key {key:?} appeared {count} times in {entries:?}");
+    }
 }
 
 fn field<'a>(map: &'a CompareTerm, key: &str) -> &'a CompareTerm {
     let CompareTerm::Map(entries) = map else { panic!("not a map: {map:?}") };
-    &entries.iter().find(|(k, _)| k == &atom(key)).unwrap().1
+    let mut matches = entries.iter().filter(|(k, _)| k == &atom(key));
+    let (_, value) = matches.next().unwrap_or_else(|| panic!("missing key {key:?} in {map:?}"));
+    assert!(matches.next().is_none(), "duplicate key {key:?} in {map:?}");
+    value
+}
+
+fn eai_errno_to_term(err: i32) -> CompareTerm {
+    match err {
+        libc::EAI_AGAIN => atom("eaiagain"),
+        libc::EAI_BADFLAGS => atom("eaibadflags"),
+        libc::EAI_FAIL => atom("eaifail"),
+        libc::EAI_FAMILY => atom("eaifamily"),
+        libc::EAI_MEMORY => atom("eaimemory"),
+        libc::EAI_NONAME => atom("eainoname"),
+        libc::EAI_SERVICE => atom("eaiservice"),
+        libc::EAI_SOCKTYPE => atom("eaisocktype"),
+        _ => int(err.into()),
+    }
 }
 
 #[ephyra::test(gen = ephyra::any::<(u32, Option<u16>)>())]
@@ -38,8 +89,10 @@ fn numeric_address(case: (u32, Option<u16>)) {
     let mut tcp = false;
     let mut udp = false;
     for info in infos {
+        check_map_keys(info, &["family", "protocol", "type", "address", "addr"]);
         assert_eq!(field(info, "family"), &atom("inet"));
         let addr = field(info, "addr");
+        check_map_keys(addr, &["family", "addr", "port"]);
         assert_eq!(field(info, "address"), addr);
         assert_eq!(field(addr, "family"), &atom("inet"));
         assert_eq!(field(addr, "addr"), &tuple(ip.octets().map(|b| int(b.into())).to_vec()));
@@ -69,12 +122,20 @@ fn bad_arguments_and_hostname() {
     {
         assert_eq!(call("net:getaddrinfo_nif/2", &args), Outcome::Raise(atom("badarg")));
     }
-    // The IPv4 resolver rejects IPv6 literals. The EAI code depends on libc.
+    // The IPv4 resolver rejects IPv6 literals. Compare against libc::getaddrinfo(PF_INET).
+    let expected_rc = unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::PF_INET;
+        let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+        let rc = libc::getaddrinfo(c"::1".as_ptr(), std::ptr::null(), &hints, &mut res);
+        if !res.is_null() {
+            libc::freeaddrinfo(res);
+        }
+        rc
+    };
+    assert_ne!(expected_rc, 0, "expected PF_INET getaddrinfo(::1) to fail");
     let result = call("net:getaddrinfo_nif/2", &[string("::1"), atom("undefined")]);
-    let Outcome::Value(CompareTerm::Tuple(items)) = result else { panic!("{result:?}") };
-    assert!(
-        matches!(&items[..], [status, CompareTerm::Atom(_) | CompareTerm::Int(_)] if status == &atom("error"))
-    );
+    assert_eq!(result, Outcome::Value(tuple(vec![atom("error"), eai_errno_to_term(expected_rc)])));
 
     let mut buf = [0u8; 256];
     assert_eq!(unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) }, 0);
