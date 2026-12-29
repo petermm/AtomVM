@@ -776,9 +776,9 @@ static void *load_or_fetch_file(const char *path, emscripten_fetch_t **fetch, si
         }
 
         size_t r = read(fd, data, fsize);
+        close(fd);
         if (UNLIKELY(r != fsize)) {
             free(data);
-            close(fd);
             return NULL;
         }
         if (size) {
