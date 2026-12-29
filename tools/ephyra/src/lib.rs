@@ -292,10 +292,38 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_term_format_resource(
+            words_out: *mut u32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_global_atom_index(
+            name: *const core::ffi::c_char,
+            name_len: usize,
+            insert: bool,
+            idx_out: *mut u32,
+        ) -> bool;
         pub fn avm_shim_term_format_fail(
             desc: *const u8,
             desc_len: usize,
             fail_at: i32,
+            ret_out: *mut i32,
+            calls_out: *mut i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_term_format_fail_sweep(
+            desc: *const u8,
+            desc_len: usize,
+            total_calls_out: *mut i32,
+            failed_at_out: *mut i32,
+            failed_ret_out: *mut i32,
+            failed_calls_out: *mut i32,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_avmpack_is_valid(buf: *const u8, size: u32) -> bool;
         pub fn avm_shim_avmpack_is_complete(buf: *const u8, size: usize) -> bool;

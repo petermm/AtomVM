@@ -3333,30 +3333,110 @@ bool avm_shim_term_format(const uint8_t *desc, size_t desc_len, uint8_t *out,
     return ok;
 }
 
+bool avm_shim_term_format_resource(uint32_t words_out[4], uint8_t *out, size_t out_cap,
+    size_t *out_len)
+{
+    if (IS_NULL_PTR(words_out) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+    ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *rtype = enif_init_resource_type(
+        &env, "ephyra_fmt_rsrc", &init, ERL_NIF_RT_CREATE, NULL);
+    void *obj = !IS_NULL_PTR(rtype) ? enif_alloc_resource(rtype, 8) : NULL;
+    Heap heap;
+    if (IS_NULL_PTR(obj) || UNLIKELY(memory_init_heap(&heap, 32) != MEMORY_GC_OK)) {
+        if (!IS_NULL_PTR(obj)) {
+            enif_release_resource(obj);
+        }
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term r = term_from_resource(obj, &heap);
+    enif_release_resource(obj);
+    struct RefcBinary *rb = term_resource_refc_binary_ptr(r);
+    uint64_t rt = (uintptr_t) rb->resource_type;
+    uint64_t ptr = (uintptr_t) rb->data;
+    words_out[0] = (uint32_t) (rt >> 32);
+    words_out[1] = (uint32_t) rt;
+    words_out[2] = (uint32_t) (ptr >> 32);
+    words_out[3] = (uint32_t) ptr;
+    int needed = term_snprint(NULL, 0, r, glb);
+    int written = term_snprint((char *) out, out_cap, r, glb);
+    bool ok = needed >= 0 && written == needed;
+    if (ok) {
+        *out_len = (size_t) written;
+    }
+    memory_destroy_heap(&heap, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+bool avm_shim_global_atom_index(const char *name, size_t name_len, bool insert, uint32_t *idx_out)
+{
+    if (IS_NULL_PTR(name) || IS_NULL_PTR(idx_out) || name_len > 255) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    term atom = insert
+        ? globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, name_len, true)
+        : globalcontext_existing_atom_from_buf(glb, (const uint8_t *) name, name_len);
+    bool ok = term_is_atom(atom);
+    if (ok) {
+        *idx_out = (uint32_t) term_to_atom_index(atom);
+    }
+    globalcontext_destroy(glb);
+    return ok;
+}
+
 struct AvmShimFailPrinter
 {
     PrinterFun base;
     int calls;
     int fail_at;
+    char *buf;
+    size_t cap;
+    size_t pos;
 };
 
 static int avm_shim_fail_printer(PrinterFun *fun, const char *fmt, ...)
 {
-    UNUSED(fmt);
     struct AvmShimFailPrinter *printer = (struct AvmShimFailPrinter *) fun;
     if (printer->fail_at >= 0 && printer->calls == printer->fail_at) {
         printer->calls++;
         return -1;
     }
     printer->calls++;
-    return 1;
+    va_list args;
+    va_start(args, fmt);
+    int n;
+    if (printer->buf != NULL && printer->pos < printer->cap) {
+        n = vsnprintf(printer->buf + printer->pos, printer->cap - printer->pos, fmt, args);
+    } else {
+        n = vsnprintf(NULL, 0, fmt, args);
+    }
+    va_end(args);
+    if (n > 0) {
+        printer->pos += (size_t) n;
+    }
+    return n;
 }
 
 // Formats a descriptor through a printer that fails at a chosen print call,
-// covering each error-return path in term_funprint.
-bool avm_shim_term_format_fail(const uint8_t *desc, size_t desc_len, int32_t fail_at)
+// returning term_funprint's return value, call count, and rendered output.
+bool avm_shim_term_format_fail(const uint8_t *desc, size_t desc_len, int32_t fail_at,
+    int32_t *ret_out, int32_t *calls_out, uint8_t *out, size_t out_cap, size_t *out_len)
 {
-    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096) {
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096 || IS_NULL_PTR(ret_out)
+        || IS_NULL_PTR(calls_out) || IS_NULL_PTR(out_len)) {
         return false;
     }
     const uint8_t *end = desc + desc_len;
@@ -3384,8 +3464,104 @@ bool avm_shim_term_format_fail(const uint8_t *desc, size_t desc_len, int32_t fai
             .base = { .print = avm_shim_fail_printer },
             .calls = 0,
             .fail_at = fail_at,
+            .buf = (char *) out,
+            .cap = out_cap,
+            .pos = 0,
         };
-        term_funprint(&printer.base, t, glb);
+        *ret_out = term_funprint(&printer.base, t, glb);
+        *calls_out = printer.calls;
+        *out_len = printer.pos;
+    }
+    memory_destroy_heap(&heap, glb);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+// Sweeps fail_at = 0..total_calls and fail_at = total_calls using a single
+// GlobalContext and built term, returning the baseline rendered output and
+// confirming every failing call returned -1 at calls == fail_at + 1.
+bool avm_shim_term_format_fail_sweep(const uint8_t *desc, size_t desc_len,
+    int32_t *total_calls_out, int32_t *failed_at_out, int32_t *failed_ret_out,
+    int32_t *failed_calls_out, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(desc) || desc_len == 0 || desc_len > 4096 || IS_NULL_PTR(total_calls_out)
+        || IS_NULL_PTR(failed_at_out) || IS_NULL_PTR(failed_ret_out)
+        || IS_NULL_PTR(failed_calls_out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    const uint8_t *end = desc + desc_len;
+    const uint8_t *scan = desc;
+    size_t bound = 0;
+    if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &bound, true) || scan != end
+        || bound > AVM_SHIM_MAX_TERM_HEAP_TERMS) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Heap heap;
+    size_t heap_words = bound == 0 ? 1 : bound;
+    if (UNLIKELY(memory_init_heap(&heap, heap_words) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const uint8_t *p = desc;
+    term t = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+    bool ok = !term_is_invalid_term(t) && p == end && heap.heap_ptr <= heap.heap_end;
+    if (ok) {
+        *failed_at_out = -2;
+        struct AvmShimFailPrinter base = {
+            .base = { .print = avm_shim_fail_printer },
+            .calls = 0,
+            .fail_at = -1,
+            .buf = (char *) out,
+            .cap = out_cap,
+            .pos = 0,
+        };
+        int base_ret = term_funprint(&base.base, t, glb);
+        int total = base.calls;
+        *total_calls_out = total;
+        *out_len = base.pos;
+        if (base_ret < 0 || (size_t) base_ret != base.pos) {
+            *failed_at_out = -1;
+            *failed_ret_out = base_ret;
+            *failed_calls_out = total;
+        } else {
+            for (int fail_at = 0; fail_at < total; fail_at++) {
+                struct AvmShimFailPrinter pr = {
+                    .base = { .print = avm_shim_fail_printer },
+                    .calls = 0,
+                    .fail_at = fail_at,
+                    .buf = NULL,
+                    .cap = 0,
+                    .pos = 0,
+                };
+                int r = term_funprint(&pr.base, t, glb);
+                if (r != -1 || pr.calls != fail_at + 1) {
+                    *failed_at_out = fail_at;
+                    *failed_ret_out = r;
+                    *failed_calls_out = pr.calls;
+                    break;
+                }
+            }
+            if (*failed_at_out == -2) {
+                struct AvmShimFailPrinter last = {
+                    .base = { .print = avm_shim_fail_printer },
+                    .calls = 0,
+                    .fail_at = total,
+                    .buf = (char *) out,
+                    .cap = out_cap,
+                    .pos = 0,
+                };
+                int r = term_funprint(&last.base, t, glb);
+                if (r != base_ret || last.calls != total || last.pos != *out_len) {
+                    *failed_at_out = total;
+                    *failed_ret_out = r;
+                    *failed_calls_out = last.calls;
+                }
+            }
+        }
     }
     memory_destroy_heap(&heap, glb);
     globalcontext_destroy(glb);
