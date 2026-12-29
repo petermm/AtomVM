@@ -6,7 +6,7 @@ use atomvm_ephyra::{
     FLOAT_FORMAT_SHORT,
 };
 
-const FORMAT_BUF_LEN: usize = 512;
+const FORMAT_BUF_LEN: usize = 1024;
 const DOUBLE_WRITE_BUF_LEN: usize = 256;
 
 fn trim_compact(reference: &str) -> String {
@@ -214,6 +214,11 @@ fn double_write_to_ascii_buf_matches_reference(case: FloatFormatCase) {
         );
         let len = len as usize;
         assert_eq!(out[len], 0);
+        assert!(
+            out[len + 1..].iter().all(|&b| b == 0xAA),
+            "short output overwrote sentinel past NUL for bits={:#018x}",
+            case.bits
+        );
         let actual = std::str::from_utf8(&out[..len]).unwrap();
         let shortest = reference_short_shortest(value);
         let fallback = reference_short_fallback(value);
@@ -245,6 +250,11 @@ fn double_write_to_ascii_buf_matches_reference(case: FloatFormatCase) {
             len, -1,
             "expected truncation for value={value:?} format={} precision={}",
             case.format, case.precision
+        );
+        // snprintf writes up to DOUBLE_WRITE_BUF_LEN bytes (including NUL) and must never overrun.
+        assert!(
+            out[DOUBLE_WRITE_BUF_LEN..].iter().all(|&b| b == 0xAA),
+            "truncated output overwrote sentinel past buffer for value={value:?}"
         );
         return;
     }
@@ -500,16 +510,16 @@ fn unlocalized_float_validation_and_parse(case: BareFloatCase) {
 
 #[test]
 fn unlocalized_float_edge_cases() {
-    let valid = [
-        b"1.0".as_slice(),
-        b"-1.0",
-        b"+1.0",
-        b"0.0",
-        b"-0.0",
-        b"1.5e10",
-        b"1.5E-10",
-        b"000.000",
-        b"-000.001",
+    let valid: [(&[u8], f64); 9] = [
+        (b"1.0", 1.0),
+        (b"-1.0", -1.0),
+        (b"+1.0", 1.0),
+        (b"0.0", 0.0),
+        (b"-0.0", -0.0),
+        (b"1.5e10", 1.5e10),
+        (b"1.5E-10", 1.5e-10),
+        (b"000.000", 0.0),
+        (b"-000.001", -0.001),
     ];
     let invalid = [
         b"".as_slice(),
@@ -530,8 +540,9 @@ fn unlocalized_float_edge_cases() {
         b"inf",
         b"nan",
     ];
-    for bytes in valid {
-        let mut value = 0.0f64;
+    let sentinel = f64::from_bits(0x7FF8_0000_DEAD_BEEFu64);
+    for (bytes, expected) in valid {
+        let mut value = sentinel;
         assert_eq!(
             unsafe {
                 ffi::avm_shim_unlocalized_validate_bare_float_format(bytes.as_ptr(), bytes.len())
@@ -544,6 +555,11 @@ fn unlocalized_float_edge_cases() {
             0,
             "parse {bytes:?}"
         );
+        assert_eq!(
+            value.to_bits(),
+            expected.to_bits(),
+            "value mismatch for {bytes:?}"
+        );
     }
     for bytes in invalid {
         assert_eq!(
@@ -553,19 +569,42 @@ fn unlocalized_float_edge_cases() {
             false,
             "invalid {bytes:?}"
         );
-        let mut value = 0.0f64;
+        let mut value = sentinel;
         assert_eq!(
             unsafe { ffi::avm_shim_unlocalized_strtod(bytes.as_ptr(), bytes.len(), &mut value) },
             -1,
             "reject {bytes:?}"
         );
+        assert_eq!(
+            value.to_bits(),
+            sentinel.to_bits(),
+            "rejected input mutated value for {bytes:?}"
+        );
     }
-    let too_long = vec![b'0'; 256];
-    let mut value = 0.0f64;
+    // Exercise PARSE_FLOAT_BUF_SIZE boundary with syntactically valid floats.
+    let mut exact_255 = b"0.".to_vec();
+    exact_255.resize(255, b'0');
+    assert!(unsafe {
+        ffi::avm_shim_unlocalized_validate_bare_float_format(exact_255.as_ptr(), exact_255.len())
+    });
+    let mut value = sentinel;
+    assert_eq!(
+        unsafe { ffi::avm_shim_unlocalized_strtod(exact_255.as_ptr(), exact_255.len(), &mut value) },
+        0
+    );
+    assert_eq!(value.to_bits(), 0.0f64.to_bits());
+
+    let mut too_long = b"0.".to_vec();
+    too_long.resize(256, b'0');
+    assert!(unsafe {
+        ffi::avm_shim_unlocalized_validate_bare_float_format(too_long.as_ptr(), too_long.len())
+    });
+    let mut value = sentinel;
     assert_eq!(
         unsafe { ffi::avm_shim_unlocalized_strtod(too_long.as_ptr(), too_long.len(), &mut value) },
         -1
     );
+    assert_eq!(value.to_bits(), sentinel.to_bits());
 }
 
 #[test]
@@ -574,4 +613,109 @@ fn double_write_short_integer_and_small_branch_values() {
     assert_eq!(format_short(150.0), "150.0");
     assert_eq!(format_short(1.0), "1.0");
     assert_eq!(format_short(-150.0), "-150.0");
+}
+
+#[test]
+fn double_write_truncates_scientific_and_decimals_compact() {
+    for (value, fmt, precision) in [
+        (1.5f64, FLOAT_FORMAT_SCIENTIFIC as i32, 260),
+        (1.5f64, FLOAT_FORMAT_DECIMALS_COMPACT as i32, 260),
+        (f64::MAX, FLOAT_FORMAT_DECIMALS_COMPACT as i32, 10),
+    ] {
+        let mut out = vec![0xA5u8; FORMAT_BUF_LEN];
+        let len = unsafe {
+            ffi::avm_shim_double_write_to_ascii_buf(value, fmt, precision, out.as_mut_ptr(), out.len())
+        };
+        assert_eq!(len, -1, "expected truncation for value={value:?} fmt={fmt} precision={precision}");
+        assert!(
+            out[DOUBLE_WRITE_BUF_LEN..].iter().all(|&b| b == 0xA5),
+            "truncated output overwrote sentinel past buffer"
+        );
+    }
+}
+
+#[test]
+fn unlocalized_strtod_overflow_subnormals_and_comma_locale() {
+    let sentinel = f64::from_bits(0x7FF8_0000_DEAD_BEEFu64);
+    for overflow in [b"1.0e309".as_slice(), b"-1.0e309"] {
+        let mut value = sentinel;
+        assert_eq!(
+            unsafe { ffi::avm_shim_unlocalized_strtod(overflow.as_ptr(), overflow.len(), &mut value) },
+            -1,
+            "overflow {overflow:?}"
+        );
+        assert_eq!(value.to_bits(), sentinel.to_bits());
+    }
+    for sub in [b"5.0e-324".as_slice(), b"-5.0e-324", b"-1.0e-324"] {
+        let expected: f64 = std::str::from_utf8(sub).unwrap().parse().unwrap();
+        let mut value = sentinel;
+        assert_eq!(
+            unsafe { ffi::avm_shim_unlocalized_strtod(sub.as_ptr(), sub.len(), &mut value) },
+            0,
+            "subnormal {sub:?}"
+        );
+        assert_eq!(value.to_bits(), expected.to_bits(), "subnormal {sub:?}");
+    }
+
+    struct LocaleGuard {
+        saved: std::ffi::CString,
+    }
+    impl Drop for LocaleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::setlocale(libc::LC_NUMERIC, self.saved.as_ptr());
+            }
+        }
+    }
+    let saved_ptr = unsafe { libc::setlocale(libc::LC_NUMERIC, std::ptr::null()) };
+    assert!(!saved_ptr.is_null());
+    let _guard = LocaleGuard {
+        saved: unsafe { std::ffi::CStr::from_ptr(saved_ptr) }.to_owned(),
+    };
+    let mut found_comma = false;
+    for candidate in [
+        b"de_DE.UTF-8\0".as_slice(),
+        b"fr_FR.UTF-8\0",
+        b"it_IT.UTF-8\0",
+        b"es_ES.UTF-8\0",
+        b"pt_PT.UTF-8\0",
+    ] {
+        let res = unsafe { libc::setlocale(libc::LC_NUMERIC, candidate.as_ptr().cast()) };
+        if !res.is_null() {
+            let lc = unsafe { *libc::localeconv() };
+            if !lc.decimal_point.is_null()
+                && unsafe { *lc.decimal_point } == b',' as libc::c_char
+            {
+                found_comma = true;
+                break;
+            }
+        }
+    }
+    assert!(found_comma, "no comma-decimal locale available");
+
+    let mut value = sentinel;
+    assert_eq!(
+        unsafe { ffi::avm_shim_unlocalized_strtod(b"1.5".as_ptr(), 3, &mut value) },
+        0
+    );
+    assert_eq!(value.to_bits(), 1.5f64.to_bits());
+    let mut value = sentinel;
+    assert_eq!(
+        unsafe { ffi::avm_shim_unlocalized_strtod(b"1,5".as_ptr(), 3, &mut value) },
+        -1
+    );
+    assert_eq!(value.to_bits(), sentinel.to_bits());
+
+    let mut buf = vec![0u8; FORMAT_BUF_LEN];
+    let len = unsafe {
+        ffi::avm_shim_double_write_to_ascii_buf(
+            1.5,
+            FLOAT_FORMAT_DECIMALS as i32,
+            2,
+            buf.as_mut_ptr(),
+            buf.len(),
+        )
+    };
+    assert_eq!(len, 4);
+    assert_eq!(&buf[..4], b"1.50");
 }

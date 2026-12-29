@@ -17158,6 +17158,162 @@ int32_t avm_shim_bitstring_slice_oom_sweep(void)
     return block_count == 0 ? 0 : 40;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 4A-2 shims: bitstring_insert_float, slice sharing, get_tail.
+// ---------------------------------------------------------------------------
+
+bool avm_shim_bitstring_insert_float_term(int32_t size_bits, const uint8_t *initial,
+    size_t binary_size, size_t offset, uint8_t val_kind, uint64_t raw_val,
+    const uint32_t *digits, size_t digits_len, int32_t sign, int32_t flags, uint8_t *out)
+{
+    struct AvmShimStackHeap sh;
+    term bin = avm_shim_make_binary(initial, binary_size, &sh);
+    if (term_is_invalid_term(bin)) {
+        avm_shim_stack_heap_destroy(&sh);
+        return false;
+    }
+    term val = term_invalid_term();
+    if (val_kind == 0) {
+        double d;
+        memcpy(&d, &raw_val, sizeof(d));
+        val = term_from_float((avm_float_t) d, &sh.heap);
+    } else if (val_kind == 1) {
+        val = term_make_maybe_boxed_int64((int64_t) raw_val, &sh.heap);
+    } else if (val_kind == 2) {
+        if (IS_NULL_PTR(digits) || digits_len == 0 || digits_len > INTN_MAX_IN_LEN) {
+            avm_shim_stack_heap_destroy(&sh);
+            return false;
+        }
+        size_t data_size = 0;
+        size_t rounded_len = 0;
+        term_bigint_size_requirements(digits_len, &data_size, &rounded_len);
+        val = term_create_uninitialized_bigint(data_size, (term_integer_sign_t) sign, &sh.heap);
+        term_initialize_bigint(val, digits, digits_len, rounded_len);
+    } else {
+        val = OK_ATOM;
+    }
+    bool ok = bitstring_insert_float(bin, offset, val, (size_t) size_bits, (enum BitstringFlags) flags);
+    if (binary_size != 0) {
+        memcpy(out, term_binary_data(bin), binary_size);
+    }
+    avm_shim_stack_heap_destroy(&sh);
+    return ok;
+}
+
+bool avm_shim_bitstring_slice_shared_check(const uint8_t *src, size_t src_len,
+    size_t src_bit_len, size_t offset, size_t len_bits, bool force_refc, bool *shared_out,
+    uint8_t *out, size_t out_cap, size_t *out_size, size_t *out_bit_size)
+{
+    if (src_bit_len > src_len * 8 || IS_NULL_PTR(shared_out) || IS_NULL_PTR(out_size)
+        || IS_NULL_PTR(out_bit_size)) {
+        return false;
+    }
+    struct AvmShimStackHeap src_sh;
+    src_sh.glb = globalcontext_new();
+    if (IS_NULL_PTR(src_sh.glb)) {
+        return false;
+    }
+    memory_init_heap_root_fragment(
+        &src_sh.heap, (HeapFragment *) &src_sh, AVM_SHIM_STACK_HEAP_TERMS);
+    term base;
+    if (force_refc) {
+        base = term_alloc_refc_binary(src_len, false, &src_sh.heap, src_sh.glb);
+        if (!term_is_invalid_term(base) && src_len > 0) {
+            memcpy((void *) term_binary_data(base), src, src_len);
+        }
+    } else {
+        base = term_from_literal_binary(src, src_len, &src_sh.heap, src_sh.glb);
+    }
+    if (term_is_invalid_term(base)) {
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    term bs_bin = base;
+    if (src_bit_len != src_len * 8) {
+        bs_bin = term_alloc_sub_binary_bits(
+            base, 0, src_bit_len / 8, (uint8_t) (src_bit_len % 8), &src_sh.heap);
+    }
+    size_t heap_words = bitstring_slice_heap_size(bs_bin, offset, len_bits);
+    if (heap_words > AVM_SHIM_STACK_HEAP_TERMS) {
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    struct AvmShimStackHeap dst_sh;
+    dst_sh.glb = src_sh.glb;
+    memory_init_heap_root_fragment(&dst_sh.heap, (HeapFragment *) &dst_sh, heap_words);
+    term result = bitstring_slice(bs_bin, offset, len_bits, &dst_sh.heap, dst_sh.glb);
+    if (term_is_invalid_term(result) || dst_sh.heap.heap_ptr > dst_sh.heap.heap_end) {
+        avm_shim_stack_heap_sweep(&dst_sh);
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    *shared_out = term_is_sub_binary(result) && term_get_sub_binary_ref(result) == base;
+    size_t bit_size = term_bit_size(result);
+    size_t byte_size = (bit_size + 7) / 8;
+    if (byte_size > out_cap) {
+        avm_shim_stack_heap_sweep(&dst_sh);
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    if (byte_size != 0) {
+        memcpy(out, term_binary_data(result), byte_size);
+    }
+    *out_size = byte_size;
+    *out_bit_size = bit_size;
+    avm_shim_stack_heap_sweep(&dst_sh);
+    avm_shim_stack_heap_destroy(&src_sh);
+    return true;
+}
+
+bool avm_shim_bitstring_get_tail(const uint8_t *src, size_t src_len, size_t src_bit_len,
+    size_t offset, uint8_t *out, size_t out_cap, size_t *out_size, size_t *out_bit_size)
+{
+    if (src_bit_len > src_len * 8 || offset > src_bit_len || IS_NULL_PTR(out_size)
+        || IS_NULL_PTR(out_bit_size)) {
+        return false;
+    }
+    struct AvmShimStackHeap src_sh;
+    term base = avm_shim_make_binary(src, src_len, &src_sh);
+    if (term_is_invalid_term(base)) {
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    term bs_bin = base;
+    if (src_bit_len != src_len * 8) {
+        bs_bin = term_alloc_sub_binary_bits(
+            base, 0, src_bit_len / 8, (uint8_t) (src_bit_len % 8), &src_sh.heap);
+    }
+    size_t heap_words = bitstring_get_tail_heap_size(bs_bin, offset);
+    if (heap_words > AVM_SHIM_STACK_HEAP_TERMS) {
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    struct AvmShimStackHeap dst_sh;
+    dst_sh.glb = src_sh.glb;
+    memory_init_heap_root_fragment(&dst_sh.heap, (HeapFragment *) &dst_sh, heap_words);
+    term result = bitstring_get_tail(bs_bin, offset, &dst_sh.heap, dst_sh.glb);
+    if (term_is_invalid_term(result) || dst_sh.heap.heap_ptr > dst_sh.heap.heap_end) {
+        avm_shim_stack_heap_sweep(&dst_sh);
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    size_t bit_size = term_bit_size(result);
+    size_t byte_size = (bit_size + 7) / 8;
+    if (byte_size > out_cap) {
+        avm_shim_stack_heap_sweep(&dst_sh);
+        avm_shim_stack_heap_destroy(&src_sh);
+        return false;
+    }
+    if (byte_size != 0) {
+        memcpy(out, term_binary_data(result), byte_size);
+    }
+    *out_size = byte_size;
+    *out_bit_size = bit_size;
+    avm_shim_stack_heap_sweep(&dst_sh);
+    avm_shim_stack_heap_destroy(&src_sh);
+    return true;
+}
+
 bool avm_shim_memory_fragments_and_overflow_run(void)
 {
     Heap dummy;

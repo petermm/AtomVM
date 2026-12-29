@@ -135,6 +135,42 @@ pub mod ffi {
             bs_flags: i32,
             out: *mut u8,
         ) -> bool;
+        pub fn avm_shim_bitstring_insert_float_term(
+            size_bits: i32,
+            initial: *const u8,
+            binary_size: usize,
+            offset: usize,
+            val_kind: u8,
+            raw_val: u64,
+            digits: *const u32,
+            digits_len: usize,
+            sign: i32,
+            flags: i32,
+            out: *mut u8,
+        ) -> bool;
+        pub fn avm_shim_bitstring_slice_shared_check(
+            src: *const u8,
+            src_len: usize,
+            src_bit_len: usize,
+            offset: usize,
+            len_bits: usize,
+            force_refc: bool,
+            shared_out: *mut bool,
+            out: *mut u8,
+            out_cap: usize,
+            out_size: *mut usize,
+            out_bit_size: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_bitstring_get_tail(
+            src: *const u8,
+            src_len: usize,
+            src_bit_len: usize,
+            offset: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_size: *mut usize,
+            out_bit_size: *mut usize,
+        ) -> bool;
         pub fn avm_shim_bitstring_flags_to_intn_opts(bs_flags: i32) -> i32;
         pub fn avm_shim_bitstring_insert_bigint(
             initial: *const u8,
@@ -1412,7 +1448,7 @@ impl SliceCase {
 #[ephyra::generator]
 pub fn slice_case_support(case: &SliceCase) -> bool {
     case.bytes.len() == bits_to_bytes(case.bit_len)
-        && case.bytes.len() <= 32
+        && case.bytes.len() <= 128
         && case.offset <= case.bit_len
         && case.len_bits <= case.bit_len - case.offset
 }
@@ -1470,11 +1506,12 @@ fn shrink_slice_case(case: &SliceCase) -> Vec<SliceCase> {
 #[ephyra::generator(slice_case_support, metrics = slice_case_metrics)]
 pub fn slice_cases() -> impl Gen<Value = SliceCase> {
     (|g: &mut Source| {
-        let capacity = match g.index(4) {
+        let capacity = match g.index(5) {
             0 => 0,
             1 => g.int(0usize..=4),
             2 => g.int(0usize..=32),
-            _ => *g.pick(&[0usize, 1, 2, 15, 16, 17, 31, 32]),
+            3 => g.int(64usize..=128),
+            _ => *g.pick(&[0usize, 1, 2, 15, 16, 17, 31, 32, 63, 64, 65, 80, 128]),
         };
         let max_bits = capacity * 8;
         let bit_len = match g.index(4) {
@@ -21401,7 +21438,7 @@ impl FloatFormatCase {
 pub fn float_format_case_support(case: &FloatFormatCase) -> bool {
     f64::from_bits(case.bits).is_finite()
         && case.format <= FLOAT_FORMAT_DECIMALS_COMPACT
-        && (0..=30).contains(&case.precision)
+        && (0..=300).contains(&case.precision)
 }
 
 pub fn float_format_case_metrics(case: &FloatFormatCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -21466,10 +21503,11 @@ pub fn float_format_cases() -> impl Gen<Value = FloatFormatCase> {
             3 => FLOAT_FORMAT_DECIMALS_COMPACT,
             _ => g.int(0u32..=3),
         };
-        let precision = match g.index(4) {
-            0 => *g.pick(&[0i32, 1, 2, 6, 15, 17, 20, 30]),
+        let precision = match g.index(5) {
+            0 => *g.pick(&[0i32, 1, 2, 6, 15, 17, 20, 30, 240, 250, 255, 256, 300]),
             1 => g.int(0i32..=17),
             2 => g.int(0i32..=30),
+            3 => g.int(240i32..=300),
             _ => g.int(0i32..=2),
         };
         FloatFormatCase {

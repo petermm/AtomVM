@@ -981,7 +981,7 @@ fn bitstring_slice_matches_reference_case(case: SliceCase) {
             expected[i / 8] |= 1u8 << (7 - (i % 8));
         }
     }
-    let mut out = vec![0xAAu8; 40];
+    let mut out = vec![0xAAu8; 136];
     let mut out_size = usize::MAX;
     let mut out_bit_size = usize::MAX;
     let ok = unsafe {
@@ -1823,4 +1823,269 @@ fn bitstring_edge_float_and_bigint_paths() {
 #[test]
 fn bitstring_slice_refc_oom_sweep() {
     assert_eq!(unsafe { ffi::avm_shim_bitstring_slice_oom_sweep() }, 0);
+}
+
+fn reference_f64_to_f16(value: f64) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    if (bits & 0x7FFF_FFFF_FFFF_FFFF) == 0 {
+        return sign;
+    }
+    let exp = ((bits >> 52) & 0x7FF) as i32 - 1023;
+    let sig = (bits & ((1u64 << 52) - 1)) | (1u64 << 52);
+    let round_shift = |v: u64, shift: u32| -> u64 {
+        let q = v >> shift;
+        let half = 1u64 << (shift - 1);
+        let rem = v & ((1u64 << shift) - 1);
+        if rem > half || (rem == half && (q & 1) == 1) {
+            q + 1
+        } else {
+            q
+        }
+    };
+    if exp > 15 {
+        sign | 0x7C00
+    } else if exp < -25 {
+        sign
+    } else if exp < -14 {
+        let denorm = round_shift(sig, (28 - exp) as u32) as u16;
+        sign | denorm
+    } else {
+        let f16_exp = (exp + 15) as u16;
+        let rounded = round_shift(sig, 42);
+        let mant = (rounded & 0x3FF) as u16;
+        let next_exp = if rounded > 0x7FF { f16_exp + 1 } else { f16_exp };
+        if next_exp > 30 {
+            sign | 0x7C00
+        } else {
+            sign | (next_exp << 10) | mant
+        }
+    }
+}
+
+#[ephyra::test(gen = float_field_insert_cases())]
+fn bitstring_insert_f16_general_matches_reference(case: FloatFieldInsertCase) {
+    let value = f64::from_bits(case.bits);
+    let f16_bits = reference_f64_to_f16(value) as u64;
+    let len = case.initial.len().max(bits_to_bytes(case.offset + 16));
+    let mut initial = case.initial.clone();
+    initial.resize(len, 0x5A);
+    let expected = reference_write_integer(&initial, case.offset, f16_bits as i64, 16, case.flags);
+    let mut out = guarded(&initial);
+    let ok = unsafe {
+        ffi::avm_shim_bitstring_insert_float(
+            16,
+            initial.as_ptr(),
+            initial.len(),
+            case.offset,
+            value,
+            case.flags as i32,
+            out.as_mut_ptr().add(PAD),
+        )
+    };
+    assert!(ok, "bits={:#018x} offset={} flags={}", case.bits, case.offset, case.flags);
+    assert_eq!(out, guarded(&expected), "bits={:#018x} offset={} flags={}", case.bits, case.offset, case.flags);
+}
+
+#[test]
+fn bitstring_f16_rounding_boundaries() {
+    let cases: &[(f64, u16)] = &[
+        (65504.0, 0x7BFF),
+        (65519.999, 0x7BFF),
+        (65520.0, 0x7C00),
+        (-65520.0, 0xFC00),
+        (2f64.powi(-25), 0x0000),
+        (f64::from_bits(2f64.powi(-25).to_bits() + 1), 0x0001),
+        (3.0 * 2f64.powi(-25), 0x0002),
+        (2f64.powi(-14) - 2f64.powi(-25), 0x0400),
+        (1.0 + 2f64.powi(-11), 0x3C00),
+        (1.0 + 2f64.powi(-11) + 2f64.powi(-52), 0x3C01),
+        (0.0, 0x0000),
+        (-0.0, 0x8000),
+    ];
+    for &(value, expected) in cases {
+        assert_eq!(reference_f64_to_f16(value), expected, "oracle value={value:?}");
+        let init = [0u8; 2];
+        let mut out = [0xA5u8; 2];
+        assert!(unsafe {
+            ffi::avm_shim_bitstring_insert_float(16, init.as_ptr(), 2, 0, value, BIG_ENDIAN as i32, out.as_mut_ptr())
+        });
+        assert_eq!(out, expected.to_be_bytes(), "value={value:?}");
+    }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::intn_value_cases())]
+fn bitstring_insert_float_term_integers_match_reference(case: atomvm_ephyra::IntnValueCase) {
+    let mut vals = vec![case.value];
+    if case.value == 0 {
+        vals.extend([
+            (1i64 << 53) + 1,
+            (1i64 << 54) + 1,
+            ((1i64 << 24) + 1) << 30 | 1,
+            -((1i64 << 53) + 1),
+            -((1i64 << 54) + 1),
+            (1i64 << 59) - 1,
+            -(1i64 << 59),
+        ]);
+    }
+    for v in vals {
+        for width in [16i32, 32, 64] {
+            for flags in [BIG_ENDIAN, LITTLE_ENDIAN, NATIVE_ENDIAN] {
+                let bits = match width {
+                    16 => reference_f64_to_f16(v as f64) as u64,
+                    32 => (v as f32).to_bits() as u64,
+                    64 => (v as f64).to_bits(),
+                    _ => unreachable!(),
+                };
+                let init = [0x5Au8; 10];
+                let expected = reference_write_integer(&init, 3, bits as i64, width as usize, flags);
+                let mut out = [0xA5u8; 10];
+                assert!(unsafe {
+                    ffi::avm_shim_bitstring_insert_float_term(
+                        width,
+                        init.as_ptr(),
+                        init.len(),
+                        3,
+                        1,
+                        v as u64,
+                        std::ptr::null(),
+                        0,
+                        0,
+                        flags as i32,
+                        out.as_mut_ptr(),
+                    )
+                });
+                assert_eq!(out, expected.as_slice(), "v={v} width={width} flags={flags}");
+            }
+        }
+    }
+    // Non-numeric term and invalid width must fail without mutating destination.
+    let init = [0x5Au8; 8];
+    let mut out = [0xA5u8; 8];
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_float_term(
+            32, init.as_ptr(), init.len(), 0, 3, 0, std::ptr::null(), 0, 0, 0, out.as_mut_ptr()
+        )
+    });
+    assert_eq!(out, init);
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_float_term(
+            8, init.as_ptr(), init.len(), 0, 1, 42, std::ptr::null(), 0, 0, 0, out.as_mut_ptr()
+        )
+    });
+    assert_eq!(out, init);
+}
+
+#[ephyra::test(gen = slice_cases())]
+fn bitstring_get_tail_matches_reference(case: SliceCase) {
+    let rem = case.bit_len - case.offset;
+    let mut expected = vec![0u8; bits_to_bytes(rem)];
+    for i in 0..rem {
+        let src_bit = case.offset + i;
+        if case.bytes[src_bit / 8] & (1u8 << (7 - (src_bit % 8))) != 0 {
+            expected[i / 8] |= 1u8 << (7 - (i % 8));
+        }
+    }
+    let mut out = vec![0xAAu8; 136];
+    let mut out_size = usize::MAX;
+    let mut out_bit_size = usize::MAX;
+    assert!(unsafe {
+        ffi::avm_shim_bitstring_get_tail(
+            case.bytes.as_ptr(),
+            case.bytes.len(),
+            case.bit_len,
+            case.offset,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_size,
+            &mut out_bit_size,
+        )
+    });
+    assert_eq!(out_bit_size, rem);
+    assert_eq!(out_size, expected.len());
+    let mut actual = out[..out_size].to_vec();
+    let trailing = rem % 8;
+    if trailing != 0 {
+        let mask = 0xFFu8 << (8 - trailing);
+        *actual.last_mut().unwrap() &= mask;
+        *expected.last_mut().unwrap() &= mask;
+    }
+    assert_eq!(actual, expected);
+    assert!(out[out_size..].iter().all(|&b| b == 0xAA));
+}
+
+#[test]
+fn bitstring_slice_can_share_and_insert_capacity_failures() {
+    let src: Vec<u8> = (0..80u8).collect();
+    let mut out = vec![0u8; 128];
+    let (mut out_size, mut out_bit_size) = (0usize, 0usize);
+    let mut shared = false;
+    // Refc source, byte-aligned offset, len_bits/8 >= SUB_BINARY_MIN (16) with trailing bits -> shared.
+    assert!(unsafe {
+        ffi::avm_shim_bitstring_slice_shared_check(
+            src.as_ptr(), src.len(), src.len() * 8, 8, 20 * 8 + 5, true, &mut shared,
+            out.as_mut_ptr(), out.len(), &mut out_size, &mut out_bit_size,
+        )
+    });
+    assert!(shared, "expected aligned refc sub-binary slice to share");
+    assert_eq!(out_bit_size, 20 * 8 + 5);
+
+    // Unaligned offset -> cannot share.
+    assert!(unsafe {
+        ffi::avm_shim_bitstring_slice_shared_check(
+            src.as_ptr(), src.len(), src.len() * 8, 9, 20 * 8 + 5, true, &mut shared,
+            out.as_mut_ptr(), out.len(), &mut out_size, &mut out_bit_size,
+        )
+    });
+    assert!(!shared, "unaligned slice must not share");
+
+    // Too small (< SUB_BINARY_MIN) -> cannot share.
+    assert!(unsafe {
+        ffi::avm_shim_bitstring_slice_shared_check(
+            src.as_ptr(), src.len(), src.len() * 8, 8, 4 * 8 + 3, true, &mut shared,
+            out.as_mut_ptr(), out.len(), &mut out_size, &mut out_bit_size,
+        )
+    });
+    assert!(!shared, "short slice must not share");
+
+    // Capacity failures on integer, bigint, and float inserts leave destination intact.
+    let small = [0x5Au8; 1];
+    let mut dst = [0xA5u8; 4];
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_integer(small.as_ptr(), 1, 0, 0x1234, 16, 0, dst.as_mut_ptr())
+    });
+    assert_eq!(dst[0], 0x5A);
+    let digits = [1u32, 0u32];
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_bigint(
+            small.as_ptr(), 1, 0, digits.as_ptr(), digits.len(), atomvm_ephyra::INTN_POSITIVE, 16, 0, dst.as_mut_ptr(),
+        )
+    });
+    assert_eq!(dst[0], 0x5A);
+    for width in [16, 32, 64] {
+        dst[0] = 0xA5;
+        assert!(!unsafe {
+            ffi::avm_shim_bitstring_insert_float(width, small.as_ptr(), 1, 0, 1.0, 0, dst.as_mut_ptr())
+        }, "width={width} should fail capacity check");
+        assert_eq!(dst[0], 0x5A, "width={width} modified destination on failure");
+    }
+
+    // Invalid codepoint (surrogate) failures on UTF inserts leave a 4-byte destination intact.
+    let utf_buf = [0x5Au8; 4];
+    let mut utf_dst = [0xA5u8; 4];
+    let mut utf_size = 99usize;
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_utf8(utf_buf.as_ptr(), 4, 0, 0xD800, &mut utf_size, utf_dst.as_mut_ptr())
+    });
+    assert_eq!(utf_dst, utf_buf);
+    utf_dst = [0xA5u8; 4];
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_utf16(utf_buf.as_ptr(), 4, 0, 0xD800, 0, &mut utf_size, utf_dst.as_mut_ptr())
+    });
+    assert_eq!(utf_dst, utf_buf);
+    utf_dst = [0xA5u8; 4];
+    assert!(!unsafe {
+        ffi::avm_shim_bitstring_insert_utf32(utf_buf.as_ptr(), 4, 0, 0xD800, 0, utf_dst.as_mut_ptr())
+    });
+    assert_eq!(utf_dst, utf_buf);
 }
