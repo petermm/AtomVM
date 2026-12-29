@@ -32,9 +32,33 @@ enum EtsResult {
 fn normalize_external(term: CompareTerm) -> CompareTerm {
     match term {
         CompareTerm::Tuple(items) if items.first() == Some(&atom("ext_pid")) => {
+            assert_eq!(
+                items,
+                vec![
+                    atom("ext_pid"),
+                    atom("ephyra@nohost"),
+                    CompareTerm::Int(77),
+                    CompareTerm::Int(1),
+                    CompareTerm::Int(7),
+                ],
+                "unexpected ext_pid payload"
+            );
             CompareTerm::ExternalPid
         }
         CompareTerm::Tuple(items) if items.first() == Some(&atom("ext_ref")) => {
+            assert_eq!(
+                items,
+                vec![
+                    atom("ext_ref"),
+                    atom("ephyra@nohost"),
+                    CompareTerm::Int(7),
+                    CompareTerm::Int(3),
+                    CompareTerm::Int(1),
+                    CompareTerm::Int(2),
+                    CompareTerm::Int(3),
+                ],
+                "unexpected ext_ref payload"
+            );
             CompareTerm::ExternalRef
         }
         CompareTerm::Tuple(items) => {

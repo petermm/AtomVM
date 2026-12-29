@@ -40,9 +40,11 @@ fn reference_format(value: f64, format: u32, precision: i32) -> String {
 #[test]
 fn reference_format_handles_output_longer_than_float_buffer() {
     let reference = reference_format(f64::MAX, FLOAT_FORMAT_DECIMALS, 30);
+    let expected = format!("{:.30}", f64::MAX);
+    assert_eq!(reference, expected);
+    assert_eq!(reference.len(), 340);
     assert!(reference.len() >= DOUBLE_WRITE_BUF_LEN);
-    assert!(reference.starts_with("17976931348623157"));
-    let mut out = [0u8; FORMAT_BUF_LEN];
+    let mut out = [0xA5u8; FORMAT_BUF_LEN];
     let len = unsafe {
         ffi::avm_shim_double_write_to_ascii_buf(
             f64::MAX,
@@ -53,6 +55,140 @@ fn reference_format_handles_output_longer_than_float_buffer() {
         )
     };
     assert_eq!(len, -1);
+    assert!(
+        out.iter().all(|&b| b == 0xA5),
+        "failed format must not touch destination buffer"
+    );
+}
+
+fn fixup_g_format_model(raw: &str) -> String {
+    let mut s = raw.to_string();
+    if let Some(e_pos) = s.find(['e', 'E']) {
+        s.replace_range(e_pos..e_pos + 1, "e");
+        let mut e_pos = e_pos;
+        if !s[..e_pos].contains('.') {
+            s.insert_str(e_pos, ".0");
+            e_pos += 2;
+        }
+        if s.as_bytes().get(e_pos + 1) == Some(&b'+') {
+            s.remove(e_pos + 1);
+        }
+        let exp_start = if s.as_bytes().get(e_pos + 1) == Some(&b'-') {
+            e_pos + 2
+        } else {
+            e_pos + 1
+        };
+        let bytes = s.as_bytes();
+        let mut first_nz = exp_start;
+        while first_nz + 1 < bytes.len() && bytes[first_nz] == b'0' {
+            first_nz += 1;
+        }
+        if first_nz > exp_start {
+            s.replace_range(exp_start..first_nz, "");
+        }
+    } else if !s.contains('.') {
+        s.push_str(".0");
+    }
+    s
+}
+
+fn reference_short_shortest(value: f64) -> String {
+    const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+    let neg = value.is_sign_negative();
+    let v = value.abs();
+    if v == 0.0 {
+        return if neg { "-0.0" } else { "0.0" }.to_string();
+    }
+    let raw = format!("{v}");
+    let (mantissa, raw_exp) = match raw.find('e') {
+        Some(pos) => (&raw[..pos], raw[pos + 1..].parse::<i32>().unwrap()),
+        None => (raw.as_str(), 0),
+    };
+    let mut digits = String::new();
+    let mut frac_len = 0i32;
+    let mut seen_dot = false;
+    for ch in mantissa.chars() {
+        if ch == '.' {
+            seen_dot = true;
+        } else {
+            digits.push(ch);
+            if seen_dot {
+                frac_len += 1;
+            }
+        }
+    }
+    let mut d_exp = raw_exp - frac_len;
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
+        d_exp += 1;
+    }
+    while digits.len() > 1 && digits.starts_with('0') {
+        digits.remove(0);
+    }
+    let len = digits.len() as i32;
+    let force_scientific = v >= TWO_POW_53;
+    let mut out = if neg { String::from("-") } else { String::new() };
+    if d_exp < 0 && (len + d_exp) > 0 && !force_scientific {
+        let split = (len + d_exp) as usize;
+        out.push_str(&digits[..split]);
+        out.push('.');
+        out.push_str(&digits[split..]);
+    } else if d_exp < 0 && (len + d_exp) >= -3 && !force_scientific {
+        let lz = (-(len + d_exp)) as usize;
+        out.push_str("0.");
+        for _ in 0..lz {
+            out.push('0');
+        }
+        out.push_str(&digits);
+    } else if d_exp < 0 || d_exp > 2 || force_scientific {
+        if digits.len() > 1 {
+            out.push_str(&digits[..1]);
+            out.push('.');
+            out.push_str(&digits[1..]);
+            d_exp += len - 1;
+        } else {
+            out.push_str(&digits);
+            out.push_str(".0");
+        }
+        out.push('e');
+        out.push_str(&d_exp.to_string());
+    } else if d_exp > 0 {
+        out.push_str(&digits);
+        for _ in 0..d_exp {
+            out.push('0');
+        }
+        out.push_str(".0");
+    } else {
+        out.push_str(&digits);
+        out.push_str(".0");
+    }
+    out
+}
+
+fn reference_short_fallback(value: f64) -> String {
+    const TWO_POW_53: f64 = 9_007_199_254_740_992.0;
+    let neg = value.is_sign_negative();
+    let v = value.abs();
+    if v == 0.0 {
+        return if neg { "-0.0" } else { "0.0" }.to_string();
+    }
+    let raw = if v >= TWO_POW_53 {
+        reference_format(v, FLOAT_FORMAT_SCIENTIFIC, 16)
+    } else {
+        extern "C" {
+            fn snprintf(buf: *mut u8, size: usize, fmt: *const u8, ...) -> i32;
+        }
+        let mut buf = [0u8; 64];
+        let n = unsafe { snprintf(buf.as_mut_ptr(), buf.len(), b"%.17g\0".as_ptr(), v) };
+        assert!(n > 0 && (n as usize) < buf.len());
+        String::from_utf8(buf[..n as usize].to_vec()).unwrap()
+    };
+    let fixed = fixup_g_format_model(&raw);
+    if neg {
+        format!("-{fixed}")
+    } else {
+        fixed
+    }
 }
 
 #[ephyra::test(gen = float_format_cases())]
@@ -71,9 +207,6 @@ fn double_write_to_ascii_buf_matches_reference(case: FloatFormatCase) {
     };
 
     if case.format == FLOAT_FORMAT_SHORT {
-        // Short formatting must roundtrip; exact Grisu3 fallback differences
-        // from the shortest representation are pinned in
-        // `known_grisu3_fallback_expected_failures`.
         assert!(
             len > 0,
             "short formatting failed for bits={:#018x}",
@@ -82,13 +215,12 @@ fn double_write_to_ascii_buf_matches_reference(case: FloatFormatCase) {
         let len = len as usize;
         assert_eq!(out[len], 0);
         let actual = std::str::from_utf8(&out[..len]).unwrap();
+        let shortest = reference_short_shortest(value);
+        let fallback = reference_short_fallback(value);
         assert!(
-            actual.contains('.'),
-            "short output must have a decimal point: {actual:?} value={value:?}"
-        );
-        assert!(
-            !actual.contains('E') && !actual.contains("e+"),
-            "short output exponent format: {actual:?} value={value:?}"
+            actual == shortest || actual == fallback,
+            "short output {actual:?} matched neither shortest {shortest:?} nor fallback {fallback:?} for bits={:#018x}",
+            case.bits
         );
         let parsed: f64 = actual
             .parse()
@@ -243,6 +375,8 @@ fn short_format_fixes_single_digit_exponents_and_roundtrips() {
 
     let mut buf = [0u8; FORMAT_BUF_LEN];
     let mut seed = 0x1234_5678_9abc_def0u64;
+    let mut tested = 0usize;
+    let mut fallback_hits = 0usize;
     for _ in 0..150_000 {
         seed = seed
             .wrapping_mul(6364136223846793005)
@@ -268,17 +402,26 @@ fn short_format_fixes_single_digit_exponents_and_roundtrips() {
         };
         assert!(len > 0, "short format failed for bits={bits:#018x}");
         let text = std::str::from_utf8(&buf[..len as usize]).unwrap();
-        assert!(text.contains('.'), "short output {text:?} for bits={bits:#018x}");
-        assert!(
-            !text.contains('E') && !text.contains("e+"),
-            "short exponent format {text:?} for bits={bits:#018x}"
-        );
+        let shortest = reference_short_shortest(value);
+        let fallback = reference_short_fallback(value);
+        if text != shortest {
+            assert_eq!(
+                text, fallback,
+                "short output {text:?} matched neither shortest {shortest:?} nor fallback {fallback:?} for bits={bits:#018x}"
+            );
+            fallback_hits += 1;
+        }
         assert_eq!(
             text.parse::<f64>().unwrap().to_bits(),
             bits,
             "short output {text:?} does not roundtrip bits={bits:#018x}"
         );
+        tested += 1;
     }
+    assert!(
+        fallback_hits > 0 && fallback_hits * 100 < tested,
+        "unexpected fallback ratio: {fallback_hits}/{tested}"
+    );
 }
 
 fn reference_valid_bare_float(bytes: &[u8]) -> bool {

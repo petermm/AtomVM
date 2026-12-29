@@ -150,39 +150,75 @@ fn globalcontext_new_returns_null_when_first_allocation_fails() {
 
 #[test]
 fn globalcontext_new_cleanup_paths_on_allocation_failure() {
-    // Sweep every allocation until global context creation succeeds. Some
-    // low-level hash table rehash failures are intentionally ignored, so a
-    // non-null context is expected at those indices and must also be
-    // destroyed cleanly.
-    let mut saw_failure = false;
-    let mut saw_success = false;
-    for fail_at in 1..=160 {
-        unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
-        let ptr = unsafe { ffi::avm_shim_global_new() };
-        unsafe { ffi::avm_shim_clear_malloc_fail() };
-        if ptr.is_null() {
-            saw_failure = true;
-        } else {
-            saw_success = true;
-            unsafe { ffi::avm_shim_global_destroy(ptr) };
-        }
-    }
-    assert!(saw_failure, "expected allocation failures to return null");
-    assert!(saw_success, "expected some allocations to succeed");
-}
+    // Baseline run (fail_at = 0) measures total allocations and records which
+    // allocation indices are reallocs (hash table rehashes continue gracefully
+    // when realloc fails).
+    let mut base_ok = false;
+    let mut base_trig = true;
+    let mut total_allocs = 0i32;
+    let mut reallocs = [0i32; 32];
+    let mut realloc_count = 0usize;
+    let mut base_leaked = true;
+    let mut base_atoms_ok = false;
+    let mut base_fd0_ok = false;
+    assert!(unsafe {
+        ffi::avm_shim_global_new_with_fail(
+            0,
+            &mut base_ok,
+            &mut base_trig,
+            &mut total_allocs,
+            reallocs.as_mut_ptr(),
+            reallocs.len(),
+            &mut realloc_count,
+            &mut base_leaked,
+            &mut base_atoms_ok,
+            &mut base_fd0_ok,
+        )
+    });
+    assert!(base_ok && !base_trig && !base_leaked && base_atoms_ok && base_fd0_ok);
+    assert!(total_allocs > 10, "unexpectedly few allocs: {total_allocs}");
+    let realloc_set: std::collections::HashSet<i32> =
+        reallocs[..realloc_count].iter().copied().collect();
 
-#[test]
-fn globalcontext_new_fail_at_worker() {
-    if let Ok(value) = std::env::var("EPH_FAT") {
-        let fail_at: i32 = value.parse().unwrap();
-        unsafe { ffi::avm_shim_set_malloc_fail_at(fail_at) };
-        let ptr = unsafe { ffi::avm_shim_global_new() };
-        unsafe { ffi::avm_shim_clear_malloc_fail() };
-        if ptr.is_null() {
-            println!("RESULT=NULL");
+    for fail_at in 1..=(total_allocs + 1) {
+        let mut succeeded = false;
+        let mut triggered = false;
+        let mut calls = 0i32;
+        let mut dummy_rc = 0usize;
+        let mut leaked = true;
+        let mut atoms_ok = false;
+        let mut fd0_ok = false;
+        assert!(unsafe {
+            ffi::avm_shim_global_new_with_fail(
+                fail_at,
+                &mut succeeded,
+                &mut triggered,
+                &mut calls,
+                std::ptr::null_mut(),
+                0,
+                &mut dummy_rc,
+                &mut leaked,
+                &mut atoms_ok,
+                &mut fd0_ok,
+            )
+        });
+        assert!(!leaked, "globalcontext_new leaked at fail_at={fail_at}");
+        assert!(fd0_ok, "fd 0 was closed at fail_at={fail_at}");
+        if fail_at > total_allocs {
+            assert!(succeeded && atoms_ok && !triggered, "fail_at={fail_at} total={total_allocs}");
+        } else if realloc_set.contains(&fail_at) {
+            assert!(
+                triggered,
+                "expected realloc failure to trigger at fail_at={fail_at}"
+            );
+            if succeeded {
+                assert!(atoms_ok, "atoms missing on realloc-tolerant success at fail_at={fail_at}");
+            }
         } else {
-            println!("RESULT=OK");
-            unsafe { ffi::avm_shim_global_destroy(ptr) };
+            assert!(
+                !succeeded && triggered,
+                "expected failure at fail_at={fail_at}/{total_allocs}: succeeded={succeeded} triggered={triggered}"
+            );
         }
     }
 }

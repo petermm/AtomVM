@@ -2355,132 +2355,94 @@ void avm_shim_global_destroy(void *glb)
     }
 }
 
-bool avm_shim_context_oom_cleanup(void)
+bool avm_shim_global_new_with_fail(int32_t fail_at, bool *succeeded_out, bool *malloc_triggered_out,
+    int32_t *total_allocs_out, int32_t *realloc_indices_out, size_t realloc_cap,
+    size_t *realloc_count_out, bool *leaked_out, bool *atoms_ok_out, bool *fd0_ok_out)
 {
-    GlobalContext *glb = globalcontext_new();
-    if (IS_NULL_PTR(glb)) {
+    if (IS_NULL_PTR(succeeded_out) || IS_NULL_PTR(malloc_triggered_out)
+        || IS_NULL_PTR(total_allocs_out) || IS_NULL_PTR(realloc_count_out)
+        || IS_NULL_PTR(leaked_out) || IS_NULL_PTR(atoms_ok_out) || IS_NULL_PTR(fd0_ok_out)
+        || fail_at < 0) {
         return false;
     }
-    bool ok = true;
-    bool saw_failure = false;
-    for (int fail_at = 1; fail_at <= 2; fail_at++) {
-        avm_shim_set_malloc_fail_at(fail_at);
-        Context *ctx = context_new(glb);
-        avm_shim_clear_malloc_fail();
-        if (IS_NULL_PTR(ctx)) {
-            saw_failure = true;
-        } else {
-            context_destroy(ctx);
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(fail_at);
+    GlobalContext *glb = globalcontext_new();
+    bool triggered = fail_at > 0 && avm_shim_malloc_fail_at == 0;
+    int32_t total = (int32_t) avm_shim_malloc_total_calls;
+    size_t rcount = avm_shim_realloc_count;
+    if (!IS_NULL_PTR(realloc_indices_out)) {
+        size_t copy = rcount < realloc_cap ? rcount : realloc_cap;
+        for (size_t i = 0; i < copy; i++) {
+            realloc_indices_out[i] = avm_shim_realloc_indices[i];
         }
     }
-    globalcontext_destroy(glb);
-    return ok && saw_failure;
+    avm_shim_clear_malloc_fail();
+
+    bool succeeded = !IS_NULL_PTR(glb);
+    bool atoms_ok = false;
+    if (succeeded) {
+        term ok_atom = globalcontext_existing_atom_from_buf(glb, (const uint8_t *) "ok", 2);
+        term err_atom = globalcontext_existing_atom_from_buf(glb, (const uint8_t *) "error", 5);
+        term node_atom = globalcontext_existing_atom_from_buf(
+            glb, (const uint8_t *) "nonode@nohost", 13);
+        atoms_ok = (ok_atom == OK_ATOM) && (err_atom == ERROR_ATOM) && term_is_atom(node_atom);
+        globalcontext_destroy(glb);
+    }
+    avm_shim_count_blocks(NULL);
+    *succeeded_out = succeeded;
+    *malloc_triggered_out = triggered;
+    *total_allocs_out = total;
+    *realloc_count_out = rcount;
+    *leaked_out = block_count != 0;
+    *atoms_ok_out = atoms_ok;
+    *fd0_ok_out = fcntl(0, F_GETFD) != -1;
+    return true;
 }
 
-bool avm_shim_display_string_closed_stdout_run(void)
+bool avm_shim_context_oom_cleanup(int32_t fail_at, bool *created_out, bool *leaked_out,
+    int32_t *process_id_out, int32_t *last_pid_out, size_t *table_count_out)
 {
+    if (IS_NULL_PTR(created_out) || IS_NULL_PTR(leaked_out) || IS_NULL_PTR(process_id_out)
+        || IS_NULL_PTR(last_pid_out) || IS_NULL_PTR(table_count_out)) {
+        return false;
+    }
     GlobalContext *glb = globalcontext_new();
     if (IS_NULL_PTR(glb)) {
         return false;
     }
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(fail_at);
     Context *ctx = context_new(glb);
-    if (IS_NULL_PTR(ctx)) {
-        globalcontext_destroy(glb);
-        return false;
+    avm_shim_clear_malloc_fail();
+    if (!IS_NULL_PTR(ctx)) {
+        *created_out = true;
+        *process_id_out = ctx->process_id;
+    } else {
+        *created_out = false;
+        *process_id_out = 0;
     }
-    const struct Nif *nif = nifs_get("erlang:display_string/2");
-    if (IS_NULL_PTR(nif)
-        || memory_ensure_free(ctx, 2048 + TERM_BINARY_HEAP_SIZE(8192)) != MEMORY_GC_OK) {
+    *last_pid_out = glb->last_process_id;
+    size_t count = 0;
+    struct ListHead *table = synclist_rdlock(&glb->processes_table);
+    struct ListHead *item;
+    LIST_FOR_EACH (item, table) {
+        count++;
+    }
+    synclist_unlock(&glb->processes_table);
+    *table_count_out = count;
+    if (!IS_NULL_PTR(ctx)) {
         context_destroy(ctx);
-        globalcontext_destroy(glb);
-        return false;
     }
-    uint8_t payload[8192];
-    memset(payload, 'x', sizeof(payload));
-    term big = term_from_literal_binary(payload, sizeof(payload), &ctx->heap, glb);
-    term small = term_from_literal_binary("x", 1, &ctx->heap, glb);
-    if (term_is_invalid_term(big) || term_is_invalid_term(small)) {
-        context_destroy(ctx);
-        globalcontext_destroy(glb);
-        return false;
-    }
-    fflush(stdout);
-    int saved = dup(STDOUT_FILENO);
-    if (saved < 0) {
-        context_destroy(ctx);
-        globalcontext_destroy(glb);
-        return false;
-    }
-    close(STDOUT_FILENO);
-    bool ok = true;
-    // Large write only: fwrite fails while writing through the closed fd.
-    ctx->x[0] = STDOUT_ATOM;
-    ctx->x[1] = big;
-    context_clear_exception(ctx);
-    term result = nif->nif_ptr(ctx, 2, ctx->x);
-    if (!term_is_invalid_term(result) || ctx->exception_class == 0) {
-        ok = false;
-    }
-    // Small buffered write: fwrite succeeds, then fflush fails.
-    context_clear_exception(ctx);
-    ctx->x[0] = STDOUT_ATOM;
-    ctx->x[1] = small;
-    result = nif->nif_ptr(ctx, 2, ctx->x);
-    if (!term_is_invalid_term(result) || ctx->exception_class == 0) {
-        ok = false;
-    }
-    dup2(saved, STDOUT_FILENO);
-    close(saved);
-    clearerr(stdout);
-    fflush(stdout);
-    context_destroy(ctx);
+    avm_shim_count_blocks(NULL);
+    *leaked_out = block_count != 0;
     globalcontext_destroy(glb);
-    return ok;
+    return true;
 }
 
-bool avm_shim_mailbox_oom_run(void)
-{
-    GlobalContext *glb = globalcontext_new();
-    if (IS_NULL_PTR(glb)) {
-        return false;
-    }
-    Context *ctx = context_new(glb);
-    if (IS_NULL_PTR(ctx)) {
-        globalcontext_destroy(glb);
-        return false;
-    }
-    bool ok = true;
-    process_info_key_t key = ProcessInfoKeyHeapSize;
-    avm_shim_set_malloc_fail_at(1);
-    mailbox_send_immediate_signal(ctx, KillSignal, term_nil());
-    avm_shim_clear_malloc_fail();
-    if (mailbox_has_next(&ctx->mailbox)) {
-        ok = false;
-    }
-    avm_shim_set_malloc_fail_at(1);
-    if (mailbox_send_process_info_request_signal(ctx, 1, ProcessInfoSingle, &key, 1)) {
-        ok = false;
-    }
-    avm_shim_clear_malloc_fail();
-    avm_shim_set_malloc_fail_at(1);
-    mailbox_send_ref_signal(ctx, DemonitorSignal, 1);
-    avm_shim_clear_malloc_fail();
-    avm_shim_set_malloc_fail_at(1);
-    mailbox_send_immediate_ref_signal(ctx, UnlinkIDSignal, term_nil(), 1);
-    avm_shim_clear_malloc_fail();
-    avm_shim_set_malloc_fail_at(1);
-    mailbox_send_monitor_signal(ctx, MonitorSignal, NULL);
-    avm_shim_clear_malloc_fail();
-    avm_shim_set_malloc_fail_at(1);
-    mailbox_send_empty_body_signal(ctx, GCSignal);
-    avm_shim_clear_malloc_fail();
-    if (mailbox_has_next(&ctx->mailbox)) {
-        ok = false;
-    }
-    context_destroy(ctx);
-    globalcontext_destroy(glb);
-    return ok;
-}
+
 
 // Synchronization and concurrency tests for the mailbox, scheduler and
 // process table. These run real pthreads so mutations that drop atomics,
@@ -4091,6 +4053,238 @@ static bool avm_shim_write_term_desc(
 }
 
 // ---------------------------------------------------------------------------
+// display_string and mailbox OOM tests (after AvmShimDescWriter definition)
+// ---------------------------------------------------------------------------
+
+static bool avm_shim_write_ctx_outcome(struct AvmShimDescWriter *writer, Context *ctx, term result)
+{
+    if (term_is_invalid_term(result)) {
+        return avm_shim_desc_write_u8(writer, 0)
+            && avm_shim_write_term_desc(writer, context_exception_class(ctx), ctx->global, 0)
+            && avm_shim_write_term_desc(writer, ctx->exception_reason, ctx->global, 0);
+    }
+    return avm_shim_desc_write_u8(writer, 1)
+        && avm_shim_write_term_desc(writer, result, ctx->global, 0);
+}
+
+bool avm_shim_display_string_closed_stdout_run(uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    const struct Nif *nif = nifs_get("erlang:display_string/2");
+    if (IS_NULL_PTR(nif)
+        || memory_ensure_free(ctx, 2048 + TERM_BINARY_HEAP_SIZE(16384)) != MEMORY_GC_OK) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    uint8_t payload[16384];
+    memset(payload, 'x', sizeof(payload));
+    term big = term_from_literal_binary(payload, sizeof(payload), &ctx->heap, glb);
+    term small = term_from_literal_binary("x", 1, &ctx->heap, glb);
+    term empty = term_from_literal_binary("", 0, &ctx->heap, glb);
+    if (term_is_invalid_term(big) || term_is_invalid_term(small) || term_is_invalid_term(empty)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    if (saved < 0) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    close(STDOUT_FILENO);
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = true;
+    // Large write (> BUFSIZ): fwrite fails while writing through the closed fd.
+    ctx->x[0] = STDOUT_ATOM;
+    ctx->x[1] = big;
+    context_clear_exception(ctx);
+    term r1 = nif->nif_ptr(ctx, 2, ctx->x);
+    ok = ok && avm_shim_write_ctx_outcome(&writer, ctx, r1);
+    // Small buffered write: fwrite succeeds, then fflush fails.
+    context_clear_exception(ctx);
+    ctx->x[0] = STDOUT_ATOM;
+    ctx->x[1] = small;
+    term r2 = nif->nif_ptr(ctx, 2, ctx->x);
+    ok = ok && avm_shim_write_ctx_outcome(&writer, ctx, r2);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    clearerr(stdout);
+    ok = ok && (ferror(stdout) == 0);
+    // Post-restore empty binary write/flush must succeed.
+    context_clear_exception(ctx);
+    ctx->x[0] = STDOUT_ATOM;
+    ctx->x[1] = empty;
+    term r3 = nif->nif_ptr(ctx, 2, ctx->x);
+    ok = ok && avm_shim_write_ctx_outcome(&writer, ctx, r3);
+    fflush(stdout);
+    *out_len = writer.pos;
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+static bool avm_shim_write_mailbox_oom_rec(struct AvmShimDescWriter *writer, Context *ctx,
+    bool ok_ret, int block_count)
+{
+    bool outer_empty = ctx->mailbox.outer_first == NULL;
+    size_t len = mailbox_len(&ctx->mailbox);
+    size_t normal_len = mailbox_normal_message_len(&ctx->mailbox);
+    bool ready_flag = (ctx->flags & Ready) != 0;
+    bool leaked = block_count != 0;
+    return avm_shim_desc_write_u8(writer, ok_ret ? 1 : 0)
+        && avm_shim_desc_write_u8(writer, outer_empty ? 1 : 0)
+        && avm_shim_desc_write_u64le(writer, (uint64_t) len)
+        && avm_shim_desc_write_u64le(writer, (uint64_t) normal_len)
+        && avm_shim_desc_write_u8(writer, ready_flag ? 1 : 0)
+        && avm_shim_desc_write_u8(writer, leaked ? 1 : 0);
+}
+
+bool avm_shim_mailbox_oom_run(uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ctx->flags = NoFlags;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = true;
+    process_info_key_t key = ProcessInfoKeyHeapSize;
+    int block_count;
+    bool ret;
+
+    // 1: KillSignal (immediate signal, void return)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_immediate_signal(ctx, KillSignal, term_nil());
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 2: ProcessInfoRequestSignal (returns bool)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    ret = mailbox_send_process_info_request_signal(ctx, 1, ProcessInfoSingle, &key, 1);
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, ret, block_count);
+
+    // 3: DemonitorSignal (ref signal, void return)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_ref_signal(ctx, DemonitorSignal, 1);
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 4: UnlinkIDSignal (immediate ref signal, void return)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_immediate_ref_signal(ctx, UnlinkIDSignal, term_nil(), 1);
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 5: MonitorSignal (void return)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_monitor_signal(ctx, MonitorSignal, NULL);
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 6: GCSignal (empty body signal, void return)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_empty_body_signal(ctx, GCSignal);
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 7: mailbox_message_create_from_term (NormalMessage)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    MailboxMessage *mm1 = mailbox_message_create_from_term(NormalMessage, term_from_int(7));
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, mm1 != NULL, block_count);
+
+    // 8: mailbox_message_create_from_term (KillSignal)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    MailboxMessage *mm2 = mailbox_message_create_from_term(KillSignal, term_nil());
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, mm2 != NULL, block_count);
+
+    // 9: mailbox_send under fail_at=1
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send(ctx, term_from_int(9));
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 10: mailbox_send_term_signal under fail_at=1
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    mailbox_send_term_signal(ctx, MonitorDownSignal, term_from_int(11));
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, false, block_count);
+
+    // 11: positive control (fail_at=2 on 1-alloc mailbox_send_empty_body_signal)
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(2);
+    mailbox_send_empty_body_signal(ctx, GCSignal);
+    avm_shim_clear_malloc_fail();
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, true, 0);
+    // Clean up and verify drained mailbox has 0 leaked blocks.
+    mailbox_destroy(&ctx->mailbox, &ctx->heap);
+    mailbox_init(&ctx->mailbox);
+    ctx->flags = NoFlags;
+    avm_shim_count_blocks(NULL);
+    ok = ok && avm_shim_write_mailbox_oom_rec(&writer, ctx, true, block_count);
+
+    *out_len = writer.pos;
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
 // external term safe mode and full entrypoints
 // ---------------------------------------------------------------------------
 
@@ -4990,11 +5184,23 @@ bool avm_shim_interop_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     break;
                 }
                 term rest = term_nil();
+                Heap rest_heap;
+                size_t rest_words = (size_result == UnicodeBadArg)
+                    ? (4 * ops_len + 16)
+                    : (rest_size == 0 ? 1 : rest_size);
+                if (UNLIKELY(memory_init_heap(&rest_heap, rest_words) != MEMORY_GC_OK)) {
+                    free(buffer);
+                    ok = false;
+                    break;
+                }
                 enum UnicodeConversionResult result = interop_chardata_to_bytes(
-                    t, buffer, &rest, in_encoding, out_encoding, &heap);
-                ok = avm_shim_desc_write_u8(&writer, (uint8_t) result)
+                    t, buffer, &rest, in_encoding, out_encoding, &rest_heap);
+                ok = result == size_result
+                    && rest_heap.heap_ptr <= rest_heap.heap_end
+                    && avm_shim_desc_write_u8(&writer, (uint8_t) result)
                     && avm_shim_interop_write_bytes_result(&writer, (const char *) buffer, size)
                     && avm_shim_write_term_desc(&writer, rest, glb, 0);
+                memory_destroy_heap(&rest_heap, glb);
                 free(buffer);
                 break;
             }
@@ -5854,9 +6060,10 @@ bool avm_shim_term_inline_helpers_run(void)
 
 // Direct coverage for stacktrace.c with a line-info module and synthetic
 // raw stacktrace tuples.
-bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
+bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
 {
-    if (IS_NULL_PTR(beam) || beam_len == 0) {
+    if (IS_NULL_PTR(beam) || beam_len == 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
         return false;
     }
     GlobalContext *glb = globalcontext_new();
@@ -5878,13 +6085,7 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
         globalcontext_destroy(glb);
         return false;
     }
-#define AVM_ST_CHECK(cond)                                                          \
-    do {                                                                            \
-        if (!(cond)) {                                                              \
-            fprintf(stderr, "stacktrace check failed at %d: %s\n", __LINE__, #cond); \
-            ok = false;                                                             \
-        }                                                                           \
-    } while (0)
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
     bool ok = true;
 
     size_t line_offset = 0;
@@ -5904,59 +6105,61 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
             }
         }
     }
-    AVM_ST_CHECK(module_has_line_chunk(mod));
+    ok = ok && avm_shim_desc_write_u8(&writer, module_has_line_chunk(mod) ? 1 : 0);
+    ok = ok && avm_shim_desc_write_u8(&writer, found_line ? 1 : 0);
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) line_offset);
 
-    // Raw stacktrace with live registers and stack frames with a line chunk.
+    // 1. Raw stacktrace with live registers and stack frames with a line chunk.
     context_set_exception_class_use_live_flag(ctx, ERROR_ATOM);
     ctx->exception_reason = BADARG_ATOM;
     for (int i = 0; i < MAX_REG; i++) {
         ctx->x[i] = term_from_int(i);
     }
-    AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+    ok = ok && (memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
     ctx->e = ctx->heap.heap_end;
     *--ctx->e = module_address(mod->module_index, line_offset);
     *--ctx->e = term_from_catch_label(mod->module_index, 1);
     *--ctx->e = module_address(mod->module_index, line_offset);
     term raw_live = stacktrace_create_raw_mfa(ctx, mod, line_offset,
         module_get_name(mod), globalcontext_make_atom(glb, ATOM_STR("\x6", "target")), 2);
-    AVM_ST_CHECK(term_is_tuple(raw_live) && term_get_tuple_arity(raw_live) == 6);
-    if (term_is_tuple(raw_live)) {
-        // Built from a stack trace tuple with live regs and args list.
-        AVM_ST_CHECK(stacktrace_exception_class(raw_live) == ERROR_ATOM);
-        ctx->x[2] = raw_live;
-        ctx->exception_stacktrace = raw_live;
-        term built = stacktrace_build(ctx, &ctx->x[2], 3);
-        AVM_ST_CHECK(term_is_list(built) || term_is_nil(built));
-    }
-    AVM_ST_CHECK(stacktrace_exception_class(ERROR_ATOM) == ERROR_ATOM);
+    ok = ok && avm_shim_desc_write_u8(&writer, term_is_tuple(raw_live) ? term_get_tuple_arity(raw_live) : 0);
+    ok = ok && avm_shim_desc_write_u8(&writer, stacktrace_exception_class(raw_live) == ERROR_ATOM ? 1 : 0);
+    ok = ok && avm_shim_desc_write_u8(&writer, stacktrace_exception_class(ERROR_ATOM) == ERROR_ATOM ? 1 : 0);
+    ctx->x[2] = raw_live;
+    ctx->exception_stacktrace = raw_live;
+    term built_live = stacktrace_build(ctx, &ctx->x[2], 3);
+    ok = ok && avm_shim_write_term_desc(&writer, built_live, glb, 0);
 
-    // Arity above MAX_REG disables live registers.
+    // 2. Arity above MAX_REG disables live registers.
+    ok = ok && (memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
     ctx->e = ctx->heap.heap_end;
     *--ctx->e = module_address(mod->module_index, line_offset);
+    ctx->exception_stacktrace = term_invalid_term();
     term raw_high_arity = stacktrace_create_raw_mfa(ctx, mod, line_offset,
         module_get_name(mod), globalcontext_make_atom(glb, ATOM_STR("\x6", "target")), 40);
-    AVM_ST_CHECK(term_is_tuple(raw_high_arity));
+    ok = ok && avm_shim_desc_write_u8(&writer, term_is_tuple(raw_high_arity) ? term_get_tuple_arity(raw_high_arity) : 0);
+    ctx->x[2] = raw_high_arity;
+    term built_high_arity = stacktrace_build(ctx, &ctx->x[2], 3);
+    ok = ok && avm_shim_write_term_desc(&writer, built_high_arity, glb, 0);
 
-    // Prebuilt stacktrace list branch.
-    AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+    // 3. Prebuilt stacktrace list branch.
+    ok = ok && (memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
     term prebuilt = term_list_prepend(term_from_int(1), term_nil(), &ctx->heap);
     ctx->exception_stacktrace = prebuilt;
     ctx->exception_reason = BADARG_ATOM;
     term raw_prebuilt = stacktrace_create_raw_mfa(ctx, mod, line_offset,
         module_get_name(mod), UNDEFINED_ATOM, 0);
-    AVM_ST_CHECK(term_is_tuple(raw_prebuilt) && term_get_tuple_arity(raw_prebuilt) == 6);
-    if (term_is_tuple(raw_prebuilt)) {
-        AVM_ST_CHECK(term_to_int(term_get_tuple_element(raw_prebuilt, 0)) == 0);
-        ctx->x[2] = raw_prebuilt;
-        term built_prebuilt = stacktrace_build(ctx, &ctx->x[2], 3);
-        AVM_ST_CHECK(term_is_list(built_prebuilt));
-    }
+    ok = ok && avm_shim_desc_write_u8(&writer, term_is_tuple(raw_prebuilt) ? term_get_tuple_arity(raw_prebuilt) : 0);
+    ok = ok && avm_shim_desc_write_u8(&writer,
+        (term_is_tuple(raw_prebuilt) && term_to_int(term_get_tuple_element(raw_prebuilt, 0)) == 0) ? 1 : 0);
+    ctx->x[2] = raw_prebuilt;
+    term built_prebuilt = stacktrace_build(ctx, &ctx->x[2], 3);
+    ok = ok && avm_shim_write_term_desc(&writer, built_prebuilt, glb, 0);
     ctx->exception_stacktrace = term_invalid_term();
 
-    // build with 5-tuple frames: matching module/function, BIF, NIF, args list
-    // and a frame with a non-matching module name.
+    // 4. build with 5-tuple frames and two 2-tuple frames.
     if (found_line) {
-        AVM_ST_CHECK(memory_ensure_free(ctx, 128) == MEMORY_GC_OK);
+        ok = ok && (memory_ensure_free(ctx, 128) == MEMORY_GC_OK);
         term mod_atom = module_get_name(mod);
         term abs_atom = globalcontext_make_atom(glb, ATOM_STR("\x3", "abs"));
         term open_port_atom = globalcontext_make_atom(glb, ATOM_STR("\x9", "open_port"));
@@ -5966,7 +6169,6 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
             term_list_prepend(term_from_int(1), term_nil(), &ctx->heap), &ctx->heap);
 
         term frames = term_nil();
-        // 5-tuple frames are prepended; last built is head.
         term f1 = term_alloc_tuple(5, &ctx->heap);
         term_put_tuple_element(f1, 0, term_from_int(mod->module_index));
         term_put_tuple_element(f1, 1, term_from_int(line_offset));
@@ -5999,7 +6201,6 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
         term_put_tuple_element(f4, 4, args_list);
         frames = term_list_prepend(f4, frames, &ctx->heap);
 
-        // Two 2-tuple frames reuse the cached module path key.
         term f5 = term_alloc_tuple(2, &ctx->heap);
         term_put_tuple_element(f5, 0, term_from_int(mod->module_index));
         term_put_tuple_element(f5, 1, term_from_int(line_offset));
@@ -6009,24 +6210,35 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
         term_put_tuple_element(f6, 1, term_from_int(line_offset));
         frames = term_list_prepend(f6, frames, &ctx->heap);
 
+        uint32_t dummy_line = 0;
+        size_t fname_len = 0;
+        const uint8_t *fname = NULL;
+        if (module_find_line(mod, line_offset, &dummy_line, &fname_len, &fname) && fname_len == 0) {
+            size_t mod_name_len = 0;
+            atom_table_get_atom_string(glb->atom_table, term_to_atom_index(mod_atom), &mod_name_len);
+            fname_len = mod_name_len + 4; // "<mod>.erl"
+        }
+
         term info = term_alloc_tuple(6, &ctx->heap);
         term_put_tuple_element(info, 0, term_from_int(6));
         term_put_tuple_element(info, 1, term_from_int(4));
-        term_put_tuple_element(info, 2, term_from_int(0));
-        term_put_tuple_element(info, 3, term_from_int(1));
+        term_put_tuple_element(info, 2, term_from_int(6));
+        term_put_tuple_element(info, 3, term_from_int((avm_int_t) fname_len));
         term_put_tuple_element(info, 4, frames);
         term_put_tuple_element(info, 5, ERROR_ATOM);
         ctx->x[2] = info;
-        term built = stacktrace_build(ctx, &ctx->x[2], 3);
-        AVM_ST_CHECK(term_is_list(built));
+        term built_synth = stacktrace_build(ctx, &ctx->x[2], 3);
+        ok = ok && avm_shim_write_term_desc(&writer, built_synth, glb, 0);
+    } else {
+        ok = ok && avm_shim_write_term_desc(&writer, UNDEFINED_ATOM, glb, 0);
     }
 
-    // Early returns.
+    // 5. Early returns.
     term far_var = OUT_OF_MEMORY_ATOM;
-    AVM_ST_CHECK(stacktrace_build(ctx, &far_var, 1) == OUT_OF_MEMORY_ATOM);
+    ok = ok && avm_shim_write_term_desc(&writer, stacktrace_build(ctx, &far_var, 1), glb, 0);
     term not_tuple = term_from_int(3);
-    AVM_ST_CHECK(stacktrace_build(ctx, &not_tuple, 1) == UNDEFINED_ATOM);
-    AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+    ok = ok && avm_shim_write_term_desc(&writer, stacktrace_build(ctx, &not_tuple, 1), glb, 0);
+    ok = ok && (memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
     term list_direct = term_list_prepend(term_from_int(1), term_nil(), &ctx->heap);
     term prebuilt_info = term_alloc_tuple(6, &ctx->heap);
     term_put_tuple_element(prebuilt_info, 0, term_from_int(0));
@@ -6036,12 +6248,20 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
     term_put_tuple_element(prebuilt_info, 4, list_direct);
     term_put_tuple_element(prebuilt_info, 5, ERROR_ATOM);
     term prebuilt_var = prebuilt_info;
-    AVM_ST_CHECK(stacktrace_build(ctx, &prebuilt_var, 1) == list_direct);
+    ok = ok && avm_shim_write_term_desc(&writer, stacktrace_build(ctx, &prebuilt_var, 1), glb, 0);
 
+    // 6. stacktrace_build OOM paths with leak tracking and MEMORY_FORCE_SHRINK.
     if (found_line) {
-        // stacktrace_build OOM paths: module_paths, default filename and the
-        // heap reservation for the built frames.
-        AVM_ST_CHECK(memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+        ok = ok && (memory_ensure_free(ctx, 64) == MEMORY_GC_OK);
+        term mod_atom = module_get_name(mod);
+        uint32_t dummy_line = 0;
+        size_t fname_len = 0;
+        const uint8_t *fname = NULL;
+        if (module_find_line(mod, line_offset, &dummy_line, &fname_len, &fname) && fname_len == 0) {
+            size_t mod_name_len = 0;
+            atom_table_get_atom_string(glb->atom_table, term_to_atom_index(mod_atom), &mod_name_len);
+            fname_len = mod_name_len + 4;
+        }
         term oom_frame = term_alloc_tuple(2, &ctx->heap);
         term_put_tuple_element(oom_frame, 0, term_from_int(mod->module_index));
         term_put_tuple_element(oom_frame, 1, term_from_int(line_offset));
@@ -6049,45 +6269,52 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
         term oom_info = term_alloc_tuple(6, &ctx->heap);
         term_put_tuple_element(oom_info, 0, term_from_int(1));
         term_put_tuple_element(oom_info, 1, term_from_int(0));
-        term_put_tuple_element(oom_info, 2, term_from_int(0));
-        term_put_tuple_element(oom_info, 3, term_from_int(1));
+        term_put_tuple_element(oom_info, 2, term_from_int(1));
+        term_put_tuple_element(oom_info, 3, term_from_int((avm_int_t) fname_len));
         term_put_tuple_element(oom_info, 4, oom_frames);
         term_put_tuple_element(oom_info, 5, ERROR_ATOM);
         ctx->x[2] = oom_info;
 
-        avm_shim_set_malloc_fail_at(1);
-        term build_fail = stacktrace_build(ctx, &ctx->x[2], 3);
-        avm_shim_clear_malloc_fail();
-        AVM_ST_CHECK(build_fail == ctx->x[2]);
-
-        for (int fail_at = 2; fail_at <= 4; fail_at++) {
+        for (int fail_at = 1; fail_at <= 4; fail_at++) {
+            int block_count = 0;
+            avm_shim_count_blocks(&block_count);
             avm_shim_set_malloc_fail_at(fail_at);
             term ret = stacktrace_build(ctx, &ctx->x[2], 3);
             avm_shim_clear_malloc_fail();
-            AVM_ST_CHECK(!term_is_invalid_term(ret));
+            avm_shim_count_blocks(NULL);
+            ok = ok && avm_shim_desc_write_u8(&writer, ret == ctx->x[2] ? 1 : 0);
+            ok = ok && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+            ok = ok && avm_shim_write_term_desc(&writer, ret, glb, 0);
         }
 
+        ok = ok && (memory_ensure_free_with_roots(ctx, 0, 3, ctx->x, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
         ctx->has_max_heap_size = 1;
         ctx->max_heap_size = 0;
         ctx->heap_growth_strategy = MinimumHeapGrowth;
         term build_oom = stacktrace_build(ctx, &ctx->x[2], 3);
         ctx->has_max_heap_size = 0;
         ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
-        AVM_ST_CHECK(build_oom == OUT_OF_MEMORY_ATOM);
+        ok = ok && avm_shim_write_term_desc(&writer, build_oom, glb, 0);
     }
 
-    // Raw stacktrace OOM and location-set cleanup paths.
+    // 7. Raw stacktrace OOM and location-set cleanup paths.
     Context *raw_ctx = context_new(glb);
-    AVM_ST_CHECK(!IS_NULL_PTR(raw_ctx));
+    ok = ok && !IS_NULL_PTR(raw_ctx);
     if (!IS_NULL_PTR(raw_ctx)) {
         raw_ctx->leader = 1;
         context_set_exception_class_use_live_flag(raw_ctx, ERROR_ATOM);
         raw_ctx->exception_reason = BADARG_ATOM;
-        AVM_ST_CHECK(memory_ensure_free(raw_ctx, 64) == MEMORY_GC_OK);
+        ok = ok && (memory_ensure_free(raw_ctx, 64) == MEMORY_GC_OK);
 
         // Prebuilt stacktrace list cannot reserve its raw tuple.
         term raw_list = term_list_prepend(term_from_int(1), term_nil(), &raw_ctx->heap);
-        raw_ctx->exception_stacktrace = raw_list;
+    // Prebuilt stacktrace list branch.
+    raw_ctx->exception_stacktrace = raw_list;
+    term raw_roots[1] = { raw_ctx->exception_stacktrace };
+    ok = ok && (memory_ensure_free_with_roots(raw_ctx, 0, 1, raw_roots, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+    raw_ctx->exception_stacktrace = raw_roots[0];
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
         raw_ctx->has_max_heap_size = 1;
         raw_ctx->max_heap_size = 0;
         raw_ctx->heap_growth_strategy = MinimumHeapGrowth;
@@ -6095,11 +6322,17 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
             module_get_name(mod), UNDEFINED_ATOM, 0);
         raw_ctx->has_max_heap_size = 0;
         raw_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
-        AVM_ST_CHECK(term_is_atom(prebuilt_oom));
+        avm_shim_count_blocks(NULL);
+        ok = ok && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+        ok = ok && avm_shim_write_term_desc(&writer, prebuilt_oom, glb, 0);
+        ok = ok && avm_shim_write_term_desc(&writer, raw_ctx->exception_reason, glb, 0);
 
         // Normal raw stacktrace cannot reserve its tuple.
         raw_ctx->exception_stacktrace = term_invalid_term();
         raw_ctx->e = raw_ctx->heap.heap_end;
+        ok = ok && (memory_ensure_free_opt(raw_ctx, 0, MEMORY_FORCE_SHRINK) == MEMORY_GC_OK);
+        block_count = 0;
+        avm_shim_count_blocks(&block_count);
         raw_ctx->has_max_heap_size = 1;
         raw_ctx->max_heap_size = 0;
         raw_ctx->heap_growth_strategy = MinimumHeapGrowth;
@@ -6107,40 +6340,55 @@ bool avm_shim_stacktrace_extra_run(const uint8_t *beam, size_t beam_len)
             module_get_name(mod), UNDEFINED_ATOM, 0);
         raw_ctx->has_max_heap_size = 0;
         raw_ctx->heap_growth_strategy = BoundedFreeHeapGrowth;
-        AVM_ST_CHECK(term_is_atom(raw_oom));
+        avm_shim_count_blocks(NULL);
+        ok = ok && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+        ok = ok && avm_shim_write_term_desc(&writer, raw_oom, glb, 0);
+        ok = ok && avm_shim_write_term_desc(&writer, raw_ctx->exception_reason, glb, 0);
 
         // location_sets_append realloc failure from each frame kind.
-        // CP frame.
-        AVM_ST_CHECK(memory_ensure_free(raw_ctx, 32) == MEMORY_GC_OK);
+        ok = ok && (memory_ensure_free(raw_ctx, 32) == MEMORY_GC_OK);
         raw_ctx->e = raw_ctx->heap.heap_end;
         *--raw_ctx->e = module_address(mod->module_index, line_offset);
+        block_count = 0;
+        avm_shim_count_blocks(&block_count);
         avm_shim_set_malloc_fail_at(1);
         term cp_fail = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
             module_get_name(mod), UNDEFINED_ATOM, 0);
         avm_shim_clear_malloc_fail();
-        AVM_ST_CHECK(term_is_atom(cp_fail));
+        avm_shim_count_blocks(NULL);
+        ok = ok && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+        ok = ok && avm_shim_write_term_desc(&writer, cp_fail, glb, 0);
+        ok = ok && avm_shim_write_term_desc(&writer, raw_ctx->exception_reason, glb, 0);
 
-        // Catch-label frame.
         raw_ctx->e = raw_ctx->heap.heap_end;
         *--raw_ctx->e = term_from_catch_label(mod->module_index, 1);
+        block_count = 0;
+        avm_shim_count_blocks(&block_count);
         avm_shim_set_malloc_fail_at(1);
         term catch_fail = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
             module_get_name(mod), UNDEFINED_ATOM, 0);
         avm_shim_clear_malloc_fail();
-        AVM_ST_CHECK(term_is_atom(catch_fail));
+        avm_shim_count_blocks(NULL);
+        ok = ok && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+        ok = ok && avm_shim_write_term_desc(&writer, catch_fail, glb, 0);
+        ok = ok && avm_shim_write_term_desc(&writer, raw_ctx->exception_reason, glb, 0);
 
-        // Current module frame only.
         raw_ctx->e = raw_ctx->heap.heap_end;
+        block_count = 0;
+        avm_shim_count_blocks(&block_count);
         avm_shim_set_malloc_fail_at(1);
         term cur_fail = stacktrace_create_raw_mfa(raw_ctx, mod, line_offset,
             module_get_name(mod), UNDEFINED_ATOM, 0);
         avm_shim_clear_malloc_fail();
-        AVM_ST_CHECK(term_is_atom(cur_fail));
+        avm_shim_count_blocks(NULL);
+        ok = ok && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
+        ok = ok && avm_shim_write_term_desc(&writer, cur_fail, glb, 0);
+        ok = ok && avm_shim_write_term_desc(&writer, raw_ctx->exception_reason, glb, 0);
 
         context_destroy(raw_ctx);
     }
 
-#undef AVM_ST_CHECK
+    *out_len = writer.pos;
     context_destroy(ctx);
     globalcontext_destroy(glb);
     return ok;
@@ -8466,9 +8714,10 @@ static void avm_shim_clear_monitors(Context *ctx)
 
 // Exercises context_dump with a valid cp, stack entries, every monitor kind,
 // a queued message/signal and the out-of-memory report section.
-bool avm_shim_context_dump_run(const uint8_t *beam, size_t beam_len)
+bool avm_shim_context_dump_run(const uint8_t *beam, size_t beam_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
 {
-    if (IS_NULL_PTR(beam) || beam_len == 0) {
+    if (IS_NULL_PTR(beam) || beam_len == 0 || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)) {
         return false;
     }
     GlobalContext *glb = globalcontext_new();
@@ -8538,14 +8787,17 @@ bool avm_shim_context_dump_run(const uint8_t *beam, size_t beam_len)
     ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
     ErlNifResourceType *rtype = enif_init_resource_type(
         &env, "ephyra_dump", &init, ERL_NIF_RT_CREATE, NULL);
-    void *resource = NULL;
-    if (!IS_NULL_PTR(rtype)) {
-        resource = enif_alloc_resource(rtype, 8);
-        if (!IS_NULL_PTR(resource)) {
-            m = monitor_resource_monitor_new(resource, 16);
-            context_add_monitor(ctx, m);
-        }
+    void *resource = !IS_NULL_PTR(rtype) ? enif_alloc_resource(rtype, 8) : NULL;
+    if (IS_NULL_PTR(rtype) || IS_NULL_PTR(resource)) {
+        avm_shim_clear_monitors(ctx);
+        memory_destroy_heap(&temp_heap, glb);
+        context_destroy(port);
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
     }
+    m = monitor_resource_monitor_new(resource, 16);
+    context_add_monitor(ctx, m);
 
     ctx->cp = module_address(mod->module_index, 0);
     ctx->x[0] = ERROR_ATOM;
@@ -8559,18 +8811,34 @@ bool avm_shim_context_dump_run(const uint8_t *beam, size_t beam_len)
     mailbox_send(ctx, term_from_int(5));
     mailbox_send_ref_signal(ctx, DemonitorSignal, 1);
 
-    context_dump(ctx);
+    FILE *capture = tmpfile();
+    bool ok = false;
+    if (!IS_NULL_PTR(capture)) {
+        fflush(stderr);
+        int saved = dup(STDERR_FILENO);
+        if (saved >= 0) {
+            dup2(fileno(capture), STDERR_FILENO);
+            context_dump(ctx);
+            fflush(stderr);
+            dup2(saved, STDERR_FILENO);
+            close(saved);
+            clearerr(stderr);
+            rewind(capture);
+            size_t n = fread(out, 1, out_cap, capture);
+            *out_len = n;
+            ok = (n < out_cap) && (ferror(capture) == 0);
+        }
+        fclose(capture);
+    }
 
     avm_shim_clear_monitors(ctx);
     ctx->e = ctx->heap.heap_end;
-    if (!IS_NULL_PTR(resource)) {
-        enif_release_resource(resource);
-    }
+    enif_release_resource(resource);
     memory_destroy_heap(&temp_heap, glb);
     context_destroy(port);
     context_destroy(ctx);
     globalcontext_destroy(glb);
-    return true;
+    return ok;
 }
 
 static void avm_shim_process_info_request(
@@ -9267,6 +9535,15 @@ bool avm_shim_interop_direct_run(void)
 
     term chars = interop_chars_to_list("abc", 3, &heap);
     AVM_INTEROP_CHECK(term_is_nonempty_list(chars) && term_to_int(term_get_list_head(chars)) == 'a');
+    if (term_is_nonempty_list(chars)) {
+        term c2 = term_get_list_tail(chars);
+        AVM_INTEROP_CHECK(term_is_nonempty_list(c2) && term_to_int(term_get_list_head(c2)) == 'b');
+        if (term_is_nonempty_list(c2)) {
+            term c3 = term_get_list_tail(c2);
+            AVM_INTEROP_CHECK(term_is_nonempty_list(c3) && term_to_int(term_get_list_head(c3)) == 'c'
+                && term_is_nil(term_get_list_tail(c3)));
+        }
+    }
     AVM_INTEROP_CHECK(term_is_nil(interop_chars_to_list("", 0, &heap)));
 
     term map = term_alloc_map(2, &heap);
@@ -9281,7 +9558,8 @@ bool avm_shim_interop_direct_run(void)
         { ATOM_STR("\x1", "a"), 1 },
         SELECT_INT_DEFAULT(7)
     };
-    AVM_INTEROP_CHECK(!term_is_invalid_term(interop_atom_term_select_atom(table, 1, glb)));
+    term expected_a = globalcontext_make_atom(glb, ATOM_STR("\x1", "a"));
+    AVM_INTEROP_CHECK(interop_atom_term_select_atom(table, 1, glb) == expected_a);
     AVM_INTEROP_CHECK(term_is_invalid_term(interop_atom_term_select_atom(table, 3, glb)));
 
     // interop_term_to_string delegates lists to interop_iolist_to_string and
@@ -9294,21 +9572,42 @@ bool avm_shim_interop_direct_run(void)
     AVM_INTEROP_CHECK(list_str != NULL && ok_flag == 1 && strcmp(list_str, "x") == 0);
     free(list_str);
 
-    // Allocation failures while converting lists and atoms to C strings.
+    // Allocation failures while converting binaries, lists and atoms to C strings.
+    term good_bin = term_from_literal_binary("hi", 2, &heap, glb);
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(1);
+    ok_flag = 1;
+    char *bin_fail = interop_term_to_string(good_bin, &ok_flag);
+    avm_shim_clear_malloc_fail();
+    avm_shim_count_blocks(NULL);
+    AVM_INTEROP_CHECK(bin_fail == NULL && ok_flag == 0 && block_count == 0);
+
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
     avm_shim_set_malloc_fail_at(1);
     ok_flag = 1;
     char *list_fail = interop_term_to_string(good_iolist, &ok_flag);
     avm_shim_clear_malloc_fail();
-    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 0);
+    avm_shim_count_blocks(NULL);
+    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 0 && block_count == 0);
+
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
     avm_shim_set_malloc_fail_at(1);
     ok_flag = 1;
     list_fail = interop_list_to_string(good_iolist, &ok_flag);
     avm_shim_clear_malloc_fail();
-    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 0);
+    avm_shim_count_blocks(NULL);
+    AVM_INTEROP_CHECK(list_fail == NULL && ok_flag == 0 && block_count == 0);
+
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
     avm_shim_set_malloc_fail_at(1);
     char *atom_fail = interop_atom_to_string(ctx, atom);
     avm_shim_clear_malloc_fail();
-    AVM_INTEROP_CHECK(atom_fail == NULL);
+    avm_shim_count_blocks(NULL);
+    AVM_INTEROP_CHECK(atom_fail == NULL && block_count == 0);
 
     // Deep iolists use a temp stack in both size and write passes; failure
     // during either pass is reported as out of memory.
@@ -9317,12 +9616,25 @@ bool avm_shim_interop_direct_run(void)
         nested_iolist = term_list_prepend(nested_iolist, term_nil(), &heap);
     }
     for (int fail_at = 1; fail_at <= 3; fail_at++) {
+        block_count = 0;
+        avm_shim_count_blocks(&block_count);
         avm_shim_set_malloc_fail_at(fail_at);
         ok_flag = 1;
         char *nested_str = interop_term_to_string(nested_iolist, &ok_flag);
         avm_shim_clear_malloc_fail();
-        AVM_INTEROP_CHECK(nested_str == NULL);
+        avm_shim_count_blocks(NULL);
+        AVM_INTEROP_CHECK(nested_str == NULL && ok_flag == 0 && block_count == 0);
     }
+    block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    avm_shim_set_malloc_fail_at(4);
+    ok_flag = 0;
+    char *nested_ok = interop_term_to_string(nested_iolist, &ok_flag);
+    avm_shim_clear_malloc_fail();
+    AVM_INTEROP_CHECK(nested_ok != NULL && ok_flag == 1 && strcmp(nested_ok, "x") == 0);
+    free(nested_ok);
+    avm_shim_count_blocks(NULL);
+    AVM_INTEROP_CHECK(block_count == 0);
 #undef AVM_INTEROP_CHECK
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);

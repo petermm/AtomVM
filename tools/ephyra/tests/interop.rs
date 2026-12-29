@@ -7,8 +7,8 @@
 //! C strings, so embedded NUL bytes truncate the shim's copy.
 
 use atomvm_ephyra::{
-    compare_term_values, encode_interop_ops, ffi, interop_cases, parse_compare_desc_prefix,
-    CompareTerm, InteropCase, InteropOp,
+    chardata_error_cases, compare_term_values, encode_interop_ops, ffi, interop_cases,
+    parse_compare_desc_prefix, ChardataErrorCase, CompareTerm, InteropCase, InteropOp,
 };
 use std::cmp::Ordering;
 
@@ -647,32 +647,17 @@ fn chardata_conversion_semantics() {
         Result::ChardataBytes(0, vec![0xC3, 0xA9], CompareTerm::Nil)
     );
     assert_eq!(results[1], Result::ChardataSize(0, 2, 0));
-    // Error results report the converted prefix size (0 here); rest_size
-    // counts heap terms of the remainder and is not pinned.
-    match &results[2] {
-        Result::ChardataSize(code, size, _) => {
-            assert_eq!(*code, 3, "euro sign does not fit Latin1 (UnicodeError)");
-            assert_eq!(*size, 0);
-        }
-        other => panic!("expected ChardataSize, got {other:?}"),
-    }
-    match &results[3] {
-        Result::ChardataSize(code, size, _) => {
-            assert_eq!(*code, 4, "truncated UTF-8 (UnicodeIncompleteTransform)");
-            assert_eq!(*size, 0);
-        }
-        other => panic!("expected ChardataSize, got {other:?}"),
-    }
-    match &results[4] {
-        Result::ChardataSize(code, _, _) => {
-            assert_eq!(*code, 3, "codepoint 300 does not fit Latin1 (UnicodeError)");
-        }
-        other => panic!("expected ChardataSize, got {other:?}"),
-    }
-    match &results[5] {
-        Result::ChardataBytes(code, _, _) => assert_eq!(*code, 3),
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
+    assert_eq!(results[2], Result::ChardataSize(3, 0, 4));
+    assert_eq!(results[3], Result::ChardataSize(4, 0, 4));
+    assert_eq!(results[4], Result::ChardataSize(3, 1, 2));
+    assert_eq!(
+        results[5],
+        Result::ChardataBytes(
+            3,
+            vec![b'a'],
+            proper_list(vec![CompareTerm::Int(300), CompareTerm::Int(98)]),
+        )
+    );
     let mut expected_ucs4 = Vec::new();
     expected_ucs4.extend_from_slice(&0x20ACu32.to_ne_bytes());
     expected_ucs4.extend_from_slice(&0x61u32.to_ne_bytes());
@@ -687,12 +672,332 @@ fn interop_direct_helpers() {
     assert!(unsafe { ffi::avm_shim_interop_direct_run() });
 }
 
+fn is_valid_unicode_scalar(c: i64) -> bool {
+    (0..=0x10_FFFF).contains(&c) && !(0xD800..=0xDFFF).contains(&c)
+}
+
+fn decode_utf8_char(input: &[u8]) -> std::result::Result<(u32, usize), u8> {
+    if input.is_empty() {
+        return Err(4);
+    }
+    let b0 = input[0];
+    if b0 < 0x80 {
+        return Ok((b0 as u32, 1));
+    }
+    if (0xC2..=0xDF).contains(&b0) {
+        if input.len() < 2 {
+            return Err(4);
+        }
+        let b1 = input[1];
+        if (b1 & 0xC0) != 0x80 {
+            return Err(3);
+        }
+        return Ok((((b0 & 0x1F) as u32) << 6 | (b1 & 0x3F) as u32, 2));
+    }
+    if (0xE0..=0xEF).contains(&b0) {
+        if input.len() < 2 {
+            return Err(4);
+        }
+        let b1 = input[1];
+        if (b1 & 0xC0) != 0x80 {
+            return Err(3);
+        }
+        if b0 == 0xE0 && b1 < 0xA0 {
+            return Err(3);
+        }
+        if b0 == 0xED && b1 >= 0xA0 {
+            return Err(3);
+        }
+        if input.len() < 3 {
+            return Err(4);
+        }
+        let b2 = input[2];
+        if (b2 & 0xC0) != 0x80 {
+            return Err(3);
+        }
+        let c = ((b0 & 0x0F) as u32) << 12 | ((b1 & 0x3F) as u32) << 6 | (b2 & 0x3F) as u32;
+        return Ok((c, 3));
+    }
+    if (0xF0..=0xF4).contains(&b0) {
+        if input.len() < 2 {
+            return Err(4);
+        }
+        let b1 = input[1];
+        if (b1 & 0xC0) != 0x80 {
+            return Err(3);
+        }
+        if b0 == 0xF0 && b1 < 0x90 {
+            return Err(3);
+        }
+        if b0 == 0xF4 && b1 >= 0x90 {
+            return Err(3);
+        }
+        if input.len() < 3 {
+            return Err(4);
+        }
+        let b2 = input[2];
+        if (b2 & 0xC0) != 0x80 {
+            return Err(3);
+        }
+        if input.len() < 4 {
+            return Err(4);
+        }
+        let b3 = input[3];
+        if (b3 & 0xC0) != 0x80 {
+            return Err(3);
+        }
+        let c = ((b0 & 0x07) as u32) << 18
+            | ((b1 & 0x3F) as u32) << 12
+            | ((b2 & 0x3F) as u32) << 6
+            | (b3 & 0x3F) as u32;
+        return Ok((c, 4));
+    }
+    Err(3)
+}
+
+fn encode_utf8_char(c: u32, out: &mut Vec<u8>) -> bool {
+    if !is_valid_unicode_scalar(c as i64) {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    let s = char::from_u32(c).unwrap().encode_utf8(&mut buf);
+    out.extend_from_slice(s.as_bytes());
+    true
+}
+
+fn eval_binary_chardata(
+    bytes: &[u8],
+    in_enc: u8,
+    out_enc: u8,
+) -> (u8, Vec<u8>, usize) {
+    if in_enc == 0 && out_enc == 0 {
+        return (0, bytes.to_vec(), bytes.len());
+    }
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    if in_enc == 0 {
+        while idx < bytes.len() {
+            let c = bytes[idx] as u32;
+            if out_enc == 1 {
+                if !encode_utf8_char(c, &mut out) {
+                    return (3, out, idx);
+                }
+            } else {
+                out.extend_from_slice(&c.to_ne_bytes());
+            }
+            idx += 1;
+        }
+        return (0, out, idx);
+    }
+    while idx < bytes.len() {
+        match decode_utf8_char(&bytes[idx..]) {
+            Ok((c, sz)) => {
+                match out_enc {
+                    0 => {
+                        if c > 255 {
+                            return (3, out, idx);
+                        }
+                        out.push(c as u8);
+                    }
+                    1 => out.extend_from_slice(&bytes[idx..idx + sz]),
+                    2 => out.extend_from_slice(&c.to_ne_bytes()),
+                    _ => unreachable!(),
+                }
+                idx += sz;
+            }
+            Err(code) => return (code, out, idx),
+        }
+    }
+    (0, out, idx)
+}
+
+fn is_empty_chardata_model(term: &CompareTerm) -> bool {
+    match term {
+        CompareTerm::Nil => true,
+        CompareTerm::Binary(b) => b.is_empty(),
+        CompareTerm::List(heads, tail) => {
+            heads.iter().all(is_empty_chardata_model) && is_empty_chardata_model(tail)
+        }
+        _ => false,
+    }
+}
+
+fn list_step(term: &CompareTerm) -> Option<(&CompareTerm, CompareTerm)> {
+    match term {
+        CompareTerm::List(heads, tail) if !heads.is_empty() => {
+            let head = &heads[0];
+            let next_tail = if heads.len() == 1 {
+                (**tail).clone()
+            } else {
+                CompareTerm::List(heads[1..].to_vec(), tail.clone())
+            };
+            Some((head, next_tail))
+        }
+        _ => None,
+    }
+}
+
+fn eval_chardata(
+    term: &CompareTerm,
+    in_enc: u8,
+    out_enc: u8,
+) -> (u8, Vec<u8>, CompareTerm, u64, u64) {
+    // Matches interop_chardata_fold + chardata_to_bytes{,_size}_* exactly.
+    let mut badarg = false;
+    let mut incomplete = false;
+    let mut out = Vec::new();
+    let mut rest = CompareTerm::Nil;
+    let mut rest_size = 0u64;
+    let apply_rest = |t: CompareTerm,
+                      badarg: &mut bool,
+                      incomplete: &mut bool,
+                      rest: &mut CompareTerm,
+                      rest_size: &mut u64| {
+        if !matches!(
+            t,
+            CompareTerm::Binary(_) | CompareTerm::List(_, _) | CompareTerm::Nil
+        ) {
+            *badarg = true;
+        }
+        if !*badarg {
+            if *incomplete && !is_empty_chardata_model(&t) {
+                *incomplete = false;
+            }
+            *rest = CompareTerm::List(vec![rest.clone()], Box::new(t));
+            *rest_size += 2;
+        }
+    };
+
+    if let CompareTerm::Binary(bytes) = term {
+        let (code, converted, idx) = eval_binary_chardata(bytes, in_enc, out_enc);
+        let converted_len = converted.len() as u64;
+        if code != 0 {
+            let suffix = bytes[idx..].to_vec();
+            return (
+                code,
+                converted,
+                CompareTerm::Binary(suffix),
+                converted_len,
+                0,
+            );
+        }
+        return (0, converted, CompareTerm::Nil, converted_len, 0);
+    }
+
+    if !matches!(term, CompareTerm::List(_, _) | CompareTerm::Nil) {
+        apply_rest(term.clone(), &mut badarg, &mut incomplete, &mut rest, &mut rest_size);
+        return (2, Vec::new(), CompareTerm::Nil, 0, rest_size);
+    }
+
+    let mut stack: Vec<CompareTerm> = vec![term.clone()];
+    let mut cur = term.clone();
+    let mut tail_position = true;
+    let mut fold_err = false;
+    while !stack.is_empty() {
+        let is_int = matches!(cur, CompareTerm::Int(_));
+        let is_bin = matches!(cur, CompareTerm::Binary(_));
+        if (is_int && !tail_position) || is_bin {
+            if let CompareTerm::Binary(bytes) = &cur {
+                let (code, converted, idx) = eval_binary_chardata(bytes, in_enc, out_enc);
+                out.extend_from_slice(&converted);
+                if code != 0 {
+                    rest = CompareTerm::Binary(bytes[idx..].to_vec());
+                    if code == 4 {
+                        incomplete = true;
+                    }
+                    let mut t = stack.pop().unwrap();
+                    while !stack.is_empty() {
+                        apply_rest(t, &mut badarg, &mut incomplete, &mut rest, &mut rest_size);
+                        t = stack.pop().unwrap();
+                    }
+                    fold_err = true;
+                    break;
+                }
+            } else if let CompareTerm::Int(c) = cur {
+                let valid_in = is_valid_unicode_scalar(c) && (in_enc != 0 || (0..=255).contains(&c));
+                if !valid_in {
+                    rest = CompareTerm::Int(c);
+                    let mut t = stack.pop().unwrap();
+                    while !stack.is_empty() {
+                        apply_rest(t, &mut badarg, &mut incomplete, &mut rest, &mut rest_size);
+                        t = stack.pop().unwrap();
+                    }
+                    fold_err = true;
+                    break;
+                }
+                match out_enc {
+                    0 => {
+                        if c > 255 {
+                            rest = CompareTerm::Int(c);
+                            let mut t = stack.pop().unwrap();
+                            while !stack.is_empty() {
+                                apply_rest(t, &mut badarg, &mut incomplete, &mut rest, &mut rest_size);
+                                t = stack.pop().unwrap();
+                            }
+                            fold_err = true;
+                            break;
+                        }
+                        out.push(c as u8);
+                    }
+                    1 => {
+                        if !encode_utf8_char(c as u32, &mut out) {
+                            rest = CompareTerm::Int(c);
+                            let mut t = stack.pop().unwrap();
+                            while !stack.is_empty() {
+                                apply_rest(t, &mut badarg, &mut incomplete, &mut rest, &mut rest_size);
+                                t = stack.pop().unwrap();
+                            }
+                            fold_err = true;
+                            break;
+                        }
+                    }
+                    2 => out.extend_from_slice(&(c as u32).to_ne_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+            cur = stack.pop().unwrap();
+            tail_position = true;
+        } else if matches!(cur, CompareTerm::Nil) {
+            cur = stack.pop().unwrap();
+            tail_position = true;
+        } else if let Some((head, next_tail)) = list_step(&cur) {
+            let head = head.clone();
+            stack.push(next_tail);
+            cur = head;
+            tail_position = false;
+        } else {
+            let mut t = cur.clone();
+            while !stack.is_empty() {
+                apply_rest(t, &mut badarg, &mut incomplete, &mut rest, &mut rest_size);
+                t = stack.pop().unwrap();
+            }
+            fold_err = true;
+            break;
+        }
+    }
+
+    if badarg {
+        return (2, out.clone(), rest, out.len() as u64, rest_size);
+    }
+    let code = if incomplete {
+        4
+    } else if fold_err {
+        3
+    } else {
+        0
+    };
+    let size = out.len() as u64;
+    (code, out, rest, size, rest_size)
+}
+
 #[test]
 fn chardata_error_and_rest_paths() {
     // Invalid UTF-8 bytes in a binary: error with the offending suffix kept.
     let invalid_utf8 = CompareTerm::Binary(vec![0xFF, 0x41]);
     // Incomplete UTF-8 sequence: incomplete transform with the remainder.
     let incomplete = CompareTerm::Binary(vec![0xC3]);
+    // A valid multi-byte prefix before an error keeps the converted prefix.
+    let prefix_before_error = CompareTerm::Binary(vec![0xC3, 0xA9, 0xFF, 0x41]);
     // A bad element inside a list is reported through the rest callback.
     let bad_nested = proper_list(vec![
         CompareTerm::Binary(vec![b'a']),
@@ -759,66 +1064,106 @@ fn chardata_error_and_rest_paths() {
             in_encoding: 1,
             out_encoding: 1,
         },
+        InteropOp::ChardataBytes {
+            term: prefix_before_error,
+            in_encoding: 1,
+            out_encoding: 0,
+        },
+    ]);
+    let assert_cb = |res: &Result, exp_code: u8, exp_bytes: Vec<u8>, exp_rest: CompareTerm| {
+        match res {
+            Result::ChardataBytes(code, bytes, rest) => {
+                assert_eq!(*code, exp_code, "code mismatch: {res:?}");
+                assert_eq!(*bytes, exp_bytes, "bytes mismatch: {res:?}");
+                assert!(
+                    exact_equal(rest, &exp_rest),
+                    "rest mismatch: got {rest:?}, expected {exp_rest:?}"
+                );
+            }
+            other => panic!("expected ChardataBytes, got {other:?}"),
+        }
+    };
+    assert_cb(&results[0], 3, vec![], CompareTerm::Binary(vec![0xFF, 0x41]));
+    assert_cb(&results[1], 4, vec![], CompareTerm::Binary(vec![0xC3]));
+    assert_cb(&results[2], 2, vec![], CompareTerm::Nil);
+    assert_cb(
+        &results[3],
+        3,
+        vec![],
+        CompareTerm::List(
+            vec![CompareTerm::Binary(vec![0xFF])],
+            Box::new(proper_list(vec![
+                proper_list(vec![CompareTerm::Int(65)]),
+                CompareTerm::Int(98),
+            ])),
+        ),
+    );
+    assert_cb(
+        &results[4],
+        3,
+        vec![],
+        CompareTerm::List(
+            vec![CompareTerm::Binary(vec![0xC3])],
+            Box::new(proper_list(vec![proper_list(vec![CompareTerm::Int(97)])])),
+        ),
+    );
+    assert_cb(
+        &results[5],
+        4,
+        vec![],
+        CompareTerm::List(
+            vec![CompareTerm::Binary(vec![0xC3])],
+            Box::new(proper_list(vec![proper_list(vec![CompareTerm::Binary(vec![])])])),
+        ),
+    );
+    assert_cb(&results[6], 2, vec![], CompareTerm::Nil);
+    assert_eq!(results[7], Result::ChardataSize(3, 0, 2));
+    assert_cb(
+        &results[8],
+        3,
+        vec![],
+        CompareTerm::List(vec![CompareTerm::Int(0x110000)], Box::new(CompareTerm::Nil)),
+    );
+    assert_cb(&results[9], 3, vec![0xE9], CompareTerm::Binary(vec![0xFF, 0x41]));
+}
+
+#[ephyra::test(gen = chardata_error_cases())]
+fn chardata_errors_and_rest_match_model(case: ChardataErrorCase) {
+    let (exp_code, exp_bytes, exp_rest, exp_size, _exp_rest_size) =
+        eval_chardata(&case.term, case.in_encoding, case.out_encoding);
+    let results = run_single(vec![
+        InteropOp::ChardataSize {
+            term: case.term.clone(),
+            in_encoding: case.in_encoding,
+            out_encoding: case.out_encoding,
+        },
+        InteropOp::ChardataBytes {
+            term: case.term.clone(),
+            in_encoding: case.in_encoding,
+            out_encoding: case.out_encoding,
+        },
     ]);
     match &results[0] {
-        Result::ChardataBytes(code, bytes, rest) => {
-            assert_eq!(*code, 3, "invalid UTF-8 is a UnicodeError");
-            assert!(bytes.is_empty());
-            assert_eq!(*rest, CompareTerm::Binary(vec![0xFF, 0x41]));
+        Result::ChardataSize(code, size, _) => {
+            assert_eq!(*code, exp_code, "size code mismatch for {case:?}");
+            if exp_code != 2 {
+                assert_eq!(*size, exp_size, "size mismatch for {case:?}");
+            }
         }
-        other => panic!("expected ChardataBytes, got {other:?}"),
+        other => panic!("expected ChardataSize, got {other:?}"),
     }
     match &results[1] {
         Result::ChardataBytes(code, bytes, rest) => {
-            assert_eq!(*code, 4, "incomplete UTF-8 is an IncompleteTransform");
-            assert!(bytes.is_empty());
-            assert_eq!(*rest, CompareTerm::Binary(vec![0xC3]));
-        }
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
-    match &results[2] {
-        Result::ChardataBytes(code, bytes, _) => {
-            assert_eq!(*code, 2, "atom in chardata is badarg");
-            assert!(bytes.is_empty());
-        }
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
-    match &results[3] {
-        Result::ChardataBytes(code, bytes, _) => {
-            assert_eq!(*code, 3);
-            assert!(bytes.is_empty());
-        }
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
-    match &results[4] {
-        Result::ChardataBytes(code, bytes, _) => {
-            assert_eq!(*code, 3, "non-empty rest clears incomplete transform");
-            assert!(bytes.is_empty());
-        }
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
-    match &results[5] {
-        Result::ChardataBytes(code, bytes, _) => {
-            assert_eq!(*code, 4);
-            assert!(bytes.is_empty());
-        }
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
-    match &results[6] {
-        Result::ChardataBytes(code, bytes, _) => {
-            assert_eq!(*code, 2);
-            assert!(bytes.is_empty());
-        }
-        other => panic!("expected ChardataBytes, got {other:?}"),
-    }
-    match &results[7] {
-        Result::ChardataSize(code, _, _) => assert_eq!(*code, 3),
-        other => panic!("expected ChardataSize, got {other:?}"),
-    }
-    match &results[8] {
-        Result::ChardataBytes(code, bytes, _) => {
-            assert_eq!(*code, 3);
-            assert!(bytes.is_empty());
+            assert_eq!(*code, exp_code, "bytes code mismatch for {case:?}");
+            if exp_code != 2 {
+                assert_eq!(*bytes, exp_bytes, "bytes mismatch for {case:?}");
+            } else {
+                assert!(bytes.is_empty(), "badarg must report empty bytes for {case:?}");
+            }
+            assert!(
+                exact_equal(rest, &exp_rest),
+                "rest mismatch for {case:?}: got {rest:?}, expected {exp_rest:?}"
+            );
         }
         other => panic!("expected ChardataBytes, got {other:?}"),
     }

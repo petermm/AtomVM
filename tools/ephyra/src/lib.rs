@@ -247,6 +247,18 @@ pub mod ffi {
         ) -> bool;
         pub fn avm_shim_global_new() -> *mut core::ffi::c_void;
         pub fn avm_shim_global_destroy(glb: *mut core::ffi::c_void);
+        pub fn avm_shim_global_new_with_fail(
+            fail_at: i32,
+            succeeded_out: *mut bool,
+            malloc_triggered_out: *mut bool,
+            total_allocs_out: *mut i32,
+            realloc_indices_out: *mut i32,
+            realloc_cap: usize,
+            realloc_count_out: *mut usize,
+            leaked_out: *mut bool,
+            atoms_ok_out: *mut bool,
+            fd0_ok_out: *mut bool,
+        ) -> bool;
         pub fn avm_shim_global_insert_atom(
             glb: *mut core::ffi::c_void,
             data: *const u8,
@@ -710,12 +722,33 @@ pub mod ffi {
         pub fn avm_shim_term_inline_helpers_run() -> bool;
         pub fn avm_shim_header_inline_extra_run() -> bool;
         pub fn avm_shim_interop_direct_run() -> bool;
-        pub fn avm_shim_context_dump_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_context_dump_run(
+            beam: *const u8,
+            beam_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_context_extra_run(beam: *const u8, beam_len: usize) -> bool;
-        pub fn avm_shim_context_oom_cleanup() -> bool;
+        pub fn avm_shim_context_oom_cleanup(
+            fail_at: i32,
+            created_out: *mut bool,
+            leaked_out: *mut bool,
+            process_id_out: *mut i32,
+            last_pid_out: *mut i32,
+            table_count_out: *mut usize,
+        ) -> bool;
         pub fn avm_shim_context_edges_run() -> bool;
-        pub fn avm_shim_display_string_closed_stdout_run() -> bool;
-        pub fn avm_shim_mailbox_oom_run() -> bool;
+        pub fn avm_shim_display_string_closed_stdout_run(
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_mailbox_oom_run(
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_mailbox_concurrent_enqueue_run() -> bool;
         pub fn avm_shim_scheduler_wakeup_run() -> bool;
         pub fn avm_shim_scheduler_smp_run() -> bool;
@@ -725,7 +758,13 @@ pub mod ffi {
         pub fn avm_shim_term_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_ets_multimap_extra_run() -> bool;
         pub fn avm_shim_resources_extra_run() -> bool;
-        pub fn avm_shim_stacktrace_extra_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_stacktrace_extra_run(
+            beam: *const u8,
+            beam_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_jit_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_jit_callable_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_jit_oom_run(beam: *const u8, beam_len: usize) -> bool;

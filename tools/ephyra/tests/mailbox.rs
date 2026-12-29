@@ -665,7 +665,38 @@ fn mailbox_refc_cleanup_on_disposal_and_gc() {
 
 #[test]
 fn mailbox_signal_allocation_failure() {
-    assert!(unsafe { ffi::avm_shim_mailbox_oom_run() });
+    let mut out = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    assert!(unsafe {
+        ffi::avm_shim_mailbox_oom_run(out.as_mut_ptr(), out.len(), &mut out_len)
+    });
+    let data = &out[..out_len];
+    const REC_SIZE: usize = 1 + 1 + 8 + 8 + 1 + 1;
+    assert_eq!(data.len() % REC_SIZE, 0);
+    let recs: Vec<(bool, bool, u64, u64, bool, bool)> = data
+        .chunks_exact(REC_SIZE)
+        .map(|c| {
+            let ok_ret = c[0] != 0;
+            let outer_empty = c[1] != 0;
+            let len = u64::from_le_bytes(c[2..10].try_into().unwrap());
+            let normal_len = u64::from_le_bytes(c[10..18].try_into().unwrap());
+            let ready_flag = c[18] != 0;
+            let leaked = c[19] != 0;
+            (ok_ret, outer_empty, len, normal_len, ready_flag, leaked)
+        })
+        .collect();
+    assert_eq!(recs.len(), 12, "expected 10 OOM ops + positive control + drained check");
+    for (idx, rec) in recs[..10].iter().enumerate() {
+        assert_eq!(
+            *rec,
+            (false, true, 0, 0, false, false),
+            "op {idx} failed under OOM"
+        );
+    }
+    // Positive control: fail_at=2 on 1-alloc send must enqueue and set Ready.
+    assert_eq!(recs[10], (true, false, 1, 0, true, false));
+    // After destroy/re-init, mailbox is empty with 0 leaked blocks.
+    assert_eq!(recs[11], (true, true, 0, 0, false, false));
 }
 
 #[test]

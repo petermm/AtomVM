@@ -1542,7 +1542,6 @@ fn bitstring_match_utf_matches_reference(case: EncodedBytesCase) {
 fn bitstring_edge_float_and_bigint_paths() {
     let src = [0u8; 4];
     let mut out = [0u8; 16];
-    let mut f = 0.0f64;
     unsafe {
         // Non-finite floats are rejected by each float insert width.
         assert!(!ffi::avm_shim_bitstring_insert_float(
@@ -1573,6 +1572,7 @@ fn bitstring_edge_float_and_bigint_paths() {
             out.as_mut_ptr(),
         ));
         // Out-of-range destination for a float insert.
+        let mut out_guarded = [0xA5u8; 16];
         assert!(!ffi::avm_shim_bitstring_insert_float(
             32,
             src.as_ptr(),
@@ -1580,12 +1580,16 @@ fn bitstring_edge_float_and_bigint_paths() {
             0,
             1.0,
             0,
-            out.as_mut_ptr(),
+            out_guarded.as_mut_ptr(),
         ));
+        assert_eq!(out_guarded, [0xA5u8; 16], "rejected float insert must not write");
         // f64 -> f32 rounding that overflows to infinity after mantissa carry.
+        // ulp(f32::MAX) is 2^104, so +0.75*2^104 exceeds half-ulp and carries.
         let max_f32 = f32::MAX as f64;
-        let round_to_inf = max_f32 + 0.75 * 2f64.powi(103);
+        let round_to_inf = max_f32 + 0.75 * 2f64.powi(104);
         assert!(round_to_inf.is_finite());
+        assert_eq!(round_to_inf as f32, f32::INFINITY);
+        let mut out_inf = [0x5Au8; 16];
         assert!(ffi::avm_shim_bitstring_insert_float(
             32,
             src.as_ptr(),
@@ -1593,11 +1597,14 @@ fn bitstring_edge_float_and_bigint_paths() {
             0,
             round_to_inf,
             0,
-            out.as_mut_ptr(),
+            out_inf.as_mut_ptr(),
         ));
+        assert_eq!(&out_inf[..4], &f32::INFINITY.to_be_bytes());
+        assert!(out_inf[4..].iter().all(|&b| b == 0x5A));
         // f64 -> f32 subnormal rounding that carries into the smallest normal.
         let min_normal = 2f64.powi(-126);
         let round_to_normal = min_normal - 0.75 * 2f64.powi(-150);
+        let mut out_norm = [0x5Au8; 16];
         assert!(ffi::avm_shim_bitstring_insert_float(
             32,
             src.as_ptr(),
@@ -1605,9 +1612,12 @@ fn bitstring_edge_float_and_bigint_paths() {
             0,
             round_to_normal,
             0,
-            out.as_mut_ptr(),
+            out_norm.as_mut_ptr(),
         ));
+        assert_eq!(&out_norm[..4], &f32::MIN_POSITIVE.to_be_bytes());
+        assert!(out_norm[4..].iter().all(|&b| b == 0x5A));
         // Extract float with an unsupported bit count reaches the default arm.
+        let mut f_rej = 123.5f64;
         assert!(!ffi::avm_shim_bitstring_extract_float(
             32,
             src.as_ptr(),
@@ -1615,13 +1625,18 @@ fn bitstring_edge_float_and_bigint_paths() {
             0,
             8,
             0,
-            &mut f,
+            &mut f_rej,
         ));
+        assert_eq!(f_rej, 123.5);
 
         // Bigint insert out of bounds and oversized scratch conversion.
+        // avm_shim_bitstring_insert_bigint copies `initial[..binary_size]` into `out`,
+        // so pass 0xA5 sentinels to prove rejected calls leave `bin` untouched.
         let digits = [1u32];
+        let src_sentinel = [0xA5u8; 1];
+        let mut out_bi_rej = [0xA5u8; 16];
         assert!(!ffi::avm_shim_bitstring_insert_bigint(
-            src.as_ptr(),
+            src_sentinel.as_ptr(),
             1,
             16,
             digits.as_ptr(),
@@ -1629,14 +1644,15 @@ fn bitstring_edge_float_and_bigint_paths() {
             0,
             8,
             0,
-            out.as_mut_ptr(),
+            out_bi_rej.as_mut_ptr(),
         ));
-        let big_init = [0u8; 128];
-        let mut big_out = [0u8; 128];
+        assert_eq!(out_bi_rej, [0xA5u8; 16]);
+        let big_sentinel = [0xA5u8; 128];
+        let mut big_out = [0x5Au8; 128];
         let huge_digits = vec![1u32; 64];
         assert!(!ffi::avm_shim_bitstring_insert_bigint(
-            big_init.as_ptr(),
-            big_init.len(),
+            big_sentinel.as_ptr(),
+            big_sentinel.len(),
             0,
             huge_digits.as_ptr(),
             huge_digits.len(),
@@ -1645,7 +1661,10 @@ fn bitstring_edge_float_and_bigint_paths() {
             0,
             big_out.as_mut_ptr(),
         ));
-        // Little-endian negative insertion wider than the bigint bytes.
+        assert_eq!(big_out, big_sentinel);
+        let big_init = [0u8; 128];
+        // Little-endian negative insertion (-1) wider than the bigint bytes.
+        let mut big_neg = [0x5Au8; 128];
         assert!(ffi::avm_shim_bitstring_insert_bigint(
             big_init.as_ptr(),
             big_init.len(),
@@ -1655,11 +1674,47 @@ fn bitstring_edge_float_and_bigint_paths() {
             4,
             1024,
             18,
-            big_out.as_mut_ptr(),
+            big_neg.as_mut_ptr(),
         ));
+        assert_eq!(big_neg, [0xFFu8; 128]);
+        // Non-trivial negative LE bigint and non-byte-aligned 1021-bit width.
+        let multi_digits = [0x1234_5678u32, 0x9ABC_DEF0u32];
+        let mut big_multi = [0x5Au8; 128];
+        assert!(ffi::avm_shim_bitstring_insert_bigint(
+            big_init.as_ptr(),
+            big_init.len(),
+            0,
+            multi_digits.as_ptr(),
+            multi_digits.len(),
+            4,
+            1024,
+            18,
+            big_multi.as_mut_ptr(),
+        ));
+        let mut expected_multi = [0xFFu8; 128];
+        let neg_val = -(0x9ABC_DEF0_1234_5678i128);
+        expected_multi[..16].copy_from_slice(&neg_val.to_le_bytes());
+        assert_eq!(big_multi, expected_multi);
+
+        let mut big_unaligned = [0u8; 128];
+        let init_unaligned = [0u8; 128];
+        assert!(ffi::avm_shim_bitstring_insert_bigint(
+            init_unaligned.as_ptr(),
+            init_unaligned.len(),
+            0,
+            digits.as_ptr(),
+            1,
+            4,
+            1021,
+            18,
+            big_unaligned.as_mut_ptr(),
+        ));
+        assert!(big_unaligned[..127].iter().all(|&b| b == 0xFF));
+        assert_eq!(big_unaligned[127], 0xF8);
+
         // Bigint extraction past the 32-byte maximum.
-        let mut extracted = [0u8; 40];
-        let mut extracted_size = 0usize;
+        let mut extracted = [0xA5u8; 40];
+        let mut extracted_size = 99usize;
         assert!(!ffi::avm_shim_bitstring_extract_bigint_bytes(
             src.as_ptr(),
             src.len(),
@@ -1669,6 +1724,8 @@ fn bitstring_edge_float_and_bigint_paths() {
             extracted.as_mut_ptr(),
             &mut extracted_size,
         ));
+        assert!(extracted.iter().all(|&b| b == 0xA5));
+        assert_eq!(extracted_size, 99);
+        let _ = out;
     }
-    let _ = f;
 }
