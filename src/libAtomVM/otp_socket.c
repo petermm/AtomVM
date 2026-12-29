@@ -1498,6 +1498,7 @@ static term nif_socket_select(Context *ctx, int argc, term argv[], enum ErlNifSe
     } else {
         if (UNLIKELY(memory_ensure_free_with_roots(ctx, SOCKET_MAKE_SELECT_NOTIFICATION_SIZE, 2, argv, MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
             AVM_LOGW(TAG, "Failed to allocate memory: %s:%i.", __FILE__, __LINE__);
+            socket_select_disown(env, rsrc_obj, select);
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
@@ -1508,7 +1509,7 @@ static term nif_socket_select(Context *ctx, int argc, term argv[], enum ErlNifSe
         if (UNLIKELY(select_result < 0)) {
             socket_select_disown(env, rsrc_obj, select);
             SMP_RWLOCK_UNLOCK(rsrc_obj->socket_lock);
-            RAISE_ERROR(BADARG_ATOM);
+            RAISE_ERROR(select_result == ERL_NIF_SELECT_FAILED ? OUT_OF_MEMORY_ATOM : BADARG_ATOM);
         }
     }
 

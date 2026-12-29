@@ -247,7 +247,9 @@ static int enif_select_common(ErlNifEnv *env, ErlNifEvent event, enum ErlNifSele
     if (select_event == NULL) {
         select_event = malloc(sizeof(struct SelectEvent));
         if (IS_NULL_PTR(select_event)) {
-            AVM_ABORT();
+            synclist_unlock(&global->select_events);
+            enif_select_event_message_dispose(message, global, false);
+            return ERL_NIF_SELECT_FAILED;
         }
         select_event->event = event;
         select_event->resource = resource;
@@ -323,6 +325,9 @@ int enif_select_read(ErlNifEnv *env, ErlNifEvent event, void *obj, const ErlNifP
         return ERL_NIF_SELECT_BADARG;
     }
     Message *message = mailbox_message_create_normal_message_from_term(msg);
+    if (IS_NULL_PTR(message)) {
+        return ERL_NIF_SELECT_FAILED;
+    }
     enum ErlNifSelectFlags mode = ERL_NIF_SELECT_READ;
     return enif_select_common(env, event, mode, obj, pid, UNDEFINED_ATOM, message);
 }
@@ -333,6 +338,9 @@ int enif_select_write(ErlNifEnv *env, ErlNifEvent event, void *obj, const ErlNif
         return ERL_NIF_SELECT_BADARG;
     }
     Message *message = mailbox_message_create_normal_message_from_term(msg);
+    if (IS_NULL_PTR(message)) {
+        return ERL_NIF_SELECT_FAILED;
+    }
     enum ErlNifSelectFlags mode = ERL_NIF_SELECT_WRITE;
     return enif_select_common(env, event, mode, obj, pid, UNDEFINED_ATOM, message);
 }
