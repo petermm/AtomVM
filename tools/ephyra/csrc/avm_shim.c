@@ -10643,6 +10643,9 @@ struct AvmShimTimerSession
     int64_t reenter_on;
     uint32_t reenter_insert;
     bool reentered;
+    int64_t reenter_remove_on;
+    uint32_t reenter_remove_id;
+    bool reenter_removed;
 };
 
 static void avm_shim_timer_callback(struct TimerListItem *item)
@@ -10655,6 +10658,10 @@ static void avm_shim_timer_callback(struct TimerListItem *item)
     if (!session->reentered && session->reenter_on == (int64_t) wrapped->id) {
         session->reentered = true;
         timer_list_insert(&session->list, &session->items[session->reenter_insert].base);
+    }
+    if (!session->reenter_removed && session->reenter_remove_on == (int64_t) wrapped->id) {
+        session->reenter_removed = true;
+        timer_list_remove(&session->list, &session->items[session->reenter_remove_id].base);
     }
 }
 
@@ -10679,6 +10686,9 @@ void *avm_shim_timer_list_new(const uint64_t *expiries, uint32_t item_count)
     session->reenter_on = -1;
     session->reenter_insert = 0;
     session->reentered = false;
+    session->reenter_remove_on = -1;
+    session->reenter_remove_id = 0;
+    session->reenter_removed = false;
     for (uint32_t i = 0; i < item_count; i++) {
         session->items[i].id = i;
         session->items[i].session = session;
@@ -10742,12 +10752,25 @@ bool avm_shim_timer_is_empty(void *handle)
     return timer_list_is_empty(&avm_shim_timer_session(handle)->list);
 }
 
+uint64_t avm_shim_timer_next_timer(void *handle)
+{
+    return avm_shim_timer_session(handle)->list.next_timer;
+}
+
 void avm_shim_timer_set_reenter(void *handle, int64_t on_id, uint32_t insert_id)
 {
     struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
     session->reenter_on = on_id;
     session->reenter_insert = insert_id;
     session->reentered = false;
+}
+
+void avm_shim_timer_set_reenter_remove(void *handle, int64_t on_id, uint32_t remove_id)
+{
+    struct AvmShimTimerSession *session = avm_shim_timer_session(handle);
+    session->reenter_remove_on = on_id;
+    session->reenter_remove_id = remove_id;
+    session->reenter_removed = false;
 }
 
 // Mailbox operations against a fresh process context owned by the shim.
@@ -15867,8 +15890,9 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     size_t op_count = 0;
     while (scan < end) {
         uint8_t opcode = *scan++;
-        if (opcode != AVM_SHIM_SCHED_CREATE) {
-            if (opcode > AVM_SHIM_SCHED_FLAGS || end - scan < 1) {
+        if (opcode != AVM_SHIM_SCHED_CREATE && opcode != AVM_SHIM_SCHED_CREATE_LEADER
+            && opcode != AVM_SHIM_SCHED_READY_QUEUE) {
+            if (opcode > AVM_SHIM_SCHED_READY_QUEUE || end - scan < 1) {
                 return false;
             }
             scan += 1;
@@ -15884,6 +15908,8 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     }
     Context *contexts[64];
     bool alive[64];
+    bool is_leader[64];
+    bool terminated[64];
     size_t slot_count = 0;
 
     struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
@@ -15892,7 +15918,8 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     while (ok && p < end) {
         uint8_t opcode = *p++;
         switch (opcode) {
-            case AVM_SHIM_SCHED_CREATE: {
+            case AVM_SHIM_SCHED_CREATE:
+            case AVM_SHIM_SCHED_CREATE_LEADER: {
                 if (slot_count >= sizeof(contexts) / sizeof(contexts[0])) {
                     ok = false;
                     break;
@@ -15902,8 +15929,14 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     ok = avm_shim_desc_write_u8(&writer, 0);
                     break;
                 }
+                bool leader = opcode == AVM_SHIM_SCHED_CREATE_LEADER;
+                if (leader) {
+                    ctx->leader = 1;
+                }
                 contexts[slot_count] = ctx;
                 alive[slot_count] = true;
+                is_leader[slot_count] = leader;
+                terminated[slot_count] = false;
                 slot_count++;
                 ok = avm_shim_desc_write_u8(&writer, 1);
                 break;
@@ -15927,11 +15960,19 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     break;
                 }
                 bool was_alive = alive[slot];
-                if (was_alive) {
-                    // Non-leader contexts are freed by scheduler_terminate.
+                if (was_alive && !terminated[slot]) {
+                    int32_t pid = contexts[slot]->process_id;
+                    bool leader = is_leader[slot];
                     scheduler_terminate(contexts[slot]);
-                    alive[slot] = false;
-                    contexts[slot] = NULL;
+                    terminated[slot] = true;
+                    if (!leader) {
+                        alive[slot] = false;
+                        contexts[slot] = NULL;
+                        if (globalcontext_get_process_nolock(glb, pid) != NULL) {
+                            ok = false;
+                            break;
+                        }
+                    }
                 }
                 ok = avm_shim_desc_write_u8(&writer, was_alive ? 1 : 0);
                 break;
@@ -15949,15 +15990,45 @@ bool avm_shim_scheduler_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 ok = avm_shim_desc_write_u64le(&writer, flags);
                 break;
             }
+            case AVM_SHIM_SCHED_READY_QUEUE: {
+                uint8_t queue_slots[64];
+                uint8_t count = 0;
+                struct ListHead *item;
+                LIST_FOR_EACH (item, &glb->ready_processes) {
+                    Context *c = GET_LIST_ENTRY(item, Context, processes_list_head);
+                    int found = -1;
+                    for (size_t i = 0; i < slot_count; i++) {
+                        if (alive[i] && contexts[i] == c) {
+                            found = (int) i;
+                            break;
+                        }
+                    }
+                    if (found < 0 || count >= 64) {
+                        ok = false;
+                        break;
+                    }
+                    queue_slots[count++] = (uint8_t) found;
+                }
+                if (ok) {
+                    ok = avm_shim_desc_write_u8(&writer, count);
+                    for (uint8_t i = 0; ok && i < count; i++) {
+                        ok = avm_shim_desc_write_u8(&writer, queue_slots[i]);
+                    }
+                }
+                break;
+            }
             default:
                 ok = false;
                 break;
         }
     }
-    // Terminate anything still alive; context_destroy is not called here
-    // because scheduler_terminate already destroyed non-leader contexts.
     for (size_t i = 0; i < slot_count; i++) {
-        if (alive[i]) {
+        if (is_leader[i]) {
+            if (!terminated[i]) {
+                scheduler_terminate(contexts[i]);
+            }
+            context_destroy(contexts[i]);
+        } else if (alive[i]) {
             scheduler_terminate(contexts[i]);
         }
     }
@@ -20054,6 +20125,415 @@ bool avm_shim_mailbox_oom_sweep_run(void)
     globalcontext_destroy(glb);
     avm_shim_count_blocks(NULL);
     return ok && block_count == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4B-2: scheduler ext/stop_all, scheduler_timeout ext, spawn_inspect,
+// port_parse_gen_message + port OOM sweep, module_run_with_strategy.
+// ---------------------------------------------------------------------------
+
+// Extended scheduler lifecycle fuzzer:
+//   0 Create, 1 CreateLeader, 2 CreateSpawning,
+//   3 InitReady(slot), 4 MakeReady(slot), 5 RunOnce, 6 Next(slot),
+//   7 Wait(slot), 8 Terminate(slot), 9 Flags(slot), 10 ReadyQueue.
+bool avm_shim_scheduler_ext_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if ((ops_len > 0 && IS_NULL_PTR(ops)) || ops_len > 65536 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+#ifndef AVM_NO_SMP
+    glb->online_schedulers = 1;
+#endif
+    Context *ctxs[32];
+    bool alive[32];
+    bool is_leader[32];
+    bool terminated[32];
+    memset(ctxs, 0, sizeof(ctxs));
+    memset(alive, 0, sizeof(alive));
+    memset(is_leader, 0, sizeof(is_leader));
+    memset(terminated, 0, sizeof(terminated));
+    size_t slot_count = 0;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t op = *p++;
+        switch (op) {
+            case 0:
+            case 1:
+            case 2: {
+                if (slot_count >= 32) {
+                    ok = false;
+                    break;
+                }
+                Context *c = (op == 2) ? context_new_spawning(glb) : context_new(glb);
+                if (IS_NULL_PTR(c)) {
+                    ok = false;
+                    break;
+                }
+                if (op == 1) {
+                    c->leader = 1;
+                }
+                ctxs[slot_count] = c;
+                alive[slot_count] = true;
+                is_leader[slot_count] = (op == 1);
+                terminated[slot_count] = false;
+                slot_count++;
+                ok = avm_shim_desc_write_u8(&writer, 1);
+                break;
+            }
+            case 3: { // InitReady(slot)
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_init_ready(ctxs[s]);
+                break;
+            }
+            case 4: { // MakeReady(slot)
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_signal_message(ctxs[s]);
+                break;
+            }
+            case 5: { // RunOnce
+                Context *chosen = scheduler_run(glb);
+                int found = -1;
+                for (size_t i = 0; i < slot_count; i++) {
+                    if (alive[i] && ctxs[i] == chosen) {
+                        found = (int) i;
+                        break;
+                    }
+                }
+                ok = found >= 0 && avm_shim_desc_write_u8(&writer, (uint8_t) found);
+                break;
+            }
+            case 6: { // Next(slot)
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                Context *chosen = scheduler_next(glb, ctxs[s]);
+                int found = -1;
+                for (size_t i = 0; i < slot_count; i++) {
+                    if (alive[i] && ctxs[i] == chosen) {
+                        found = (int) i;
+                        break;
+                    }
+                }
+                ok = found >= 0 && avm_shim_desc_write_u8(&writer, (uint8_t) found);
+                break;
+            }
+            case 7: { // Wait(slot)
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                Context *chosen = scheduler_wait(ctxs[s]);
+                int found = -1;
+                for (size_t i = 0; i < slot_count; i++) {
+                    if (alive[i] && ctxs[i] == chosen) {
+                        found = (int) i;
+                        break;
+                    }
+                }
+                ok = found >= 0 && avm_shim_desc_write_u8(&writer, (uint8_t) found);
+                break;
+            }
+            case 8: { // Terminate(slot)
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_terminate(ctxs[s]);
+                terminated[s] = true;
+                if (!is_leader[s]) {
+                    alive[s] = false;
+                    ctxs[s] = NULL;
+                }
+                break;
+            }
+            case 9: { // Flags(slot)
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) ctxs[s]->flags);
+                break;
+            }
+            case 10: { // ReadyQueue
+                uint8_t q[32];
+                uint8_t cnt = 0;
+                struct ListHead *item;
+                LIST_FOR_EACH (item, &glb->ready_processes) {
+                    Context *c = GET_LIST_ENTRY(item, Context, processes_list_head);
+                    int found = -1;
+                    for (size_t i = 0; i < slot_count; i++) {
+                        if (alive[i] && ctxs[i] == c) {
+                            found = (int) i;
+                            break;
+                        }
+                    }
+                    if (found < 0 || cnt >= 32) {
+                        ok = false;
+                        break;
+                    }
+                    q[cnt++] = (uint8_t) found;
+                }
+                if (ok) {
+                    ok = avm_shim_desc_write_u8(&writer, cnt);
+                    for (uint8_t i = 0; ok && i < cnt; i++) {
+                        ok = avm_shim_desc_write_u8(&writer, q[i]);
+                    }
+                }
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    for (size_t i = 0; i < slot_count; i++) {
+        if (is_leader[i]) {
+            if (!terminated[i]) {
+                scheduler_terminate(ctxs[i]);
+            }
+            context_destroy(ctxs[i]);
+        } else if (alive[i]) {
+            scheduler_terminate(ctxs[i]);
+        }
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
+bool avm_shim_scheduler_stop_all_run(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+#ifndef AVM_NO_SMP
+    glb->online_schedulers = 1;
+    glb->running_schedulers = 1;
+#endif
+    Context *c = context_new(glb);
+    if (IS_NULL_PTR(c)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    c->leader = 1;
+    scheduler_signal_message(c);
+    scheduler_stop_all(glb);
+    Context *res = scheduler_run(glb);
+    scheduler_terminate(c);
+    context_destroy(c);
+    globalcontext_destroy(glb);
+    return res == NULL;
+}
+
+// Extended scheduler_timeout fuzzer with exact expiry control (for deterministic
+// ties & now < min_expiry) and leader/non-leader terminate while armed.
+// Ops:
+//   0 Create { leader u8 }
+//   1 SetTimeout { slot u8, timeout_ms i64le }
+//   2 SetExactExpiry { slot u8, expiry u64le }
+//   3 CancelTimeout { slot u8 }
+//   4 TickAt { now u64le } -> fired count u64le, slots u8...
+//   5 Terminate { slot u8 }
+//   6 Flags { slot u8 } -> u64le
+//   7 TimerCount -> u64le
+//   8 ReadyQueue -> count u8, slots u8...
+bool avm_shim_scheduler_timeout_ext_run(const uint8_t *ops, size_t ops_len,
+    uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if ((ops_len > 0 && IS_NULL_PTR(ops)) || ops_len > 65536 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctxs[AVM_SHIM_ST_MAX_CONTEXTS] = { NULL };
+    bool alive[AVM_SHIM_ST_MAX_CONTEXTS] = { false };
+    bool is_leader[AVM_SHIM_ST_MAX_CONTEXTS] = { false };
+    bool terminated[AVM_SHIM_ST_MAX_CONTEXTS] = { false };
+    size_t slot_count = 0;
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    const uint8_t *p = ops;
+    const uint8_t *end = ops + ops_len;
+    bool ok = true;
+    while (ok && p < end) {
+        uint8_t op = *p++;
+        switch (op) {
+            case 0: {
+                uint8_t leader;
+                if (!avm_shim_take_u8(&p, end, &leader) || slot_count >= AVM_SHIM_ST_MAX_CONTEXTS) {
+                    ok = false;
+                    break;
+                }
+                Context *c = context_new(glb);
+                if (IS_NULL_PTR(c)) {
+                    ok = false;
+                    break;
+                }
+                c->leader = leader ? 1 : 0;
+                ctxs[slot_count] = c;
+                alive[slot_count] = true;
+                is_leader[slot_count] = leader != 0;
+                terminated[slot_count] = false;
+                slot_count++;
+                break;
+            }
+            case 1: {
+                uint8_t s;
+                uint64_t ms_bits;
+                if (!avm_shim_take_u8(&p, end, &s) || !avm_shim_take_u64le(&p, end, &ms_bits)
+                    || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_set_timeout(ctxs[s], (avm_int64_t) ms_bits);
+                break;
+            }
+            case 2: {
+                uint8_t s;
+                uint64_t expiry;
+                if (!avm_shim_take_u8(&p, end, &s) || !avm_shim_take_u64le(&p, end, &expiry)
+                    || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                context_update_flags(ctxs[s], ~NoFlags, WaitingTimeout);
+                timer_list_item_init(&ctxs[s]->timer_list_head, expiry);
+                SMP_SPINLOCK_LOCK(&glb->timer_spinlock);
+                timer_list_insert(&glb->timer_list, &ctxs[s]->timer_list_head);
+                SMP_SPINLOCK_UNLOCK(&glb->timer_spinlock);
+                break;
+            }
+            case 3: {
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_cancel_timeout(ctxs[s]);
+                break;
+            }
+            case 4: {
+                uint64_t now;
+                if (!avm_shim_take_u64le(&p, end, &now)) {
+                    ok = false;
+                    break;
+                }
+                struct AvmShimTimeoutCapture capture = {
+                    .contexts = ctxs,
+                    .slot_count = slot_count,
+                    .fired_len = 0,
+                };
+                avm_shim_timeout_capture = &capture;
+                SMP_SPINLOCK_LOCK(&glb->timer_spinlock);
+                timer_list_next(&glb->timer_list, now, avm_shim_timeout_callback);
+                SMP_SPINLOCK_UNLOCK(&glb->timer_spinlock);
+                avm_shim_timeout_capture = NULL;
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) capture.fired_len);
+                for (size_t i = 0; ok && i < capture.fired_len; i++) {
+                    ok = avm_shim_desc_write_u8(&writer, capture.fired[i]);
+                }
+                break;
+            }
+            case 5: {
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                scheduler_terminate(ctxs[s]);
+                terminated[s] = true;
+                if (!is_leader[s]) {
+                    alive[s] = false;
+                    ctxs[s] = NULL;
+                }
+                break;
+            }
+            case 6: {
+                uint8_t s;
+                if (!avm_shim_take_u8(&p, end, &s) || s >= slot_count || !alive[s]) {
+                    ok = false;
+                    break;
+                }
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) ctxs[s]->flags);
+                break;
+            }
+            case 7:
+                ok = avm_shim_desc_write_u64le(
+                    &writer, (uint64_t) timer_list_timers_count(&glb->timer_list));
+                break;
+            case 8: {
+                uint8_t q[AVM_SHIM_ST_MAX_CONTEXTS];
+                uint8_t cnt = 0;
+                struct ListHead *item;
+                LIST_FOR_EACH (item, &glb->ready_processes) {
+                    Context *c = GET_LIST_ENTRY(item, Context, processes_list_head);
+                    int found = -1;
+                    for (size_t i = 0; i < slot_count; i++) {
+                        if (alive[i] && ctxs[i] == c) {
+                            found = (int) i;
+                            break;
+                        }
+                    }
+                    if (found < 0 || cnt >= AVM_SHIM_ST_MAX_CONTEXTS) {
+                        ok = false;
+                        break;
+                    }
+                    q[cnt++] = (uint8_t) found;
+                }
+                if (ok) {
+                    ok = avm_shim_desc_write_u8(&writer, cnt);
+                    for (uint8_t i = 0; ok && i < cnt; i++) {
+                        ok = avm_shim_desc_write_u8(&writer, q[i]);
+                    }
+                }
+                break;
+            }
+            default:
+                ok = false;
+                break;
+        }
+    }
+    for (size_t i = 0; i < slot_count; i++) {
+        if (is_leader[i]) {
+            context_destroy(ctxs[i]);
+        } else if (alive[i]) {
+            scheduler_terminate(ctxs[i]);
+        }
+    }
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
 }
 
 // Runs a BIF stream like avm_shim_bif_run, then inspects any spawned child

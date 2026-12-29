@@ -1165,11 +1165,32 @@ pub mod ffi {
         ) -> u32;
         pub fn avm_shim_timer_count(handle: *mut core::ffi::c_void) -> i32;
         pub fn avm_shim_timer_is_empty(handle: *mut core::ffi::c_void) -> bool;
+        pub fn avm_shim_timer_next_timer(handle: *mut core::ffi::c_void) -> u64;
         pub fn avm_shim_timer_set_reenter(
             handle: *mut core::ffi::c_void,
             on_id: i64,
             insert_id: u32,
         );
+        pub fn avm_shim_timer_set_reenter_remove(
+            handle: *mut core::ffi::c_void,
+            on_id: i64,
+            remove_id: u32,
+        );
+        pub fn avm_shim_scheduler_ext_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
+        pub fn avm_shim_scheduler_stop_all_run() -> bool;
+        pub fn avm_shim_scheduler_timeout_ext_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_spawn_inspect_run(
             ops: *const u8,
             ops_len: usize,
@@ -18109,6 +18130,8 @@ pub enum SchedulerOp {
     MakeReady(u8),
     Terminate(u8),
     Flags(u8),
+    CreateLeader,
+    ReadyQueue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18133,6 +18156,8 @@ pub fn encode_scheduler_ops(case: &SchedulerCase) -> Vec<u8> {
                 out.push(3);
                 out.push(*slot);
             }
+            SchedulerOp::CreateLeader => out.push(4),
+            SchedulerOp::ReadyQueue => out.push(5),
         }
     }
     out
@@ -18165,10 +18190,11 @@ pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
             1 => g.int(0usize..=6),
             _ => g.int(0usize..=48),
         };
-        // Track terminated slots: terminating frees non-leader contexts, so
-        // later operations may only target live slots (flags reads on dead
-        // slots are also avoided).
+        // Non-leaders are freed by scheduler_terminate; leaders stay alive with
+        // Killed set so MakeReady/Flags can exercise the Killed guard path.
         let mut alive: Vec<bool> = Vec::new();
+        let mut is_leader: Vec<bool> = Vec::new();
+        let mut terminated: Vec<bool> = Vec::new();
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
             let live: Vec<u8> = alive
@@ -18177,28 +18203,53 @@ pub fn scheduler_cases() -> impl Gen<Value = SchedulerCase> {
                 .filter(|(_, a)| **a)
                 .map(|(i, _)| i as u8)
                 .collect();
-            match g.index(6) {
+            let terminable: Vec<u8> = alive
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| **a && !terminated[*i])
+                .map(|(i, _)| i as u8)
+                .collect();
+            match g.index(8) {
                 0..=1 if alive.len() < 16 => {
+                    let leader = g.bool_with(0.35);
                     alive.push(true);
-                    ops.push(SchedulerOp::Create);
+                    is_leader.push(leader);
+                    terminated.push(false);
+                    ops.push(if leader {
+                        SchedulerOp::CreateLeader
+                    } else {
+                        SchedulerOp::Create
+                    });
                 }
-                2 if !live.is_empty() => {
+                2..=3 if !live.is_empty() => {
                     let slot = live[g.int(0usize..live.len())];
                     ops.push(SchedulerOp::MakeReady(slot));
                 }
-                3 if !live.is_empty() => {
-                    let slot = live[g.int(0usize..live.len())];
-                    alive[slot as usize] = false;
+                4 if !terminable.is_empty() => {
+                    let slot = terminable[g.int(0usize..terminable.len())];
+                    terminated[slot as usize] = true;
+                    if !is_leader[slot as usize] {
+                        alive[slot as usize] = false;
+                    }
                     ops.push(SchedulerOp::Terminate(slot));
                 }
-                4 if !live.is_empty() => {
+                5 if !live.is_empty() => {
                     let slot = live[g.int(0usize..live.len())];
                     ops.push(SchedulerOp::Flags(slot));
                 }
-                _ => {
+                6 => ops.push(SchedulerOp::ReadyQueue),
+                _ if alive.len() < 16 => {
+                    let leader = g.bool_with(0.35);
                     alive.push(true);
-                    ops.push(SchedulerOp::Create);
+                    is_leader.push(leader);
+                    terminated.push(false);
+                    ops.push(if leader {
+                        SchedulerOp::CreateLeader
+                    } else {
+                        SchedulerOp::Create
+                    });
                 }
+                _ => ops.push(SchedulerOp::ReadyQueue),
             }
         }
         SchedulerCase { ops }
@@ -23944,6 +23995,519 @@ pub fn mailbox_ext_cases() -> impl Gen<Value = MailboxExtCase> {
         MailboxExtCase { ops }
     })
     .with_shrink(shrink_mailbox_ext_case)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4B-2 generators: scheduler_ext_cases, scheduler_timeout_ext_cases,
+// spawn4_oom_cases, port_gen_message_cases, generic_unix_file_cases.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerExtOp {
+    Create,
+    CreateLeader,
+    CreateSpawning,
+    InitReady(u8),
+    MakeReady(u8),
+    RunOnce,
+    Next(u8),
+    Wait(u8),
+    Terminate(u8),
+    Flags(u8),
+    ReadyQueue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerExtCase {
+    pub ops: Vec<SchedulerExtOp>,
+}
+
+pub fn encode_scheduler_ext_ops(case: &SchedulerExtCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match *op {
+            SchedulerExtOp::Create => out.push(0),
+            SchedulerExtOp::CreateLeader => out.push(1),
+            SchedulerExtOp::CreateSpawning => out.push(2),
+            SchedulerExtOp::InitReady(s) => {
+                out.push(3);
+                out.push(s);
+            }
+            SchedulerExtOp::MakeReady(s) => {
+                out.push(4);
+                out.push(s);
+            }
+            SchedulerExtOp::RunOnce => out.push(5),
+            SchedulerExtOp::Next(s) => {
+                out.push(6);
+                out.push(s);
+            }
+            SchedulerExtOp::Wait(s) => {
+                out.push(7);
+                out.push(s);
+            }
+            SchedulerExtOp::Terminate(s) => {
+                out.push(8);
+                out.push(s);
+            }
+            SchedulerExtOp::Flags(s) => {
+                out.push(9);
+                out.push(s);
+            }
+            SchedulerExtOp::ReadyQueue => out.push(10),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn sched_ext_case_support(case: &SchedulerExtCase) -> bool {
+    const F_READY: u64 = 8;
+    const F_KILLED: u64 = 16;
+    const F_RUNNING: u64 = 4;
+    const F_SPAWNING: u64 = 128;
+    if case.ops.len() > 40 {
+        return false;
+    }
+    let mut flags: Vec<u64> = Vec::new();
+    let mut alive: Vec<bool> = Vec::new();
+    let mut leader: Vec<bool> = Vec::new();
+    let mut ready: Vec<u8> = Vec::new();
+    for op in &case.ops {
+        match *op {
+            SchedulerExtOp::Create | SchedulerExtOp::CreateLeader | SchedulerExtOp::CreateSpawning => {
+                if flags.len() >= 16 {
+                    return false;
+                }
+                flags.push(if matches!(op, SchedulerExtOp::CreateSpawning) { F_SPAWNING } else { 0 });
+                alive.push(true);
+                leader.push(matches!(op, SchedulerExtOp::CreateLeader));
+            }
+            SchedulerExtOp::InitReady(s) => {
+                let idx = s as usize;
+                if idx >= flags.len() || !alive[idx] {
+                    return false;
+                }
+                flags[idx] &= !F_SPAWNING;
+                if flags[idx] & F_KILLED == 0 {
+                    flags[idx] |= F_READY;
+                    ready.retain(|&x| x != s);
+                    ready.push(s);
+                }
+            }
+            SchedulerExtOp::MakeReady(s) => {
+                let idx = s as usize;
+                if idx >= flags.len() || !alive[idx] {
+                    return false;
+                }
+                if flags[idx] & (F_KILLED | F_SPAWNING) == 0 {
+                    flags[idx] |= F_READY;
+                    ready.retain(|&x| x != s);
+                    ready.push(s);
+                }
+            }
+            SchedulerExtOp::RunOnce => {
+                let Some(pos) = ready.iter().position(|&x| flags[x as usize] & F_RUNNING == 0) else {
+                    return false;
+                };
+                let chosen = ready.remove(pos) as usize;
+                flags[chosen] = (flags[chosen] & !F_READY) | F_RUNNING;
+            }
+            SchedulerExtOp::Next(s) => {
+                let idx = s as usize;
+                if idx >= flags.len() || !alive[idx] || flags[idx] & F_RUNNING == 0 {
+                    return false;
+                }
+                ready.retain(|&x| x != s);
+                ready.push(s);
+                flags[idx] &= !F_RUNNING;
+                let Some(pos) = ready.iter().position(|&x| flags[x as usize] & F_RUNNING == 0) else {
+                    return false;
+                };
+                let chosen = ready.remove(pos) as usize;
+                flags[chosen] = (flags[chosen] & !F_READY) | F_RUNNING;
+            }
+            SchedulerExtOp::Wait(s) => {
+                let idx = s as usize;
+                if idx >= flags.len() || !alive[idx] || flags[idx] & F_RUNNING == 0 {
+                    return false;
+                }
+                flags[idx] &= !F_RUNNING;
+                let Some(pos) = ready.iter().position(|&x| flags[x as usize] & F_RUNNING == 0) else {
+                    return false;
+                };
+                let chosen = ready.remove(pos) as usize;
+                flags[chosen] = (flags[chosen] & !F_READY) | F_RUNNING;
+            }
+            SchedulerExtOp::Terminate(s) => {
+                let idx = s as usize;
+                if idx >= flags.len() || !alive[idx] {
+                    return false;
+                }
+                flags[idx] |= F_KILLED;
+                ready.retain(|&x| x != s);
+                if !leader[idx] {
+                    alive[idx] = false;
+                }
+            }
+            SchedulerExtOp::Flags(s) => {
+                let idx = s as usize;
+                if idx >= flags.len() || !alive[idx] {
+                    return false;
+                }
+            }
+            SchedulerExtOp::ReadyQueue => {}
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn sched_ext_case_metrics(case: &SchedulerExtCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_sched_ext_case(case: &SchedulerExtCase) -> Vec<SchedulerExtCase> {
+    let mut out = Vec::new();
+    if !case.ops.is_empty() {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+#[ephyra::generator(sched_ext_case_support, metrics = sched_ext_case_metrics)]
+pub fn scheduler_ext_cases() -> impl Gen<Value = SchedulerExtCase> {
+    (|g: &mut Source| {
+        const F_READY: u64 = 8;
+        const F_KILLED: u64 = 16;
+        const F_RUNNING: u64 = 4;
+        const F_SPAWNING: u64 = 128;
+        let n = g.int(1usize..=28);
+        let mut ops = Vec::with_capacity(n);
+        let mut flags: Vec<u64> = Vec::new();
+        let mut alive: Vec<bool> = Vec::new();
+        let mut leader: Vec<bool> = Vec::new();
+        let mut ready: Vec<u8> = Vec::new();
+        for _ in 0..n {
+            let live: Vec<u8> = alive
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| a.then_some(i as u8))
+                .collect();
+            let running: Vec<u8> = live
+                .iter()
+                .copied()
+                .filter(|&s| flags[s as usize] & F_RUNNING != 0)
+                .collect();
+            let has_runnable = ready.iter().any(|&x| flags[x as usize] & F_RUNNING == 0);
+            let op = if live.is_empty() && flags.len() < 16 {
+                match g.index(3) {
+                    0 => {
+                        flags.push(0);
+                        alive.push(true);
+                        leader.push(false);
+                        SchedulerExtOp::Create
+                    }
+                    1 => {
+                        flags.push(0);
+                        alive.push(true);
+                        leader.push(true);
+                        SchedulerExtOp::CreateLeader
+                    }
+                    _ => {
+                        flags.push(F_SPAWNING);
+                        alive.push(true);
+                        leader.push(false);
+                        SchedulerExtOp::CreateSpawning
+                    }
+                }
+            } else {
+                match g.index(11) {
+                    0 if flags.len() < 16 => {
+                        let k = g.index(3);
+                        flags.push(if k == 2 { F_SPAWNING } else { 0 });
+                        alive.push(true);
+                        leader.push(k == 1);
+                        match k {
+                            0 => SchedulerExtOp::Create,
+                            1 => SchedulerExtOp::CreateLeader,
+                            _ => SchedulerExtOp::CreateSpawning,
+                        }
+                    }
+                    1 if !live.is_empty() => {
+                        let s = live[g.index(live.len())];
+                        flags[s as usize] &= !F_SPAWNING;
+                        if flags[s as usize] & F_KILLED == 0 {
+                            flags[s as usize] |= F_READY;
+                            ready.retain(|&x| x != s);
+                            ready.push(s);
+                        }
+                        SchedulerExtOp::InitReady(s)
+                    }
+                    2 if !live.is_empty() => {
+                        let s = live[g.index(live.len())];
+                        if flags[s as usize] & (F_KILLED | F_SPAWNING) == 0 {
+                            flags[s as usize] |= F_READY;
+                            ready.retain(|&x| x != s);
+                            ready.push(s);
+                        }
+                        SchedulerExtOp::MakeReady(s)
+                    }
+                    3 if has_runnable => {
+                        let pos = ready.iter().position(|&x| flags[x as usize] & F_RUNNING == 0).unwrap();
+                        let chosen = ready.remove(pos) as usize;
+                        flags[chosen] = (flags[chosen] & !F_READY) | F_RUNNING;
+                        SchedulerExtOp::RunOnce
+                    }
+                    4 if !running.is_empty() => {
+                        let s = running[g.index(running.len())];
+                        ready.retain(|&x| x != s);
+                        ready.push(s);
+                        flags[s as usize] &= !F_RUNNING;
+                        let pos = ready.iter().position(|&x| flags[x as usize] & F_RUNNING == 0).unwrap();
+                        let chosen = ready.remove(pos) as usize;
+                        flags[chosen] = (flags[chosen] & !F_READY) | F_RUNNING;
+                        SchedulerExtOp::Next(s)
+                    }
+                    5 if !running.is_empty() && (has_runnable || flags[running[0] as usize] & F_READY != 0) => {
+                        let s = running.iter().copied().find(|&x| has_runnable || flags[x as usize] & F_READY != 0).unwrap();
+                        flags[s as usize] &= !F_RUNNING;
+                        if let Some(pos) = ready.iter().position(|&x| flags[x as usize] & F_RUNNING == 0) {
+                            let chosen = ready.remove(pos) as usize;
+                            flags[chosen] = (flags[chosen] & !F_READY) | F_RUNNING;
+                            SchedulerExtOp::Wait(s)
+                        } else {
+                            flags[s as usize] |= F_RUNNING;
+                            SchedulerExtOp::ReadyQueue
+                        }
+                    }
+                    6 if !live.is_empty() => {
+                        let s = live[g.index(live.len())];
+                        flags[s as usize] |= F_KILLED;
+                        ready.retain(|&x| x != s);
+                        if !leader[s as usize] {
+                            alive[s as usize] = false;
+                        }
+                        SchedulerExtOp::Terminate(s)
+                    }
+                    7 if !live.is_empty() => SchedulerExtOp::Flags(live[g.index(live.len())]),
+                    _ => SchedulerExtOp::ReadyQueue,
+                }
+            };
+            ops.push(op);
+        }
+        SchedulerExtCase { ops }
+    })
+    .with_shrink(shrink_sched_ext_case)
+}
+
+// --- scheduler_timeout_ext_cases ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchedulerTimeoutExtOp {
+    Create { leader: bool },
+    SetExactExpiry { slot: u8, expiry: u64 },
+    CancelTimeout(u8),
+    TickAt(u64),
+    Terminate(u8),
+    Flags(u8),
+    TimerCount,
+    ReadyQueue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerTimeoutExtCase {
+    pub ops: Vec<SchedulerTimeoutExtOp>,
+}
+
+pub fn encode_scheduler_timeout_ext_ops(case: &SchedulerTimeoutExtCase) -> Vec<u8> {
+    let mut out = Vec::new();
+    for op in &case.ops {
+        match *op {
+            SchedulerTimeoutExtOp::Create { leader } => {
+                out.push(0);
+                out.push(u8::from(leader));
+            }
+            SchedulerTimeoutExtOp::SetExactExpiry { slot, expiry } => {
+                out.push(2);
+                out.push(slot);
+                out.extend_from_slice(&expiry.to_le_bytes());
+            }
+            SchedulerTimeoutExtOp::CancelTimeout(s) => {
+                out.push(3);
+                out.push(s);
+            }
+            SchedulerTimeoutExtOp::TickAt(now) => {
+                out.push(4);
+                out.extend_from_slice(&now.to_le_bytes());
+            }
+            SchedulerTimeoutExtOp::Terminate(s) => {
+                out.push(5);
+                out.push(s);
+            }
+            SchedulerTimeoutExtOp::Flags(s) => {
+                out.push(6);
+                out.push(s);
+            }
+            SchedulerTimeoutExtOp::TimerCount => out.push(7),
+            SchedulerTimeoutExtOp::ReadyQueue => out.push(8),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn sched_to_ext_support(case: &SchedulerTimeoutExtCase) -> bool {
+    if case.ops.len() > 40 {
+        return false;
+    }
+    let mut alive: Vec<bool> = Vec::new();
+    let mut leader: Vec<bool> = Vec::new();
+    let mut armed: Vec<Option<u64>> = Vec::new();
+    for op in &case.ops {
+        match *op {
+            SchedulerTimeoutExtOp::Create { leader: l } => {
+                if alive.len() >= 16 {
+                    return false;
+                }
+                alive.push(true);
+                leader.push(l);
+                armed.push(None);
+            }
+            SchedulerTimeoutExtOp::SetExactExpiry { slot, expiry } => {
+                let i = slot as usize;
+                if i >= alive.len() || !alive[i] || armed[i].is_some() {
+                    return false;
+                }
+                armed[i] = Some(expiry);
+            }
+            SchedulerTimeoutExtOp::CancelTimeout(s) => {
+                let i = s as usize;
+                if i >= alive.len() || !alive[i] {
+                    return false;
+                }
+                armed[i] = None;
+            }
+            SchedulerTimeoutExtOp::TickAt(now) => {
+                for a in &mut armed {
+                    if let Some(exp) = *a {
+                        if exp <= now {
+                            *a = None;
+                        }
+                    }
+                }
+            }
+            SchedulerTimeoutExtOp::Terminate(s) => {
+                let i = s as usize;
+                if i >= alive.len() || !alive[i] {
+                    return false;
+                }
+                if !leader[i] {
+                    alive[i] = false;
+                    armed[i] = None;
+                }
+            }
+            SchedulerTimeoutExtOp::Flags(s) => {
+                let i = s as usize;
+                if i >= alive.len() || !alive[i] {
+                    return false;
+                }
+            }
+            SchedulerTimeoutExtOp::TimerCount | SchedulerTimeoutExtOp::ReadyQueue => {}
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn sched_to_ext_metrics(case: &SchedulerTimeoutExtCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_sched_to_ext_case(case: &SchedulerTimeoutExtCase) -> Vec<SchedulerTimeoutExtCase> {
+    let mut out = Vec::new();
+    if !case.ops.is_empty() {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+#[ephyra::generator(sched_to_ext_support, metrics = sched_to_ext_metrics)]
+pub fn scheduler_timeout_ext_cases() -> impl Gen<Value = SchedulerTimeoutExtCase> {
+    (|g: &mut Source| {
+        let n = g.int(1usize..=28);
+        let mut ops = Vec::with_capacity(n);
+        let mut alive: Vec<bool> = Vec::new();
+        let mut leader: Vec<bool> = Vec::new();
+        let mut live_timers: Vec<(u8, u64)> = Vec::new();
+        let expiries = [0u64, 1, 5, 10, 10, 20, u64::MAX - 1, u64::MAX];
+        for _ in 0..n {
+            let live: Vec<u8> = alive
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| a.then_some(i as u8))
+                .collect();
+            let op = if live.is_empty() && alive.len() < 16 {
+                let l = g.bool_with(0.4);
+                alive.push(true);
+                leader.push(l);
+                SchedulerTimeoutExtOp::Create { leader: l }
+            } else {
+                match g.index(8) {
+                    0 if alive.len() < 16 => {
+                        let l = g.bool_with(0.4);
+                        alive.push(true);
+                        leader.push(l);
+                        SchedulerTimeoutExtOp::Create { leader: l }
+                    }
+                    1 => {
+                        let unarmed: Vec<u8> = live
+                            .iter()
+                            .copied()
+                            .filter(|s| !live_timers.iter().any(|(t, _)| t == s))
+                            .collect();
+                        if let Some(&s) = unarmed.get(g.index(unarmed.len().max(1))) {
+                            let exp = *g.pick(&expiries);
+                            live_timers.push((s, exp));
+                            SchedulerTimeoutExtOp::SetExactExpiry { slot: s, expiry: exp }
+                        } else {
+                            SchedulerTimeoutExtOp::TimerCount
+                        }
+                    }
+                    2 if !live.is_empty() => {
+                        let s = live[g.index(live.len())];
+                        live_timers.retain(|(t, _)| *t != s);
+                        SchedulerTimeoutExtOp::CancelTimeout(s)
+                    }
+                    3 => {
+                        let now = *g.pick(&[0u64, 4, 5, 10, 15, 25, u64::MAX - 2, u64::MAX]);
+                        live_timers.retain(|(_, exp)| *exp > now);
+                        SchedulerTimeoutExtOp::TickAt(now)
+                    }
+                    4 if !live.is_empty() => {
+                        let s = live[g.index(live.len())];
+                        if !leader[s as usize] {
+                            alive[s as usize] = false;
+                            live_timers.retain(|(t, _)| *t != s);
+                        }
+                        SchedulerTimeoutExtOp::Terminate(s)
+                    }
+                    5 if !live.is_empty() => SchedulerTimeoutExtOp::Flags(live[g.index(live.len())]),
+                    6 => SchedulerTimeoutExtOp::TimerCount,
+                    _ => SchedulerTimeoutExtOp::ReadyQueue,
+                }
+            };
+            ops.push(op);
+        }
+        SchedulerTimeoutExtCase { ops }
+    })
+    .with_shrink(shrink_sched_to_ext_case)
 }
 
 // --- spawn4_oom_cases ---
