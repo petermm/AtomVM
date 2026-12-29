@@ -976,6 +976,10 @@ double intn_to_double(const intn_digit_t *num, size_t num_len, intn_integer_sign
 
 int intn_from_double(double dnum, intn_digit_t *out, intn_integer_sign_t *out_sign)
 {
+    if (!isfinite(dnum)) {
+        return -1;
+    }
+
     double d;
     if (dnum >= 0) {
         *out_sign = IntNPositiveInteger;

@@ -19,6 +19,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -494,6 +495,15 @@ static void test_external_term_const_literal_invalid_no_fragment(void)
     globalcontext_destroy(glb);
 }
 
+static void test_intn_from_double_non_finite(void)
+{
+    intn_digit_t out[INTN_MAX_RES_LEN];
+    intn_integer_sign_t sign;
+    assert(intn_from_double(INFINITY, out, &sign) == -1);
+    assert(intn_from_double(-INFINITY, out, &sign) == -1);
+    assert(intn_from_double(NAN, out, &sign) == -1);
+}
+
 static void write_be32(uint8_t *dst, uint32_t value)
 {
     dst[0] = (uint8_t) (value >> 24);
@@ -901,6 +911,7 @@ int main(int argc, char **argv)
     test_reference_compare();
     test_term_funprint_error_propagation();
     test_intn_edge_cases();
+    test_intn_from_double_non_finite();
     test_term_alloc_refc_binary_oversize_preserves_heap();
     test_external_term_const_literal_invalid_no_fragment();
     test_module_type_chunk();

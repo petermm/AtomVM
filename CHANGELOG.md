@@ -491,6 +491,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a file descriptor leak when loading local files on Emscripten
 - Fixed `module_label_code_offset` dereferencing NULL pointers when called on a module without native code under `AVM_NO_EMU`
 - Fixed missing ELF/DWARF bounds and overflow checks in `jit_debug_register_code` and freed DWARF debug registrations when modules are destroyed
+- Fixed `intn_from_double` looping infinitely on non-finite (`inf`/`nan`) inputs
 
 ## [0.7.0-beta.0] - 2026-09-28
 
