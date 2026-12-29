@@ -12421,7 +12421,8 @@ bool avm_shim_module_load_detailed(void *glb_ptr, const uint8_t *beam, size_t le
         return false;
     }
     avm_shim_set_malloc_fail_at(fail_at);
-    Module *mod = module_new_from_iff_binary(glb, beam, len);
+    Module *mod = NULL;
+    enum ModuleLoadResult load_result = module_load_from_iff_binary(glb, beam, len, &mod);
     bool triggered = fail_at > 0 && avm_shim_malloc_fail_at == 0;
     int32_t alloc_calls = (int32_t) avm_shim_malloc_total_calls;
     avm_shim_clear_malloc_fail();
@@ -12431,7 +12432,9 @@ bool avm_shim_module_load_detailed(void *glb_ptr, const uint8_t *beam, size_t le
             globalcontext_destroy(glb);
         }
         avm_shim_count_blocks(NULL);
-        bool ok = avm_shim_desc_write_u8(&writer, 0)
+        bool ok = load_result != MODULE_LOAD_OK
+            && avm_shim_desc_write_u8(&writer, 0)
+            && avm_shim_desc_write_u8(&writer, (uint8_t) load_result)
             && avm_shim_desc_write_u8(&writer, triggered ? 1 : 0)
             && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) alloc_calls)
             && avm_shim_desc_write_u8(&writer, block_count != 0 ? 1 : 0);
@@ -12441,12 +12444,14 @@ bool avm_shim_module_load_detailed(void *glb_ptr, const uint8_t *beam, size_t le
         return ok;
     }
 
-    bool ok = avm_shim_desc_write_u8(&writer, 1)
+    bool ok = load_result == MODULE_LOAD_OK
+        && avm_shim_desc_write_u8(&writer, 1)
+        && avm_shim_desc_write_u8(&writer, (uint8_t) load_result)
         && avm_shim_desc_write_u8(&writer, triggered ? 1 : 0)
         && avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) alloc_calls)
         && avm_shim_desc_write_u8(&writer, 0) // leaked patched below after destroy
         && avm_shim_module_write_atom(&writer, glb, module_get_name(mod));
-    size_t leaked_pos = 1 + 1 + 8;
+    size_t leaked_pos = 1 + 1 + 1 + 8;
 
     int32_t atoms_count = 0;
     if (offsets[AT8U] != 0) {
@@ -12582,7 +12587,14 @@ bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
         if (label == 0) {
             AVM_MOD_EXTRA_CHECK(!found, "label0");
         } else {
-            AVM_MOD_EXTRA_CHECK(found && function_name != 0, "label function");
+            AVM_MOD_EXTRA_CHECK(found, "label function found");
+            size_t name_len = 0;
+            const uint8_t *name_data = atom_table_get_atom_string(
+                glb->atom_table, function_name, &name_len);
+            AVM_MOD_EXTRA_CHECK(
+                name_data != NULL && name_len == 1 && name_data[0] == 'f', "label function name");
+            int expected_arity = label == 1 ? 0 : 1;
+            AVM_MOD_EXTRA_CHECK(arity == expected_arity, "label function arity");
         }
     }
 
@@ -12621,19 +12633,36 @@ bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
             = EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(mod->imported_funcs[0]);
         struct UnresolvedFunctionCall *u1
             = EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(mod->imported_funcs[1]);
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
         mod->native_code = avm_shim_module_fake_native_entry;
         avm_shim_set_malloc_fail_at(1);
         const struct ExportedFunction *r0 = module_resolve_function0(mod, 0, u0, glb);
         avm_shim_clear_malloc_fail();
         AVM_MOD_EXTRA_CHECK(r0 == NULL, "native resolve OOM");
-        mod->native_code = NULL;
-        AVM_MOD_EXTRA_CHECK(module_resolve_function0(mod, 0, u0, glb) != NULL, "native resolve");
+        AVM_MOD_EXTRA_CHECK(block_count == 0, "native resolve OOM leak");
+        r0 = module_resolve_function0(mod, 0, u0, glb);
+        AVM_MOD_EXTRA_CHECK(
+            r0 != NULL && r0->type == ModuleNativeFunction, "native resolve type");
+        if (r0 != NULL && r0->type == ModuleNativeFunction) {
+            const struct ModuleFunction *mf0 = EXPORTED_FUNCTION_TO_MODULE_FUNCTION(r0);
+            AVM_MOD_EXTRA_CHECK(
+                mf0->target == mod && mf0->entry_point == module_get_native_entry_point(mod, 1),
+                "native resolve target/entry");
+        }
 
+        mod->native_code = NULL;
         avm_shim_set_malloc_fail_at(1);
         const struct ExportedFunction *r1 = module_resolve_function0(mod, 1, u1, glb);
         avm_shim_clear_malloc_fail();
         AVM_MOD_EXTRA_CHECK(r1 == NULL, "emulated resolve OOM");
-        AVM_MOD_EXTRA_CHECK(module_resolve_function0(mod, 1, u1, glb) != NULL, "emulated resolve");
+        r1 = module_resolve_function0(mod, 1, u1, glb);
+        AVM_MOD_EXTRA_CHECK(r1 != NULL && r1->type == ModuleFunction, "emulated resolve type");
+        if (r1 != NULL && r1->type == ModuleFunction) {
+            const struct ModuleFunction *mf1 = EXPORTED_FUNCTION_TO_MODULE_FUNCTION(r1);
+            AVM_MOD_EXTRA_CHECK(mf1->target == mod && mf1->label == 1, "emulated resolve target/label");
+        }
+        avm_shim_count_blocks(NULL);
     }
 #undef AVM_MOD_EXTRA_CHECK
     globalcontext_destroy(glb);
@@ -12750,7 +12779,12 @@ bool avm_shim_module_run(const uint8_t *beam, size_t beam_len, const uint8_t *ot
             continue;
         }
         mod = module_new_from_iff_binary(glb, beams[i], beam_lens[i]);
-        if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
+        if (IS_NULL_PTR(mod)) {
+            globalcontext_destroy(glb);
+            return false;
+        }
+        if (globalcontext_insert_module(glb, mod) < 0) {
+            module_destroy(mod);
             globalcontext_destroy(glb);
             return false;
         }
@@ -12767,12 +12801,14 @@ bool avm_shim_module_run(const uint8_t *beam, size_t beam_len, const uint8_t *ot
     struct AvmShimDescWriter writer = {
         .out = out, .cap = out_cap, .pos = 0, .clear_unused_bits = true
     };
-    bool ok = avm_shim_write_term_desc(&writer, ctx->x[0], glb, 0);
+    bool ok = ctx->exit_reason == NORMAL_ATOM && ctx->exception_class == 0
+        && avm_shim_write_term_desc(&writer, ctx->x[0], glb, 0);
     context_destroy(ctx);
     globalcontext_destroy(glb);
     *out_len = writer.pos;
     return ok;
 }
+
 
 // Loads a BEAM binary, queries module_get_type_by_index for every index in
 // the input array, and writes: a load success byte, then one term descriptor
@@ -21980,6 +22016,156 @@ bool avm_shim_crypto_oom_sweep_run(uint8_t kind, int32_t fail_at, bool *saw_oom_
     avm_shim_count_blocks(NULL);
     *leaked_out = (block_count != 0);
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4C-2: module_introspect, external_term OOM sweeps, interop OOM sweeps
+// ---------------------------------------------------------------------------
+
+static bool avm_shim_desc_write_u32le(struct AvmShimDescWriter *w, uint32_t value)
+{
+    uint8_t buf[4] = {
+        (uint8_t) value,
+        (uint8_t) (value >> 8),
+        (uint8_t) (value >> 16),
+        (uint8_t) (value >> 24),
+    };
+    return avm_shim_desc_write(w, buf, 4);
+}
+
+bool avm_shim_module_introspect_run(const uint8_t *beam, size_t beam_len,
+    const uint8_t *target_beam, size_t target_beam_len, const uint32_t *str_offsets,
+    size_t str_offsets_count, uint8_t *out, size_t out_cap, size_t *out_len)
+{
+    if (IS_NULL_PTR(beam) || IS_NULL_PTR(out) || IS_NULL_PTR(out_len)
+        || (target_beam_len > 0 && IS_NULL_PTR(target_beam))
+        || (str_offsets_count > 0 && IS_NULL_PTR(str_offsets))) {
+        return false;
+    }
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
+    if (IS_NULL_PTR(mod)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    if (globalcontext_insert_module(glb, mod) < 0) {
+        module_destroy(mod);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    if (target_beam_len > 0) {
+        Module *target_mod = module_new_from_iff_binary(glb, target_beam, target_beam_len);
+        if (IS_NULL_PTR(target_mod)) {
+            globalcontext_destroy(glb);
+            return false;
+        }
+        if (globalcontext_insert_module(glb, target_mod) < 0) {
+            module_destroy(target_mod);
+            globalcontext_destroy(glb);
+            return false;
+        }
+    }
+
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = true;
+
+    // 1. Exported functions list
+    size_t exp_count = module_get_exported_functions_count(mod);
+    size_t exp_words = module_get_exported_functions_list_size(mod);
+    Heap exp_heap;
+    if (UNLIKELY(memory_init_heap(&exp_heap, exp_words > 0 ? exp_words : 1) != MEMORY_GC_OK)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    term exp_list = module_get_exported_functions(mod, &exp_heap);
+    ok = ok && avm_shim_desc_write_u32le(&writer, (uint32_t) exp_count)
+        && avm_shim_write_term_desc(&writer, exp_list, glb, 0);
+    memory_destroy_heap(&exp_heap, glb);
+
+    // 2. Fun table accessors
+    uint32_t funs_count = module_get_funs_count(mod);
+    ok = ok && avm_shim_desc_write_u32le(&writer, funs_count);
+    for (uint32_t i = 0; ok && i < funs_count; i++) {
+        uint32_t label = 0, arity = 0, n_freeze = 0;
+        module_get_fun(mod, (int) i, &label, &arity, &n_freeze);
+        uint32_t n_freeze2 = module_get_fun_freeze(mod, (int) i);
+        uint32_t arity2 = 0, old_index = 0, old_uniq = 0;
+        module_get_fun_arity_old_index_uniq(mod, (int) i, &arity2, &old_index, &old_uniq);
+        if (n_freeze2 != n_freeze || arity2 != arity) {
+            ok = false;
+            break;
+        }
+        ok = avm_shim_desc_write_u32le(&writer, label)
+            && avm_shim_desc_write_u32le(&writer, arity)
+            && avm_shim_desc_write_u32le(&writer, n_freeze)
+            && avm_shim_desc_write_u32le(&writer, old_index)
+            && avm_shim_desc_write_u32le(&writer, old_uniq);
+    }
+
+    // 3. String table offsets
+    ok = ok && avm_shim_desc_write_u32le(&writer, (uint32_t) str_offsets_count);
+    for (size_t i = 0; ok && i < str_offsets_count; i++) {
+        size_t remaining = 0;
+        const uint8_t *s = module_get_str(mod, str_offsets[i], &remaining);
+        if (s == NULL) {
+            ok = avm_shim_desc_write_u8(&writer, 0);
+        } else {
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_desc_write_u64le(&writer, (uint64_t) remaining)
+                && avm_shim_desc_write(&writer, s, remaining);
+        }
+    }
+
+    // 4. Imported functions inspection & resolution
+    uint32_t imports_count = READ_32_UNALIGNED(((const uint8_t *) mod->import_table) + 8);
+    ok = ok && avm_shim_desc_write_u32le(&writer, imports_count);
+    for (uint32_t i = 0; ok && i < imports_count; i++) {
+        term m_atom = term_invalid_term();
+        term f_atom = term_invalid_term();
+        module_get_imported_function_module_and_name_atoms(mod, (int) i, &m_atom, &f_atom);
+#ifdef ENABLE_ADVANCED_TRACE
+        AtomString m_as = NULL;
+        AtomString f_as = NULL;
+        module_get_imported_function_module_and_name(mod, (int) i, &m_as, &f_as);
+        if (!globalcontext_is_term_equal_to_atom_string(glb, m_atom, m_as)
+            || !globalcontext_is_term_equal_to_atom_string(glb, f_atom, f_as)) {
+            ok = false;
+            break;
+        }
+#endif
+        ok = ok && avm_shim_write_term_desc(&writer, m_atom, glb, 0)
+            && avm_shim_write_term_desc(&writer, f_atom, glb, 0);
+        if (!ok) {
+            break;
+        }
+        bool was_unresolved = mod->imported_funcs[i]->type == UnresolvedFunctionCall;
+        const struct ExportedFunction *resolved = module_resolve_function(mod, (int) i, glb);
+        ok = avm_shim_desc_write_u8(&writer, was_unresolved ? 1 : 0);
+        if (!ok) {
+            break;
+        }
+        if (resolved == NULL) {
+            ok = avm_shim_desc_write_u8(&writer, 0);
+        } else if (resolved->type == ModuleFunction) {
+            const struct ModuleFunction *mf = EXPORTED_FUNCTION_TO_MODULE_FUNCTION(resolved);
+            term target_name = module_get_name(mf->target);
+            ok = avm_shim_desc_write_u8(&writer, 1)
+                && avm_shim_write_term_desc(&writer, target_name, glb, 0)
+                && avm_shim_desc_write_u32le(&writer, (uint32_t) mf->label);
+        } else {
+            ok = avm_shim_desc_write_u8(&writer, 2);
+        }
+    }
+
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
 }
 
 // mode 0: external_term_to_binary (input = term desc)

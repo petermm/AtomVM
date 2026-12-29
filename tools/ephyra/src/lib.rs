@@ -973,6 +973,17 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_module_introspect_run(
+            beam: *const u8,
+            beam_len: usize,
+            target_beam: *const u8,
+            target_beam_len: usize,
+            str_offsets: *const u32,
+            str_offsets_count: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_emscripten_set_fetch(status: u16, data: *const u8, len: usize);
         pub fn avm_shim_emscripten_open_fetch_count() -> i32;
         pub fn avm_shim_emscripten_open_avm(
@@ -26196,4 +26207,295 @@ pub fn avmpack_corrupt_cases() -> impl Gen<Value = AvmPackCorruptCase> {
         }
     })
     .with_shrink(shrink_avmpack_corrupt)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModuleIntrospectCase {
+    pub atoms: Vec<Vec<u8>>,
+    pub long_format: bool,
+    /// (local_atom_id, arity, label)
+    pub exports: Vec<[u32; 3]>,
+    /// (mod_atom_id, fun_atom_id, arity)
+    pub imports: Vec<[u32; 3]>,
+    /// (fun_atom_id, arity, label, old_index, n_freeze, old_uniq)
+    pub funs: Option<Vec<[u32; 6]>>,
+    pub str_table: Option<Vec<u8>>,
+    pub str_offsets: Vec<u32>,
+    pub target_name: Option<Vec<u8>>,
+    /// (fun_name, arity, label)
+    pub target_exports: Vec<(Vec<u8>, u32, u32)>,
+}
+
+pub fn encode_module_introspect_beam(case: &ModuleIntrospectCase) -> Vec<u8> {
+    let mut chunks = Vec::new();
+    // AtU8
+    let mut atoms = Vec::new();
+    let count = case.atoms.len() as u32;
+    let count_word = if case.long_format {
+        count.wrapping_neg()
+    } else {
+        count
+    };
+    atoms.extend_from_slice(&count_word.to_be_bytes());
+    for atom in &case.atoms {
+        let len = atom.len();
+        if case.long_format {
+            if len < 16 {
+                atoms.push((len << 4) as u8);
+            } else {
+                atoms.push((((len >> 8) << 5) | 0x08) as u8);
+                atoms.push((len & 0xFF) as u8);
+            }
+        } else {
+            atoms.push(len as u8);
+        }
+        atoms.extend_from_slice(atom);
+    }
+    chunks.push(IffChunk {
+        name: *b"AtU8",
+        data: atoms,
+    });
+
+    // ImpT
+    let mut impt = (case.imports.len() as u32).to_be_bytes().to_vec();
+    for &[m, f, a] in &case.imports {
+        impt.extend_from_slice(&m.to_be_bytes());
+        impt.extend_from_slice(&f.to_be_bytes());
+        impt.extend_from_slice(&a.to_be_bytes());
+    }
+    chunks.push(IffChunk {
+        name: *b"ImpT",
+        data: impt,
+    });
+
+    // ExpT
+    let mut expt = (case.exports.len() as u32).to_be_bytes().to_vec();
+    for &[f, a, l] in &case.exports {
+        expt.extend_from_slice(&f.to_be_bytes());
+        expt.extend_from_slice(&a.to_be_bytes());
+        expt.extend_from_slice(&l.to_be_bytes());
+    }
+    chunks.push(IffChunk {
+        name: *b"ExpT",
+        data: expt,
+    });
+
+    // FunT
+    if let Some(funs) = &case.funs {
+        let mut funt = (funs.len() as u32).to_be_bytes().to_vec();
+        for &[f, a, l, idx, n_freeze, uniq] in funs {
+            for w in [f, a, l, idx, n_freeze, uniq] {
+                funt.extend_from_slice(&w.to_be_bytes());
+            }
+        }
+        chunks.push(IffChunk {
+            name: *b"FunT",
+            data: funt,
+        });
+    }
+
+    // StrT
+    if let Some(str_data) = &case.str_table {
+        chunks.push(IffChunk {
+            name: *b"StrT",
+            data: str_data.clone(),
+        });
+    }
+
+    // Code (labels 1..=max_label, each label followed by int_call_end (3))
+    let mut max_label = 1u32;
+    for &e in &case.exports {
+        max_label = max_label.max(e[2]);
+    }
+    if let Some(funs) = &case.funs {
+        for &f in funs {
+            max_label = max_label.max(f[2]);
+        }
+    }
+    let labels_count = max_label + 1;
+    let mut code = Vec::new();
+    code.extend_from_slice(&16u32.to_be_bytes()); // info_size
+    code.extend_from_slice(&0u32.to_be_bytes()); // instruction_set
+    code.extend_from_slice(&169u32.to_be_bytes()); // opcode_max
+    code.extend_from_slice(&labels_count.to_be_bytes());
+    code.extend_from_slice(&1u32.to_be_bytes()); // fun_count
+    for lbl in 1..=max_label {
+        code.push(1); // label
+        code.push(((lbl as u8) << 4) & 0xF0);
+    }
+    code.push(3); // int_code_end
+    chunks.push(IffChunk {
+        name: *b"Code",
+        data: code,
+    });
+
+    encode_beam(&IffCase { chunks })
+}
+
+pub fn encode_module_introspect_target(case: &ModuleIntrospectCase) -> Vec<u8> {
+    let Some(target_name) = &case.target_name else {
+        return Vec::new();
+    };
+    let mut atoms = vec![target_name.clone()];
+    let mut exports = Vec::new();
+    for (fname, arity, label) in &case.target_exports {
+        let pos = atoms
+            .iter()
+            .position(|a| a == fname)
+            .unwrap_or_else(|| {
+                atoms.push(fname.clone());
+                atoms.len() - 1
+            });
+        exports.push([(pos + 1) as u32, *arity, *label]);
+    }
+    encode_module_introspect_beam(&ModuleIntrospectCase {
+        atoms,
+        long_format: true,
+        exports,
+        imports: Vec::new(),
+        funs: None,
+        str_table: None,
+        str_offsets: Vec::new(),
+        target_name: None,
+        target_exports: Vec::new(),
+    })
+}
+
+#[ephyra::generator]
+pub fn module_introspect_case_support(case: &ModuleIntrospectCase) -> bool {
+    !case.atoms.is_empty()
+        && case.atoms.len() <= 16
+        && case.exports.len() <= 8
+        && case.imports.len() <= 8
+        && case.str_offsets.len() <= 8
+        && case.exports.iter().all(|e| e[2] >= 1 && e[2] <= 12)
+        && case
+            .funs
+            .as_ref()
+            .map_or(true, |fs| fs.len() <= 8 && fs.iter().all(|f| f[2] >= 1 && f[2] <= 12))
+}
+
+pub fn module_introspect_case_metrics(
+    case: &ModuleIntrospectCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![
+        ("exports", case.exports.len() as f64),
+        ("imports", case.imports.len() as f64),
+        (
+            "funs",
+            case.funs.as_ref().map_or(0, Vec::len) as f64,
+        ),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_module_introspect(case: &ModuleIntrospectCase) -> Vec<ModuleIntrospectCase> {
+    let mut out = Vec::new();
+    let minimal = ModuleIntrospectCase {
+        atoms: vec![b"m".to_vec()],
+        long_format: true,
+        exports: Vec::new(),
+        imports: Vec::new(),
+        funs: None,
+        str_table: None,
+        str_offsets: Vec::new(),
+        target_name: None,
+        target_exports: Vec::new(),
+    };
+    if case != &minimal {
+        out.push(minimal);
+    }
+    out
+}
+
+#[ephyra::generator(module_introspect_case_support, metrics = module_introspect_case_metrics)]
+pub fn module_introspect_cases() -> impl Gen<Value = ModuleIntrospectCase> {
+    (|g: &mut Source| {
+        // atoms: [self_mod, target_mod, missing_mod, f0, f1, f2]
+        let atoms = vec![
+            b"ephyra_introspect".to_vec(),
+            b"ephyra_target".to_vec(),
+            b"ephyra_missing".to_vec(),
+            b"f0".to_vec(),
+            b"f1".to_vec(),
+            b"f2".to_vec(),
+        ];
+        let long_format = g.bool_with(0.5);
+        let exp_count = g.int(0usize..=4);
+        let mut exports = Vec::with_capacity(exp_count);
+        for i in 0..exp_count {
+            let f_atom = g.int(4u32..=6);
+            let arity = g.int(0u32..=3);
+            let label = (i + 1) as u32;
+            exports.push([f_atom, arity, label]);
+        }
+
+        let has_target = g.bool_with(0.75);
+        let target_exports = if has_target {
+            vec![(b"f0".to_vec(), 0, 1), (b"f1".to_vec(), 1, 2)]
+        } else {
+            Vec::new()
+        };
+        let target_name = has_target.then(|| b"ephyra_target".to_vec());
+
+        let imp_count = g.int(0usize..=5);
+        let mut imports = Vec::with_capacity(imp_count);
+        for _ in 0..imp_count {
+            let (m, f, a) = match g.index(4) {
+                0 => (2, 4, 0), // target:f0/0 -> resolves if has_target
+                1 => (2, 5, 1), // target:f1/1 -> resolves if has_target
+                2 => (2, 6, g.int(0u32..=2)), // target:f2/a -> missing export
+                _ => (3, g.int(4u32..=6), g.int(0u32..=2)), // missing module
+            };
+            imports.push([m, f, a]);
+        }
+
+        let funs = if g.bool_with(0.7) {
+            let fcount = g.int(0usize..=4);
+            let mut list = Vec::with_capacity(fcount);
+            for i in 0..fcount {
+                list.push([
+                    g.int(4u32..=6),
+                    g.int(0u32..=4),
+                    (i + 1) as u32,
+                    g.int(0u32..=100),
+                    g.int(0u32..=8),
+                    g.int(0u32..=0xFFFF_FFFF),
+                ]);
+            }
+            Some(list)
+        } else {
+            None
+        };
+
+        let str_table = if g.bool_with(0.7) {
+            let len = g.int(0usize..=24);
+            Some(draw_bytes(g, len))
+        } else {
+            None
+        };
+        let str_offsets_count = g.int(0usize..=5);
+        let str_offsets = (0..str_offsets_count)
+            .map(|_| match g.index(4) {
+                0 => 0,
+                1 => g.int(0u32..=24),
+                2 => str_table.as_ref().map_or(0, |s| s.len() as u32),
+                _ => 100,
+            })
+            .collect();
+
+        ModuleIntrospectCase {
+            atoms,
+            long_format,
+            exports,
+            imports,
+            funs,
+            str_table,
+            str_offsets,
+            target_name,
+            target_exports,
+        }
+    })
+    .with_shrink(shrink_module_introspect)
 }

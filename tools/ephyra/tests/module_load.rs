@@ -8,13 +8,14 @@ use atomvm_ephyra::{
     beam_cases, encode_beam, encode_literal_chunk_payload, encode_literal_table,
     encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_line,
     encode_module_beam_with_line_lookup, encode_module_beam_with_literal,
-    encode_module_beam_with_type, encode_module_table_case, ffi, module_line_cases,
+    encode_module_beam_with_type, encode_module_introspect_beam, encode_module_introspect_target,
+    encode_module_table_case, ffi, module_introspect_cases, module_line_cases,
     module_line_lookup_cases, module_line_lookup_expected, module_literal_cases,
-    module_table_cases, module_type_cases, module_type_expected, parse_compare_desc_prefix,
-    module_native_cases, module_oom_cases, BeamCase, CompareTerm, IffCase, IffChunk,
-    LiteralChunkKind, ModuleCorruption, ModuleLineCase, ModuleLineEntry, ModuleLineLookupCase,
-    ModuleLiteralCase, ModuleNativeCase, ModuleOomCase, ModuleTable, ModuleTableCase,
-    ModuleTypeCase,
+    module_native_cases, module_oom_cases, module_table_cases, module_type_cases,
+    module_type_expected, parse_compare_desc_prefix, BeamCase, CompareTerm, IffCase, IffChunk,
+    LiteralChunkKind, ModuleCorruption, ModuleIntrospectCase, ModuleLineCase, ModuleLineEntry,
+    ModuleLineLookupCase, ModuleLiteralCase, ModuleNativeCase, ModuleOomCase, ModuleTable,
+    ModuleTableCase, ModuleTypeCase,
 };
 use std::ffi::c_void;
 
@@ -139,8 +140,37 @@ fn module_load_matches_model(case: BeamCase) {
 
 #[ephyra::test(gen = module_table_cases())]
 fn module_load_rejects_corrupt_tables(case: ModuleTableCase) {
-    let loaded = load_beam(&encode_module_table_case(&case)).is_some();
-    assert_eq!(loaded, case.corruption.is_none(), "case={case:?}");
+    let loaded = load_beam(&encode_module_table_case(&case));
+    if case.corruption.is_some() {
+        assert!(loaded.is_none(), "corrupt table must fail load: case={case:?}");
+        return;
+    }
+    let loaded = loaded.unwrap_or_else(|| panic!("valid table must load: case={case:?}"));
+    assert_eq!(loaded.name, case.atoms[0], "case={case:?}");
+    assert_eq!(loaded.atoms, case.atoms, "case={case:?}");
+    let expected_imports: Vec<(Vec<u8>, Vec<u8>)> = case
+        .imports
+        .iter()
+        .map(|&[m, f, _]| {
+            (
+                case.atoms[(m - 1) as usize].clone(),
+                case.atoms[(f - 1) as usize].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(loaded.imports, expected_imports, "case={case:?}");
+    assert_eq!(loaded.labels.len(), case.exports.len(), "case={case:?}");
+    for (i, &[atom_id, arity, _label]) in case.exports.iter().enumerate() {
+        let expected = case
+            .exports
+            .iter()
+            .find(|&&[a, ar, _]| {
+                ar == arity && case.atoms[(a - 1) as usize] == case.atoms[(atom_id - 1) as usize]
+            })
+            .map(|&[_, _, label]| label as u64)
+            .unwrap_or(0);
+        assert_eq!(loaded.labels[i], expected, "export {i} case={case:?}");
+    }
 }
 
 /// Result of `code:load_binary/3`: the returned term, or the exception reason.
@@ -335,9 +365,14 @@ fn module_load_rejects_export_label_past_the_labels_count() {
     });
 }
 
+const MODULE_LOAD_OK: u8 = 0;
+const MODULE_ERROR_FAILED_ALLOCATION: u8 = 1;
+const MODULE_ERROR_INVALID: u8 = 2;
+
 #[derive(Debug)]
 struct DetailedLoad {
     loaded: bool,
+    load_result: u8,
     malloc_triggered: bool,
     alloc_calls: u32,
     leaked: bool,
@@ -391,6 +426,7 @@ fn load_beam_detailed(beam: &[u8], fail_at: i32, line_queries: &[u32]) -> Detail
     };
 
     let loaded = read_u8(&mut pos) != 0;
+    let load_result = read_u8(&mut pos);
     let malloc_triggered = read_u8(&mut pos) != 0;
     let alloc_calls = read_u64(&mut pos) as u32;
     let leaked = read_u8(&mut pos) != 0;
@@ -398,6 +434,7 @@ fn load_beam_detailed(beam: &[u8], fail_at: i32, line_queries: &[u32]) -> Detail
         assert_eq!(pos, out.len(), "trailing bytes on failed detailed load");
         return DetailedLoad {
             loaded: false,
+            load_result,
             malloc_triggered,
             alloc_calls,
             leaked,
@@ -455,6 +492,7 @@ fn load_beam_detailed(beam: &[u8], fail_at: i32, line_queries: &[u32]) -> Detail
     assert_eq!(pos, out.len(), "trailing bytes on detailed load");
     DetailedLoad {
         loaded: true,
+        load_result,
         malloc_triggered,
         alloc_calls,
         leaked,
@@ -950,6 +988,44 @@ fn module_load_native_chunk_version_and_architecture_errors() {
     assert_eq!(det.name, b"m".to_vec());
 }
 
+fn expected_native_loaded(payload: &[u8]) -> bool {
+    let Some(host_arch) = host_jit_arch() else {
+        return false;
+    };
+    if payload.len() < 12 {
+        return false;
+    }
+    let read_u32 = |off: usize| u32::from_be_bytes(payload[off..off + 4].try_into().unwrap());
+    let read_u16 = |off: usize| u16::from_be_bytes(payload[off..off + 2].try_into().unwrap());
+    let chunk_size = payload.len();
+    let info_size = read_u32(0) as usize;
+    let version = read_u16(8);
+    let arch_count = read_u16(10) as usize;
+    let min_info_size = 8 + arch_count * 8;
+    if chunk_size < 4 || info_size > chunk_size - 4 || info_size < min_info_size || version != 1 {
+        return false;
+    }
+    let code_section_size = chunk_size - 4 - info_size;
+    let runtime_variant: u16 = 1; // JIT_VARIANT_PIC
+    for i in 0..arch_count {
+        let entry = 12 + i * 8;
+        let arch = read_u16(entry);
+        let variant = read_u16(entry + 2);
+        if arch == host_arch && variant == runtime_variant {
+            let arch_offset = read_u32(entry + 4) as usize;
+            let end_offset = if i + 1 < arch_count {
+                read_u32(12 + (i + 1) * 8 + 4) as usize
+            } else {
+                code_section_size
+            };
+            return arch_offset <= code_section_size
+                && end_offset >= arch_offset
+                && end_offset <= code_section_size;
+        }
+    }
+    false
+}
+
 #[ephyra::test(gen = module_native_cases())]
 fn module_native_chunks_match_model(case: ModuleNativeCase) {
     let payload = match &case {
@@ -975,11 +1051,22 @@ fn module_native_chunks_match_model(case: ModuleNativeCase) {
             p
         }
     };
+    let expected = expected_native_loaded(&payload);
     let beam = native_only_beam(payload);
     let det = load_beam_detailed(&beam, 0, &[]);
     assert!(!det.leaked, "native chunk leaked for {case:?}");
-    if det.loaded {
-        assert!(det.has_native_code, "native-only module loaded without native_code: {case:?}");
+    assert_eq!(det.loaded, expected, "case={case:?}");
+    assert_eq!(det.has_native_code, expected, "case={case:?}");
+    assert_eq!(
+        det.load_result,
+        if expected {
+            MODULE_LOAD_OK
+        } else {
+            MODULE_ERROR_INVALID
+        },
+        "case={case:?}"
+    );
+    if expected {
         assert_eq!(det.name, b"m".to_vec());
     }
 }
@@ -1037,8 +1124,13 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
         if fail_at <= lit_base.alloc_calls as i32 {
             assert!(det.malloc_triggered, "lit_beam fail_at={fail_at} did not trigger");
             assert!(!det.loaded, "lit_beam fail_at={fail_at}/{} unexpectedly loaded", lit_base.alloc_calls);
+            assert_eq!(
+                det.load_result, MODULE_ERROR_FAILED_ALLOCATION,
+                "lit_beam fail_at={fail_at}"
+            );
         } else {
             assert!(det.loaded && !det.malloc_triggered);
+            assert_eq!(det.load_result, MODULE_LOAD_OK);
             assert_eq!(det.literals, vec![Some(CompareTerm::Int(7))]);
         }
     }
@@ -1067,19 +1159,27 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
         line_base.line_results,
         vec![Some((1, Vec::new())), Some((2, Vec::new()))]
     );
+    let mut failed_count = 0usize;
+    let mut degraded_count = 0usize;
     for fail_at in 1..=(line_base.alloc_calls as i32 + 1) {
         let det = load_beam_detailed(&line_beam, fail_at, &[1, 3]);
         assert!(!det.leaked, "line_beam leaked at fail_at={fail_at}");
         if fail_at <= line_base.alloc_calls as i32 {
             assert!(det.malloc_triggered, "line_beam fail_at={fail_at} did not trigger");
             if det.loaded {
+                degraded_count += 1;
+                assert_eq!(det.load_result, MODULE_LOAD_OK);
                 assert!(
                     !det.has_line_chunk && det.line_results == vec![None, None],
                     "line_beam fail_at={fail_at} degraded load kept line chunk"
                 );
+            } else {
+                failed_count += 1;
+                assert_eq!(det.load_result, MODULE_ERROR_FAILED_ALLOCATION);
             }
         } else {
             assert!(det.loaded && !det.malloc_triggered && det.has_line_chunk);
+            assert_eq!(det.load_result, MODULE_LOAD_OK);
             assert_eq!(det.line_refs_offsets_count, 2);
             assert_eq!(
                 det.line_results,
@@ -1087,6 +1187,7 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
             );
         }
     }
+    assert!(failed_count > 0 && degraded_count > 0, "failed={failed_count} degraded={degraded_count}");
 }
 
 #[ephyra::test(gen = module_oom_cases())]
@@ -1153,15 +1254,19 @@ fn module_load_oom_sweep_matches_model(case: ModuleOomCase) {
         assert!(!det.leaked, "case={case:?} fail_at={fail_at} leaked");
         if fail_at > base.alloc_calls as i32 {
             assert!(det.loaded && !det.malloc_triggered);
+            assert_eq!(det.load_result, MODULE_LOAD_OK);
             assert_eq!(det.has_line_chunk, case.has_lines);
             assert_eq!(det.literals_count, u64::from(case.has_literals));
         } else {
             assert!(det.malloc_triggered);
             if det.loaded {
+                assert_eq!(det.load_result, MODULE_LOAD_OK);
                 assert!(
                     case.has_lines && !det.has_line_chunk,
                     "unexpected success on OOM for case={case:?} fail_at={fail_at}"
                 );
+            } else {
+                assert_eq!(det.load_result, MODULE_ERROR_FAILED_ALLOCATION);
             }
         }
     }
@@ -1225,4 +1330,198 @@ fn module_load_rejects_invalid_long_atom_encoding() {
         ],
     });
     assert!(load_beam(&beam).is_none());
+}
+
+fn read_u32le(buf: &[u8], pos: &mut usize) -> u32 {
+    let v = u32::from_le_bytes(buf[*pos..*pos + 4].try_into().unwrap());
+    *pos += 4;
+    v
+}
+
+fn read_u64le(buf: &[u8], pos: &mut usize) -> u64 {
+    let v = u64::from_le_bytes(buf[*pos..*pos + 8].try_into().unwrap());
+    *pos += 8;
+    v
+}
+
+fn run_module_introspect(case: &ModuleIntrospectCase) {
+    let beam = encode_module_introspect_beam(case);
+    let target = encode_module_introspect_target(case);
+    let mut out = vec![0u8; 1 << 16];
+    let mut out_len = 0usize;
+    let ok = unsafe {
+        ffi::avm_shim_module_introspect_run(
+            beam.as_ptr(),
+            beam.len(),
+            if target.is_empty() {
+                std::ptr::null()
+            } else {
+                target.as_ptr()
+            },
+            target.len(),
+            if case.str_offsets.is_empty() {
+                std::ptr::null()
+            } else {
+                case.str_offsets.as_ptr()
+            },
+            case.str_offsets.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(ok, "module_introspect shim failed: case={case:?}");
+    out.truncate(out_len);
+    let mut pos = 0usize;
+
+    // 1. Exported functions list (reverse order of ExpT)
+    let exp_count = read_u32le(&out, &mut pos) as usize;
+    assert_eq!(exp_count, case.exports.len(), "exp_count case={case:?}");
+    let (exp_list, used) = parse_compare_desc_prefix(&out[pos..]).expect("exp_list desc");
+    pos += used;
+    let mut expected_exports: Vec<CompareTerm> = case
+        .exports
+        .iter()
+        .rev()
+        .map(|&[f_atom, arity, _]| {
+            CompareTerm::Tuple(vec![
+                CompareTerm::Atom(case.atoms[(f_atom - 1) as usize].clone()),
+                CompareTerm::Int(arity as i64),
+            ])
+        })
+        .collect();
+    let expected_list = if expected_exports.is_empty() {
+        CompareTerm::Nil
+    } else {
+        CompareTerm::List(expected_exports.drain(..).collect(), Box::new(CompareTerm::Nil))
+    };
+    assert_eq!(exp_list, expected_list, "exports list case={case:?}");
+
+    // 2. Fun table accessors
+    let funs_count = read_u32le(&out, &mut pos) as usize;
+    let expected_funs = case.funs.as_deref().unwrap_or(&[]);
+    assert_eq!(funs_count, expected_funs.len(), "funs_count case={case:?}");
+    for &[_, arity, label, old_index, n_freeze, old_uniq] in expected_funs {
+        let got_label = read_u32le(&out, &mut pos);
+        let got_arity = read_u32le(&out, &mut pos);
+        let got_freeze = read_u32le(&out, &mut pos);
+        let got_old_index = read_u32le(&out, &mut pos);
+        let got_old_uniq = read_u32le(&out, &mut pos);
+        assert_eq!(
+            (got_label, got_arity, got_freeze, got_old_index, got_old_uniq),
+            (label, arity, n_freeze, old_index, old_uniq),
+            "fun entry mismatch case={case:?}"
+        );
+    }
+
+    // 3. String table offsets
+    let str_count = read_u32le(&out, &mut pos) as usize;
+    assert_eq!(str_count, case.str_offsets.len());
+    for &offset in &case.str_offsets {
+        let found = out[pos] != 0;
+        pos += 1;
+        let expected_str = case.str_table.as_ref().and_then(|st| {
+            let off = offset as usize;
+            (off < st.len()).then(|| &st[off..])
+        });
+        match expected_str {
+            Some(exp_bytes) => {
+                assert!(found, "expected str at offset {offset} case={case:?}");
+                let rem = read_u64le(&out, &mut pos) as usize;
+                assert_eq!(rem, exp_bytes.len(), "str rem case={case:?}");
+                assert_eq!(&out[pos..pos + rem], exp_bytes, "str bytes case={case:?}");
+                pos += rem;
+            }
+            None => {
+                assert!(!found, "expected None str at offset {offset} case={case:?}");
+            }
+        }
+    }
+
+    // 4. Imported functions & module_resolve_function0
+    let imp_count = read_u32le(&out, &mut pos) as usize;
+    assert_eq!(imp_count, case.imports.len(), "imp_count case={case:?}");
+    for &[m_atom, f_atom, arity] in &case.imports {
+        let expected_m = &case.atoms[(m_atom - 1) as usize];
+        let expected_f = &case.atoms[(f_atom - 1) as usize];
+        let (got_m, used) = parse_compare_desc_prefix(&out[pos..]).expect("mod atom");
+        pos += used;
+        let (got_f, used) = parse_compare_desc_prefix(&out[pos..]).expect("fun atom");
+        pos += used;
+        assert_eq!(got_m, CompareTerm::Atom(expected_m.clone()));
+        assert_eq!(got_f, CompareTerm::Atom(expected_f.clone()));
+
+        let was_unresolved = out[pos] != 0;
+        let resolved_kind = out[pos + 1];
+        pos += 2;
+        assert!(was_unresolved, "non-BIF import should start unresolved: {case:?}");
+
+        let expected_resolved = case
+            .target_name
+            .as_ref()
+            .filter(|tn| tn.as_slice() == expected_m.as_slice())
+            .and_then(|tn| {
+                case.target_exports
+                    .iter()
+                    .find(|(ef, ea, _)| ef.as_slice() == expected_f.as_slice() && *ea == arity)
+                    .map(|&(_, _, el)| (tn.clone(), el))
+            });
+        match expected_resolved {
+            Some((exp_mod, exp_label)) => {
+                assert_eq!(resolved_kind, 1, "expected resolved ModuleFunction case={case:?}");
+                let (got_target, used) = parse_compare_desc_prefix(&out[pos..]).expect("target mod");
+                pos += used;
+                let got_label = read_u32le(&out, &mut pos);
+                assert_eq!(got_target, CompareTerm::Atom(exp_mod));
+                assert_eq!(got_label, exp_label);
+            }
+            None => {
+                assert_eq!(resolved_kind, 0, "expected NULL resolution case={case:?}");
+            }
+        }
+    }
+    assert_eq!(pos, out.len(), "trailing bytes in introspect shim output");
+}
+
+#[ephyra::test(gen = module_introspect_cases())]
+fn module_introspect_matches_model(case: ModuleIntrospectCase) {
+    run_module_introspect(&case);
+}
+
+#[test]
+fn module_introspect_deterministic_resolution_and_tables() {
+    let base = ModuleIntrospectCase {
+        atoms: vec![
+            b"caller".to_vec(),
+            b"callee".to_vec(),
+            b"no_such_mod".to_vec(),
+            b"ok_fn".to_vec(),
+            b"missing_fn".to_vec(),
+        ],
+        long_format: true,
+        exports: vec![[4, 0, 1], [5, 2, 2]],
+        imports: vec![
+            [2, 4, 0], // resolved
+            [2, 5, 0], // missing export
+            [3, 4, 0], // missing module
+        ],
+        funs: Some(vec![[4, 1, 1, 7, 2, 0x1234_5678]]),
+        str_table: Some(b"hello\0world".to_vec()),
+        str_offsets: vec![0, 6, 10, 11, 99],
+        target_name: Some(b"callee".to_vec()),
+        target_exports: vec![(b"ok_fn".to_vec(), 0, 1)],
+    };
+    run_module_introspect(&base);
+
+    // Without FunT or StrT
+    let bare = ModuleIntrospectCase {
+        funs: None,
+        str_table: None,
+        str_offsets: vec![0, 1],
+        exports: vec![],
+        target_name: None,
+        target_exports: vec![],
+        ..base
+    };
+    run_module_introspect(&bare);
 }
