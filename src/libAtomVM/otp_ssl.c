@@ -86,6 +86,7 @@ struct CtrDrbgResource
 struct SSLContextResource
 {
     mbedtls_ssl_context context;
+    struct SocketResource *bio_socket;
 };
 
 struct SSLConfigResource
@@ -125,8 +126,14 @@ static void sslcontext_dtor(ErlNifEnv *caller_env, void *obj)
 
     struct SSLContextResource *rsrc_obj = (struct SSLContextResource *) obj;
     const mbedtls_ssl_config *config = rsrc_obj->context.MBEDTLS_PRIVATE(conf);
+    struct SocketResource *bio_socket = rsrc_obj->bio_socket;
     // Free the context first
     mbedtls_ssl_free(&rsrc_obj->context);
+    // Eventually release the BIO socket
+    if (bio_socket) {
+        struct RefcBinary *bio_refc = refc_binary_from_data(bio_socket);
+        refc_binary_decrement_refcount(bio_refc, caller_env->global);
+    }
     // Eventually release the config
     if (config) {
         struct SSLConfigResource *config_obj = CONTAINER_OF(config, struct SSLConfigResource, config);
@@ -314,6 +321,7 @@ static term nif_ssl_init(Context *ctx, int argc, term argv[])
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
     mbedtls_ssl_init(&rsrc_obj->context);
+    rsrc_obj->bio_socket = NULL;
     if (UNLIKELY(memory_ensure_free(ctx, TERM_BOXED_REFERENCE_RESOURCE_SIZE) != MEMORY_GC_OK)) {
         enif_release_resource(rsrc_obj);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
@@ -349,7 +357,14 @@ static term nif_ssl_set_bio(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
 
+    struct SocketResource *prev_bio = rsrc_obj->bio_socket;
+    struct RefcBinary *socket_refc = refc_binary_from_data(socket_resource);
+    refc_binary_increment_refcount(socket_refc);
+    rsrc_obj->bio_socket = socket_resource;
     mbedtls_ssl_set_bio(&rsrc_obj->context, socket_resource, mbedtls_ssl_send_cb, mbedtls_ssl_recv_cb, NULL);
+    if (prev_bio) {
+        enif_release_resource(prev_bio);
+    }
 
     return OK_ATOM;
 }

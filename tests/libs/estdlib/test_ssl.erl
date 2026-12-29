@@ -49,6 +49,7 @@ is_ssl_available() ->
 
 test_ssl() ->
     ok = test_nif_read_before_setup_and_rebind(),
+    ok = test_nif_set_bio_retains_socket(),
     ok = ssl:start(),
     ok = test_start_twice(),
     ok = test_negotiated_tls_version(),
@@ -205,6 +206,24 @@ test_nif_read_before_setup_and_rebind() ->
             catch
                 error:badarg -> ok
             end,
+            ok;
+        _ ->
+            ok
+    end.
+
+bind_new_socket_bio(Ctx) ->
+    {ok, Sock} = socket:open(inet, stream, tcp),
+    ok = ssl:nif_set_bio(Ctx, Sock),
+    ok.
+
+test_nif_set_bio_retains_socket() ->
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            Ctx = ssl:nif_init(),
+            ok = bind_new_socket_bio(Ctx),
+            true = erlang:garbage_collect(),
+            ok = bind_new_socket_bio(Ctx),
+            true = erlang:garbage_collect(),
             ok;
         _ ->
             ok
