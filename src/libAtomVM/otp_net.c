@@ -196,12 +196,13 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = PF_INET;
 
-    struct addrinfo *host_info;
+    struct addrinfo *host_info = NULL;
     int err = getaddrinfo(host_str, service_str, &hints, &host_info);
 
     // some implementations do not support service filters
     if (err == EAI_SERVICE) {
         fprintf(stderr, "WARNING: EAI_SERVICE unsupported on this platform.\n");
+        host_info = NULL;
         err = getaddrinfo(host_str, NULL, &hints, &host_info);
     }
 
@@ -266,6 +267,7 @@ static term nif_net_getaddrinfo(Context *ctx, int argc, term argv[])
         }
     }
     if (UNLIKELY(memory_ensure_free(ctx, requested_size) != MEMORY_GC_OK)) {
+        freeaddrinfo(host_info);
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
 
