@@ -28,12 +28,20 @@ fn run(beam: &[u8], other_beam: &[u8], description: String) -> CompareTerm {
 /// returns the descriptor of its value, that must be the same. The module must
 /// compile for every target.
 fn run_desc(beam: &[u8], other_beam: &[u8], description: String) -> Vec<u8> {
-    let interpreted = run_module(beam, other_beam, &description);
+    if atomvm_ephyra::avm_no_jit() {
+        return run_module(beam, other_beam, &description);
+    }
     let native = compile(beam, &description);
     let other_native = match other_beam {
         [] => Some(Vec::new()),
         _ => compile(other_beam, &description),
     };
+    if atomvm_ephyra::avm_no_emu() {
+        let native = native.expect("no host JIT target for AVM_NO_EMU");
+        let other_native = other_native.expect("no host JIT target for AVM_NO_EMU");
+        return run_module(&native, &other_native, &description);
+    }
+    let interpreted = run_module(beam, other_beam, &description);
     if let (Some(native), Some(other_native)) = (native, other_native) {
         let result = run_module(&native, &other_native, &description);
         assert_eq!(result, interpreted, "native code (left), interpreter (right), {description}");
@@ -320,12 +328,20 @@ fn run_desc_with_strategy(
     strategy: u8,
     description: String,
 ) -> Vec<u8> {
-    let interpreted = run_module_with_strategy(beam, other_beam, strategy, &description);
+    if atomvm_ephyra::avm_no_jit() {
+        return run_module_with_strategy(beam, other_beam, strategy, &description);
+    }
     let native = compile(beam, &description);
     let other_native = match other_beam {
         [] => Some(Vec::new()),
         _ => compile(other_beam, &description),
     };
+    if atomvm_ephyra::avm_no_emu() {
+        let native = native.expect("no host JIT target for AVM_NO_EMU");
+        let other_native = other_native.expect("no host JIT target for AVM_NO_EMU");
+        return run_module_with_strategy(&native, &other_native, strategy, &description);
+    }
+    let interpreted = run_module_with_strategy(beam, other_beam, strategy, &description);
     if let (Some(native), Some(other_native)) = (native, other_native) {
         let result = run_module_with_strategy(&native, &other_native, strategy, &description);
         assert_eq!(

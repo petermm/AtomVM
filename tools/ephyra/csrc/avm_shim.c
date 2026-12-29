@@ -897,7 +897,11 @@ int avm_shim_double_write_to_ascii_buf(
     double value, int32_t format, int32_t precision, char *out, size_t out_len)
 {
     char buf[DOUBLE_WRITE_TO_ASCII_BUF_LEN];
+#ifdef AVM_USE_SINGLE_PRECISION
+    int len = float_write_to_ascii_buf((float) value, (float_format_t) format, precision, buf);
+#else
     int len = double_write_to_ascii_buf(value, (float_format_t) format, precision, buf);
+#endif
     if (len < 0) {
         return len;
     }
@@ -948,7 +952,16 @@ bool avm_shim_unlocalized_validate_bare_float_format(const char *buf, size_t len
 
 int avm_shim_unlocalized_strtod(const char *buf, size_t len, double *out)
 {
+#ifdef AVM_USE_SINGLE_PRECISION
+    float f = 0.0f;
+    int rc = unlocalized_strtof(buf, len, &f);
+    if (rc == 0) {
+        *out = (double) f;
+    }
+    return rc;
+#else
     return unlocalized_strtod(buf, len, out);
+#endif
 }
 
 size_t avm_shim_int64_write_to_ascii_buf(
@@ -2803,6 +2816,7 @@ static NativeHandlerResult avm_shim_wake_handler(Context *ctx)
     return NativeContinue;
 }
 
+#ifndef AVM_NO_SMP
 static bool avm_shim_wait_scheduler_waiting(GlobalContext *glb, int timeout_ms)
 {
     for (int waited = 0; waited <= timeout_ms; waited++) {
@@ -2925,6 +2939,17 @@ bool avm_shim_scheduler_smp_run(void)
     globalcontext_destroy(glb);
     return ok;
 }
+#else
+bool avm_shim_scheduler_wakeup_run(void)
+{
+    return true;
+}
+
+bool avm_shim_scheduler_smp_run(void)
+{
+    return true;
+}
+#endif
 
 struct AvmShimLockProbe
 {
@@ -3144,6 +3169,7 @@ static EventListener *avm_shim_listener_replace(GlobalContext *glb, EventListene
     return avm_shim_listener_replacement;
 }
 
+#ifndef AVM_NO_SMP
 struct AvmShimSpinReleaseArg
 {
     SpinLock *lock;
@@ -3156,6 +3182,7 @@ static void *avm_shim_spin_release_thread(void *raw)
     arg->lock->lock = 0;
     return NULL;
 }
+#endif
 
 uint32_t avm_shim_header_inline_extra_run(void)
 {
@@ -3289,6 +3316,7 @@ uint32_t avm_shim_header_inline_extra_run(void)
         fail = 60;
     }
 
+#ifndef AVM_NO_SMP
     // smp.h: contended spinlock reaches the yield interval.
     SpinLock slock;
     smp_spinlock_init(&slock);
@@ -3308,6 +3336,7 @@ uint32_t avm_shim_header_inline_extra_run(void)
             fail = 72;
         }
     }
+#endif
 
     memory_destroy_heap(&heap, glb);
     context_destroy(ctx);
@@ -4199,9 +4228,9 @@ static bool avm_shim_write_term_desc(
         }
         return avm_shim_desc_write_u64le(writer, (uint64_t) term_to_int64(t));
     } else if (term_is_float(t)) {
-        avm_float_t f = term_to_float(t);
+        double f = (double) term_to_float(t);
         uint64_t bits;
-        memcpy(&bits, &f, 8);
+        memcpy(&bits, &f, sizeof(bits));
         return avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_FLOAT)
             && avm_shim_desc_write_u64le(writer, bits);
     } else if (term_is_atom(t)) {
@@ -6945,6 +6974,11 @@ static Context *avm_shim_jit_ready_stopper(GlobalContext *glb)
 // Direct calls into the JIT primitives through module_native_interface.
 bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
 {
+#ifdef AVM_NO_JIT
+    UNUSED(beam);
+    UNUSED(beam_len);
+    return true;
+#else
     if (IS_NULL_PTR(beam) || beam_len == 0) {
         return false;
     }
@@ -6952,7 +6986,9 @@ bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
     if (IS_NULL_PTR(glb)) {
         return false;
     }
+#ifndef AVM_NO_SMP
     glb->online_schedulers = 1;
+#endif
     Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
     if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
         if (!IS_NULL_PTR(mod)) {
@@ -7421,6 +7457,7 @@ bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
         AVM_JIT_CHECK(ji->call_ext(ce_missing, &js, 0, 0, 10, CALL_EXT_NO_DEALLOC) != ce_missing);
         glb->scheduler_stop_all = false;
     }
+#ifndef AVM_NO_EMU
     // Module function: missing code server and success via trap_and_load.
     Context *ce_mod = avm_shim_jit_ctx(glb, true);
     AVM_JIT_CHECK(!IS_NULL_PTR(ce_mod));
@@ -7460,6 +7497,7 @@ bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
         AVM_JIT_CHECK(ji->call_ext(ce_trap, &js, 0, 0, 9, CALL_EXT_NO_DEALLOC) == ce_trap);
         mod->native_code = NULL;
     }
+#endif
     // Trap with n_words >= 0 in NIF error path.
     Context *ce_trap_n = avm_shim_jit_ctx(glb, true);
     AVM_JIT_CHECK(!IS_NULL_PTR(ce_trap_n));
@@ -7483,6 +7521,7 @@ bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
     memory_destroy_heap(&scratch, glb);
     globalcontext_destroy(glb);
     return ok;
+#endif
 }
 
 static Module *avm_shim_load_beam_module(GlobalContext *glb, const uint8_t *beam, size_t len)
@@ -7519,7 +7558,9 @@ bool avm_shim_globalcontext_extra_run(const uint8_t *startup_beam, size_t startu
     GlobalContext *g0 = globalcontext_new();
     AVM_GC_CHECK(!IS_NULL_PTR(g0));
     if (!IS_NULL_PTR(g0)) {
+#ifndef AVM_NO_SMP
         g0->online_schedulers = 1;
+#endif
         AVM_GC_CHECK(globalcontext_run(g0, NULL, NULL, 0, NULL) == RUN_NO_ENTRY_POINT);
         globalcontext_destroy(g0);
     }
@@ -7528,7 +7569,9 @@ bool avm_shim_globalcontext_extra_run(const uint8_t *startup_beam, size_t startu
     GlobalContext *g1 = globalcontext_new();
     AVM_GC_CHECK(!IS_NULL_PTR(g1));
     if (!IS_NULL_PTR(g1)) {
+#ifndef AVM_NO_SMP
         g1->online_schedulers = 1;
+#endif
         Module *startup = avm_shim_load_beam_module(g1, startup_beam, startup_len);
         AVM_GC_CHECK(!IS_NULL_PTR(startup));
         if (!IS_NULL_PTR(startup)) {
@@ -7548,7 +7591,9 @@ bool avm_shim_globalcontext_extra_run(const uint8_t *startup_beam, size_t startu
     GlobalContext *g2 = globalcontext_new();
     AVM_GC_CHECK(!IS_NULL_PTR(g2));
     if (!IS_NULL_PTR(g2)) {
+#ifndef AVM_NO_SMP
         g2->online_schedulers = 1;
+#endif
         Module *startup = avm_shim_load_beam_module(g2, startup_beam, startup_len);
         Module *init = avm_shim_load_beam_module(g2, init_beam, init_len);
         AVM_GC_CHECK(!IS_NULL_PTR(startup) && !IS_NULL_PTR(init));
@@ -7570,7 +7615,9 @@ bool avm_shim_globalcontext_extra_run(const uint8_t *startup_beam, size_t startu
     GlobalContext *g4 = globalcontext_new();
     AVM_GC_CHECK(!IS_NULL_PTR(g4));
     if (!IS_NULL_PTR(g4)) {
+#ifndef AVM_NO_SMP
         g4->online_schedulers = 1;
+#endif
         Context *receiver = avm_shim_jit_ctx(g4, true);
         AVM_GC_CHECK(!IS_NULL_PTR(receiver));
         if (!IS_NULL_PTR(receiver)) {
@@ -7642,7 +7689,9 @@ bool avm_shim_scheduler_extra_run(void)
     if (IS_NULL_PTR(glb)) {
         return false;
     }
+#ifndef AVM_NO_SMP
     glb->online_schedulers = 1;
+#endif
 #define AVM_SCHED_CHECK(cond)                                                          \
     do {                                                                               \
         if (!(cond)) {                                                                 \
@@ -7806,6 +7855,11 @@ static Context *avm_shim_jit_dummy_native_entry(
 // Direct calls into call_fun, apply, wait_timeout and the remaining JIT helpers.
 bool avm_shim_jit_callable_run(const uint8_t *beam, size_t beam_len)
 {
+#ifdef AVM_NO_JIT
+    UNUSED(beam);
+    UNUSED(beam_len);
+    return true;
+#else
     if (IS_NULL_PTR(beam) || beam_len == 0) {
         return false;
     }
@@ -7813,7 +7867,9 @@ bool avm_shim_jit_callable_run(const uint8_t *beam, size_t beam_len)
     if (IS_NULL_PTR(glb)) {
         return false;
     }
+#ifndef AVM_NO_SMP
     glb->online_schedulers = 1;
+#endif
     Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
     if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
         if (!IS_NULL_PTR(mod)) {
@@ -8162,6 +8218,7 @@ bool avm_shim_jit_callable_run(const uint8_t *beam, size_t beam_len)
     memory_destroy_heap(&scratch, glb);
     globalcontext_destroy(glb);
     return ok;
+#endif
 }
 
 static term avm_shim_jit_deep_nested_tuple(Heap *heap, int depth, term leaf)
@@ -8179,6 +8236,11 @@ static term avm_shim_jit_deep_nested_tuple(Heap *heap, int depth, term leaf)
 // Exercises the JIT primitives' allocation and error cleanup paths.
 bool avm_shim_jit_oom_run(const uint8_t *beam, size_t beam_len)
 {
+#ifdef AVM_NO_JIT
+    UNUSED(beam);
+    UNUSED(beam_len);
+    return true;
+#else
     if (IS_NULL_PTR(beam) || beam_len == 0) {
         return false;
     }
@@ -8186,7 +8248,9 @@ bool avm_shim_jit_oom_run(const uint8_t *beam, size_t beam_len)
     if (IS_NULL_PTR(glb)) {
         return false;
     }
+#ifndef AVM_NO_SMP
     glb->online_schedulers = 1;
+#endif
     Module *mod = module_new_from_iff_binary(glb, beam, beam_len);
     if (IS_NULL_PTR(mod) || globalcontext_insert_module(glb, mod) < 0) {
         if (!IS_NULL_PTR(mod)) {
@@ -8434,6 +8498,7 @@ bool avm_shim_jit_oom_run(const uint8_t *beam, size_t beam_len)
         AVM_JITOOM_CHECK(ji->call_ext(ce_sentinel, &js, 0, 1, 8,
             CALL_EXT_NO_DEALLOC) == NULL);
     }
+#ifndef AVM_NO_EMU
     Context *ce_modfun = avm_shim_jit_ctx(glb, true);
     AVM_JITOOM_CHECK(!IS_NULL_PTR(ce_modfun));
     if (!IS_NULL_PTR(ce_modfun)) {
@@ -8445,6 +8510,7 @@ bool avm_shim_jit_oom_run(const uint8_t *beam, size_t beam_len)
         AVM_JITOOM_CHECK(res != NULL);
         glb->scheduler_stop_all = false;
     }
+#endif
 
     // call_fun and apply native-call cleanup failures.
     Context *cf_oom = avm_shim_jit_ctx(glb, true);
@@ -8568,6 +8634,7 @@ bool avm_shim_jit_oom_run(const uint8_t *beam, size_t beam_len)
 #undef AVM_JITOOM_CHECK
     globalcontext_destroy(glb);
     return ok;
+#endif
 }
 
 static int avm_shim_res_dtor_count;
@@ -9756,7 +9823,9 @@ bool avm_shim_context_extra_run(const uint8_t *beam, size_t beam_len)
     if (!IS_NULL_PTR(cs_ctx)) {
         cs_ctx->leader = 1;
         cs_ctx->saved_module = mod;
+#ifndef AVM_NO_JIT
         cs_ctx->saved_function_ptr = (NativeContinuation) (uintptr_t) 1;
+#endif
         cs_ctx->cp = module_address(mod->module_index, 0);
         AVM_CTX_CHECK(!context_process_code_server_resume_signal(cs_ctx));
         context_update_flags(cs_ctx, ~NoFlags, Trap | TrapCodeServer);
@@ -9992,6 +10061,7 @@ bool avm_shim_context_edges_run(void)
     if (IS_NULL_PTR(cs)) {
         ok = false;
     } else {
+#ifndef AVM_NO_JIT
         Module fake;
         memset(&fake, 0, sizeof(fake));
         fake.native_code = (ModuleNativeEntryPoint) (uintptr_t) 0x1000;
@@ -10002,6 +10072,7 @@ bool avm_shim_context_edges_run(void)
         bool resume_ok = context_process_code_server_resume_signal(cs);
         AVM_CTX_EDGE_CHECK(resume_ok, "native resume");
         cs->saved_module = NULL;
+#endif
     }
 
     if (!IS_NULL_PTR(requester)) {
@@ -10387,9 +10458,9 @@ bool avm_shim_term_query_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             ok = avm_shim_desc_write_u64le(&writer, (uint64_t) (uint32_t) len)
                 && avm_shim_desc_write_u64le(&writer, proper ? 1 : 0);
         } else if (opcode == AVM_SHIM_TQ_CONV_TO_FLOAT) {
-            avm_float_t f = term_conv_to_float(t);
+            double f = (double) term_conv_to_float(t);
             uint64_t bits;
-            memcpy(&bits, &f, 8);
+            memcpy(&bits, &f, sizeof(bits));
             ok = avm_shim_desc_write_u64le(&writer, bits);
         } else if (opcode == AVM_SHIM_TQ_TO_INT64) {
             ok = avm_shim_desc_write_u64le(&writer, (uint64_t) term_to_int64(t));
@@ -12208,6 +12279,14 @@ bool avm_shim_socket_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     ok = false;
                     break;
                 }
+#if defined(AVM_NO_SMP) && defined(AVM_TASK_DRIVER_ENABLED)
+                // Without SMP, scheduler_signal_message triggers sys_signal
+                // unconditionally. Drain any pending wakeup so the timed poll
+                // waits for the socket event instead of returning immediately.
+                if (timeout > 0) {
+                    sys_poll_events(glb, 0);
+                }
+#endif
                 sys_poll_events(glb, (int) timeout);
                 break;
             }
@@ -12598,6 +12677,7 @@ bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
         }
     }
 
+#ifndef AVM_NO_JIT
     mod->native_code = avm_shim_module_fake_native_entry;
     Module *cp_mod = NULL;
     int label = -1;
@@ -12619,6 +12699,7 @@ bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
     AVM_MOD_EXTRA_CHECK(module_label_code_offset(mod, 1) == 4, "label offset 1");
     AVM_MOD_EXTRA_CHECK(module_label_code_offset(mod, 99) == 0, "label offset 99");
     mod->native_code = NULL;
+#endif
 
     AVM_MOD_EXTRA_CHECK(!IS_NULL_PTR(mod->imported_funcs) && !IS_NULL_PTR(mod->imported_funcs[0])
             && !IS_NULL_PTR(mod->imported_funcs[1])
@@ -12635,6 +12716,7 @@ bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
             = EXPORTED_FUNCTION_TO_UNRESOLVED_FUNCTION_CALL(mod->imported_funcs[1]);
         int block_count = 0;
         avm_shim_count_blocks(&block_count);
+#ifndef AVM_NO_JIT
         mod->native_code = avm_shim_module_fake_native_entry;
         avm_shim_set_malloc_fail_at(1);
         const struct ExportedFunction *r0 = module_resolve_function0(mod, 0, u0, glb);
@@ -12652,6 +12734,9 @@ bool avm_shim_module_extra_run(const uint8_t *beam, size_t beam_len)
         }
 
         mod->native_code = NULL;
+#else
+        UNUSED(u0);
+#endif
         avm_shim_set_malloc_fail_at(1);
         const struct ExportedFunction *r1 = module_resolve_function0(mod, 1, u1, glb);
         avm_shim_clear_malloc_fail();
@@ -15942,11 +16027,11 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     globalcontext_process_task_driver_queues(glb);
 #endif
     if (!used_code_load
-        && list_is_empty(&glb->processes_table.head)
+        && list_is_empty(synclist_nolock(&glb->processes_table))
         && glb->loaded_modules_count == 0
-        && list_is_empty(&glb->avmpack_data.head)
-        && list_is_empty(&glb->dist_connections.head)
-        && !list_is_empty(&glb->refc_binaries.head)) {
+        && list_is_empty(synclist_nolock(&glb->avmpack_data))
+        && list_is_empty(synclist_nolock(&glb->dist_connections))
+        && !list_is_empty(synclist_nolock(&glb->refc_binaries))) {
         fprintf(stderr, "avm_shim_bif_run: leftover refc_binaries after context_destroy\n");
         ok = false;
     }
@@ -22544,4 +22629,28 @@ bool avm_shim_interop_oom_sweep_run(uint8_t mode, const uint8_t *desc, size_t de
     *fail_hit_out = fail_hit;
     *block_delta_out = (int64_t) block_count;
     return ok;
+}
+
+bool avm_shim_jit_dwarf_fuzz_run(const uint8_t *chunk, size_t chunk_len, int64_t *block_delta_out)
+{
+    if (IS_NULL_PTR(block_delta_out)) {
+        return false;
+    }
+    *block_delta_out = 0;
+#if !defined(AVM_NO_JIT) && !defined(AVM_NO_JIT_DWARF)
+    Module mod;
+    memset(&mod, 0, sizeof(mod));
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    jit_debug_register_code(&mod, chunk, chunk_len, (ModuleNativeEntryPoint) (uintptr_t) 0x10000);
+    jit_debug_unregister_code(NULL, &mod);
+    // Double unregister must be a safe no-op.
+    jit_debug_unregister_code(NULL, &mod);
+    avm_shim_count_blocks(NULL);
+    *block_delta_out = (int64_t) block_count;
+#else
+    UNUSED(chunk);
+    UNUSED(chunk_len);
+#endif
+    return true;
 }

@@ -14,7 +14,12 @@ fn module_beam() -> Vec<u8> {
     let target = m.function("target", 0);
     m.op(19, &[]);
     m.fun(target, 0, 0);
-    m.encode()
+    let raw = m.encode();
+    if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&raw).expect("jit compile ctxmod")
+    } else {
+        raw
+    }
 }
 
 fn atom(name: &str) -> CompareTerm {

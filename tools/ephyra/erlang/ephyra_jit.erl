@@ -29,34 +29,42 @@
 start() ->
     %% The standard output is for the answers, not for reports of failed compilations
     ok = logger:remove_handler(default),
-    [Dir | Targets] = init:get_plain_arguments(),
+    {Dir, Dwarf, Targets} =
+        case init:get_plain_arguments() of
+            [D, "dwarf" | Ts] -> {D, true, Ts};
+            [D, "nodwarf" | Ts] -> {D, false, Ts};
+            [D | Ts] -> {D, false, Ts}
+        end,
     Port = open_port({fd, 0, 1}, [binary, eof, {packet, 4}]),
     ok = filelib:ensure_dir(filename:join(Dir, "file")),
-    loop(Port, Dir, Targets),
+    loop(Port, Dir, Dwarf, Targets),
     ok = file:del_dir_r(Dir),
     halt().
 
-loop(Port, Dir, Targets) ->
+loop(Port, Dir, Dwarf, Targets) ->
     receive
         {Port, {data, Beam}} ->
             Path = filename:join(Dir, "module.beam"),
             ok = file:write_file(Path, Beam),
             Workers = [
-                spawn_monitor(fun() -> compile(Target, filename:join(Dir, Target), Path) end)
+                spawn_monitor(fun() ->
+                    TargetDwarf = Dwarf andalso Target =/= "wasm32",
+                    compile(Target, filename:join(Dir, Target), TargetDwarf, Path)
+                end)
              || Target <- Targets
             ],
             port_command(Port, [answer(Worker) || Worker <- Workers]),
-            loop(Port, Dir, Targets);
+            loop(Port, Dir, Dwarf, Targets);
         {Port, eof} ->
             ok
     end.
 
-compile(Target, Dir, Path) ->
+compile(Target, Dir, Dwarf, Path) ->
     %% The compiler prints errors too
     group_leader(spawn_link(fun ignore_output/0), self()),
     Output = filename:join(Dir, filename:basename(Path)),
     ok = filelib:ensure_dir(Output),
-    jit_precompile:compile(Target, Dir, false, Path),
+    jit_precompile:compile(Target, Dir, Dwarf, Path),
     {ok, Native} = file:read_file(Output),
     exit({compiled, Native}).
 

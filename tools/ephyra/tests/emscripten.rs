@@ -117,6 +117,11 @@ fn small_case(corruption: Option<ModuleCorruption>) -> ModuleTableCase {
 
 #[ephyra::test(gen = module_table_cases())]
 fn emscripten_load_rejects_corrupt_modules(case: ModuleTableCase) {
+    if atomvm_ephyra::avm_no_emu()
+        && matches!(case.corruption, Some(ModuleCorruption::CodeLabel { .. }))
+    {
+        return;
+    }
     let beam = encode_module_table_case(&case);
     for source in [Source::Local(&beam), Source::Download(&beam)] {
         let loaded = load_module(source, &case.atoms);
@@ -138,14 +143,24 @@ fn emscripten_startup_fails_without_a_start_module(case: ModuleTableCase) {
 /// The label is only found to be invalid after the atoms were added.
 #[test]
 fn emscripten_failed_load_keeps_atoms_valid() {
-    let case = small_case(Some(ModuleCorruption::CodeLabel { entry: 0, value: 2 }));
+    let corruption = if atomvm_ephyra::avm_no_emu() {
+        ModuleCorruption::Missing(atomvm_ephyra::ModuleTable::Atoms)
+    } else {
+        ModuleCorruption::CodeLabel { entry: 0, value: 2 }
+    };
+    let case = small_case(Some(corruption));
     let beam = encode_module_table_case(&case);
     assert!(!load_module(Source::Local(&beam), &case.atoms));
 }
 
 #[test]
 fn emscripten_failed_load_of_download_keeps_atoms_valid() {
-    let case = small_case(Some(ModuleCorruption::CodeLabel { entry: 0, value: 2 }));
+    let corruption = if atomvm_ephyra::avm_no_emu() {
+        ModuleCorruption::Missing(atomvm_ephyra::ModuleTable::Atoms)
+    } else {
+        ModuleCorruption::CodeLabel { entry: 0, value: 2 }
+    };
+    let case = small_case(Some(corruption));
     let beam = encode_module_table_case(&case);
     assert!(!load_module(Source::Download(&beam), &case.atoms));
 }
@@ -369,7 +384,12 @@ fn emscripten_open_avm_rejects_corrupt_and_truncated(case: AvmPackCorruptCase) {
 
 #[test]
 fn emscripten_startup_runs_valid_start_module() {
-    let beam = start_module_returning(Arg::Atom("ok"));
+    let raw_beam = start_module_returning(Arg::Atom("ok"));
+    let beam = if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&raw_beam).expect("jit compile start module")
+    } else {
+        raw_beam
+    };
     let pack = make_avm_pack(&beam);
     let fds_before = count_open_fds();
 

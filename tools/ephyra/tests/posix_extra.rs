@@ -3426,7 +3426,8 @@ fn socket_open_and_accept_malloc_failure_sweeps() {
         .with_malloc_fail_at(fail_at)]);
         assert!(!left, "open fail_at={fail_at}: {outcomes:?}");
         assert_eq!(leaked, 0, "open fail_at={fail_at}: {outcomes:?}");
-        if fail_at <= 4 {
+        let open_oom_max = if atomvm_ephyra::avm_no_smp() { 3 } else { 4 };
+        if fail_at <= open_oom_max {
             assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")), "open fail_at={fail_at}");
         } else {
             assert_eq!(outcomes[0], Outcome::Value(ok_socket()), "open fail_at={fail_at}");

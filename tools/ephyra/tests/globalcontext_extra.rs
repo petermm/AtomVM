@@ -8,7 +8,12 @@ fn startup_beam() -> Vec<u8> {
     m.function("start", 0);
     m.op(64, &[Arg::Atom("ok"), Arg::X(0)]);
     m.op(19, &[]);
-    m.encode()
+    let raw = m.encode();
+    if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&raw).expect("jit compile startup_probe")
+    } else {
+        raw
+    }
 }
 
 fn init_beam() -> Vec<u8> {
@@ -16,7 +21,12 @@ fn init_beam() -> Vec<u8> {
     m.function("boot", 1);
     m.op(64, &[Arg::Atom("ok"), Arg::X(0)]);
     m.op(19, &[]);
-    m.encode()
+    let raw = m.encode();
+    if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&raw).expect("jit compile init")
+    } else {
+        raw
+    }
 }
 
 #[test]
@@ -35,5 +45,8 @@ fn globalcontext_run_and_task_queues() {
 
 #[test]
 fn process_table_lock_serializes_lookup_and_destroy() {
+    if atomvm_ephyra::avm_no_smp() {
+        return;
+    }
     assert!(unsafe { ffi::avm_shim_process_lock_run() });
 }

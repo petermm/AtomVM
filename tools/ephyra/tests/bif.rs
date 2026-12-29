@@ -238,9 +238,7 @@ fn float(value: f64) -> Modeled {
 fn as_float(arg: &BifArg) -> Option<f64> {
     match arg {
         BifArg::Term(CompareTerm::Float(bits)) => Some(f64::from_bits(*bits)),
-        BifArg::Term(CompareTerm::Int(value)) => Some(*value as f64),
-        BifArg::Big(value) => Some(value.to_f64()),
-        _ => None,
+        _ => arg.as_int().map(|v| v.to_f64()),
     }
 }
 
@@ -325,7 +323,8 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         BifArg::ConstBinary(bytes) => CompareTerm::Binary(bytes.clone()),
     };
     let before_fun = |arg: &BifArg| {
-        as_float(arg).is_some()
+        arg.as_int().is_some()
+            || as_float(arg).is_some()
             || matches!(
                 arg,
                 BifArg::Term(CompareTerm::Atom(_) | CompareTerm::Ref(_))
@@ -2321,13 +2320,13 @@ fn model(
             let BifArg::Term(Atom(module_name)) = &args[0] else {
                 return error("badarg");
             };
-            boolean(
-                process
-                    .loaded_modules
-                    .iter()
-                    .find(|loaded| loaded.name == *module_name)
-                    .is_some_and(|loaded| loaded.native_code),
-            )
+            // The pack fixture is compiled to native code only in JIT-only builds.
+            if module_name == b"ephyra_probe" && process.probe_loaded {
+                return boolean(atomvm_ephyra::avm_no_jit() || atomvm_ephyra::avm_no_emu());
+            }
+            boolean(process.loaded_modules.iter().any(|loaded| {
+                loaded.name == *module_name && (atomvm_ephyra::avm_no_jit() || loaded.native_code)
+            }))
         }
         "code_server:atom_resolver/2" => {
             let (BifArg::Term(Atom(module_name)), index) = (&args[0], &args[1]) else {
@@ -2544,7 +2543,15 @@ fn model(
                 String::from_utf8_lossy(m),
                 String::from_utf8_lossy(f)
             );
-            let builtin = registered_bif_names().contains(&mfa) || NIF_NAMES.contains(&mfa.as_str());
+            let builtin = match mfa.as_str() {
+                "code_server:code_chunk/1"
+                | "code_server:atom_resolver/2"
+                | "code_server:literal_resolver/2"
+                | "code_server:type_resolver/2"
+                | "code_server:import_resolver/2"
+                | "code_server:set_native_code/3" => !atomvm_ephyra::avm_no_jit(),
+                name => registered_bif_names().contains(&mfa) || NIF_NAMES.contains(&name),
+            };
             if name.ends_with("is_builtin/3") {
                 boolean(builtin)
             } else {
@@ -2795,7 +2802,7 @@ fn model(
         "is_integer/1" => boolean(args[0].as_int().is_some()),
         "is_list/1" => is(|t| matches!(t, Nil | List(_, _))),
         "is_map/1" => is(|t| matches!(t, Map(_))),
-        "is_number/1" => boolean(as_float(&args[0]).is_some()),
+        "is_number/1" => boolean(args[0].as_int().is_some() || as_float(&args[0]).is_some()),
         "is_pid/1" => is(|t| matches!(t, Pid(_))),
         "is_port/1" => is(|t| matches!(t, Port(_))),
         "is_reference/1" => is(|t| matches!(t, Ref(_))),
@@ -4177,36 +4184,57 @@ fn avm_pack_binary_cases_match_model(case: BifCase) {
 
 #[ephyra::test(gen = code_server_import_resolver_cases())]
 fn code_server_import_resolver_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
 #[ephyra::test(gen = code_server_atom_resolver_cases())]
 fn code_server_atom_resolver_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
 #[ephyra::test(gen = code_server_literal_resolver_cases())]
 fn code_server_literal_resolver_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
 #[ephyra::test(gen = code_server_type_resolver_cases())]
 fn code_server_type_resolver_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
 #[ephyra::test(gen = code_server_code_chunk_cases())]
 fn code_server_code_chunk_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
 #[ephyra::test(gen = code_server_set_native_code_cases())]
 fn code_server_set_native_code_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
 #[ephyra::test(gen = code_server_is_loaded_cases())]
 fn code_server_is_loaded_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     check(&case);
 }
 
@@ -4223,12 +4251,21 @@ fn code_load_binary_validates_generated_module_tables() {
         code_labels: vec![1, 2],
         corruption: None,
     };
-    let invalid_code = ModuleTableCase {
-        corruption: Some(ModuleCorruption::CodeLabel {
-            entry: 1,
-            value: 3,
-        }),
-        ..module.clone()
+    let invalid_code = if atomvm_ephyra::avm_no_emu() {
+        ModuleTableCase {
+            corruption: Some(ModuleCorruption::Missing(
+                atomvm_ephyra::ModuleTable::Atoms,
+            )),
+            ..module.clone()
+        }
+    } else {
+        ModuleTableCase {
+            corruption: Some(ModuleCorruption::CodeLabel {
+                entry: 1,
+                value: 3,
+            }),
+            ..module.clone()
+        }
     };
     let call = |beam: Vec<u8>| {
         BifCall::new(
@@ -4761,6 +4798,21 @@ fn code_all_available_unlocks_and_reports_out_of_memory_when_heap_cannot_grow() 
 }
 
 #[test]
+fn code_server_exports_follow_jit_availability() {
+    for query in ["erlang:is_builtin/3", "erlang:function_exported/3"] {
+        for function in [b"code_chunk".as_slice(), b"is_loaded"] {
+            check(&BifCase {
+                ref_ticks: 0,
+                calls: vec![BifCall::new(
+                    query,
+                    vec![BifArg::atom(b"code_server"), BifArg::atom(function), int(1)],
+                )],
+            });
+        }
+    }
+}
+
+#[test]
 fn function_exported_checks_loaded_module_exports() {
     let pack_options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("pack")])],
@@ -4799,6 +4851,9 @@ fn function_exported_checks_loaded_module_exports() {
 
 #[test]
 fn code_server_import_resolver_matches_import_table() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![
             b"resolver_mod".to_vec(),
@@ -4847,6 +4902,9 @@ fn code_server_import_resolver_matches_import_table() {
 
 #[test]
 fn code_server_import_resolver_reloads_module_imports() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = |imports: Vec<(u32, u32, u32)>| {
         encode_module_beam(&BeamCase {
             atoms: vec![b"reload_mod".to_vec(), b"f".to_vec(), b"g".to_vec()],
@@ -4889,6 +4947,9 @@ fn code_server_import_resolver_reloads_module_imports() {
 
 #[test]
 fn code_server_import_resolver_out_of_memory_when_heap_cannot_grow() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"resolver_mod".to_vec(), b"f".to_vec()],
         long_format: false,
@@ -4938,6 +4999,9 @@ fn code_server_import_resolver_out_of_memory_when_heap_cannot_grow() {
 
 #[test]
 fn code_server_atom_resolver_matches_atom_table() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![
             b"resolver_atom_mod".to_vec(),
@@ -4991,6 +5055,9 @@ fn code_server_atom_resolver_matches_atom_table() {
 
 #[test]
 fn code_server_atom_resolver_reloads_module_atoms() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = |atoms: &[&[u8]]| {
         encode_module_beam(&BeamCase {
             atoms: atoms.iter().map(|atom| atom.to_vec()).collect(),
@@ -5036,6 +5103,9 @@ fn code_server_atom_resolver_reloads_module_atoms() {
 
 #[test]
 fn code_server_literal_resolver_matches_literal_table() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let terms = vec![
         LiteralSpec::Nil,
         LiteralSpec::Int(-5),
@@ -5099,6 +5169,9 @@ fn code_server_literal_resolver_matches_literal_table() {
 
 #[test]
 fn code_server_literal_resolver_handles_missing_and_uncompressed_tables() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let load = |beam: Vec<u8>| {
         BifCall::new(
             "code:load_binary/3",
@@ -5141,6 +5214,9 @@ fn code_server_literal_resolver_handles_missing_and_uncompressed_tables() {
 
 #[test]
 fn code_server_literal_resolver_reports_invalid_literals() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let entries = vec![
         Vec::new(),
         LiteralSpec::Atom(b"ok".to_vec()).encode_etf(),
@@ -5181,6 +5257,9 @@ fn code_server_literal_resolver_reports_invalid_literals() {
 
 #[test]
 fn code_server_type_resolver_matches_type_chunk() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let mut chunk = Vec::new();
     chunk.extend_from_slice(&4u32.to_be_bytes());
     chunk.extend_from_slice(&3u32.to_be_bytes());
@@ -5228,6 +5307,9 @@ fn code_server_type_resolver_matches_type_chunk() {
 
 #[test]
 fn code_server_type_resolver_reports_any_when_type_allocation_fails() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let mut chunk = Vec::new();
     chunk.extend_from_slice(&4u32.to_be_bytes());
     chunk.extend_from_slice(&3u32.to_be_bytes());
@@ -5287,6 +5369,9 @@ fn code_server_type_resolver_reports_any_when_type_allocation_fails() {
 
 #[test]
 fn code_server_type_resolver_without_and_reloaded_type_chunks() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let mut chunk = Vec::new();
     chunk.extend_from_slice(&3u32.to_be_bytes());
     chunk.extend_from_slice(&2u32.to_be_bytes());
@@ -5332,6 +5417,9 @@ fn code_server_type_resolver_without_and_reloaded_type_chunks() {
 
 #[test]
 fn code_server_code_chunk_returns_code_payload() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = |atoms: &[&[u8]], exports: Vec<(u32, u32, u32)>| {
         encode_module_beam(&BeamCase {
             atoms: atoms.iter().map(|atom| atom.to_vec()).collect(),
@@ -5378,6 +5466,9 @@ fn code_server_code_chunk_returns_code_payload() {
 
 #[test]
 fn code_server_code_chunk_native_only_and_reload() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let Some(native) = encode_native_only_module_beam() else {
         return;
     };
@@ -5413,6 +5504,9 @@ fn code_server_code_chunk_native_only_and_reload() {
 
 #[test]
 fn code_server_code_chunk_out_of_memory_when_heap_cannot_grow() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"m".to_vec()],
         long_format: false,
@@ -5456,6 +5550,9 @@ fn code_server_code_chunk_out_of_memory_when_heap_cannot_grow() {
 
 #[test]
 fn code_server_set_native_code_publishes_and_keeps_repeated_streams() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = |name: &[u8]| {
         encode_module_beam(&BeamCase {
             atoms: vec![name.to_vec()],
@@ -5501,6 +5598,9 @@ fn code_server_set_native_code_publishes_and_keeps_repeated_streams() {
 
 #[test]
 fn code_server_set_native_code_validates_arguments_and_boundaries() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = |name: &[u8]| {
         encode_module_beam(&BeamCase {
             atoms: vec![name.to_vec()],
@@ -5556,6 +5656,9 @@ fn code_server_set_native_code_validates_arguments_and_boundaries() {
 
 #[test]
 fn code_server_set_native_code_skips_stream_for_loaded_native_module() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let Some(native) = encode_native_only_module_beam() else {
         return;
     };
@@ -5600,6 +5703,9 @@ fn code_server_set_native_code_skips_stream_for_loaded_native_module() {
 
 #[test]
 fn code_server_is_loaded_reports_native_modules() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let normal = encode_module_beam(&BeamCase {
         atoms: vec![b"is_loaded_mod".to_vec()],
         long_format: false,
@@ -5675,9 +5781,10 @@ fn code_server_is_loaded_does_not_load_from_avm_pack() {
         "erlang:module_loaded/1",
         vec![BifArg::atom(b"ephyra_probe")],
     );
+    let ensure = BifCall::new("code:ensure_loaded/1", vec![BifArg::atom(b"ephyra_probe")]);
     check(&BifCase {
         ref_ticks: 0,
-        calls: vec![add, query(), module_loaded, query()],
+        calls: vec![add, query(), module_loaded, query(), ensure, query()],
     });
 }
 
@@ -6129,6 +6236,16 @@ fn atomvm_read_priv_invalid_packs_and_out_of_memory() {
 
 #[ephyra::test(gen = nif_cases())]
 fn nifs_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit()
+        && case.calls.iter().any(|c| {
+            c.name.starts_with("code_server:")
+                || c.name.starts_with("jit:")
+                || c.name.starts_with("jit_stream")
+                || c.args.iter().any(|a| matches!(a, BifArg::JitStream(_)))
+        })
+    {
+        return;
+    }
     use std::io::Write;
     let mut case = case;
     let mut fixture = None;
@@ -6887,6 +7004,9 @@ fn display_prints_term_and_returns_true() {
 
 #[test]
 fn jit_backend_module_reports_host_architecture() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let expected = match std::env::consts::ARCH {
         "x86_64" => "jit_x86_64",
         "aarch64" => "jit_aarch64",
@@ -6911,6 +7031,9 @@ fn jit_backend_module_reports_host_architecture() {
 
 #[test]
 fn jit_variant_reports_pic_variant() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let results = run(&BifCase {
         ref_ticks: 0,
         calls: vec![BifCall::new("jit:variant/0", vec![])],
@@ -8093,6 +8216,9 @@ fn term_to_binary_frees_buffer_when_heap_cannot_grow() {
 
 #[test]
 fn spawn_opt_accepts_module_with_native_code() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"nat_spawn".to_vec(), b"go".to_vec()],
         long_format: false,
@@ -8140,6 +8266,9 @@ fn spawn_opt_accepts_module_with_native_code() {
 
 #[test]
 fn spawn_fun_opt_accepts_module_with_native_code() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_table_case(&ModuleTableCase {
         atoms: vec![b"nat_fun".to_vec(), b"f".to_vec()],
         long_format: false,
@@ -9766,20 +9895,34 @@ fn crypto_hash_equals_and_info_lib() {
         Outcome::Value(value) => match parse_compare_desc(value) {
             Some(CompareTerm::List(entries, tail)) => {
                 assert_eq!(*tail, CompareTerm::Nil);
-                assert_eq!(entries.len(), 1);
-                match &entries[0] {
-                    CompareTerm::Tuple(fields) if fields.len() == 3 => {
-                        assert_eq!(fields[0], CompareTerm::Binary(b"mbedtls".to_vec()));
-                        assert!(matches!(fields[1], CompareTerm::Int(v) if v > 0));
-                        match &fields[2] {
-                            CompareTerm::Binary(ver) => {
-                                let s = std::str::from_utf8(ver).expect("utf8 version");
-                                assert!(s.starts_with("Mbed TLS ") || !s.is_empty(), "ver={s}");
-                            }
-                            other => panic!("unexpected version binary {other:?}"),
+                let expected_len = if cfg!(has_libsodium) { 2 } else { 1 };
+                assert_eq!(entries.len(), expected_len, "entries={entries:?}");
+                let find_lib = |name: &[u8]| {
+                    entries.iter().find_map(|entry| match entry {
+                        CompareTerm::Tuple(fields)
+                            if fields.len() == 3
+                                && fields[0] == CompareTerm::Binary(name.to_vec()) =>
+                        {
+                            Some(fields)
                         }
+                        _ => None,
+                    })
+                };
+                let mbedtls = find_lib(b"mbedtls")
+                    .unwrap_or_else(|| panic!("missing mbedtls in info_lib: {entries:?}"));
+                assert!(matches!(mbedtls[1], CompareTerm::Int(v) if v > 0));
+                match &mbedtls[2] {
+                    CompareTerm::Binary(ver) => {
+                        let s = std::str::from_utf8(ver).expect("utf8 version");
+                        assert!(s.starts_with("Mbed TLS ") || !s.is_empty(), "ver={s}");
                     }
-                    other => panic!("unexpected info_lib entry {other:?}"),
+                    other => panic!("unexpected version binary {other:?}"),
+                }
+                if cfg!(has_libsodium) {
+                    let sodium = find_lib(b"libsodium")
+                        .unwrap_or_else(|| panic!("missing libsodium in info_lib: {entries:?}"));
+                    assert!(matches!(sodium[1], CompareTerm::Int(v) if v > 0));
+                    assert!(matches!(&sodium[2], CompareTerm::Binary(ver) if !ver.is_empty()));
                 }
             }
             other => panic!("unexpected info_lib result {other:?}"),
@@ -10033,7 +10176,17 @@ fn crypto_key_generation_signing_and_stream_errors() {
         }
         other => panic!("call 4: expected 32-byte keypair tuple, got {other:?}"),
     }
-    expect_crypto_error3_or_reason(&results[5], "badarg", "call 5");
+    if cfg!(has_libsodium) {
+        match parse_value(&results[5]) {
+            CompareTerm::Tuple(items) if items.len() == 2 => {
+                assert!(matches!(&items[0], CompareTerm::Binary(b) if b.len() == 32), "call 5 pub");
+                assert!(matches!(&items[1], CompareTerm::Binary(b) if b.len() == 32), "call 5 priv");
+            }
+            other => panic!("call 5: expected 32-byte ed25519 keypair tuple, got {other:?}"),
+        }
+    } else {
+        expect_crypto_error3_or_reason(&results[5], "badarg", "call 5");
+    }
     match &results[14].outcome {
         Outcome::Value(value) => match parse_compare_desc(value) {
             Some(CompareTerm::Binary(bytes)) => {
@@ -10733,6 +10886,9 @@ fn code_load_binary_const_binary_reports_out_of_memory() {
 
 #[test]
 fn term_to_binary_serializes_local_funs_and_resources() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let beam = encode_module_table_case(&ModuleTableCase {
         atoms: vec![b"nat_fun".to_vec(), b"f".to_vec()],
         long_format: false,
@@ -10869,6 +11025,9 @@ fn dist_packet(control: Vec<u8>, payload: Option<Vec<u8>>) -> BifArg {
 
 #[test]
 fn dist_ctrl_put_data_operations_and_validation() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let handle = || BifArg::Term(CompareTerm::DistHandle);
     let put = |packet: BifArg| BifCall::new("erlang:dist_ctrl_put_data/2", vec![handle(), packet]);
     let local_pid = || ext_pid(b"dist@host", 1, 0, 5);
@@ -12599,6 +12758,9 @@ fn binary_to_term_uses_distributed_node_identity() {
 
 #[test]
 fn code_server_literal_resolver_reports_heap_allocation_failure() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let table = encode_literal_table(&[LiteralSpec::Atom(b"ok".to_vec()).encode_etf()]);
     let beam = encode_module_beam_with_chunks(vec![IffChunk {
         name: *b"LitU",
@@ -14282,6 +14444,9 @@ fn crypto_validation_and_oom_edge_paths() {
 
 #[test]
 fn localtime_unique_integer_and_resource_serialization_failures() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let mut localtime = BifCall::new(
         "erlang:localtime/1",
         vec![BifArg::Term(CompareTerm::Binary(b"UTC".to_vec()))],

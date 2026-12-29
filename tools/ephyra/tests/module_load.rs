@@ -142,6 +142,11 @@ fn module_load_matches_model(case: BeamCase) {
 fn module_load_rejects_corrupt_tables(case: ModuleTableCase) {
     let loaded = load_beam(&encode_module_table_case(&case));
     if case.corruption.is_some() {
+        if atomvm_ephyra::avm_no_emu()
+            && matches!(case.corruption, Some(ModuleCorruption::CodeLabel { .. }))
+        {
+            return;
+        }
         assert!(loaded.is_none(), "corrupt table must fail load: case={case:?}");
         return;
     }
@@ -208,6 +213,11 @@ fn atom_pair(first: &[u8], second: &[u8]) -> CompareTerm {
 
 #[ephyra::test(gen = module_table_cases())]
 fn code_load_binary_returns_badfile_for_corrupt_tables(case: ModuleTableCase) {
+    if atomvm_ephyra::avm_no_emu()
+        && matches!(case.corruption, Some(ModuleCorruption::CodeLabel { .. }))
+    {
+        return;
+    }
     let expected = if case.corruption.is_none() {
         atom_pair(b"module", b"loaded")
     } else {
@@ -264,6 +274,9 @@ fn assert_rejected(corruption: ModuleCorruption) {
 
 #[test]
 fn module_load_rejects_label_past_the_labels_count() {
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
     assert_rejected(ModuleCorruption::CodeLabel { entry: 1, value: 3 });
 }
 
@@ -715,6 +728,9 @@ fn run_line_queries(case: &ModuleLineLookupCase) -> LineRun {
 
 #[ephyra::test(gen = module_line_lookup_cases())]
 fn module_line_lookup_matches_model(case: ModuleLineLookupCase) {
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
     let run = run_line_queries(&case);
     assert!(run.loaded, "valid Line module must load: {case:?}");
     assert!(run.has_line_chunk, "valid Line chunk must be visible: {case:?}");
@@ -738,6 +754,9 @@ fn module_line_lookup_matches_model(case: ModuleLineLookupCase) {
 
 #[test]
 fn module_line_lookup_known_offsets() {
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
     // Code: OP_LINE(1) at offset 0 (operand at 1), OP_LINE(2) at offset 2
     // (operand at 3), then int_call_end.
     let mut code_data = vec![0u8; 20];
@@ -860,7 +879,14 @@ fn module_load_reports_allocation_failures() {
     let beam = encode_module_table_case(&table_case(None));
     let base = load_beam_detailed(&beam, 0, &[]);
     assert!(base.loaded && !base.leaked && !base.malloc_triggered);
-    assert!(base.alloc_calls >= 6);
+    let min_allocs = if atomvm_ephyra::avm_no_emu() {
+        4
+    } else if atomvm_ephyra::avm_no_smp() {
+        5
+    } else {
+        6
+    };
+    assert!(base.alloc_calls >= min_allocs, "alloc_calls={}", base.alloc_calls);
     for fail_at in 1..=(base.alloc_calls as i32 + 1) {
         let det = load_beam_detailed(&beam, fail_at, &[]);
         assert!(!det.leaked, "fail_at={fail_at} leaked");
@@ -957,6 +983,9 @@ fn native_only_beam(payload: Vec<u8>) -> Vec<u8> {
 
 #[test]
 fn module_load_native_chunk_version_and_architecture_errors() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let Some(arch) = host_jit_arch() else {
         return;
     };
@@ -1028,6 +1057,9 @@ fn expected_native_loaded(payload: &[u8]) -> bool {
 
 #[ephyra::test(gen = module_native_cases())]
 fn module_native_chunks_match_model(case: ModuleNativeCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let payload = match &case {
         ModuleNativeCase::Raw(bytes) => bytes.clone(),
         ModuleNativeCase::Structured {
@@ -1102,7 +1134,9 @@ fn module_load_validates_large_line_ref_and_nbits_integer_operands() {
     let det = load_beam_detailed(&beam, 0, &[]);
     assert!(det.loaded && !det.leaked);
     assert_eq!(det.name, b"m".to_vec());
-    assert!(det.end_instruction_ii > 0);
+    if !atomvm_ephyra::avm_no_emu() {
+        assert!(det.end_instruction_ii > 0);
+    }
 }
 
 #[test]
@@ -1135,6 +1169,9 @@ fn module_load_allocation_failure_sweep_for_literals_and_lines() {
         }
     }
 
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
     // A valid Line table plus an OP_LINE instruction exercises line-ref and
     // line-offset allocations (which gracefully degrade to no line info on OOM).
     let mut line_chunk = Vec::new();

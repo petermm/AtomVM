@@ -75,6 +75,9 @@ fn int(value: i64) -> Arg {
 
 #[test]
 fn jit_stream_operations_match_expected_results() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let mut ops = Vec::new();
     step(
         &mut ops,
@@ -290,6 +293,9 @@ struct SlotState {
 
 #[ephyra::test(gen = jit_stream_cases())]
 fn jit_stream_matches_model(case: JitStreamCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
     let mut ops = Vec::new();
     let mut expected: Vec<Result<CompareTerm, CompareTerm>> = Vec::with_capacity(case.ops.len());
     let mut slots: Vec<Option<SlotState>> = vec![None; SLOTS as usize];

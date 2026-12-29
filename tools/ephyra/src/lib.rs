@@ -888,6 +888,11 @@ pub mod ffi {
         pub fn avm_shim_jit_extra_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_jit_callable_run(beam: *const u8, beam_len: usize) -> bool;
         pub fn avm_shim_jit_oom_run(beam: *const u8, beam_len: usize) -> bool;
+        pub fn avm_shim_jit_dwarf_fuzz_run(
+            chunk: *const u8,
+            chunk_len: usize,
+            block_delta_out: *mut i64,
+        ) -> bool;
         pub fn avm_shim_globalcontext_extra_run(
             startup_beam: *const u8,
             startup_len: usize,
@@ -14231,6 +14236,13 @@ impl BifArg {
     pub fn as_int(&self) -> Option<Big> {
         match self {
             BifArg::Term(CompareTerm::Int(value)) => Some(Big::from_i128(*value as i128)),
+            BifArg::Term(CompareTerm::BigInt { neg, digits }) => {
+                let mag = big::normalize(digits.clone());
+                Some(Big {
+                    neg: *neg && !mag.is_empty(),
+                    mag,
+                })
+            }
             BifArg::Big(value) => Some(value.clone()),
             _ => None,
         }
@@ -14458,6 +14470,14 @@ pub fn avm_no_smp() -> bool {
 
 pub fn avm_no_emu() -> bool {
     env!("EPHYRA_AVM_NO_EMU") == "1"
+}
+
+pub fn avm_no_jit() -> bool {
+    env!("EPHYRA_AVM_NO_JIT") == "1"
+}
+
+pub fn avm_no_jit_dwarf() -> bool {
+    env!("EPHYRA_AVM_NO_JIT_DWARF") == "1"
 }
 
 pub fn online_processors() -> usize {
@@ -15340,12 +15360,20 @@ fn gen_number_text(g: &mut Source, name: &str, mut bytes: Vec<u8>) -> BifArg {
 }
 
 pub fn nif_probe_beam() -> Vec<u8> {
-    encode_module_beam(&BeamCase {
-        atoms: vec![b"ephyra_probe".to_vec(), b"probe".to_vec()],
-        long_format: false,
-        imports: vec![],
-        exports: vec![(2, 1, 1)],
+    static BEAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    BEAM.get_or_init(|| {
+        let mut m = bytecode::Module::new("ephyra_probe");
+        m.function("probe", 1);
+        m.op(64, &[bytecode::Arg::Atom("ok"), bytecode::Arg::X(0)]);
+        m.op(19, &[]);
+        let raw = m.encode();
+        if avm_no_emu() {
+            jit::compile_host(&raw).expect("jit::compile_host(nif_probe_beam) failed")
+        } else {
+            raw
+        }
     })
+    .clone()
 }
 
 /// Kinds of files used by the `code:load_abs/1` properties.
@@ -15496,17 +15524,30 @@ pub fn nif_probe_pack(start: bool) -> Vec<u8> {
 
 /// An `erlang` module, with or without an `apply/2` export, for spawning funs.
 pub fn nif_erlang_pack(apply_export: bool) -> Vec<u8> {
-    let (atoms, exports) = if apply_export {
-        (vec![b"erlang".to_vec(), b"apply".to_vec()], vec![(2, 2, 1)])
+    let beam = if apply_export && avm_no_emu() {
+        static ERLANG_BEAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        ERLANG_BEAM
+            .get_or_init(|| {
+                let mut m = bytecode::Module::new("erlang");
+                m.function("apply", 2);
+                m.op(64, &[bytecode::Arg::Atom("ok"), bytecode::Arg::X(0)]);
+                m.op(19, &[]);
+                jit::compile_host(&m.encode()).expect("jit::compile_host(erlang) failed")
+            })
+            .clone()
     } else {
-        (vec![b"erlang".to_vec()], vec![])
+        let (atoms, exports) = if apply_export {
+            (vec![b"erlang".to_vec(), b"apply".to_vec()], vec![(2, 2, 1)])
+        } else {
+            (vec![b"erlang".to_vec()], vec![])
+        };
+        encode_module_beam(&BeamCase {
+            atoms,
+            long_format: false,
+            imports: vec![],
+            exports,
+        })
     };
-    let beam = encode_module_beam(&BeamCase {
-        atoms,
-        long_format: false,
-        imports: vec![],
-        exports,
-    });
     encode_avmpack(&AvmPackCase {
         sections: vec![AvmPackSection {
             name: b"erlang.beam".to_vec(),
@@ -15527,21 +15568,37 @@ pub fn nif_erlang_pack(apply_export: bool) -> Vec<u8> {
 /// and one freeze variable (spawned through `erlang:apply/2`), and fun 2 is
 /// a 0-arity function without freeze variables.
 pub fn nif_local_fun_pack() -> Vec<u8> {
-    let beam = encode_module_table_case(&ModuleTableCase {
-        atoms: vec![b"ephyra_fun".to_vec(), b"f".to_vec()],
-        long_format: false,
-        imports: vec![],
-        exports: vec![],
-        locals: None,
-        funs: Some(vec![
-            [2, 1, 0, 0, 1, 0],
-            [2, 2, 0, 1, 1, 0],
-            [2, 0, 0, 2, 0, 0],
-        ]),
-        labels_count: 1,
-        code_labels: vec![0],
-        corruption: None,
-    });
+    let beam = if avm_no_emu() {
+        static FUN_BEAM: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        FUN_BEAM
+            .get_or_init(|| {
+                let mut m = bytecode::Module::new("ephyra_fun");
+                let f = m.function("f", 0);
+                m.op(64, &[bytecode::Arg::Atom("ok"), bytecode::Arg::X(0)]);
+                m.op(19, &[]);
+                m.fun(f, 0, 1);
+                m.fun(f, 1, 1);
+                m.fun(f, 0, 0);
+                jit::compile_host(&m.encode()).expect("jit::compile_host(ephyra_fun) failed")
+            })
+            .clone()
+    } else {
+        encode_module_table_case(&ModuleTableCase {
+            atoms: vec![b"ephyra_fun".to_vec(), b"f".to_vec()],
+            long_format: false,
+            imports: vec![],
+            exports: vec![],
+            locals: None,
+            funs: Some(vec![
+                [2, 1, 0, 0, 1, 0],
+                [2, 2, 0, 1, 1, 0],
+                [2, 0, 0, 2, 0, 0],
+            ]),
+            labels_count: 1,
+            code_labels: vec![0],
+            corruption: None,
+        })
+    };
     encode_avmpack(&AvmPackCase {
         sections: vec![AvmPackSection {
             name: b"ephyra_fun.beam".to_vec(),

@@ -222,12 +222,18 @@ fn verify_stacktrace_beam(beam: &[u8], expected_file: &[u8], expected_line: i64,
 
 #[test]
 fn stacktrace_line_info_and_frames() {
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
     let beam = module_beam();
     verify_stacktrace_beam(&beam, b"probe.erl", 7, false);
 }
 
 #[test]
 fn stacktrace_module_default_filename_frames() {
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
     let mut m = Module::new("erlang");
     m.set_line_info_without_filename(3);
     m.function("start", 0);

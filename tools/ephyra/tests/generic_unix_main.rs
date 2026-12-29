@@ -65,7 +65,12 @@ fn module_returning(value: Arg) -> Vec<u8> {
     m.function("start", 0);
     m.op(64, &[value, Arg::X(0)]); // move value, x0
     m.op(19, &[]); // return
-    m.encode()
+    let raw = m.encode();
+    if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&raw).expect("jit compile startup_probe")
+    } else {
+        raw
+    }
 }
 
 #[test]
@@ -197,12 +202,22 @@ fn generic_unix_avm_pack_startup_paths() {
     helper.op(64, &[Arg::Atom("ok"), Arg::X(0)]);
     helper.op(19, &[]);
     let helper_bytes = helper.encode();
+    let helper_bytes = if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&helper_bytes).expect("jit compile ephyra_helper")
+    } else {
+        helper_bytes
+    };
 
     let mut main_mod = Module::new("ephyra_main");
     let val_imp = main_mod.import("ephyra_helper", "val", 0);
     main_mod.function("start", 0);
     main_mod.op(78, &[Arg::U(0), val_imp]); // call_ext_only 0, ephyra_helper:val/0
     let main_bytes = main_mod.encode();
+    let main_bytes = if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&main_bytes).expect("jit compile ephyra_main")
+    } else {
+        main_bytes
+    };
 
     let helper_path = write_temp_file("beam", &helper_bytes);
     let main_path = write_temp_file("beam", &main_bytes);

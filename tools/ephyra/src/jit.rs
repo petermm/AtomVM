@@ -34,24 +34,31 @@ struct Compiler {
     // Closed first, so that the VM exits
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
+    target_count: usize,
 }
 
 impl Compiler {
-    fn start() -> Self {
+    fn start(targets: &[&str], dwarf: bool) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("ephyra-jit-{}-{count}", std::process::id()));
         let mut child = Command::new("erl")
             .args(["-noinput", "-pa", env!("EPHYRA_JIT_BEAMS"), "-s", "ephyra_jit", "-extra"])
             .arg(dir)
-            .args(TARGETS)
+            .arg(if dwarf { "dwarf" } else { "nodwarf" })
+            .args(targets)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .expect("failed to start erl");
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
-        Compiler { child, stdin, stdout }
+        Compiler {
+            child,
+            stdin,
+            stdout,
+            target_count: targets.len(),
+        }
     }
 
     fn compile(&mut self, beam: &[u8]) -> std::io::Result<Vec<Result<Vec<u8>, String>>> {
@@ -60,8 +67,7 @@ impl Compiler {
         stdin.write_all(beam)?;
         stdin.flush()?;
         self.read_packet_size()?;
-        TARGETS
-            .iter()
+        (0..self.target_count)
             .map(|_| {
                 let mut compiled = [0];
                 self.stdout.read_exact(&mut compiled)?;
@@ -92,10 +98,58 @@ impl Drop for Compiler {
 /// Compiles a module for each of [`TARGETS`]: a module with native code, or the
 /// reason why the compiler failed.
 pub fn compile(beam: &[u8]) -> Vec<Result<Vec<u8>, String>> {
+    compile_with_dwarf(beam, !crate::avm_no_jit_dwarf())
+}
+
+/// Compiles a module for each of [`TARGETS`], optionally with DWARF info.
+pub fn compile_with_dwarf(beam: &[u8], dwarf: bool) -> Vec<Result<Vec<u8>, String>> {
     thread_local! {
-        static COMPILER: RefCell<Option<Compiler>> = const { RefCell::new(None) };
+        static COMPILER_NO_DWARF: RefCell<Option<Compiler>> = const { RefCell::new(None) };
+        static COMPILER_DWARF: RefCell<Option<Compiler>> = const { RefCell::new(None) };
     }
-    COMPILER.with_borrow_mut(|compiler| {
-        compiler.get_or_insert_with(Compiler::start).compile(beam).expect("the compiler exited")
+    let slot = if dwarf {
+        &COMPILER_DWARF
+    } else {
+        &COMPILER_NO_DWARF
+    };
+    slot.with_borrow_mut(|compiler| {
+        compiler
+            .get_or_insert_with(|| Compiler::start(&TARGETS, dwarf))
+            .compile(beam)
+            .expect("the compiler exited")
     })
+}
+
+/// Compiles a module for a single target (e.g. `"aarch64"` or `"armv6m+thumb2"`).
+pub fn compile_for(target: &str, dwarf: bool, beam: &[u8]) -> Result<Vec<u8>, String> {
+    thread_local! {
+        static SINGLE_COMPILER: RefCell<Option<(String, bool, Compiler)>> =
+            const { RefCell::new(None) };
+    }
+    SINGLE_COMPILER.with_borrow_mut(|slot| {
+        if slot
+            .as_ref()
+            .is_none_or(|(t, d, _)| t != target || *d != dwarf)
+        {
+            *slot = Some((
+                target.to_string(),
+                dwarf,
+                Compiler::start(&[target], dwarf),
+            ));
+        }
+        slot.as_mut()
+            .unwrap()
+            .2
+            .compile(beam)
+            .expect("the compiler exited")
+            .into_iter()
+            .next()
+            .expect("missing target output")
+    })
+}
+
+/// Compiles a module for the host architecture (used by tests running under `AVM_NO_EMU`).
+pub fn compile_host(beam: &[u8]) -> Result<Vec<u8>, String> {
+    let target = HOST_TARGET.expect("no JIT target for host architecture");
+    compile_for(target, !crate::avm_no_jit_dwarf(), beam)
 }

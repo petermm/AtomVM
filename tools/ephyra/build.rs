@@ -205,6 +205,23 @@ fn main() {
     ]);
     cflags.push("-g".to_string());
 
+    let extra_cmake = env::var("EPHYRA_ATOMVM_CMAKE_ARGS").unwrap_or_default();
+    let has_cmake_var = |name: &str| {
+        extra_cmake.split_whitespace().any(|arg| {
+            arg.strip_prefix("-D")
+                .and_then(|rest| rest.split_once('='))
+                .is_some_and(|(k, _)| k.split(':').next() == Some(name))
+        })
+    };
+    let jit_enabled = extra_cmake.split_whitespace().any(|arg| {
+        arg.strip_prefix("-D")
+            .and_then(|rest| rest.split_once('='))
+            .is_some_and(|(k, v)| {
+                k.split(':').next() == Some("AVM_DISABLE_JIT")
+                    && matches!(v.to_ascii_uppercase().as_str(), "OFF" | "0" | "FALSE" | "NO")
+            })
+    });
+
     let mut configure = Command::new("cmake");
     configure
         .arg("-S")
@@ -213,13 +230,20 @@ fn main() {
         .arg(&build_dir)
         .arg("-DCMAKE_BUILD_TYPE=Debug")
         .arg("-DAVM_BUILD_RUNTIME_ONLY=ON")
-        .arg("-DAVM_DISABLE_JIT=ON")
-        // Modules run in the interpreter, or as native code if they have it
-        .arg("-DAVM_ENABLE_PRECOMPILED=ON")
-        .arg("-DAVM_DISABLE_JIT_DWARF=ON")
         .arg("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
         .arg(format!("-DCMAKE_C_COMPILER={compiler}"))
         .arg(format!("-DCMAKE_C_FLAGS={}", cflags.join(" ")));
+    if !has_cmake_var("AVM_DISABLE_JIT") {
+        configure.arg("-DAVM_DISABLE_JIT=ON");
+    }
+    // Modules run in the interpreter, or as native code if they have it.
+    // AtomVM errors if both AVM_DISABLE_JIT=OFF and AVM_ENABLE_PRECOMPILED=ON.
+    if !has_cmake_var("AVM_ENABLE_PRECOMPILED") && !jit_enabled {
+        configure.arg("-DAVM_ENABLE_PRECOMPILED=ON");
+    }
+    if !has_cmake_var("AVM_DISABLE_JIT_DWARF") {
+        configure.arg("-DAVM_DISABLE_JIT_DWARF=ON");
+    }
 
     if env::var_os("CMAKE_GENERATOR").is_none() && command_in_path("ninja") {
         configure.arg("-G").arg("Ninja");
@@ -234,8 +258,7 @@ fn main() {
             }
         }
     }
-    let extra_cmake = env::var("EPHYRA_ATOMVM_CMAKE_ARGS").unwrap_or_default();
-    let has_libsodium_flag = extra_cmake.contains("AVM_USE_LIBSODIUM");
+    let has_libsodium_flag = has_cmake_var("AVM_USE_LIBSODIUM");
     let pkg_has_libsodium = !has_libsodium_flag
         && Command::new("pkg-config")
             .args(["--exists", "libsodium"])
@@ -306,6 +329,8 @@ fn main() {
     if target_os == "linux" {
         println!("cargo:rustc-link-lib=pthread");
         println!("cargo:rustc-link-lib=dl");
+    } else if target_os == "freebsd" {
+        println!("cargo:rustc-link-lib=pthread");
     }
 
     // Directory that holds the MbedTLS `lib` and `include` directories
@@ -465,6 +490,14 @@ fn main() {
     println!(
         "cargo:rustc-env=EPHYRA_AVM_NO_EMU={}",
         u8::from(has_define("-DAVM_NO_EMU"))
+    );
+    println!(
+        "cargo:rustc-env=EPHYRA_AVM_NO_JIT={}",
+        u8::from(has_define("-DAVM_NO_JIT"))
+    );
+    println!(
+        "cargo:rustc-env=EPHYRA_AVM_NO_JIT_DWARF={}",
+        u8::from(has_define("-DAVM_NO_JIT_DWARF"))
     );
     let mut shim = cc::Build::new();
     shim.file(manifest_dir.join("csrc/avm_shim.c"))
