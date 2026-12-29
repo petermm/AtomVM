@@ -464,3 +464,186 @@ pub fn socket_cases() -> impl Gen<Value = SocketCase> {
     })
     .with_shrink(shrink_socket_case)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SslStateOp {
+    EntropyInit,
+    CtrDrbgInit,
+    CtrDrbgSeed { personal: Vec<u8> },
+    Init,
+    ConfigInit,
+    ConfigDefaults { valid: bool },
+    ConfRng,
+    ConfAuthmode { mode: u8 },
+    Setup { valid: bool },
+    SetHostname { host: Vec<u8> },
+    HandshakeStep { limit: bool },
+    Read { len: i64 },
+    Write { bytes: Vec<u8>, limit: bool },
+    CloseNotify { limit: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SslStateCase {
+    pub ops: Vec<SslStateOp>,
+}
+
+pub fn ssl_state_case_support(case: &SslStateCase) -> bool {
+    !case.ops.is_empty()
+        && case.ops.len() <= 24
+        && case.ops.iter().all(|op| match op {
+            SslStateOp::CtrDrbgSeed { personal } => personal.len() <= 64,
+            SslStateOp::ConfAuthmode { mode } => *mode <= 3,
+            SslStateOp::SetHostname { host } => host.len() <= 64,
+            SslStateOp::Read { len } => *len >= -1 && *len <= 256,
+            SslStateOp::Write { bytes, .. } => bytes.len() <= 128,
+            _ => true,
+        })
+}
+
+pub fn ssl_state_case_metrics(case: &SslStateCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_ssl_state_case(case: &SslStateCase) -> Vec<SslStateCase> {
+    let mut out = Vec::new();
+    let len = case.ops.len();
+    if len > 1 {
+        out.push(SslStateCase {
+            ops: case.ops[..len / 2].to_vec(),
+        });
+        for i in 0..len {
+            let mut ops = case.ops.clone();
+            ops.remove(i);
+            out.push(SslStateCase { ops });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(ssl_state_case_support, metrics = ssl_state_case_metrics)]
+pub fn ssl_state_machine_cases() -> impl Gen<Value = SslStateCase> {
+    (|g: &mut Source| {
+        let count = g.int(1usize..=16);
+        let mut ops = Vec::with_capacity(count);
+        for _ in 0..count {
+            let op = match g.index(14) {
+                0 => SslStateOp::EntropyInit,
+                1 => SslStateOp::CtrDrbgInit,
+                2 => {
+                    let n = g.int(0usize..=16);
+                    SslStateOp::CtrDrbgSeed {
+                        personal: (0..n).map(|i| (i * 19 + 3) as u8).collect(),
+                    }
+                }
+                3 => SslStateOp::Init,
+                4 => SslStateOp::ConfigInit,
+                5 => SslStateOp::ConfigDefaults {
+                    valid: g.bool_with(0.7),
+                },
+                6 => SslStateOp::ConfRng,
+                7 => SslStateOp::ConfAuthmode {
+                    mode: g.int(0u8..=3),
+                },
+                8 => SslStateOp::Setup {
+                    valid: g.bool_with(0.7),
+                },
+                9 => {
+                    let host = match g.index(4) {
+                        0 => Vec::new(),
+                        1 => b"localhost".to_vec(),
+                        2 => b"bad\0host".to_vec(),
+                        _ => b"example.test".to_vec(),
+                    };
+                    SslStateOp::SetHostname { host }
+                }
+                10 => SslStateOp::HandshakeStep {
+                    limit: g.bool_with(0.2),
+                },
+                11 => SslStateOp::Read {
+                    len: *g.pick(&[-1i64, 0, 1, 16]),
+                },
+                12 => {
+                    let n = g.int(0usize..=16);
+                    SslStateOp::Write {
+                        bytes: (0..n).map(|i| (i * 23 + 5) as u8).collect(),
+                        limit: g.bool_with(0.2),
+                    }
+                }
+                _ => SslStateOp::CloseNotify {
+                    limit: g.bool_with(0.2),
+                },
+            };
+            ops.push(op);
+        }
+        SslStateCase { ops }
+    })
+    .with_shrink(shrink_ssl_state_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SslExchangeCase {
+    pub payload_len: usize,
+    pub seed: u8,
+    pub read_chunk: u16,
+    pub write_chunk: u16,
+}
+
+pub fn ssl_exchange_case_support(case: &SslExchangeCase) -> bool {
+    case.payload_len >= 1
+        && case.payload_len <= 8192
+        && case.write_chunk >= 1
+        && case.write_chunk <= 8192
+        && (case.read_chunk == 0 || case.payload_len <= usize::from(case.read_chunk) * 64)
+}
+
+pub fn ssl_exchange_case_metrics(case: &SslExchangeCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("payload_len", case.payload_len as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_ssl_exchange_case(case: &SslExchangeCase) -> Vec<SslExchangeCase> {
+    let mut out = Vec::new();
+    if case.payload_len > 1 {
+        out.push(SslExchangeCase {
+            payload_len: (case.payload_len / 2).max(1),
+            ..*case
+        });
+    }
+    if case.read_chunk > 16 {
+        let next = case.read_chunk / 2;
+        if case.payload_len <= usize::from(next) * 64 {
+            out.push(SslExchangeCase {
+                read_chunk: next,
+                ..*case
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(ssl_exchange_case_support, metrics = ssl_exchange_case_metrics)]
+pub fn ssl_exchange_cases() -> impl Gen<Value = SslExchangeCase> {
+    (|g: &mut Source| {
+        let payload_len = match g.index(5) {
+            0 => g.int(1usize..=64),
+            1 => g.int(65usize..=512),
+            2 => g.int(513usize..=2048),
+            3 => g.int(2049usize..=8192),
+            _ => g.int(1usize..=512),
+        };
+        let mut read_chunk = *g.pick(&[0u16, 16, 64, 256, 1024, 4096, 16384]);
+        if read_chunk != 0 && payload_len > usize::from(read_chunk) * 64 {
+            read_chunk = 1024;
+        }
+        let write_chunk = *g.pick(&[16u16, 128, 1024, 4096, 8192]);
+        SslExchangeCase {
+            payload_len,
+            seed: g.int(0u8..=255),
+            read_chunk,
+            write_chunk,
+        }
+    })
+    .with_shrink(shrink_ssl_exchange_case)
+}

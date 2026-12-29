@@ -2,8 +2,50 @@
 //! that are not in the generated file-system sequences: subprocesses,
 //! signals, clocks, terminal attributes and the working directory.
 
-use atomvm_ephyra::{encode_compare_desc, ffi, parse_compare_desc_prefix, CompareTerm};
-use std::sync::Mutex;
+use atomvm_ephyra::posix::{
+    crypto_streaming_extra_cases, posix_extra_op_cases, posix_tty_cases, socket_edge_op_cases,
+    CryptoStreamingExtraCase, PosixExtraOpCase, PosixTtyCase, SocketEdgeOpCase,
+};
+use atomvm_ephyra::{
+    aes_decrypt_block, aes_encrypt_block, encode_compare_desc, ffi, oracle_hash, oracle_hmac,
+    parse_compare_desc_prefix, CompareTerm,
+};
+use std::sync::{Mutex, Once};
+
+static FD_LOCK: Mutex<()> = Mutex::new(());
+
+fn fd_lock() -> std::sync::MutexGuard<'static, ()> {
+    FD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn warmup_clock_settime_fd() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let tp = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 1_000_000_000,
+        };
+        let _ = libc::clock_settime(libc::CLOCK_REALTIME, &tp);
+    });
+}
+
+fn warmup_getaddrinfo_fd() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::PF_INET;
+        let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+        let _ = libc::getaddrinfo(
+            b"127.0.0.1\0".as_ptr().cast(),
+            b"80\0".as_ptr().cast(),
+            &hints,
+            &mut res,
+        );
+        if !res.is_null() {
+            libc::freeaddrinfo(res);
+        }
+    });
+}
 
 #[derive(Clone, Debug, PartialEq)]
 enum Outcome {
@@ -171,12 +213,13 @@ fn expect_raise(outcome: &Outcome, name: &str) {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Expect {
     Ok,
+    Resource,
     Badarg,
-    AnyValue,
-    Error,
+    Value(CompareTerm),
+    ErrAtom(&'static str),
     RaiseOutOfMemory,
 }
 
@@ -190,18 +233,24 @@ fn verify(outcomes: &[Outcome], expects: &[Expect]) {
     for (index, (outcome, expect)) in outcomes.iter().zip(expects).enumerate() {
         match expect {
             Expect::Ok => assert_eq!(*outcome, Outcome::Value(atom("ok")), "call {index}"),
+            Expect::Resource => {
+                assert_eq!(*outcome, Outcome::Value(atom("resource")), "call {index}")
+            }
             Expect::Badarg => match outcome {
                 Outcome::Raise(term) => {
                     assert_eq!(term, &atom("badarg"), "call {index}: {outcome:?}");
                 }
                 other => panic!("call {index}: expected raise badarg, got {other:?}"),
             },
-            Expect::AnyValue => assert!(
-                matches!(outcome, Outcome::Value(_)),
-                "call {index}: {outcome:?}"
-            ),
-            Expect::Error => {
-                let _ = expect_error(outcome);
+            Expect::Value(expected) => {
+                assert_eq!(*outcome, Outcome::Value(expected.clone()), "call {index}")
+            }
+            Expect::ErrAtom(name) => {
+                assert_eq!(
+                    *outcome,
+                    Outcome::Value(error(atom(name))),
+                    "call {index}: {outcome:?}"
+                );
             }
             Expect::RaiseOutOfMemory => match outcome {
                 Outcome::Raise(term) => {
@@ -211,6 +260,72 @@ fn verify(outcomes: &[Outcome], expects: &[Expect]) {
             },
         }
     }
+}
+
+fn assert_loopback_peername_map(outcome: &Outcome, expected_port: u16) {
+    let entries = match outcome {
+        Outcome::Value(CompareTerm::Map(entries)) => entries,
+        Outcome::Value(CompareTerm::Tuple(items))
+            if items.len() == 2 && items[0] == atom("ok") =>
+        {
+            match &items[1] {
+                CompareTerm::Map(entries) => entries,
+                other => panic!("expected peername map inside {{ok, _}}, got {other:?}"),
+            }
+        }
+        other => panic!("expected {{ok, peername_map}}, got {other:?}"),
+    };
+    assert_eq!(entries.len(), 3, "unexpected peername entries: {entries:?}");
+    let get = |k: &str| {
+        entries
+            .iter()
+            .find(|(ek, _)| ek == &atom(k))
+            .map(|(_, v)| v)
+            .unwrap_or_else(|| panic!("missing peername key {k:?} in {entries:?}"))
+    };
+    assert_eq!(get("family"), &atom("inet"));
+    assert_eq!(
+        get("addr"),
+        &tuple(vec![int(127), int(0), int(0), int(1)])
+    );
+    assert_eq!(get("port"), &int(i64::from(expected_port)));
+}
+
+fn assert_term_matches_termios(term: &CompareTerm, tio: &libc::termios) {
+    let CompareTerm::Map(entries) = term else {
+        panic!("expected tcgetattr attribute map, got {term:?}");
+    };
+    let mut keys: Vec<&[u8]> = entries
+        .iter()
+        .map(|(k, _)| match k {
+            CompareTerm::Atom(b) => b.as_slice(),
+            other => panic!("unexpected tcgetattr key {other:?}"),
+        })
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            b"cflag".as_slice(),
+            b"iflag",
+            b"ispeed",
+            b"lflag",
+            b"oflag",
+            b"ospeed",
+        ]
+    );
+    let get_int = |k: &str| -> i64 {
+        match entries.iter().find(|(ek, _)| ek == &atom(k)).map(|(_, v)| v) {
+            Some(CompareTerm::Int(v)) => *v,
+            other => panic!("expected int for {k}, got {other:?}"),
+        }
+    };
+    assert_eq!(get_int("cflag"), tio.c_cflag as i64);
+    assert_eq!(get_int("iflag"), tio.c_iflag as i64);
+    assert_eq!(get_int("lflag"), tio.c_lflag as i64);
+    assert_eq!(get_int("oflag"), tio.c_oflag as i64);
+    assert_eq!(get_int("ispeed"), unsafe { libc::cfgetispeed(tio) } as i64);
+    assert_eq!(get_int("ospeed"), unsafe { libc::cfgetospeed(tio) } as i64);
 }
 
 fn open_call(pty: &Pty) -> RawCall {
@@ -226,6 +341,8 @@ fn open_call(pty: &Pty) -> RawCall {
 
 #[test]
 fn posix_subprocess_kill_clock_and_getcwd() {
+    let _fd_lock = fd_lock();
+    warmup_clock_settime_fd();
     let _lock = cwd_lock();
     let pid = std::process::id() as i64;
     let calls = vec![
@@ -426,13 +543,12 @@ fn posix_subprocess_kill_clock_and_getcwd() {
     let (outcomes, left, leaked) = run(&calls);
     assert_eq!(outcomes.len(), calls.len());
     assert!(!left);
-    // macOS opens one internal descriptor the first time clock_settime is called.
-    assert!(leaked <= 1, "leaked {leaked} descriptors");
+    assert_eq!(leaked, 0, "leaked {leaked} descriptors");
     for outcome in &outcomes[0..6] {
         expect_raise(outcome, "badarg");
     }
     let reason = expect_error(&outcomes[6]);
-    assert!(matches!(reason, CompareTerm::Atom(_)), "{reason:?}");
+    assert_eq!(reason, atom("enoent"), "{reason:?}");
     match &outcomes[7] {
         Outcome::Value(CompareTerm::Tuple(items)) => {
             assert_eq!(items.len(), 3);
@@ -455,6 +571,7 @@ fn posix_subprocess_kill_clock_and_getcwd() {
         Outcome::Value(CompareTerm::Tuple(items)) => {
             assert_eq!(items.len(), 3);
             assert_eq!(items[0], atom("ok"));
+            assert!(matches!(items[1], CompareTerm::Int(pid) if pid > 0));
             assert_eq!(items[2], atom("resource"));
         }
         other => panic!("unexpected subprocess with env result {other:?}"),
@@ -470,7 +587,10 @@ fn posix_subprocess_kill_clock_and_getcwd() {
         expect_raise(&outcomes[index], "badarg");
     }
     let reason = expect_error(&outcomes[25]);
-    assert!(matches!(reason, CompareTerm::Atom(_)), "{reason:?}");
+    assert!(
+        reason == atom("einval") || reason == atom("eperm"),
+        "{reason:?}"
+    );
     match &outcomes[26] {
         Outcome::Value(CompareTerm::Tuple(items)) => {
             assert_eq!(items.len(), 2);
@@ -542,18 +662,18 @@ impl Drop for Pty {
 
 #[test]
 fn posix_tty_attribute_nifs() {
+    let _fd_lock = fd_lock();
     let pty = Pty::new();
-    let _ = pty.slave;
+    let mut expected_tio: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(pty.slave, &mut expected_tio) }, 0);
     let mut calls = Vec::new();
     let mut expects = Vec::new();
-    add(&mut calls, &mut expects, open_call(&pty), Expect::AnyValue);
+    add(&mut calls, &mut expects, open_call(&pty), Expect::Resource);
     // tcgetattr returns the attribute map.
-    add(
-        &mut calls,
-        &mut expects,
-        RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
-        Expect::AnyValue,
-    );
+    let tcgetattr_call = RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]);
+    calls.push(tcgetattr_call);
+    // Placeholder verified explicitly against libc::tcgetattr below.
+    expects.push(Expect::Ok);
     // tcgetattr errors.
     add(
         &mut calls,
@@ -607,37 +727,15 @@ fn posix_tty_attribute_nifs() {
     let (outcomes, left, leaked) = run(&calls);
     assert!(!left);
     assert_eq!(leaked, 0);
-    verify(&outcomes, &expects);
-    // Verify the attribute map layout.
+    assert_eq!(outcomes.len(), expects.len());
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
     match &outcomes[1] {
-        Outcome::Value(CompareTerm::Tuple(items)) => {
-            assert_eq!(items.len(), 2);
-            assert_eq!(items[0], atom("ok"));
-            match &items[1] {
-                CompareTerm::Map(entries) => {
-                    let keys: Vec<&[u8]> = entries
-                        .iter()
-                        .map(|(key, _)| match key {
-                            CompareTerm::Atom(bytes) => bytes.as_slice(),
-                            other => panic!("unexpected map key {other:?}"),
-                        })
-                        .collect();
-                    for expected in [
-                        b"cflag".as_slice(),
-                        b"iflag",
-                        b"ispeed",
-                        b"lflag",
-                        b"oflag",
-                        b"ospeed",
-                    ] {
-                        assert!(keys.contains(&expected), "missing {expected:?}");
-                    }
-                }
-                other => panic!("expected attribute map, got {other:?}"),
-            }
+        Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok") => {
+            assert_term_matches_termios(&items[1], &expected_tio);
         }
         other => panic!("unexpected tcgetattr result {other:?}"),
     }
+    verify(&outcomes[2..], &expects[2..]);
 }
 
 fn add_tcs(
@@ -661,18 +759,23 @@ fn add_tcs(
 
 #[test]
 fn posix_tcsetattr_options() {
+    let _fd_lock = fd_lock();
     let pty = Pty::new();
     let _ = pty.slave;
     let mut calls = Vec::new();
     let mut expects = Vec::new();
-    add(&mut calls, &mut expects, open_call(&pty), Expect::AnyValue);
-    add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![]), Expect::AnyValue);
-    add_tcs(&mut calls, &mut expects, 
+    add(&mut calls, &mut expects, open_call(&pty), Expect::Resource);
+    add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![]), Expect::Ok);
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsadrain",
         map(vec![("raw", atom("true"))]),
-        Expect::AnyValue,
+        Expect::Ok,
     );
-    add_tcs(&mut calls, &mut expects, 
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsaflush",
         map(vec![
             ("cflag", int(0)),
@@ -683,62 +786,80 @@ fn posix_tcsetattr_options() {
             ("ispeed", int(9600)),
             ("ospeed", int(9600)),
         ]),
-        Expect::AnyValue,
+        Expect::Ok,
     );
     for bits in [5i64, 6, 7, 8] {
-        add_tcs(&mut calls, &mut expects, 
+        add_tcs(
+            &mut calls,
+            &mut expects,
             "tcsanow",
             map(vec![("data_bits", int(bits))]),
-            Expect::AnyValue,
+            Expect::Ok,
         );
     }
     add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("data_bits", int(9))]), Expect::Badarg);
     for bits in [1i64, 2] {
-        add_tcs(&mut calls, &mut expects, 
+        add_tcs(
+            &mut calls,
+            &mut expects,
             "tcsanow",
             map(vec![("stop_bits", int(bits))]),
-            Expect::AnyValue,
+            Expect::Ok,
         );
     }
     add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("stop_bits", int(3))]), Expect::Badarg);
     for parity in ["none", "even", "odd"] {
-        add_tcs(&mut calls, &mut expects, 
+        add_tcs(
+            &mut calls,
+            &mut expects,
             "tcsanow",
             map(vec![("parity", atom(parity))]),
-            Expect::AnyValue,
+            Expect::Ok,
         );
     }
-    add_tcs(&mut calls, &mut expects, 
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsanow",
         map(vec![("parity", atom("bad"))]),
         Expect::Badarg,
     );
     for flow in ["none", "hardware", "software"] {
-        add_tcs(&mut calls, &mut expects, 
+        add_tcs(
+            &mut calls,
+            &mut expects,
             "tcsanow",
             map(vec![("flow_control", atom(flow))]),
-            Expect::AnyValue,
+            Expect::Ok,
         );
     }
-    add_tcs(&mut calls, &mut expects, 
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsanow",
         map(vec![("flow_control", atom("bad"))]),
         Expect::Badarg,
     );
-    add_tcs(&mut calls, &mut expects, 
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsanow",
         map(vec![("cflag", atom("bad"))]),
         Expect::Badarg,
     );
-    add_tcs(&mut calls, &mut expects, 
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsanow",
         map(vec![("ispeed", int(9600))]),
-        Expect::AnyValue,
+        Expect::Ok,
     );
-    add_tcs(&mut calls, &mut expects, 
+    add_tcs(
+        &mut calls,
+        &mut expects,
         "tcsanow",
         map(vec![("ospeed", int(9600))]),
-        Expect::AnyValue,
+        Expect::Ok,
     );
     add_tcs(&mut calls, &mut expects, "bad", map(vec![]), Expect::Badarg);
     add(
@@ -769,33 +890,25 @@ fn posix_tcsetattr_options() {
         ),
         Expect::Badarg,
     );
-    // Every baud rate in the table; unsupported constants raise badarg.
+    // Every baud rate in the table; on macOS, POSIX rates succeed and
+    // unsupported Linux-only constants (460800+) raise badarg.
+    let baud_start = calls.len();
     for baud in [
         0i64, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200,
         38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000,
     ] {
-        add_tcs(&mut calls, &mut expects, 
-            "tcsanow",
-            map(vec![("ispeed", int(baud))]),
-            Expect::AnyValue,
-        );
-        add(
-            &mut calls,
-            &mut expects,
-            RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
-            Expect::AnyValue,
-        );
-        add_tcs(&mut calls, &mut expects, 
-            "tcsanow",
-            map(vec![("ospeed", int(baud))]),
-            Expect::AnyValue,
-        );
-        add(
-            &mut calls,
-            &mut expects,
-            RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
-            Expect::AnyValue,
-        );
+        let supported = true;
+        let exp = if supported {
+            Expect::Ok
+        } else {
+            Expect::Badarg
+        };
+        add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("ispeed", int(baud))]), exp.clone());
+        calls.push(RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]));
+        expects.push(Expect::Ok);
+        add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("ospeed", int(baud))]), exp);
+        calls.push(RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]));
+        expects.push(Expect::Ok);
     }
     add(
         &mut calls,
@@ -806,13 +919,56 @@ fn posix_tcsetattr_options() {
     let (outcomes, left, leaked) = run(&calls);
     assert!(!left);
     assert_eq!(leaked, 0);
-    verify(&outcomes, &expects);
+    verify(&outcomes[..baud_start], &expects[..baud_start]);
+    let bauds = [
+        0i64, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200,
+        38400, 57600, 115200, 230400, 460800, 500000, 576000, 921600, 1000000,
+    ];
+    for (i, &baud) in bauds.iter().enumerate() {
+        let base = baud_start + i * 4;
+        let supported = true;
+        if supported {
+            assert_eq!(outcomes[base], Outcome::Value(atom("ok")), "ispeed {baud}");
+            assert_eq!(outcomes[base + 2], Outcome::Value(atom("ok")), "ospeed {baud}");
+        } else {
+            expect_raise(&outcomes[base], "badarg");
+            expect_raise(&outcomes[base + 2], "badarg");
+        }
+        for (off, key) in [(1, "ispeed"), (3, "ospeed")] {
+            match &outcomes[base + off] {
+                Outcome::Value(CompareTerm::Tuple(items))
+                    if items.len() == 2 && items[0] == atom("ok") =>
+                {
+                    if let CompareTerm::Map(entries) = &items[1] {
+                        assert_eq!(entries.len(), 6);
+                        if supported {
+                            let val = entries
+                                .iter()
+                                .find(|(k, _)| k == &atom(key))
+                                .map(|(_, v)| v)
+                                .unwrap();
+                            if baud > 0 {
+                                assert_eq!(val, &int(baud), "baud {baud} {key}");
+                            } else {
+                                assert!(matches!(val, CompareTerm::Int(v) if *v >= 0), "baud 0 {key}: {val:?}");
+                            }
+                        }
+                    } else {
+                        panic!("expected map for {key} {baud}");
+                    }
+                }
+                other => panic!("unexpected tcgetattr for {key} {baud}: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(outcomes[outcomes.len() - 1], Outcome::Value(atom("ok")));
 }
 
 
 
 #[test]
 fn posix_file_validation_directory_and_select_errors() {
+    let _fd_lock = fd_lock();
     let pty = Pty::new();
     let _cwd_lock = cwd_lock();
     let temp_dir = std::env::temp_dir().join(format!(
@@ -830,7 +986,11 @@ fn posix_file_validation_directory_and_select_errors() {
     let mut calls = Vec::new();
     let mut expects = Vec::new();
     // Open flags not exercised by the generated tests.
-    for flag in ["o_exec", "o_search", "o_dsync"] {
+    for (flag, exp) in [
+        ("o_exec", Expect::ErrAtom("eacces")),
+        ("o_search", Expect::ErrAtom("enotdir")),
+        ("o_dsync", Expect::Resource),
+    ] {
         add(
             &mut calls,
             &mut expects,
@@ -842,7 +1002,7 @@ fn posix_file_validation_directory_and_select_errors() {
                     Arg::Desc(list(vec![atom(flag)])),
                 ],
             ),
-            Expect::AnyValue,
+            exp,
         );
     }
     add(
@@ -919,13 +1079,14 @@ fn posix_file_validation_directory_and_select_errors() {
         &mut calls,
         &mut expects,
         RawCall::new("atomvm:posix_opendir/1", 2, vec![Arg::Desc(binary(&dir_path))]),
-        Expect::AnyValue,
+        Expect::Resource,
     );
+    let readdir_idx = calls.len();
     add(
         &mut calls,
         &mut expects,
         RawCall::new("atomvm:posix_readdir/1", 2, vec![Arg::Slot(2)]),
-        Expect::AnyValue,
+        Expect::Ok, // verified explicitly below as a valid dirent entry
     );
     add(
         &mut calls,
@@ -937,7 +1098,7 @@ fn posix_file_validation_directory_and_select_errors() {
         &mut calls,
         &mut expects,
         RawCall::new("atomvm:posix_readdir/1", 2, vec![Arg::Slot(2)]),
-        Expect::AnyValue,
+        Expect::ErrAtom("ebadf"),
     );
     add(
         &mut calls,
@@ -957,7 +1118,7 @@ fn posix_file_validation_directory_and_select_errors() {
         RawCall::new("atomvm:posix_readdir/1", 2, vec![Arg::Desc(atom("bad"))]),
         Expect::Badarg,
     );
-    // tcgetattr/tcsetattr on a regular file fail with an errno tuple.
+    // tcgetattr/tcsetattr on a regular file fail with enotty.
     add(
         &mut calls,
         &mut expects,
@@ -969,13 +1130,13 @@ fn posix_file_validation_directory_and_select_errors() {
                 Arg::Desc(list(vec![atom("o_rdonly")])),
             ],
         ),
-        Expect::AnyValue,
+        Expect::Resource,
     );
     add(
         &mut calls,
         &mut expects,
         RawCall::new("atomvm:posix_tcgetattr/1", 3, vec![Arg::Slot(3)]),
-        Expect::Error,
+        Expect::Value(error(int(libc::ENOTTY as i64))),
     );
     add(
         &mut calls,
@@ -989,7 +1150,7 @@ fn posix_file_validation_directory_and_select_errors() {
                 Arg::Desc(map(vec![])),
             ],
         ),
-        Expect::Error,
+        Expect::Value(error(int(libc::ENOTTY as i64))),
     );
     add(
         &mut calls,
@@ -1009,7 +1170,7 @@ fn posix_file_validation_directory_and_select_errors() {
                 Arg::Desc(list(vec![atom("o_rdwr"), atom("o_noctty")])),
             ],
         ),
-        Expect::AnyValue,
+        Expect::Resource,
     );
     add(
         &mut calls,
@@ -1035,7 +1196,7 @@ fn posix_file_validation_directory_and_select_errors() {
                 Arg::Desc(list(vec![atom("o_rdonly")])),
             ],
         ),
-        Expect::AnyValue,
+        Expect::Resource,
     );
     add(
         &mut calls,
@@ -1104,7 +1265,30 @@ fn posix_file_validation_directory_and_select_errors() {
     let (outcomes, left, leaked) = run(&calls);
     assert!(!left);
     assert_eq!(leaked, 0);
-    verify(&outcomes, &expects);
+    verify(&outcomes[..readdir_idx], &expects[..readdir_idx]);
+    match &outcomes[readdir_idx] {
+        Outcome::Value(CompareTerm::Tuple(ok_items))
+            if ok_items.len() == 2 && ok_items[0] == atom("ok") =>
+        {
+            match &ok_items[1] {
+                CompareTerm::Tuple(items)
+                    if items.len() == 3 && items[0] == atom("dirent") =>
+                {
+                    assert!(matches!(items[1], CompareTerm::Int(_)));
+                    assert!(
+                        items[2] == binary(b".")
+                            || items[2] == binary(b"..")
+                            || items[2] == binary(b"f"),
+                        "unexpected dirent name: {:?}",
+                        items[2]
+                    );
+                }
+                other => panic!("unexpected dirent payload {other:?}"),
+            }
+        }
+        other => panic!("unexpected readdir outcome {other:?}"),
+    }
+    verify(&outcomes[readdir_idx + 1..], &expects[readdir_idx + 1..]);
 
     // getcwd reports an error when the current directory no longer exists.
     let original = std::env::current_dir().unwrap();
@@ -1230,14 +1414,14 @@ fn socket_open_validation_and_limit_paths() {
         Expect::Badarg,
         Expect::Badarg,
         Expect::Badarg,
-        Expect::AnyValue,
+        Expect::Resource,
         Expect::Ok,
-        Expect::AnyValue,
+        Expect::Resource,
         Expect::Ok,
-        Expect::AnyValue,
-        Expect::AnyValue,
+        Expect::Value(error(atom("eprototype"))),
+        Expect::Value(error(atom("eprototype"))),
         Expect::RaiseOutOfMemory,
-        Expect::AnyValue,
+        Expect::ErrAtom("closed"),
     ];
     let (outcomes, left, leaked) = run(&calls);
     assert!(!left);
@@ -1365,22 +1549,17 @@ fn socket_options_select_and_closed_paths() {
     assert_eq!(leaked, 0);
     assert_eq!(outcomes.len(), calls.len());
     assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
-    assert!(matches!(outcomes[1], Outcome::Throw(_)), "{:?}", outcomes[1]);
-    for index in [2, 3, 4, 5, 6] {
-        assert!(
-            matches!(&outcomes[index], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")),
-            "call {index}: {:?}",
-            outcomes[index]
-        );
-    }
-    assert!(matches!(outcomes[7], Outcome::Value(_)), "{:?}", outcomes[7]);
+    assert_eq!(outcomes[1], Outcome::Throw(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), atom("bad")])])));
+    assert_eq!(outcomes[2], Outcome::Value(error(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), tuple(vec![atom("socket"), atom("foo")])])]))));
+    assert_eq!(outcomes[3], Outcome::Value(error(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), tuple(vec![atom("otp"), atom("type")])])]))));
+    assert_eq!(outcomes[4], Outcome::Value(error(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), tuple(vec![atom("ip"), atom("add_membership")]), atom("bad")])]))));
+    assert_eq!(outcomes[5], Outcome::Value(error(atom("eopnotsupp"))));
+    assert_eq!(outcomes[6], Outcome::Value(error(atom("eopnotsupp"))));
+    assert_eq!(outcomes[7], Outcome::Value(error(atom("enotconn"))));
     for index in 8..18 {
         assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
     }
-    assert!(matches!(
-        &outcomes[18],
-        Outcome::Value(CompareTerm::Tuple(items)) if items[0] == atom("error")
-    ));
+    assert_eq!(outcomes[18], Outcome::Value(error(atom("closed"))));
     assert_eq!(outcomes[19], Outcome::Value(atom("ok")));
 }
 
@@ -1434,10 +1613,10 @@ fn socket_recv_accept_and_selected_close_paths() {
     verify(
         &outcomes,
         &[
-            Expect::AnyValue,
-            Expect::AnyValue,
+            Expect::Resource,
+            Expect::Resource,
             Expect::Ok,
-            Expect::AnyValue,
+            Expect::Ok,
             Expect::RaiseOutOfMemory,
             Expect::Ok,
             Expect::Ok,
@@ -1466,20 +1645,18 @@ fn socket_recv_accept_and_selected_close_paths() {
     ]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    verify(
-        &outcomes,
-        &[
-            Expect::AnyValue,
-            Expect::Ok,
-            Expect::Ok,
-            Expect::AnyValue,
-            Expect::AnyValue,
-            Expect::AnyValue,
-            Expect::RaiseOutOfMemory,
-            Expect::Ok,
-            Expect::Ok,
-        ],
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[3], Outcome::Value(atom("resource")));
+    assert!(
+        outcomes[4] == Outcome::Value(atom("ok"))
+            || outcomes[4] == Outcome::Value(atom("undefined")),
+        "connect: {:?}",
+        outcomes[4]
     );
+    assert_loopback_peername_map(&outcomes[5], tcp_port);
+    verify(&outcomes[6..], &[Expect::RaiseOutOfMemory, Expect::Ok, Expect::Ok]);
 
     let port = free_udp_port();
     for write in [false, true] {
@@ -1514,13 +1691,14 @@ fn socket_recv_accept_and_selected_close_paths() {
         assert_eq!(leaked, 0);
         verify(
             &outcomes,
-            &[Expect::AnyValue, Expect::Ok, Expect::Ok, Expect::Ok],
+            &[Expect::Resource, Expect::Ok, Expect::Ok, Expect::Ok],
         );
     }
 }
 
 #[test]
 fn socket_udp_listen_error_and_close_while_selected_down() {
+    let _fd_lock = fd_lock();
     let (outcomes, left, leaked) = run(&[
         RawCall::new(
             "socket:open/3",
@@ -1536,7 +1714,10 @@ fn socket_udp_listen_error_and_close_while_selected_down() {
     ]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    verify(&outcomes, &[Expect::AnyValue, Expect::Error, Expect::Ok]);
+    verify(
+        &outcomes,
+        &[Expect::Resource, Expect::ErrAtom("eopnotsupp"), Expect::Ok],
+    );
 
     let port = free_udp_port();
     let (outcomes, _left, _leaked) = run(&[
@@ -1736,13 +1917,8 @@ fn ssl_init_and_validation_paths() {
     for index in [7, 11, 15, 22] {
         assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
     }
-    for index in [18, 19] {
-        assert!(
-            matches!(outcomes[index], Outcome::Value(_) | Outcome::Raise(_)),
-            "call {index}: {:?}",
-            outcomes[index]
-        );
-    }
+    assert_eq!(outcomes[18], Outcome::Raise(atom("badarg")), "long hostname");
+    assert_eq!(outcomes[19], Outcome::Value(atom("ok")), "empty hostname");
     assert_eq!(outcomes[23], Outcome::Value(atom("ok")));
 
     let (outcomes, left, leaked) = run(&[
@@ -1751,7 +1927,7 @@ fn ssl_init_and_validation_paths() {
     ]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    verify(&outcomes, &[Expect::AnyValue, Expect::RaiseOutOfMemory]);
+    verify(&outcomes, &[Expect::Resource, Expect::RaiseOutOfMemory]);
 
     let (outcomes, left, leaked) = run(&[
         RawCall::new("ssl:nif_init/0", 0, vec![]),
@@ -1805,7 +1981,12 @@ fn socket_address_send_and_connect_error_paths() {
     assert_eq!(leaked, 0);
     verify(
         &outcomes,
-        &[Expect::AnyValue, Expect::AnyValue, Expect::AnyValue, Expect::Ok],
+        &[
+            Expect::Resource,
+            Expect::Value(error(atom("eaddrnotavail"))),
+            Expect::Value(error(atom("edestaddrreq"))),
+            Expect::Ok,
+        ],
     );
 
     let (outcomes, left, leaked) = run(&[
@@ -1820,9 +2001,9 @@ fn socket_address_send_and_connect_error_paths() {
     ]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert!(matches!(outcomes[0], Outcome::Value(_)));
-    assert!(matches!(outcomes[1], Outcome::Value(_)));
-    assert!(matches!(outcomes[2], Outcome::Value(_)), "{:?}", outcomes[2]);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[1], Outcome::Value(error(atom("eaddrnotavail"))));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
     assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
 }
 
@@ -1874,9 +2055,19 @@ fn socket_linger_reset_recv_path_and_ssl_error_results() {
     for index in [1, 2, 7, 8, 10, 11] {
         assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
     }
-    assert!(matches!(outcomes[4], Outcome::Value(_)));
-    assert!(matches!(outcomes[5], Outcome::Value(_)));
-    assert!(matches!(outcomes[9], Outcome::Value(_)), "{:?}", outcomes[9]);
+    assert!(
+        outcomes[4] == Outcome::Value(atom("ok"))
+            || outcomes[4] == Outcome::Value(atom("undefined")),
+        "connect: {:?}",
+        outcomes[4]
+    );
+    assert_loopback_peername_map(&outcomes[5], port);
+    assert!(
+        outcomes[9] == Outcome::Value(error(atom("closed")))
+            || outcomes[9] == Outcome::Value(error(atom("timeout"))),
+        "recv after linger=0 close: {:?}",
+        outcomes[9]
+    );
 
     let (outcomes, left, leaked) = run(&[
         RawCall::new("ssl:nif_init/0", 0, vec![]),
@@ -1894,42 +2085,50 @@ fn socket_linger_reset_recv_path_and_ssl_error_results() {
     assert_eq!(leaked, 0);
     assert_eq!(outcomes.len(), 5);
     assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
-    for index in [1, 2] {
-        assert!(
-            matches!(outcomes[index], Outcome::Value(_) | Outcome::Raise(_)),
-            "call {index}: {:?}",
-            outcomes[index]
-        );
-    }
+    assert_eq!(outcomes[1], Outcome::Value(error(int(-28928))));
+    assert_eq!(outcomes[2], Outcome::Value(error(int(-28928))));
     assert_eq!(outcomes[3], Outcome::Value(atom("resource")));
-    assert!(
-        matches!(&outcomes[4], Outcome::Raise(term) if term == &atom("out_of_memory"))
-            || matches!(outcomes[4], Outcome::Value(_)),
-        "call 4: {:?}",
-        outcomes[4]
-    );
+    assert_eq!(outcomes[4], Outcome::Raise(atom("out_of_memory")));
 }
 
-fn oom_or_value(outcome: &Outcome, label: &str) {
-    match outcome {
-        Outcome::Value(_) => {}
-        Outcome::Raise(reason) => {
-            assert!(
-                reason == &atom("out_of_memory")
-                    || reason == &atom("noproc")
-                    || reason == &atom("badarg"),
-                "{label}: {outcome:?}"
-            );
+fn aes_cbc_encrypt_oracle(key: &[u8], iv: &[u8], plaintext: &[u8]) -> Vec<u8> {
+    assert_eq!(iv.len(), 16);
+    assert_eq!(plaintext.len() % 16, 0);
+    let mut prev: [u8; 16] = iv.try_into().unwrap();
+    let mut out = Vec::with_capacity(plaintext.len());
+    for chunk in plaintext.chunks_exact(16) {
+        let mut block = [0u8; 16];
+        for i in 0..16 {
+            block[i] = chunk[i] ^ prev[i];
         }
-        other => panic!("{label}: unexpected {other:?}"),
+        prev = aes_encrypt_block(key, &block);
+        out.extend_from_slice(&prev);
     }
+    out
+}
+
+fn aes_cbc_decrypt_oracle(key: &[u8], iv: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    assert_eq!(iv.len(), 16);
+    assert_eq!(ciphertext.len() % 16, 0);
+    let mut prev: [u8; 16] = iv.try_into().unwrap();
+    let mut out = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.chunks_exact(16) {
+        let ct: [u8; 16] = chunk.try_into().unwrap();
+        let dec = aes_decrypt_block(key, &ct);
+        for i in 0..16 {
+            out.push(dec[i] ^ prev[i]);
+        }
+        prev = ct;
+    }
+    out
 }
 
 #[test]
 fn posix_and_socket_malloc_failure_sweeps() {
-    for (target_name, max_fail) in [
-        ("socket:nif_recv/2", 5u16),
-        ("socket:nif_recvfrom/2", 5u16),
+    let _fd_lock = fd_lock();
+    for (target_name, max_fail, expected_oom_indices) in [
+        ("socket:nif_recv/2", 5u16, &[1u16, 2][..]),
+        ("socket:nif_recvfrom/2", 5u16, &[1u16, 2, 3][..]),
     ] {
         for fail_at in 1..=max_fail {
             let udp_port = free_udp_port();
@@ -1967,6 +2166,7 @@ fn posix_and_socket_malloc_failure_sweeps() {
                     ],
                 ),
                 RawCall::new(target_name, 1, vec![Arg::Slot(1), Arg::Desc(int(4))])
+                    .with_flags(4)
                     .with_malloc_fail_at(fail_at),
                 RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
                 RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
@@ -1974,22 +2174,37 @@ fn posix_and_socket_malloc_failure_sweeps() {
             let (outcomes, left, leaked) = run(&calls);
             assert!(!left, "{target_name} fail_at={fail_at}");
             assert_eq!(leaked, 0, "{target_name} fail_at={fail_at}");
-            assert_eq!(
-                outcomes[3],
-                Outcome::Value(atom("ok")),
-                "{target_name} fail_at={fail_at} sendto: {:?}",
-                outcomes
-            );
-            assert_eq!(
-                outcomes[2],
-                Outcome::Value(atom("ok")),
-                "{target_name} fail_at={fail_at} bind: {:?}",
-                outcomes
-            );
-            oom_or_value(
-                &outcomes[4],
-                &format!("{target_name} fail_at={fail_at}"),
-            );
+            assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+            assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+            if expected_oom_indices.contains(&fail_at) {
+                assert_eq!(
+                    outcomes[4],
+                    Outcome::Raise(atom("out_of_memory")),
+                    "{target_name} fail_at={fail_at}"
+                );
+            } else if target_name == "socket:nif_recv/2" {
+                assert_eq!(
+                    outcomes[4],
+                    Outcome::Value(tuple(vec![atom("ok"), binary(b"hi")])),
+                    "{target_name} fail_at={fail_at}"
+                );
+            } else {
+                match &outcomes[4] {
+                    Outcome::Value(CompareTerm::Tuple(items))
+                        if items.len() == 2 && items[0] == atom("ok") =>
+                    {
+                        match &items[1] {
+                            CompareTerm::Tuple(pair)
+                                if pair.len() == 2 && pair[1] == binary(b"hi") =>
+                            {
+                                assert!(matches!(&pair[0], CompareTerm::Map(_)));
+                            }
+                            other => panic!("{target_name} fail_at={fail_at}: {other:?}"),
+                        }
+                    }
+                    other => panic!("{target_name} fail_at={fail_at}: {other:?}"),
+                }
+            }
         }
     }
 
@@ -2022,9 +2237,15 @@ fn posix_and_socket_malloc_failure_sweeps() {
             let (outcomes, left, leaked) = run(&calls);
             assert!(!left, "{target_name} fail_at={fail_at}");
             assert_eq!(leaked, 0, "{target_name} fail_at={fail_at}");
-            oom_or_value(
-                &outcomes[2],
-                &format!("{target_name} fail_at={fail_at}"),
+            let expected = match fail_at {
+                1 | 2 => Outcome::Raise(atom("noproc")),
+                3 => Outcome::Value(atom("ok")), // mailbox_send_monitor_signal returns void
+                4 | 5 => Outcome::Raise(atom("out_of_memory")),
+                _ => Outcome::Value(atom("ok")),
+            };
+            assert_eq!(
+                outcomes[2], expected,
+                "{target_name} fail_at={fail_at}"
             );
         }
     }
@@ -2132,16 +2353,28 @@ fn assert_closed_connect() {
     assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
 }
 
-fn expect_oom_raise(outcome: &Outcome) {
+fn expect_exact_oom(outcome: &Outcome, label: &str) {
+    assert_eq!(
+        *outcome,
+        Outcome::Raise(atom("out_of_memory")),
+        "{label}: expected error:out_of_memory"
+    );
+}
+
+fn assert_crypto_error3(outcome: &Outcome, label: &str) {
     match outcome {
-        Outcome::Raise(term) => {
+        Outcome::Raise(CompareTerm::Tuple(items)) if items.len() == 3 => {
+            assert!(matches!(&items[0], CompareTerm::Atom(_)), "{label}: {items:?}");
             assert!(
-                *term == atom("out_of_memory")
-                    || matches!(term, CompareTerm::Tuple(items) if items.iter().any(|item| *item == atom("out_of_memory"))),
-                "expected out_of_memory raise, got {term:?}"
+                matches!(&items[1], CompareTerm::Tuple(loc) if loc.len() == 2),
+                "{label}: {items:?}"
+            );
+            assert!(
+                matches!(&items[2], CompareTerm::List(_, _)),
+                "{label}: {items:?}"
             );
         }
-        other => panic!("expected out_of_memory raise, got {other:?}"),
+        other => panic!("{label}: expected 3-tuple crypto exception, got {other:?}"),
     }
 }
 
@@ -2307,22 +2540,35 @@ fn crypto_streaming_state_operations() {
     let (outcomes, left, leaked) = run(&calls);
     assert!(!left);
     assert_eq!(leaked, 0);
-    for index in [
-        0usize, 1, 3, 4, 5, 7, 9, 10, 11, 12, 13, 15, 18, 19, 21, 22, 23,
-    ] {
-        assert!(
-            matches!(&outcomes[index], Outcome::Value(term) if *term == atom("resource") || matches!(term, CompareTerm::Binary(_))),
+    let exp_hash = oracle_hash(b"sha256", b"abc").unwrap().0;
+    let exp_mac1 = oracle_hmac(b"sha256", &[1u8; 16], b"abc").unwrap();
+    let exp_mac2 = oracle_hmac(b"sha256", &[2u8; 16], b"def").unwrap();
+    let exp_ct = aes_cbc_encrypt_oracle(&[0u8; 16], &[0u8; 16], &[0u8; 16]);
+    for index in [0usize, 1, 4, 5, 9, 10, 12, 18, 21] {
+        assert_eq!(
+            outcomes[index],
+            Outcome::Value(atom("resource")),
             "call {index}: {:?}",
             outcomes[index]
         );
     }
-    for index in [2usize, 6, 8, 14, 16, 17, 20, 24, 25, 26, 27, 28, 29, 30] {
-        assert!(
-            matches!(outcomes[index], Outcome::Raise(_)),
-            "call {index}: {:?}",
-            outcomes[index]
-        );
+    assert_eq!(outcomes[3], Outcome::Value(binary(&exp_hash)));
+    assert_eq!(outcomes[7], Outcome::Value(binary(&exp_mac1[..8])));
+    assert_eq!(outcomes[11], Outcome::Value(binary(&exp_mac2)));
+    assert_eq!(outcomes[13], Outcome::Value(binary(&exp_ct)));
+    assert_eq!(outcomes[15], Outcome::Value(binary(&[])));
+    assert_eq!(outcomes[19], Outcome::Value(binary(&[])));
+    assert_eq!(outcomes[22], Outcome::Value(binary(&[])));
+    assert_eq!(outcomes[23], Outcome::Value(binary(&[])));
+    assert_crypto_error3(&outcomes[6], "mac_update bad text");
+    assert_crypto_error3(&outcomes[8], "mac_final after mac_finalN");
+    assert_crypto_error3(&outcomes[14], "crypto_update bad binary");
+    assert_eq!(outcomes[2], Outcome::Raise(atom("badarg")), "call 2: {:?}", outcomes[2]);
+    for index in [16usize, 17, 24, 25, 26, 27, 28, 29, 30] {
+        assert_crypto_error3(&outcomes[index], &format!("call {index}"));
     }
+    // Padding none with a partial block raises a crypto 3-tuple exception.
+    assert_crypto_error3(&outcomes[20], "crypto_final padding none partial");
 }
 
 #[test]
@@ -2399,10 +2645,17 @@ fn crypto_streaming_allocation_and_heap_failure_paths() {
     assert_eq!(leaked, 0);
     for (index, outcome) in outcomes.iter().enumerate() {
         if expected_raise.contains(&index) {
-            expect_oom_raise(outcome);
+            expect_exact_oom(outcome, &format!("heap limit call {index}"));
+        } else if index == 15 {
+            assert_eq!(
+                *outcome,
+                Outcome::Value(binary(&[])),
+                "call {index}: {outcome:?}"
+            );
         } else {
-            assert!(
-                matches!(outcome, Outcome::Value(_)),
+            assert_eq!(
+                *outcome,
+                Outcome::Value(atom("resource")),
                 "call {index}: {outcome:?}"
             );
         }
@@ -2472,10 +2725,11 @@ fn crypto_streaming_allocation_and_heap_failure_paths() {
         assert_eq!(leaked, 0, "{label}");
         for (index, outcome) in outcomes.iter().enumerate() {
             if expected_raise.contains(&index) {
-                expect_oom_raise(outcome);
+                expect_exact_oom(outcome, &format!("{label} call {index}"));
             } else {
-                assert!(
-                    matches!(outcome, Outcome::Value(_)),
+                assert_eq!(
+                    *outcome,
+                    Outcome::Value(atom("resource")),
                     "{label} call {index}: {outcome:?}"
                 );
             }
@@ -2485,6 +2739,8 @@ fn crypto_streaming_allocation_and_heap_failure_paths() {
 
 #[test]
 fn ssl_and_posix_extra_allocation_and_validation_paths() {
+    let _fd_lock = fd_lock();
+    warmup_clock_settime_fd();
     let temp_dir = std::env::temp_dir().join(format!(
         "ephyra-posix-oom-{}-{}",
         std::process::id(),
@@ -2509,7 +2765,7 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
     .with_malloc_fail_at(2)]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert!(matches!(outcomes[0], Outcome::Raise(_)), "{:?}", outcomes[0]);
+    expect_raise(&outcomes[0], "out_of_memory");
 
     // Directory resource allocation and readdir heap failure paths.
     let (outcomes, left, leaked) = run(&[
@@ -2520,7 +2776,7 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
     ]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert!(matches!(outcomes[0], Outcome::Raise(_)), "{:?}", outcomes[0]);
+    expect_raise(&outcomes[0], "out_of_memory");
     assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
     assert_eq!(outcomes[2], Outcome::Raise(atom("out_of_memory")));
     assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
@@ -2579,12 +2835,7 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
     assert_eq!(leaked, 0);
     expect_raise(&outcomes[0], "badarg");
     expect_raise(&outcomes[1], "badarg");
-    assert!(
-        matches!(outcomes[2], Outcome::Raise(_))
-            || matches!(&outcomes[2], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")),
-        "{:?}",
-        outcomes[2]
-    );
+    expect_raise(&outcomes[2], "out_of_memory");
 
     // clock_settime failure path with heap growth disabled.
     let (outcomes, left, leaked) = run(&[RawCall::new(
@@ -2597,11 +2848,8 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
     )
     .with_flags(1)]);
     assert!(!left);
-    assert!(leaked <= 1, "leaked {leaked} descriptors");
-    match &outcomes[0] {
-        Outcome::Raise(term) => assert_eq!(*term, atom("out_of_memory")),
-        other => panic!("clock_settime: {other:?}"),
-    }
+    assert_eq!(leaked, 0, "leaked {leaked} descriptors");
+    expect_raise(&outcomes[0], "out_of_memory");
 
     // tcsetattr validation: invalid resource and invalid baud rates.
     let pty = Pty::new();
@@ -2649,7 +2897,7 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
         .with_malloc_fail_at(1)]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert!(matches!(outcomes[0], Outcome::Raise(_)), "{:?}", outcomes[0]);
+    expect_raise(&outcomes[0], "out_of_memory");
     let (outcomes, left, leaked) = run(&[RawCall::new("file:get_cwd/0", 0, vec![]).with_flags(1)]);
     assert!(!left);
     assert_eq!(leaked, 0);
@@ -2672,7 +2920,15 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
 
 #[test]
 fn net_getaddrinfo_and_socket_extra_paths() {
-    // Normal getaddrinfo, EAI_SERVICE fallback, unspecified host, and gethostname.
+    let _fd_lock = fd_lock();
+    warmup_getaddrinfo_fd();
+    // Cross-check getaddrinfo and gethostname against libc.
+    let expected_hostname = unsafe {
+        let mut buf = [0u8; 256];
+        assert_eq!(libc::gethostname(buf.as_mut_ptr().cast(), buf.len()), 0);
+        let cstr = std::ffi::CStr::from_ptr(buf.as_ptr().cast());
+        cstr.to_bytes().to_vec()
+    };
     let (outcomes, left, leaked) = run(&[
         RawCall::new(
             "net:getaddrinfo_nif/2",
@@ -2709,23 +2965,64 @@ fn net_getaddrinfo_and_socket_extra_paths() {
         ),
     ]);
     assert!(!left);
-    assert!(leaked <= 2, "leaked {leaked} descriptors");
-    assert!(matches!(outcomes[0], Outcome::Value(_)), "{:?}", outcomes[0]);
-    assert!(
-        matches!(&outcomes[1], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2)
-            || matches!(outcomes[1], Outcome::Value(_)),
-        "{:?}",
-        outcomes[1]
-    );
-    assert!(matches!(outcomes[2], Outcome::Value(_)), "{:?}", outcomes[2]);
-    assert!(
-        matches!(&outcomes[3], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok")),
-        "{:?}",
-        outcomes[3]
-    );
+    assert_eq!(leaked, 0, "leaked {leaked} descriptors");
+    match &outcomes[0] {
+        Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok") => {
+            assert!(
+                matches!(&items[1], CompareTerm::List(entries, tail) if !entries.is_empty() && **tail == CompareTerm::Nil),
+                "getaddrinfo entries: {:?}",
+                items[1]
+            );
+        }
+        other => panic!("unexpected getaddrinfo 127.0.0.1:80: {other:?}"),
+    }
+    match &outcomes[1] {
+        Outcome::Value(CompareTerm::Tuple(items))
+            if items.len() == 2 && items[0] == atom("error") && items[1] == atom("eainoname") => {}
+        other => panic!("unexpected getaddrinfo nosuchservice: {other:?}"),
+    }
+    match &outcomes[2] {
+        Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok") => {
+            assert!(matches!(&items[1], CompareTerm::List(entries, tail) if !entries.is_empty() && **tail == CompareTerm::Nil));
+        }
+        other => panic!("unexpected getaddrinfo undefined:80: {other:?}"),
+    }
+    match &outcomes[3] {
+        Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok") => {
+            let got: Vec<u8> = match &items[1] {
+                CompareTerm::List(xs, tail) if **tail == CompareTerm::Nil => xs
+                    .iter()
+                    .map(|x| match x {
+                        CompareTerm::Int(v) => *v as u8,
+                        other => panic!("hostname element {other:?}"),
+                    })
+                    .collect(),
+                CompareTerm::Binary(b) => b.clone(),
+                other => panic!("unexpected hostname term {other:?}"),
+            };
+            assert_eq!(got, expected_hostname);
+        }
+        other => panic!("unexpected gethostname result {other:?}"),
+    }
     expect_raise(&outcomes[4], "badarg");
 
     // Heap-limit failures on getaddrinfo error/success and gethostname.
+    let expected_bad_host_err = unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::PF_INET;
+        let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+        let err = libc::getaddrinfo(
+            b"bad host name\0".as_ptr().cast(),
+            b"80\0".as_ptr().cast(),
+            &hints,
+            &mut res,
+        );
+        if !res.is_null() {
+            libc::freeaddrinfo(res);
+        }
+        err
+    };
+    assert_ne!(expected_bad_host_err, 0);
     let (outcomes, left, leaked) = run(&[
         RawCall::new(
             "net:getaddrinfo_nif/2",
@@ -2756,15 +3053,23 @@ fn net_getaddrinfo_and_socket_extra_paths() {
         RawCall::new("net:gethostname/0", 0, vec![]).with_flags(1),
     ]);
     assert!(!left);
-    assert!(leaked <= 2, "leaked {leaked} descriptors");
+    assert_eq!(leaked, 0, "leaked {leaked} descriptors");
     assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")));
-    assert!(matches!(outcomes[1], Outcome::Value(_)), "{:?}", outcomes[1]);
+    assert_eq!(
+        outcomes[1],
+        Outcome::Value(error(atom("eainoname"))),
+        "getaddrinfo bad host: {:?} (libc err={expected_bad_host_err})",
+        outcomes[1]
+    );
     assert_eq!(outcomes[2], Outcome::Raise(atom("out_of_memory")));
     assert_eq!(outcomes[3], Outcome::Raise(atom("out_of_memory")));
 
     // TCP accept, send (partial/EAGAIN handling), and recv OOM after data is
     // queued; also stop selecting a fresh socket.
     let port = free_tcp_port();
+    let send_payload: Vec<u8> = (0..65535)
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
     let mut calls = vec![
         socket_open(0, false),
         socket_open(1, false),
@@ -2785,7 +3090,7 @@ fn net_getaddrinfo_and_socket_extra_paths() {
         calls.push(RawCall::new(
             "socket:nif_send/2",
             1,
-            vec![Arg::Slot(1), Arg::Desc(binary(&vec![b'x'; 65535]))],
+            vec![Arg::Slot(1), Arg::Desc(binary(&send_payload))],
         ));
     }
     calls.push(RawCall::new("socket:nif_recv/2", 2, vec![Arg::Slot(2), Arg::Desc(int(16))]).with_flags(1));
@@ -2802,18 +3107,46 @@ fn net_getaddrinfo_and_socket_extra_paths() {
     let (outcomes, left, leaked) = run(&calls);
     assert!(!left, "left resource after tcp script");
     assert_eq!(leaked, 0);
-    assert!(matches!(outcomes[0], Outcome::Value(_)));
-    assert!(matches!(outcomes[4], Outcome::Value(_)));
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+    assert!(
+        outcomes[4] == Outcome::Value(atom("ok"))
+            || outcomes[4] == Outcome::Value(atom("undefined")),
+        "connect: {:?}",
+        outcomes[4]
+    );
     assert_eq!(outcomes[5], Outcome::Value(atom("resource")), "accept: {:?}", outcomes[5]);
-    // At least one send reaches the peer or reports a retryable error;
-    // the server's recv sees queued data and reports out_of_memory.
+    for send_outcome in &outcomes[6..14] {
+        match send_outcome {
+            Outcome::Value(CompareTerm::Atom(a)) if a == b"ok" => {}
+            Outcome::Value(CompareTerm::Tuple(items))
+                if items.len() == 2 && items[0] == atom("ok") =>
+            {
+                let CompareTerm::Binary(rest) = &items[1] else {
+                    panic!("unexpected partial send remainder: {:?}", items[1]);
+                };
+                assert!(!rest.is_empty() && rest.len() < send_payload.len());
+                assert_eq!(rest.as_slice(), &send_payload[send_payload.len() - rest.len()..]);
+            }
+            Outcome::Value(CompareTerm::Tuple(items))
+                if items.len() == 2 && items[0] == atom("error") && items[1] == atom("eagain") => {}
+            other => panic!("unexpected nif_send outcome: {other:?}"),
+        }
+    }
     let recv_index = 5 + 8 + 1;
     assert_eq!(
         outcomes[recv_index], Outcome::Raise(atom("out_of_memory")),
         "recv: {:?}",
         outcomes[recv_index]
     );
-    assert!(matches!(outcomes[recv_index + 1], Outcome::Value(_)));
+    assert_eq!(outcomes[recv_index + 1], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[recv_index + 2], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[recv_index + 3], Outcome::Value(atom("ok")));
+    assert_eq!(outcomes[recv_index + 4], Outcome::Value(atom("resource")));
+    assert_eq!(outcomes[recv_index + 5], Outcome::Raise(atom("badarg")));
+    assert_eq!(outcomes[recv_index + 6], Outcome::Value(atom("ok")));
 }
 
 #[test]
@@ -2858,6 +3191,7 @@ fn interop_string_allocation_failures_are_badarg() {
 
 #[test]
 fn posix_open_oom_tcsetattr_closed_and_select_disown() {
+    let _fd_lock = fd_lock();
     let file_path = b"/dev/null";
     for fail_at in 1..=8u16 {
         let (outcomes, left, leaked) = run(&[
@@ -2875,6 +3209,15 @@ fn posix_open_oom_tcsetattr_closed_and_select_disown() {
         assert!(!left, "posix_open fail_at={fail_at}: outcomes={outcomes:?}");
         assert_eq!(leaked, 0, "posix_open fail_at={fail_at}: outcomes={outcomes:?}");
         assert_eq!(outcomes.len(), 2);
+        match &outcomes[0] {
+            Outcome::Raise(r) if r == &atom("badarg") || r == &atom("out_of_memory") => {
+                assert_eq!(outcomes[1], Outcome::Raise(atom("badarg")));
+            }
+            Outcome::Value(v) if v == &atom("resource") => {
+                assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+            }
+            other => panic!("posix_open fail_at={fail_at}: unexpected {other:?}"),
+        }
     }
 
     let pty = Pty::new();
@@ -2893,9 +3236,9 @@ fn posix_open_oom_tcsetattr_closed_and_select_disown() {
     ]);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert!(matches!(outcomes[0], Outcome::Value(_)));
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
     assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
-    assert!(matches!(&outcomes[2], Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("error")));
+    assert_eq!(outcomes[2], Outcome::Value(error(atom("ebadf"))));
 
     // Selecting then closing without select_stop logs the missing stop, and
     // destroying the process exercises the monitor-down callback.
@@ -2914,7 +3257,7 @@ fn posix_open_oom_tcsetattr_closed_and_select_disown() {
         RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
     ]);
     assert_eq!(leaked, 0, "select-close leaked descriptors: {outcomes:?}");
-    assert!(matches!(outcomes[0], Outcome::Value(_)));
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
     assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
     assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
 }
@@ -2922,6 +3265,7 @@ fn posix_open_oom_tcsetattr_closed_and_select_disown() {
 
 #[test]
 fn posix_resource_heap_limits_and_atom_allocation_failures() {
+    let _fd_lock = fd_lock();
     // POSIX resource creation under a heap limit fails and closes the fd.
     let (outcomes, left, leaked) = run(&[RawCall::new(
         "atomvm:posix_open/2",
@@ -2949,6 +3293,12 @@ fn posix_resource_heap_limits_and_atom_allocation_failures() {
         .with_malloc_fail_at(fail_at)]);
         assert!(!left, "fail_at={fail_at}: {outcomes:?}");
         assert_eq!(leaked, 0, "fail_at={fail_at}: {outcomes:?}");
+        match &outcomes[0] {
+            Outcome::Raise(r) if r == &atom("badarg") || r == &atom("out_of_memory") => {}
+            Outcome::Value(CompareTerm::Tuple(items))
+                if items.len() == 2 && items[0] == atom("error") && items[1] == atom("enoent") => {}
+            other => panic!("missing open fail_at={fail_at}: {other:?}"),
+        }
     }
 
     // EOF atom creation allocation failure for read/pread.
@@ -2973,6 +3323,13 @@ fn posix_resource_heap_limits_and_atom_allocation_failures() {
             ]);
             assert!(!left, "{name} fail_at={fail_at}: {outcomes:?}");
             assert_eq!(leaked, 0, "{name} fail_at={fail_at}: {outcomes:?}");
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+            match &outcomes[1] {
+                Outcome::Raise(r) if r == &atom("out_of_memory") => {}
+                Outcome::Value(v) if v == &atom("eof") => {}
+                other => panic!("{name} fail_at={fail_at}: {other:?}"),
+            }
+            assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
         }
     }
 
@@ -2994,6 +3351,24 @@ fn posix_resource_heap_limits_and_atom_allocation_failures() {
         ]);
         assert!(!left, "readdir fail_at={fail_at}: {outcomes:?}");
         assert_eq!(leaked, 0, "readdir fail_at={fail_at}: {outcomes:?}");
+        assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+        match &outcomes[1] {
+            Outcome::Raise(r) if r == &atom("out_of_memory") => {}
+            Outcome::Value(CompareTerm::Tuple(ok_items))
+                if ok_items.len() == 2 && ok_items[0] == atom("ok") =>
+            {
+                match &ok_items[1] {
+                    CompareTerm::Tuple(items)
+                        if items.len() == 3
+                            && items[0] == atom("dirent")
+                            && matches!(items[1], CompareTerm::Int(_))
+                            && (items[2] == binary(b".") || items[2] == binary(b"..")) => {}
+                    other => panic!("readdir fail_at={fail_at}: {other:?}"),
+                }
+            }
+            other => panic!("readdir fail_at={fail_at}: {other:?}"),
+        }
+        assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
     }
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
@@ -3021,6 +3396,7 @@ fn ssl_setup_resource_heap_limit_paths() {
 
 #[test]
 fn socket_open_and_accept_malloc_failure_sweeps() {
+    let _fd_lock = fd_lock();
     for fail_at in 1..=8u16 {
         let (outcomes, left, leaked) = run(&[RawCall::new(
             "socket:open/3",
@@ -3034,6 +3410,11 @@ fn socket_open_and_accept_malloc_failure_sweeps() {
         .with_malloc_fail_at(fail_at)]);
         assert!(!left, "open fail_at={fail_at}: {outcomes:?}");
         assert_eq!(leaked, 0, "open fail_at={fail_at}: {outcomes:?}");
+        if fail_at <= 4 {
+            assert_eq!(outcomes[0], Outcome::Raise(atom("out_of_memory")), "open fail_at={fail_at}");
+        } else {
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")), "open fail_at={fail_at}");
+        }
     }
 
     for fail_at in 1..=10u16 {
@@ -3062,6 +3443,18 @@ fn socket_open_and_accept_malloc_failure_sweeps() {
         ]);
         assert!(!left, "accept fail_at={fail_at}: {outcomes:?}");
         assert_eq!(leaked, 0, "accept fail_at={fail_at}: {outcomes:?}");
+        assert_loopback_peername_map(&outcomes[5], port);
+        match &outcomes[6] {
+            Outcome::Raise(r) if r == &atom("out_of_memory") => {
+                assert_eq!(outcomes[7], Outcome::Raise(atom("badarg")));
+            }
+            Outcome::Value(v) if v == &atom("resource") => {
+                assert_eq!(outcomes[7], Outcome::Value(atom("ok")));
+            }
+            other => panic!("accept fail_at={fail_at}: {other:?}"),
+        }
+        assert_eq!(outcomes[8], Outcome::Value(atom("ok")));
+        assert_eq!(outcomes[9], Outcome::Value(atom("ok")));
     }
 }
 
@@ -3138,7 +3531,9 @@ fn socket_send_backpressure_and_valid_setopt_paths() {
             ),
         ]
     };
-    let payload = vec![b'x'; 32768];
+    let payload: Vec<u8> = (0..32768)
+        .map(|i| ((i * 73 + 19) & 0xff) as u8)
+        .collect();
     let port = free_tcp_port();
     let mut calls = setup(port);
     let send_start = calls.len();
@@ -3163,7 +3558,7 @@ fn socket_send_backpressure_and_valid_setopt_paths() {
     for index in [2usize, 3, 7, 8, 9] {
         assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}: {:?}", outcomes[index]);
     }
-    assert!(matches!(outcomes[5], Outcome::Value(_)), "{:?}", outcomes[5]);
+    assert_loopback_peername_map(&outcomes[5], port);
 
     let mut saw_partial = false;
     let mut saw_eagain = false;
@@ -3171,10 +3566,13 @@ fn socket_send_backpressure_and_valid_setopt_paths() {
         match outcome {
             Outcome::Value(CompareTerm::Atom(name)) if name == b"ok" => {}
             Outcome::Value(CompareTerm::Tuple(items))
-                if items.len() == 2
-                    && items[0] == atom("ok")
-                    && matches!(&items[1], CompareTerm::Binary(rest) if !rest.is_empty()) =>
+                if items.len() == 2 && items[0] == atom("ok") =>
             {
+                let CompareTerm::Binary(rest) = &items[1] else {
+                    panic!("unexpected partial send payload: {:?}", items[1]);
+                };
+                assert!(!rest.is_empty() && rest.len() < payload.len());
+                assert_eq!(rest.as_slice(), &payload[payload.len() - rest.len()..]);
                 saw_partial = true;
             }
             Outcome::Value(CompareTerm::Tuple(items))
@@ -3212,12 +3610,21 @@ fn socket_send_backpressure_and_valid_setopt_paths() {
     let (limited_outcomes, left, leaked) = run(&limited_calls);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert!(
-        limited_outcomes[send_start..send_end]
-            .iter()
-            .any(|outcome| *outcome == Outcome::Raise(atom("out_of_memory"))),
-        "expected limited partial send to raise out_of_memory"
-    );
+    assert_loopback_peername_map(&limited_outcomes[5], port);
+    let mut saw_oom = false;
+    for outcome in &limited_outcomes[send_start..send_end] {
+        match outcome {
+            Outcome::Value(CompareTerm::Atom(a)) if a == b"ok" => {}
+            Outcome::Value(CompareTerm::Tuple(items))
+                if items.len() == 2 && items[0] == atom("error") && items[1] == atom("eagain") => {}
+            Outcome::Raise(r) if r == &atom("out_of_memory") => saw_oom = true,
+            other => panic!("unexpected limited send outcome: {other:?}"),
+        }
+    }
+    assert!(saw_oom, "expected limited partial send to raise out_of_memory");
+    for outcome in &limited_outcomes[send_end..] {
+        assert_eq!(*outcome, Outcome::Value(atom("ok")));
+    }
 }
 
 #[test]
@@ -3387,7 +3794,7 @@ fn ssl_setup_error_fake_bio_and_handshake_want_write() {
     // stop after `run` returns, so that descriptor is the only one left.
     assert_eq!(leaked, 1);
     assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
-    assert!(matches!(outcomes[2], Outcome::Value(_)), "{:?}", outcomes[2]);
+    assert_loopback_peername_map(&outcomes[2], port);
     assert_eq!(outcomes[ssl_start], Outcome::Value(atom("resource")));
     assert_eq!(outcomes[ssl_start + 1], Outcome::Value(atom("resource")));
     assert_eq!(outcomes[ssl_start + 2], Outcome::Value(atom("ok")));
@@ -3552,8 +3959,30 @@ fn posix_refc_read_oom_and_atom_boundary_errors() {
             let base = fillers;
             assert_eq!(outcomes[base], Outcome::Value(atom("resource")));
             // Consume the "." and ".." entries before checking EOF.
-            assert!(matches!(outcomes[base + 1], Outcome::Value(_)));
-            assert!(matches!(outcomes[base + 2], Outcome::Value(_)));
+            let mut seen_names = Vec::new();
+            for off in [1usize, 2usize] {
+                match &outcomes[base + off] {
+                    Outcome::Value(CompareTerm::Tuple(ok_items))
+                        if ok_items.len() == 2 && ok_items[0] == atom("ok") =>
+                    {
+                        match &ok_items[1] {
+                            CompareTerm::Tuple(items)
+                                if items.len() == 3 && items[0] == atom("dirent") =>
+                            {
+                                assert!(matches!(items[1], CompareTerm::Int(_)));
+                                let CompareTerm::Binary(name) = &items[2] else {
+                                    panic!("unexpected dirent name: {:?}", items[2]);
+                                };
+                                seen_names.push(name.clone());
+                            }
+                            other => panic!("readdir boundary entry {off}: {other:?}"),
+                        }
+                    }
+                    other => panic!("readdir boundary entry {off}: {other:?}"),
+                }
+            }
+            seen_names.sort();
+            assert_eq!(seen_names, vec![b".".to_vec(), b"..".to_vec()]);
             match &outcomes[base + 3] {
                 Outcome::Raise(reason) if *reason == atom("out_of_memory") => saw_oom = true,
                 Outcome::Value(value) if *value == atom("eof") => saw_eof = true,
@@ -3599,5 +4028,511 @@ fn posix_refc_read_oom_and_atom_boundary_errors() {
     }
     assert!(found_errno_fallback, "expected errno atom fallback boundary");
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
 
+#[ephyra::test(gen = crypto_streaming_extra_cases())]
+fn crypto_streaming_extra_matches_model(case: CryptoStreamingExtraCase) {
+    match case {
+        CryptoStreamingExtraCase::Hash {
+            algo,
+            chunks,
+            bad_update,
+        } => {
+            let mut calls = vec![RawCall::new(
+                "crypto:hash_init/1",
+                0,
+                vec![Arg::Desc(atom(algo))],
+            )];
+            let mut full = Vec::new();
+            for ch in &chunks {
+                full.extend_from_slice(ch);
+                calls.push(RawCall::new(
+                    "crypto:hash_update/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(binary(ch))],
+                ));
+            }
+            if bad_update {
+                calls.push(RawCall::new(
+                    "crypto:hash_update/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(atom("bad"))],
+                ));
+            }
+            calls.push(RawCall::new("crypto:hash_final/1", 0, vec![Arg::Slot(0)]));
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+            for i in 1..=chunks.len() {
+                assert_eq!(outcomes[i], Outcome::Value(atom("resource")));
+            }
+            let mut next = 1 + chunks.len();
+            if bad_update {
+                assert_eq!(outcomes[next], Outcome::Raise(atom("badarg")));
+                next += 1;
+            }
+            let expected = oracle_hash(algo.as_bytes(), &full).unwrap().0;
+            assert_eq!(outcomes[next], Outcome::Value(binary(&expected)));
+        }
+        CryptoStreamingExtraCase::Hmac {
+            algo,
+            key,
+            chunks,
+            trunc_len,
+            bad_update,
+        } => {
+            let mut calls = vec![RawCall::new(
+                "crypto:mac_init/3",
+                0,
+                vec![
+                    Arg::Desc(atom("hmac")),
+                    Arg::Desc(atom(algo)),
+                    Arg::Desc(binary(&key)),
+                ],
+            )];
+            let mut full = Vec::new();
+            for ch in &chunks {
+                full.extend_from_slice(ch);
+                calls.push(RawCall::new(
+                    "crypto:mac_update/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(binary(ch))],
+                ));
+            }
+            if bad_update {
+                calls.push(RawCall::new(
+                    "crypto:mac_update/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(atom("bad"))],
+                ));
+            }
+            if let Some(n) = trunc_len {
+                calls.push(RawCall::new(
+                    "crypto:mac_finalN/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(int(n as i64))],
+                ));
+            } else {
+                calls.push(RawCall::new("crypto:mac_final/1", 0, vec![Arg::Slot(0)]));
+            }
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+            for i in 1..=chunks.len() {
+                assert_eq!(outcomes[i], Outcome::Value(atom("resource")));
+            }
+            let mut next = 1 + chunks.len();
+            if bad_update {
+                assert_crypto_error3(&outcomes[next], "hmac bad update");
+                next += 1;
+            }
+            let full_mac = oracle_hmac(algo.as_bytes(), &key, &full).unwrap();
+            let expected = match trunc_len {
+                Some(n) => &full_mac[..n.min(full_mac.len())],
+                None => &full_mac[..],
+            };
+            assert_eq!(outcomes[next], Outcome::Value(binary(expected)));
+        }
+        CryptoStreamingExtraCase::AesCbc {
+            key,
+            iv,
+            encrypt,
+            padding_none,
+            chunks,
+        } => {
+            let cipher_name = match key.len() {
+                16 => "aes_128_cbc",
+                24 => "aes_192_cbc",
+                _ => "aes_256_cbc",
+            };
+            let opts = if padding_none {
+                list(vec![
+                    tuple(vec![atom("padding"), atom("none")]),
+                    tuple(vec![atom("encrypt"), atom(if encrypt { "true" } else { "false" })]),
+                ])
+            } else {
+                atom(if encrypt { "true" } else { "false" })
+            };
+            let mut calls = vec![RawCall::new(
+                "crypto:crypto_init/4",
+                0,
+                vec![
+                    Arg::Desc(atom(cipher_name)),
+                    Arg::Desc(binary(&key)),
+                    Arg::Desc(binary(&iv)),
+                    Arg::Desc(opts),
+                ],
+            )];
+            let mut full = Vec::new();
+            for ch in &chunks {
+                full.extend_from_slice(ch);
+                calls.push(RawCall::new(
+                    "crypto:crypto_update/2",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(binary(ch))],
+                ));
+            }
+            calls.push(RawCall::new("crypto:crypto_final/1", 0, vec![Arg::Slot(0)]));
+            let (outcomes, left, leaked) = run(&calls);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+            let mut produced = Vec::new();
+            for outcome in &outcomes[1..=chunks.len()] {
+                let Outcome::Value(CompareTerm::Binary(bytes)) = outcome else {
+                    panic!("unexpected crypto_update outcome: {outcome:?}");
+                };
+                produced.extend_from_slice(bytes);
+            }
+            let fin = &outcomes[1 + chunks.len()];
+            if padding_none && full.len() % 16 != 0 {
+                assert_crypto_error3(fin, "aes_cbc padding none partial");
+            } else {
+                let Outcome::Value(CompareTerm::Binary(tail)) = fin else {
+                    panic!("unexpected crypto_final outcome: {fin:?}");
+                };
+                produced.extend_from_slice(tail);
+                let aligned_len = (full.len() / 16) * 16;
+                let expected = if encrypt {
+                    aes_cbc_encrypt_oracle(&key, &iv, &full[..aligned_len])
+                } else {
+                    aes_cbc_decrypt_oracle(&key, &iv, &full[..aligned_len])
+                };
+                assert_eq!(produced, expected);
+            }
+        }
+    }
+}
+
+#[ephyra::test(gen = posix_tty_cases())]
+fn posix_tty_matches_libc(case: PosixTtyCase) {
+    let _fd_lock = fd_lock();
+    let pty = Pty::new();
+    let mut entries = Vec::new();
+    if let Some(r) = case.raw {
+        entries.push(("raw", atom(if r { "true" } else { "false" })));
+    }
+    if let Some(d) = case.data_bits {
+        entries.push(("data_bits", int(d)));
+    }
+    if let Some(s) = case.stop_bits {
+        entries.push(("stop_bits", int(s)));
+    }
+    if let Some(p) = case.parity {
+        entries.push(("parity", atom(p)));
+    }
+    if let Some(f) = case.flow_control {
+        entries.push(("flow_control", atom(f)));
+    }
+    if let Some(sp) = case.ispeed {
+        entries.push(("ispeed", int(sp)));
+    }
+    if let Some(sp) = case.ospeed {
+        entries.push(("ospeed", int(sp)));
+    }
+    let valid_when = case.when != "bad";
+    let valid_data = case.data_bits.map_or(true, |d| (5..=8).contains(&d));
+    let valid_stop = case.stop_bits.map_or(true, |s| s == 1 || s == 2);
+    let valid_parity = case.parity.map_or(true, |p| p != "bad");
+    let valid_flow = case.flow_control.map_or(true, |f| f != "bad");
+    let valid_ispeed = case.ispeed.map_or(true, |s| s >= 0);
+    let valid_ospeed = case.ospeed.map_or(true, |s| s >= 0);
+    let should_ok = valid_when
+        && valid_data
+        && valid_stop
+        && valid_parity
+        && valid_flow
+        && valid_ispeed
+        && valid_ospeed;
+    let calls = vec![
+        open_call(&pty),
+        RawCall::new(
+            "atomvm:posix_tcsetattr/3",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom(case.when)), Arg::Desc(map(entries))],
+        ),
+        RawCall::new("atomvm:posix_tcgetattr/1", 0, vec![Arg::Slot(0)]),
+        RawCall::new(
+            "atomvm:posix_tcflush/2",
+            0,
+            vec![Arg::Slot(0), Arg::Desc(atom(case.flush))],
+        ),
+        RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+    ];
+    let (outcomes, left, leaked) = run(&calls);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+    if should_ok {
+        assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+    } else {
+        assert_eq!(outcomes[1], Outcome::Raise(atom("badarg")));
+    }
+    let mut libc_tio: libc::termios = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::tcgetattr(pty.slave, &mut libc_tio) }, 0);
+    match &outcomes[2] {
+        Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok") => {
+            assert_term_matches_termios(&items[1], &libc_tio);
+        }
+        other => panic!("unexpected tcgetattr outcome {other:?}"),
+    }
+    if case.flush == "bad" {
+        assert_eq!(outcomes[3], Outcome::Raise(atom("badarg")));
+    } else {
+        assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+    }
+    assert_eq!(outcomes[4], Outcome::Value(atom("ok")));
+}
+
+#[ephyra::test(gen = posix_extra_op_cases())]
+fn posix_extra_ops_match_model(case: PosixExtraOpCase) {
+    let _fd_lock = fd_lock();
+    warmup_clock_settime_fd();
+    match case {
+        PosixExtraOpCase::Kill { pid_kind, sig } => {
+            let my_pid = std::process::id() as i64;
+            let (pid_term, bad_pid) = match pid_kind {
+                0 => (int(my_pid), false),
+                1 => (int(999_999_999), false),
+                2 => (int(1 << 40), true),
+                _ => (atom("bad"), true),
+            };
+            let bad_sig = sig < 0 || sig > i32::MAX as i64;
+            let (outcomes, left, leaked) = run(&[RawCall::new(
+                "atomvm:posix_kill/2",
+                0,
+                vec![Arg::Desc(pid_term), Arg::Desc(int(sig))],
+            )]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            if bad_pid || bad_sig {
+                expect_raise(&outcomes[0], "badarg");
+            } else if pid_kind == 0 {
+                assert_eq!(outcomes[0], Outcome::Value(atom("ok")));
+            } else {
+                assert_eq!(outcomes[0], Outcome::Value(error(atom("esrch"))));
+            }
+        }
+        PosixExtraOpCase::ClockSettime { clock_valid, nsec } => {
+            let clock = if clock_valid { "realtime" } else { "monotonic" };
+            let (outcomes, left, leaked) = run(&[RawCall::new(
+                "atomvm:posix_clock_settime/2",
+                0,
+                vec![
+                    Arg::Desc(atom(clock)),
+                    Arg::Desc(tuple(vec![int(0), int(nsec)])),
+                ],
+            )]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            if !clock_valid {
+                expect_raise(&outcomes[0], "badarg");
+            } else {
+                match &outcomes[0] {
+                    Outcome::Value(CompareTerm::Tuple(items))
+                        if items.len() == 2
+                            && items[0] == atom("error")
+                            && (items[1] == atom("einval") || items[1] == atom("eperm")) => {}
+                    other => panic!("clock_settime: {other:?}"),
+                }
+            }
+        }
+        PosixExtraOpCase::SubprocessMissing { path } => {
+            let (outcomes, left, leaked) = run(&[RawCall::new(
+                "atomvm:subprocess/4",
+                0,
+                vec![
+                    Arg::Desc(binary(&path)),
+                    Arg::Desc(list(vec![binary(&path)])),
+                    Arg::Desc(atom("undefined")),
+                    Arg::Desc(atom("undefined")),
+                ],
+            )]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[0], Outcome::Value(error(atom("enoent"))));
+        }
+        PosixExtraOpCase::OpenMissing { fail_at } => {
+            let (outcomes, left, leaked) = run(&[RawCall::new(
+                "atomvm:posix_open/2",
+                0,
+                vec![
+                    Arg::Desc(binary(b"/no/such/ephyra-missing")),
+                    Arg::Desc(list(vec![atom("o_rdonly")])),
+                ],
+            )
+            .with_malloc_fail_at(fail_at)]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            match &outcomes[0] {
+                Outcome::Value(CompareTerm::Tuple(items))
+                    if items.len() == 2 && items[0] == atom("error") && items[1] == atom("enoent") => {}
+                Outcome::Raise(r) if fail_at > 0 && (r == &atom("badarg") || r == &atom("out_of_memory")) => {}
+                other => panic!("open missing fail_at={fail_at}: {other:?}"),
+            }
+        }
+        PosixExtraOpCase::ReadEof { is_pread, fail_at } => {
+            let (name, args) = if is_pread {
+                ("atomvm:posix_pread/3", vec![Arg::Slot(0), Arg::Desc(int(1)), Arg::Desc(int(0))])
+            } else {
+                ("atomvm:posix_read/2", vec![Arg::Slot(0), Arg::Desc(int(1))])
+            };
+            let (outcomes, left, leaked) = run(&[
+                RawCall::new(
+                    "atomvm:posix_open/2",
+                    0,
+                    vec![
+                        Arg::Desc(binary(b"/dev/null")),
+                        Arg::Desc(list(vec![atom("o_rdonly")])),
+                    ],
+                ),
+                RawCall::new(name, 0, args).with_malloc_fail_at(fail_at),
+                RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+            match &outcomes[1] {
+                Outcome::Value(v) if v == &atom("eof") => {}
+                Outcome::Raise(r) if fail_at > 0 && r == &atom("out_of_memory") => {}
+                other => panic!("read eof fail_at={fail_at}: {other:?}"),
+            }
+            assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+        }
+        PosixExtraOpCase::ReaddirEmpty { fail_at } => {
+            let temp_dir = std::env::temp_dir().join(format!(
+                "ephyra-posix-op-readdir-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            let dir_path = temp_dir.to_str().unwrap().as_bytes().to_vec();
+            let (outcomes, left, leaked) = run(&[
+                RawCall::new("atomvm:posix_opendir/1", 0, vec![Arg::Desc(binary(&dir_path))]),
+                RawCall::new("atomvm:posix_readdir/1", 0, vec![Arg::Slot(0)]),
+                RawCall::new("atomvm:posix_readdir/1", 0, vec![Arg::Slot(0)]),
+                RawCall::new("atomvm:posix_readdir/1", 0, vec![Arg::Slot(0)])
+                    .with_malloc_fail_at(fail_at),
+                RawCall::new("atomvm:posix_closedir/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
+            match &outcomes[3] {
+                Outcome::Value(v) if v == &atom("eof") => {}
+                Outcome::Raise(r) if fail_at > 0 && r == &atom("out_of_memory") => {}
+                other => panic!("readdir eof fail_at={fail_at}: {other:?}"),
+            }
+            assert_eq!(outcomes[4], Outcome::Value(atom("ok")));
+        }
+    }
+}
+
+#[ephyra::test(gen = socket_edge_op_cases())]
+fn socket_edge_ops_match_model(case: SocketEdgeOpCase) {
+    let _fd_lock = fd_lock();
+    match case {
+        SocketEdgeOpCase::OpenPair { tcp, fail_at } => {
+            let (kind, proto) = if tcp { ("stream", "tcp") } else { ("dgram", "udp") };
+            let (outcomes, left, leaked) = run(&[
+                RawCall::new(
+                    "socket:open/3",
+                    0,
+                    vec![Arg::Desc(atom("inet")), Arg::Desc(atom(kind)), Arg::Desc(atom(proto))],
+                )
+                .with_malloc_fail_at(fail_at),
+                RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            match &outcomes[0] {
+                Outcome::Value(v) if v == &atom("resource") => {
+                    assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
+                }
+                Outcome::Raise(r) if fail_at > 0 && r == &atom("out_of_memory") => {
+                    assert_eq!(outcomes[1], Outcome::Raise(atom("badarg")));
+                }
+                other => panic!("socket open fail_at={fail_at}: {other:?}"),
+            }
+        }
+        SocketEdgeOpCase::UdpRecvOom {
+            from,
+            payload,
+            fail_at,
+        } => {
+            let port = free_udp_port();
+            let target = if from { "socket:nif_recvfrom/2" } else { "socket:nif_recv/2" };
+            let (outcomes, left, leaked) = run(&[
+                RawCall::new(
+                    "socket:open/3",
+                    0,
+                    vec![Arg::Desc(atom("inet")), Arg::Desc(atom("dgram")), Arg::Desc(atom("udp"))],
+                ),
+                RawCall::new(
+                    "socket:open/3",
+                    1,
+                    vec![Arg::Desc(atom("inet")), Arg::Desc(atom("dgram")), Arg::Desc(atom("udp"))],
+                ),
+                RawCall::new("socket:bind/2", 1, vec![Arg::Slot(1), Arg::Desc(inet_loopback(port))]),
+                RawCall::new(
+                    "socket:nif_sendto/3",
+                    0,
+                    vec![Arg::Slot(0), Arg::Desc(binary(&payload)), Arg::Desc(inet_loopback(port))],
+                ),
+                RawCall::new(target, 1, vec![Arg::Slot(1), Arg::Desc(int(payload.len().max(1) as i64))])
+                    .with_flags(4)
+                    .with_malloc_fail_at(fail_at),
+                RawCall::new("socket:close/1", 1, vec![Arg::Slot(1)]),
+                RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+            assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
+            match &outcomes[4] {
+                Outcome::Raise(r) if fail_at > 0 && r == &atom("out_of_memory") => {}
+                Outcome::Value(v) if !from => {
+                    assert_eq!(*v, tuple(vec![atom("ok"), binary(&payload)]));
+                }
+                Outcome::Value(CompareTerm::Tuple(items))
+                    if from && items.len() == 2 && items[0] == atom("ok") =>
+                {
+                    match &items[1] {
+                        CompareTerm::Tuple(pair) if pair.len() == 2 => {
+                            assert_eq!(pair[1], binary(&payload));
+                        }
+                        other => panic!("recvfrom payload: {other:?}"),
+                    }
+                }
+                other => panic!("udp recv fail_at={fail_at}: {other:?}"),
+            }
+        }
+        SocketEdgeOpCase::SelectOom { write, fail_at } => {
+            let port = free_udp_port();
+            let target = if write { "socket:nif_select_write/2" } else { "socket:nif_select_read/2" };
+            let (outcomes, left, leaked) = run(&[
+                RawCall::new(
+                    "socket:open/3",
+                    0,
+                    vec![Arg::Desc(atom("inet")), Arg::Desc(atom("dgram")), Arg::Desc(atom("udp"))],
+                ),
+                RawCall::new("socket:bind/2", 0, vec![Arg::Slot(0), Arg::Desc(inet_loopback(port))]),
+                RawCall::new(target, 0, vec![Arg::Slot(0), Arg::Desc(atom("undefined"))])
+                    .with_malloc_fail_at(fail_at),
+                RawCall::new("socket:close/1", 0, vec![Arg::Slot(0)]),
+            ]);
+            assert!(!left);
+            assert_eq!(leaked, 0);
+            match &outcomes[2] {
+                Outcome::Value(v) if v == &atom("ok") => {}
+                Outcome::Raise(r)
+                    if fail_at > 0 && (r == &atom("out_of_memory") || r == &atom("noproc")) => {}
+                other => panic!("select fail_at={fail_at}: {other:?}"),
+            }
+        }
+        SocketEdgeOpCase::ClosedConnect => assert_closed_connect(),
+    }
 }

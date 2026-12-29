@@ -349,3 +349,428 @@ pub fn posix_cases() -> impl Gen<Value = PosixCase> {
     })
     .with_shrink(shrink_posix_case)
 }
+
+// ---------------------------------------------------------------------------
+// Additional generators for posix_extra.rs
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CryptoStreamingExtraCase {
+    Hash {
+        algo: &'static str,
+        chunks: Vec<Vec<u8>>,
+        bad_update: bool,
+    },
+    Hmac {
+        algo: &'static str,
+        key: Vec<u8>,
+        chunks: Vec<Vec<u8>>,
+        trunc_len: Option<usize>,
+        bad_update: bool,
+    },
+    AesCbc {
+        key: Vec<u8>,
+        iv: Vec<u8>,
+        encrypt: bool,
+        padding_none: bool,
+        chunks: Vec<Vec<u8>>,
+    },
+}
+
+pub fn crypto_streaming_extra_support(case: &CryptoStreamingExtraCase) -> bool {
+    match case {
+        CryptoStreamingExtraCase::Hash { chunks, .. } => {
+            chunks.len() <= 6 && chunks.iter().all(|c| c.len() <= 128)
+        }
+        CryptoStreamingExtraCase::Hmac { key, chunks, .. } => {
+            key.len() <= 128 && chunks.len() <= 6 && chunks.iter().all(|c| c.len() <= 128)
+        }
+        CryptoStreamingExtraCase::AesCbc {
+            key, iv, chunks, ..
+        } => {
+            matches!(key.len(), 16 | 24 | 32)
+                && iv.len() == 16
+                && chunks.len() <= 4
+                && chunks.iter().all(|c| c.len() <= 64)
+        }
+    }
+}
+
+pub fn crypto_streaming_extra_metrics(
+    case: &CryptoStreamingExtraCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    let kind = match case {
+        CryptoStreamingExtraCase::Hash { .. } => 1.0,
+        CryptoStreamingExtraCase::Hmac { .. } => 2.0,
+        CryptoStreamingExtraCase::AesCbc { .. } => 3.0,
+    };
+    vec![("kind", kind)]
+}
+
+#[ephyra::shrinker]
+fn shrink_crypto_streaming_extra(case: &CryptoStreamingExtraCase) -> Vec<CryptoStreamingExtraCase> {
+    let mut out = Vec::new();
+    match case {
+        CryptoStreamingExtraCase::Hash {
+            algo,
+            chunks,
+            bad_update,
+        } => {
+            if chunks.len() > 1 {
+                out.push(CryptoStreamingExtraCase::Hash {
+                    algo,
+                    chunks: chunks[..1].to_vec(),
+                    bad_update: *bad_update,
+                });
+            }
+        }
+        CryptoStreamingExtraCase::Hmac {
+            algo,
+            key,
+            chunks,
+            trunc_len,
+            bad_update,
+        } => {
+            if chunks.len() > 1 {
+                out.push(CryptoStreamingExtraCase::Hmac {
+                    algo,
+                    key: key.clone(),
+                    chunks: chunks[..1].to_vec(),
+                    trunc_len: *trunc_len,
+                    bad_update: *bad_update,
+                });
+            }
+        }
+        CryptoStreamingExtraCase::AesCbc {
+            key,
+            iv,
+            encrypt,
+            padding_none,
+            chunks,
+        } => {
+            if chunks.len() > 1 {
+                out.push(CryptoStreamingExtraCase::AesCbc {
+                    key: key.clone(),
+                    iv: iv.clone(),
+                    encrypt: *encrypt,
+                    padding_none: *padding_none,
+                    chunks: chunks[..1].to_vec(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn gen_bytes_patterned(g: &mut Source, min_len: usize, max_len: usize) -> Vec<u8> {
+    let len = g.int(min_len..=max_len);
+    let seed = g.int(0u8..=255);
+    (0..len)
+        .map(|i| seed.wrapping_add((i * 41 + 13) as u8))
+        .collect()
+}
+
+#[ephyra::generator(crypto_streaming_extra_support, metrics = crypto_streaming_extra_metrics)]
+pub fn crypto_streaming_extra_cases() -> impl Gen<Value = CryptoStreamingExtraCase> {
+    (|g: &mut Source| match g.index(3) {
+        0 => {
+            let algo = *g.pick(&["md5", "sha", "sha256", "sha384", "sha512"]);
+            let count = g.int(0usize..=4);
+            let chunks = (0..count).map(|_| gen_bytes_patterned(g, 0, 48)).collect();
+            CryptoStreamingExtraCase::Hash {
+                algo,
+                chunks,
+                bad_update: g.bool_with(0.15),
+            }
+        }
+        1 => {
+            let algo = *g.pick(&["md5", "sha", "sha256", "sha384", "sha512"]);
+            let key = gen_bytes_patterned(g, 1, 48);
+            let count = g.int(0usize..=4);
+            let chunks = (0..count).map(|_| gen_bytes_patterned(g, 0, 48)).collect();
+            let trunc_len = if g.bool_with(0.5) {
+                Some(g.int(1usize..=20))
+            } else {
+                None
+            };
+            CryptoStreamingExtraCase::Hmac {
+                algo,
+                key,
+                chunks,
+                trunc_len,
+                bad_update: g.bool_with(0.15),
+            }
+        }
+        _ => {
+            let key_len = *g.pick(&[16usize, 24, 32]);
+            let key = gen_bytes_patterned(g, key_len, key_len);
+            let iv = gen_bytes_patterned(g, 16, 16);
+            let padding_none = g.bool_with(0.5);
+            let count = g.int(1usize..=3);
+            let chunks = (0..count)
+                .map(|_| {
+                    let len = if padding_none && g.bool_with(0.7) {
+                        *g.pick(&[0usize, 16, 32])
+                    } else {
+                        g.int(0usize..=35)
+                    };
+                    let seed = g.int(0u8..=255);
+                    (0..len)
+                        .map(|i| seed.wrapping_add((i * 17 + 5) as u8))
+                        .collect()
+                })
+                .collect();
+            CryptoStreamingExtraCase::AesCbc {
+                key,
+                iv,
+                encrypt: g.bool_with(0.5),
+                padding_none,
+                chunks,
+            }
+        }
+    })
+    .with_shrink(shrink_crypto_streaming_extra)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PosixTtyCase {
+    pub when: &'static str,
+    pub raw: Option<bool>,
+    pub data_bits: Option<i64>,
+    pub stop_bits: Option<i64>,
+    pub parity: Option<&'static str>,
+    pub flow_control: Option<&'static str>,
+    pub ispeed: Option<i64>,
+    pub ospeed: Option<i64>,
+    pub flush: &'static str,
+}
+
+pub fn posix_tty_support(case: &PosixTtyCase) -> bool {
+    matches!(case.when, "tcsanow" | "tcsadrain" | "tcsaflush" | "bad")
+        && matches!(case.flush, "tciflush" | "tcoflush" | "tcioflush" | "bad")
+}
+
+pub fn posix_tty_metrics(case: &PosixTtyCase, _size: usize) -> Vec<(&'static str, f64)> {
+    let fields = u8::from(case.raw.is_some())
+        + u8::from(case.data_bits.is_some())
+        + u8::from(case.stop_bits.is_some())
+        + u8::from(case.parity.is_some())
+        + u8::from(case.flow_control.is_some())
+        + u8::from(case.ispeed.is_some())
+        + u8::from(case.ospeed.is_some());
+    vec![("fields", fields as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_posix_tty(case: &PosixTtyCase) -> Vec<PosixTtyCase> {
+    let mut out = Vec::new();
+    if case.raw.is_some() {
+        out.push(PosixTtyCase { raw: None, ..*case });
+    }
+    if case.data_bits.is_some() {
+        out.push(PosixTtyCase {
+            data_bits: None,
+            ..*case
+        });
+    }
+    if case.ispeed.is_some() {
+        out.push(PosixTtyCase {
+            ispeed: None,
+            ..*case
+        });
+    }
+    out
+}
+
+#[ephyra::generator(posix_tty_support, metrics = posix_tty_metrics)]
+pub fn posix_tty_cases() -> impl Gen<Value = PosixTtyCase> {
+    (|g: &mut Source| {
+        let bauds = [
+            0i64, 50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400,
+            57600, 115200, 230400, -1,
+        ];
+        PosixTtyCase {
+            when: *g.pick(&["tcsanow", "tcsadrain", "tcsaflush", "bad"]),
+            raw: g.bool_with(0.3).then(|| g.bool_with(0.5)),
+            data_bits: g.bool_with(0.4).then(|| *g.pick(&[5i64, 6, 7, 8, 9])),
+            stop_bits: g.bool_with(0.4).then(|| *g.pick(&[1i64, 2, 3])),
+            parity: g
+                .bool_with(0.4)
+                .then(|| *g.pick(&["none", "even", "odd", "bad"])),
+            flow_control: g
+                .bool_with(0.3)
+                .then(|| *g.pick(&["none", "hardware", "software", "bad"])),
+            ispeed: g.bool_with(0.4).then(|| *g.pick(&bauds)),
+            ospeed: g.bool_with(0.4).then(|| *g.pick(&bauds)),
+            flush: *g.pick(&["tciflush", "tcoflush", "tcioflush", "bad"]),
+        }
+    })
+    .with_shrink(shrink_posix_tty)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PosixExtraOpCase {
+    Kill { pid_kind: u8, sig: i64 },
+    ClockSettime { clock_valid: bool, nsec: i64 },
+    SubprocessMissing { path: Vec<u8> },
+    OpenMissing { fail_at: u16 },
+    ReadEof { is_pread: bool, fail_at: u16 },
+    ReaddirEmpty { fail_at: u16 },
+}
+
+pub fn posix_extra_op_support(case: &PosixExtraOpCase) -> bool {
+    match case {
+        PosixExtraOpCase::Kill { pid_kind, .. } => *pid_kind <= 3,
+        PosixExtraOpCase::SubprocessMissing { path } => !path.is_empty() && path.len() <= 64,
+        PosixExtraOpCase::OpenMissing { fail_at }
+        | PosixExtraOpCase::ReadEof { fail_at, .. }
+        | PosixExtraOpCase::ReaddirEmpty { fail_at } => *fail_at <= 12,
+        PosixExtraOpCase::ClockSettime { .. } => true,
+    }
+}
+
+pub fn posix_extra_op_metrics(case: &PosixExtraOpCase, _size: usize) -> Vec<(&'static str, f64)> {
+    let kind = match case {
+        PosixExtraOpCase::Kill { .. } => 1.0,
+        PosixExtraOpCase::ClockSettime { .. } => 2.0,
+        PosixExtraOpCase::SubprocessMissing { .. } => 3.0,
+        PosixExtraOpCase::OpenMissing { .. } => 4.0,
+        PosixExtraOpCase::ReadEof { .. } => 5.0,
+        PosixExtraOpCase::ReaddirEmpty { .. } => 6.0,
+    };
+    vec![("kind", kind)]
+}
+
+#[ephyra::shrinker]
+fn shrink_posix_extra_op(case: &PosixExtraOpCase) -> Vec<PosixExtraOpCase> {
+    let mut out = Vec::new();
+    match case {
+        PosixExtraOpCase::OpenMissing { fail_at } if *fail_at > 0 => {
+            out.push(PosixExtraOpCase::OpenMissing {
+                fail_at: fail_at - 1,
+            });
+        }
+        PosixExtraOpCase::ReadEof { is_pread, fail_at } if *fail_at > 0 => {
+            out.push(PosixExtraOpCase::ReadEof {
+                is_pread: *is_pread,
+                fail_at: fail_at - 1,
+            });
+        }
+        PosixExtraOpCase::ReaddirEmpty { fail_at } if *fail_at > 0 => {
+            out.push(PosixExtraOpCase::ReaddirEmpty {
+                fail_at: fail_at - 1,
+            });
+        }
+        _ => {}
+    }
+    out
+}
+
+#[ephyra::generator(posix_extra_op_support, metrics = posix_extra_op_metrics)]
+pub fn posix_extra_op_cases() -> impl Gen<Value = PosixExtraOpCase> {
+    (|g: &mut Source| match g.index(6) {
+        0 => PosixExtraOpCase::Kill {
+            pid_kind: g.int(0u8..=3),
+            sig: *g.pick(&[-1i64, 0, 1 << 40]),
+        },
+        1 => PosixExtraOpCase::ClockSettime {
+            clock_valid: g.bool_with(0.7),
+            nsec: *g.pick(&[-1i64, 1_000_000_000, 2_000_000_000]),
+        },
+        2 => PosixExtraOpCase::SubprocessMissing {
+            path: b"/no/such/ephyra-bin".to_vec(),
+        },
+        3 => PosixExtraOpCase::OpenMissing {
+            fail_at: g.int(0u16..=8),
+        },
+        4 => PosixExtraOpCase::ReadEof {
+            is_pread: g.bool_with(0.5),
+            fail_at: g.int(0u16..=8),
+        },
+        _ => PosixExtraOpCase::ReaddirEmpty {
+            fail_at: g.int(0u16..=8),
+        },
+    })
+    .with_shrink(shrink_posix_extra_op)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketEdgeOpCase {
+    OpenPair {
+        tcp: bool,
+        fail_at: u16,
+    },
+    UdpRecvOom {
+        from: bool,
+        payload: Vec<u8>,
+        fail_at: u16,
+    },
+    SelectOom {
+        write: bool,
+        fail_at: u16,
+    },
+    ClosedConnect,
+}
+
+pub fn socket_edge_op_support(case: &SocketEdgeOpCase) -> bool {
+    match case {
+        SocketEdgeOpCase::OpenPair { fail_at, .. }
+        | SocketEdgeOpCase::SelectOom { fail_at, .. } => *fail_at <= 12,
+        SocketEdgeOpCase::UdpRecvOom {
+            payload, fail_at, ..
+        } => payload.len() <= 64 && *fail_at <= 12,
+        SocketEdgeOpCase::ClosedConnect => true,
+    }
+}
+
+pub fn socket_edge_op_metrics(case: &SocketEdgeOpCase, _size: usize) -> Vec<(&'static str, f64)> {
+    let kind = match case {
+        SocketEdgeOpCase::OpenPair { .. } => 1.0,
+        SocketEdgeOpCase::UdpRecvOom { .. } => 2.0,
+        SocketEdgeOpCase::SelectOom { .. } => 3.0,
+        SocketEdgeOpCase::ClosedConnect => 4.0,
+    };
+    vec![("kind", kind)]
+}
+
+#[ephyra::shrinker]
+fn shrink_socket_edge_op(case: &SocketEdgeOpCase) -> Vec<SocketEdgeOpCase> {
+    let mut out = Vec::new();
+    match case {
+        SocketEdgeOpCase::UdpRecvOom {
+            from,
+            payload,
+            fail_at,
+        } if payload.len() > 1 => {
+            out.push(SocketEdgeOpCase::UdpRecvOom {
+                from: *from,
+                payload: payload[..1].to_vec(),
+                fail_at: *fail_at,
+            });
+        }
+        _ => {}
+    }
+    out
+}
+
+#[ephyra::generator(socket_edge_op_support, metrics = socket_edge_op_metrics)]
+pub fn socket_edge_op_cases() -> impl Gen<Value = SocketEdgeOpCase> {
+    (|g: &mut Source| match g.index(4) {
+        0 => SocketEdgeOpCase::OpenPair {
+            tcp: g.bool_with(0.5),
+            fail_at: g.int(0u16..=8),
+        },
+        1 => SocketEdgeOpCase::UdpRecvOom {
+            from: g.bool_with(0.5),
+            payload: gen_bytes_patterned(g, 1, 16),
+            fail_at: g.int(0u16..=6),
+        },
+        2 => SocketEdgeOpCase::SelectOom {
+            write: g.bool_with(0.5),
+            fail_at: g.int(0u16..=6),
+        },
+        _ => SocketEdgeOpCase::ClosedConnect,
+    })
+    .with_shrink(shrink_socket_edge_op)
+}
