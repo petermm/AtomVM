@@ -476,6 +476,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `crypto:crypto_one_time_aead/6,7` accepting 6-arity decryption, zero or oversized tag lengths, and zero-length buffer allocations
 - Fixed `crypto:crypto_update/2` failing on empty inputs or under-allocating the output buffer when decrypting CBC-PKCS7 streams, and fixed `crypto:crypto_final/1` calling `psa_cipher_abort` after releasing the cipher state mutex
 - Fixed `erlang:term_to_binary/1` encoding the wrong arity for funs belonging to an unloaded module when they have free variables
+- Fixed `code:load_binary/3` reading out of bounds when loading malformed `avmN` native code chunks
 
 ## [0.7.0-beta.0] - 2026-09-28
 

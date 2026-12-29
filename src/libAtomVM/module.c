@@ -1619,13 +1619,34 @@ enum ModuleLoadResult module_load_from_iff_binary(
     mod->binary_size = size;
 #ifndef AVM_NO_JIT
     if (offsets[AVMN]) {
-        NativeCodeChunk *native_code = (NativeCodeChunk *) (beam_file + offsets[AVMN]);
-        // Check compatibility
-        if (ENDIAN_SWAP_16(native_code->version) != JIT_FORMAT_VERSION) {
-            fprintf(stderr, "Unknown native code chunk version (%d)\n", ENDIAN_SWAP_16(native_code->version));
+        // NativeCodeChunk payload layout (size = sizes[AVMN]):
+        // 4-byte info_size, 4-byte labels, 2-byte version,
+        // 2-byte architectures_count, followed by architectures_count *
+        // sizeof(NativeCodeArch) entries, then code bytes.
+        const size_t avmn_chunk_size = sizes[AVMN];
+        const size_t avmn_header_fixed = sizeof(uint32_t) + sizeof(uint32_t)
+            + sizeof(uint16_t) + sizeof(uint16_t);
+        if (avmn_chunk_size < avmn_header_fixed) {
+            fprintf(stderr, "Truncated native code chunk (size=%zu)\n", avmn_chunk_size);
         } else {
-            bool arch_found = false;
-            for (int arch_index = 0; arch_index < ENDIAN_SWAP_16(native_code->architectures_count); arch_index++) {
+            NativeCodeChunk *native_code = (NativeCodeChunk *) (beam_file + offsets[AVMN]);
+            uint32_t chunk_size_field = ENDIAN_SWAP_32(native_code->size);
+            uint32_t info_size = ENDIAN_SWAP_32(native_code->info_size);
+            uint16_t version = ENDIAN_SWAP_16(native_code->version);
+            uint16_t architectures_count = ENDIAN_SWAP_16(native_code->architectures_count);
+            size_t min_info_size = sizeof(uint32_t) + sizeof(uint16_t) + sizeof(uint16_t)
+                + (size_t) architectures_count * sizeof(native_code->architectures[0]);
+
+            // Check compatibility and bounds
+            if (chunk_size_field > avmn_chunk_size
+                || chunk_size_field < sizeof(native_code->info_size)
+                || info_size > chunk_size_field - sizeof(native_code->info_size)
+                || info_size < min_info_size) {
+                fprintf(stderr, "Invalid native code chunk bounds\n");
+            } else if (version != JIT_FORMAT_VERSION) {
+                fprintf(stderr, "Unknown native code chunk version (%d)\n", version);
+            } else {
+                size_t code_section_size = chunk_size_field - sizeof(native_code->info_size) - info_size;
                 uint16_t runtime_variant = JIT_VARIANT_PIC;
 #ifdef AVM_USE_SINGLE_PRECISION
                 runtime_variant |= JIT_VARIANT_FLOAT32;
@@ -1633,34 +1654,39 @@ enum ModuleLoadResult module_load_from_iff_binary(
 #ifdef AVM_JIT_THUMB2
                 runtime_variant |= JIT_VARIANT_THUMB2;
 #endif
-                if (ENDIAN_SWAP_16(native_code->architectures[arch_index].architecture) == JIT_ARCH_TARGET && ENDIAN_SWAP_16(native_code->architectures[arch_index].variant) == runtime_variant) {
-                    arch_found = true;
-                    size_t arch_offset = ENDIAN_SWAP_32(native_code->architectures[arch_index].offset);
-                    size_t arch_code_size;
-                    if (arch_index + 1 < ENDIAN_SWAP_16(native_code->architectures_count)) {
-                        arch_code_size = ENDIAN_SWAP_32(native_code->architectures[arch_index + 1].offset) - arch_offset;
-                    } else {
-                        size_t code_section_size = ENDIAN_SWAP_32(native_code->size) - sizeof(native_code->info_size) - ENDIAN_SWAP_32(native_code->info_size);
-                        arch_code_size = code_section_size - arch_offset;
-                    }
-                    size_t header_offset = ENDIAN_SWAP_32(native_code->info_size) + arch_offset + sizeof(native_code->info_size);
-                    const uint8_t *arch_code = (const uint8_t *) &native_code->info_size + header_offset;
-                    ModuleNativeEntryPoint module_entry_point = sys_map_native_code(arch_code, arch_code_size);
-                    module_set_native_code(mod, ENDIAN_SWAP_32(native_code->labels), module_entry_point);
+                bool arch_found = false;
+                for (uint16_t arch_index = 0; arch_index < architectures_count; arch_index++) {
+                    if (ENDIAN_SWAP_16(native_code->architectures[arch_index].architecture) == JIT_ARCH_TARGET
+                        && ENDIAN_SWAP_16(native_code->architectures[arch_index].variant) == runtime_variant) {
+                        arch_found = true;
+                        size_t arch_offset = ENDIAN_SWAP_32(native_code->architectures[arch_index].offset);
+                        size_t end_offset = (arch_index + 1 < architectures_count)
+                            ? ENDIAN_SWAP_32(native_code->architectures[arch_index + 1].offset)
+                            : code_section_size;
+                        if (arch_offset > code_section_size || end_offset < arch_offset || end_offset > code_section_size) {
+                            fprintf(stderr, "Invalid native code architecture offset\n");
+                            break;
+                        }
+                        size_t arch_code_size = end_offset - arch_offset;
+                        size_t header_offset = info_size + arch_offset + sizeof(native_code->info_size);
+                        const uint8_t *arch_code = (const uint8_t *) &native_code->info_size + header_offset;
+                        ModuleNativeEntryPoint module_entry_point = sys_map_native_code(arch_code, arch_code_size);
+                        if (IS_NULL_PTR(module_entry_point)) {
+                            fprintf(stderr, "Native code chunk found but it could not be mapped for execution\n");
+                            break;
+                        }
+                        module_set_native_code(mod, ENDIAN_SWAP_32(native_code->labels), module_entry_point);
 
 #ifndef AVM_NO_JIT_DWARF
-                    // Register debug info with debugger (will check for embedded ELF)
-                    const void *chunk_start = (const uint8_t *) &native_code->info_size;
-                    size_t chunk_size = ENDIAN_SWAP_32(native_code->size);
-                    jit_debug_register_code(mod, chunk_start, chunk_size, module_entry_point);
+                        // Register debug info with debugger (will check for embedded ELF)
+                        const void *chunk_start = (const uint8_t *) &native_code->info_size;
+                        size_t chunk_size = chunk_size_field;
+                        jit_debug_register_code(mod, chunk_start, chunk_size, module_entry_point);
 #endif
-                    break;
+                        break;
+                    }
                 }
-            }
-            if (mod->native_code == NULL) {
-                if (arch_found) {
-                    fprintf(stderr, "Native code chunk found but it could not be mapped for execution\n");
-                } else {
+                if (!arch_found) {
                     fprintf(stderr, "Native code chunk found but no compatible architecture or variant found\n");
                 }
             }
@@ -1802,6 +1828,7 @@ enum ModuleLoadResult module_load_from_iff_binary(
                 mod->line_refs_offsets = malloc(num_offsets * sizeof(unsigned int));
                 if (IS_NULL_PTR(mod->line_refs_offsets)) {
                     fprintf(stderr, "Warning: Unable to allocate space for line refs offset, module has %zu offsets.  Line information in stacktraces may be missing\n", num_offsets);
+                    mod->line_refs_table = NULL;
                 } else {
                     size_t index = 0;
                     item = line_refs.next;

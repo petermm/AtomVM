@@ -40,6 +40,7 @@ start() ->
             _ -> test_malformed_code(Bin)
         end,
     ok = test_malformed_literals(Bin),
+    ok = test_malformed_native_code(Bin),
     {error, _} = code:ensure_loaded(export_test_module),
     % LocT is optional: beam_lib:strip/1 removes it
     {module, export_test_module} = code:load_binary(
@@ -164,6 +165,23 @@ test_malformed_literals(Bin) ->
             <<0:32, 1:32, 16#FFFFFFFC:32, 131, 106>>,
             % compressed
             <<100:32, "not compressed">>
+        ]
+    ]).
+
+test_malformed_native_code(Bin) ->
+    BaseNoCode = rename_chunks([<<"Code">>, <<"avmN">>], Bin),
+    test_invalid_binaries([
+        append_chunk(<<"avmN">>, Data, BaseNoCode)
+     || Data <- [
+            % truncated headers
+            <<1, 2, 3>>,
+            <<0:64>>,
+            % info_size larger than chunk
+            <<16:32, 0:32, 1:16, 0:16, 0:32>>,
+            % architectures_count overflowing info_size
+            <<12:32, 0:32, 1:16, 100:16, 0:32>>,
+            % architecture entry with out-of-bounds offset
+            <<20:32, 0:32, 1:16, 1:16, 1:16, 1:16, 16#FFFF:32>>
         ]
     ]).
 
