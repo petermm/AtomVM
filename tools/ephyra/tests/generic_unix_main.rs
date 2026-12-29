@@ -90,3 +90,190 @@ fn generic_unix_startup_oom_returns_failure() {
     assert_eq!(status, EXIT_FAILURE);
     std::fs::remove_file(&path).unwrap();
 }
+
+fn run_argv(args: &[&str], fail_at: i32) -> i32 {
+    static ARGV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ARGV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let cstrings: Vec<CString> = args.iter().map(|s| CString::new(*s).unwrap()).collect();
+    let mut ptrs: Vec<*mut std::ffi::c_char> = cstrings
+        .iter()
+        .map(|s| s.as_ptr() as *mut std::ffi::c_char)
+        .collect();
+    ptrs.push(std::ptr::null_mut());
+    unsafe { ffi::avm_shim_generic_unix_main_argv(args.len() as i32, ptrs.as_mut_ptr(), fail_at) }
+}
+
+fn make_avm_pack(sections: Vec<atomvm_ephyra::AvmPackSection>) -> Vec<u8> {
+    atomvm_ephyra::encode_avmpack(&atomvm_ephyra::AvmPackCase {
+        sections,
+        end_name: b"end".to_vec(),
+        include_end: true,
+        trailing_len: 0,
+        flag_mask: 0,
+        flag_value: 0,
+        name_query: Vec::new(),
+    })
+}
+
+fn write_temp_file(ext: &str, content: &[u8]) -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(10000);
+    let path = std::env::temp_dir().join(format!(
+        "ephyra-gu-ext-{}-{}.{ext}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&path, content).unwrap();
+    path
+}
+
+#[ephyra::test(gen = atomvm_ephyra::generic_unix_file_cases())]
+fn generic_unix_handles_arbitrary_and_mutated_files(case: atomvm_ephyra::GenericUnixFileCase) {
+    let ext = if case.is_avm { "avm" } else { "beam" };
+    let status = run_main(Some(&case.bytes), ext);
+    assert!(
+        status == 0 || status == EXIT_FAILURE,
+        "unexpected exit status {status} for ext={ext} len={}",
+        case.bytes.len()
+    );
+}
+
+#[test]
+fn generic_unix_cli_flags_and_errors() {
+    // argc < 2
+    assert_eq!(run_argv(&["AtomVM"], 0), EXIT_FAILURE);
+    // -h and -v succeed repeatedly (verifying optind/optreset reset)
+    assert_eq!(run_argv(&["AtomVM", "-h"], 0), 0);
+    assert_eq!(run_argv(&["AtomVM", "-v"], 0), 0);
+    assert_eq!(run_argv(&["AtomVM", "-h"], 0), 0);
+    assert_eq!(run_argv(&["AtomVM", "-v"], 0), 0);
+    // Unknown extension / no extension
+    let txt = write_temp_file("txt", b"hello");
+    assert_eq!(run_argv(&["AtomVM", txt.to_str().unwrap()], 0), EXIT_FAILURE);
+    let _ = std::fs::remove_file(&txt);
+    let noext = std::env::temp_dir().join(format!("ephyra-gu-noext-{}", std::process::id()));
+    std::fs::write(&noext, b"hello").unwrap();
+    assert_eq!(run_argv(&["AtomVM", noext.to_str().unwrap()], 0), EXIT_FAILURE);
+    let _ = std::fs::remove_file(&noext);
+}
+
+#[test]
+fn generic_unix_avm_pack_startup_paths() {
+    use atomvm_ephyra::AvmPackSection;
+    // Valid .avm pack returning ok
+    let ok_pack = make_avm_pack(vec![AvmPackSection {
+        name: b"startup_probe.beam".to_vec(),
+        flags: 1 | 2, // BEAM_START_FLAG | BEAM_CODE_FLAG
+        data: module_returning(Arg::Atom("ok")),
+    }]);
+    assert_eq!(run_main(Some(&ok_pack), "avm"), 0);
+
+    // Valid .avm pack returning error
+    let err_pack = make_avm_pack(vec![AvmPackSection {
+        name: b"startup_probe.beam".to_vec(),
+        flags: 1 | 2,
+        data: module_returning(Arg::Atom("error")),
+    }]);
+    assert_eq!(run_main(Some(&err_pack), "avm"), EXIT_FAILURE);
+
+    // Valid .avm pack without BEAM_START_FLAG
+    let no_start_pack = make_avm_pack(vec![AvmPackSection {
+        name: b"startup_probe.beam".to_vec(),
+        flags: 2, // BEAM_CODE_FLAG only
+        data: module_returning(Arg::Atom("ok")),
+    }]);
+    assert_eq!(run_main(Some(&no_start_pack), "avm"), EXIT_FAILURE);
+
+    // Valid .avm pack with corrupt BEAM marked BEAM_START_FLAG
+    let corrupt_start_pack = make_avm_pack(vec![AvmPackSection {
+        name: b"broken.beam".to_vec(),
+        flags: 1 | 2,
+        data: b"not a valid beam".to_vec(),
+    }]);
+    assert_eq!(run_main(Some(&corrupt_start_pack), "avm"), EXIT_FAILURE);
+
+    // Multi-file loading: [helper.beam, main.beam]
+    let mut helper = Module::new("ephyra_helper");
+    helper.function("val", 0);
+    helper.op(64, &[Arg::Atom("ok"), Arg::X(0)]);
+    helper.op(19, &[]);
+    let helper_bytes = helper.encode();
+
+    let mut main_mod = Module::new("ephyra_main");
+    let val_imp = main_mod.import("ephyra_helper", "val", 0);
+    main_mod.function("start", 0);
+    main_mod.op(78, &[Arg::U(0), val_imp]); // call_ext_only 0, ephyra_helper:val/0
+    let main_bytes = main_mod.encode();
+
+    let helper_path = write_temp_file("beam", &helper_bytes);
+    let main_path = write_temp_file("beam", &main_bytes);
+    assert_eq!(
+        run_argv(
+            &[
+                "AtomVM",
+                helper_path.to_str().unwrap(),
+                main_path.to_str().unwrap(),
+            ],
+            0,
+        ),
+        0
+    );
+
+    // Multi-file loading: [helper.avm, main.beam]
+    let helper_pack = make_avm_pack(vec![AvmPackSection {
+        name: b"ephyra_helper.beam".to_vec(),
+        flags: 2,
+        data: helper_bytes,
+    }]);
+    let helper_avm_path = write_temp_file("avm", &helper_pack);
+    assert_eq!(
+        run_argv(
+            &[
+                "AtomVM",
+                helper_avm_path.to_str().unwrap(),
+                main_path.to_str().unwrap(),
+            ],
+            0,
+        ),
+        0
+    );
+
+    // Multi-file loading: [main.beam, missing.beam] -> failure
+    assert_eq!(
+        run_argv(
+            &["AtomVM", main_path.to_str().unwrap(), "/nonexistent/missing.beam"],
+            0,
+        ),
+        EXIT_FAILURE
+    );
+
+    let _ = std::fs::remove_file(&helper_path);
+    let _ = std::fs::remove_file(&main_path);
+    let _ = std::fs::remove_file(&helper_avm_path);
+}
+
+#[test]
+fn generic_unix_startup_oom_sweep() {
+    use atomvm_ephyra::AvmPackSection;
+    let beam = module_returning(Arg::Atom("ok"));
+    let pack = make_avm_pack(vec![AvmPackSection {
+        name: b"startup_probe.beam".to_vec(),
+        flags: 1 | 2,
+        data: beam.clone(),
+    }]);
+    let beam_path = write_temp_file("beam", &beam);
+    let avm_path = write_temp_file("avm", &pack);
+    for (label, path) in [("beam", &beam_path), ("avm", &avm_path)] {
+        for fail_at in 1..=20 {
+            let status = run_argv(&["AtomVM", path.to_str().unwrap()], fail_at);
+            assert!(
+                status == 0 || status == EXIT_FAILURE,
+                "{label} fail_at={fail_at} unexpected status={status}"
+            );
+            if fail_at == 1 {
+                assert_eq!(status, EXIT_FAILURE, "{label} fail_at=1 must fail cleanly");
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&beam_path);
+    let _ = std::fs::remove_file(&avm_path);
+}

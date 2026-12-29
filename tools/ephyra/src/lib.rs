@@ -25318,6 +25318,116 @@ pub fn port_gen_message_cases() -> impl Gen<Value = CompareTerm> {
     .with_shrink(shrink_port_gen_msg)
 }
 
+// --- generic_unix_file_cases ---
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenericUnixFileCase {
+    pub is_avm: bool,
+    pub bytes: Vec<u8>,
+}
+
+#[cfg(test)]
+fn gu_file_support(case: &GenericUnixFileCase) -> bool {
+    case.bytes.len() <= 2048
+}
+
+#[cfg(test)]
+fn gu_file_metrics(case: &GenericUnixFileCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![
+        ("is_avm", usize::from(case.is_avm) as f64),
+        ("len", case.bytes.len() as f64),
+    ]
+}
+
+#[ephyra::shrinker]
+fn shrink_gu_file_case(case: &GenericUnixFileCase) -> Vec<GenericUnixFileCase> {
+    let mut out = Vec::new();
+    if case.bytes.len() > 1 {
+        let mut c = case.clone();
+        c.bytes.truncate(c.bytes.len() / 2);
+        out.push(c);
+    }
+    out
+}
+
+fn code_chunk_payload_ranges(bytes: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        if &bytes[i..i + 4] == b"Code" {
+            let len = u32::from_be_bytes([
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]) as usize;
+            let start = i + 8;
+            let end = start.saturating_add(len).min(bytes.len());
+            if start < end {
+                ranges.push(start..end);
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
+#[ephyra::generator(gu_file_support, metrics = gu_file_metrics)]
+pub fn generic_unix_file_cases() -> impl Gen<Value = GenericUnixFileCase> {
+    (|g: &mut Source| {
+        let is_avm = g.bool_with(0.5);
+        let bytes = match g.index(3) {
+            0 => {
+                let len = g.int(0usize..=128);
+                (0..len).map(|_| g.int(0u8..=255)).collect()
+            }
+            1 => {
+                let mut base = if is_avm {
+                    nif_probe_pack(false)
+                } else {
+                    let mut m = bytecode::Module::new("fuzz_mod");
+                    m.function("other", 0);
+                    m.op(64, &[bytecode::Arg::Atom("ok"), bytecode::Arg::X(0)]);
+                    m.op(19, &[]);
+                    m.encode()
+                };
+                if !base.is_empty() {
+                    let new_len = g.int(0usize..=base.len());
+                    base.truncate(new_len);
+                }
+                base
+            }
+            _ => {
+                let mut base = if is_avm {
+                    nif_probe_pack(false)
+                } else {
+                    let mut m = bytecode::Module::new("fuzz_mod");
+                    m.function("other", 0);
+                    m.op(64, &[bytecode::Arg::Atom("ok"), bytecode::Arg::X(0)]);
+                    m.op(19, &[]);
+                    m.encode()
+                };
+                let code_ranges = code_chunk_payload_ranges(&base);
+                let mutable: Vec<usize> = (0..base.len())
+                    .filter(|idx| !code_ranges.iter().any(|r| r.contains(idx)))
+                    .collect();
+                if !mutable.is_empty() {
+                    let flips = g.int(1usize..=4);
+                    for _ in 0..flips {
+                        let idx = mutable[g.index(mutable.len())];
+                        base[idx] ^= g.int(1u8..=255);
+                    }
+                }
+                base
+            }
+        };
+        GenericUnixFileCase { is_avm, bytes }
+    })
+    .with_shrink(shrink_gu_file_case)
+}
+
 // --- Phase 4C-1: hash_equals, strong_rand_bytes, ML-KEM-768 ---
 
 #[derive(Clone, Debug, PartialEq, Eq)]
