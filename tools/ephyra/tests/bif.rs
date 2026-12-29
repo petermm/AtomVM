@@ -10045,6 +10045,28 @@ fn crypto_one_time_rejects_bad_arguments() {
     }
 }
 
+fn has_ecdsa() -> bool {
+    // Match the Mbed TLS raw/DER conversion guard in otp_crypto.c. Older
+    // builds can still expose sign and verify for libsodium's Ed25519.
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new("crypto:info_lib/0", vec![])],
+    });
+    let CompareTerm::List(libs, _) = parse_value(&results[0]) else {
+        panic!("expected crypto library list");
+    };
+    for lib in libs {
+        if let CompareTerm::Tuple(fields) = lib {
+            if let [CompareTerm::Binary(name), CompareTerm::Int(version), _] = fields.as_slice() {
+                if name == b"mbedtls" {
+                    return *version > 0x03060100;
+                }
+            }
+        }
+    }
+    panic!("missing Mbed TLS version");
+}
+
 #[test]
 fn crypto_key_generation_signing_and_stream_errors() {
     // Warm up one-time PSA crypto initialization so the per-call leak check
@@ -10070,7 +10092,7 @@ fn crypto_key_generation_signing_and_stream_errors() {
         ],
         Box::new(CompareTerm::Nil),
     );
-    let calls = vec![
+    let mut calls = vec![
         BifCall::new(
             "crypto:generate_key/2",
             vec![BifArg::atom(b"eddh"), BifArg::atom(b"secp256r1")],
@@ -10160,14 +10182,20 @@ fn crypto_key_generation_signing_and_stream_errors() {
             ],
         ),
     ];
+    let ecdsa = has_ecdsa();
+    if !ecdsa && !cfg!(has_libsodium) {
+        calls.drain(6..8);
+    }
+    let random = calls.len() - 3;
     let results = run(&BifCase { ref_ticks: 0, calls });
-    let raises = [0usize, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16];
+    let raises = (0..results.len()).filter(|&i| i != 4 && i != 5 && i != random);
     for index in raises {
         match index {
-            15 => expect_error_badarg(&results[index], "strong_rand_bytes bad"),
-            6 | 7 => expect_crypto_error3_or_reason(&results[index], "error", &format!("call {index}")),
+            i if i == random + 1 => expect_error_badarg(&results[index], "strong_rand_bytes bad"),
+            6 | 7 if ecdsa => expect_crypto_error3_or_reason(&results[index], "error", &format!("call {index}")),
             _ => expect_crypto_error3_or_reason(&results[index], "badarg", &format!("call {index}")),
         }
+        assert!(!results[index].leaked, "call {index} leaked");
     }
     match parse_value(&results[4]) {
         CompareTerm::Tuple(items) if items.len() == 2 => {
@@ -10187,7 +10215,7 @@ fn crypto_key_generation_signing_and_stream_errors() {
     } else {
         expect_crypto_error3_or_reason(&results[5], "badarg", "call 5");
     }
-    match &results[14].outcome {
+    match &results[random].outcome {
         Outcome::Value(value) => match parse_compare_desc(value) {
             Some(CompareTerm::Binary(bytes)) => {
                 assert_eq!(bytes.len(), 4);
@@ -10196,9 +10224,7 @@ fn crypto_key_generation_signing_and_stream_errors() {
         },
         other => panic!("expected binary, got {other:?}"),
     }
-    for index in raises.iter().chain([14usize].iter()) {
-        assert!(!results[*index].leaked, "call {index} leaked");
-    }
+    assert!(!results[random].leaked, "strong_rand_bytes leaked");
 }
 
 #[test]
@@ -10239,7 +10265,7 @@ fn crypto_operations_report_out_of_memory_when_heap_cannot_grow() {
         call.deny_growth = true;
         call
     };
-    let calls = vec![
+    let mut calls = vec![
         make("crypto:hash/2", vec![BifArg::atom(b"sha256"), bin(b"abc")]),
         make(
             "crypto:crypto_one_time_aead/6",
@@ -10323,6 +10349,9 @@ fn crypto_operations_report_out_of_memory_when_heap_cannot_grow() {
             ],
         ),
     ];
+    if !has_ecdsa() {
+        calls.retain(|call| call.name != "crypto:sign/4");
+    }
     let results = run(&BifCase {
         ref_ticks: 0,
         calls,
@@ -12442,7 +12471,7 @@ fn crypto_malloc_failure_sweeps_cover_error_paths() {
             Box::new(CompareTerm::Nil),
         ))
     };
-    let cases: Vec<(&str, BifCall, u16)> = vec![
+    let mut cases: Vec<(&str, BifCall, u16)> = vec![
         (
             "crypto_one_time key list",
             BifCall::new(
@@ -12574,6 +12603,9 @@ fn crypto_malloc_failure_sweeps_cover_error_paths() {
             8,
         ),
     ];
+    if !has_ecdsa() {
+        cases.retain(|(_, call, _)| !matches!(call.name.as_str(), "crypto:sign/4" | "crypto:verify/5"));
+    }
     sweep_malloc_failures(cases);
 }
 
@@ -14428,6 +14460,9 @@ fn crypto_validation_and_oom_edge_paths() {
         }
     }
 
+    if !cfg!(has_libsodium) && !has_ecdsa() {
+        calls.retain(|(_, call)| !matches!(call.name.as_str(), "crypto:sign/4" | "crypto:verify/5"));
+    }
     for chunk in calls.chunks(1) {
         let case = BifCase {
             ref_ticks: 0,
