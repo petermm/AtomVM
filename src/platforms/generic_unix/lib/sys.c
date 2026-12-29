@@ -577,13 +577,7 @@ void sys_init_platform(GlobalContext *global)
 #else
     platform->listeners_poll_count = -1;
     platform->select_events_poll_count = -1;
-#if __GNUC__ >= 14
-#pragma GCC diagnostic ignored "-Walloc-size"
-#endif
-    platform->fds = malloc(0);
-#if __GNUC__ >= 14
-#pragma GCC diagnostic pop
-#endif
+    platform->fds = NULL;
 #ifdef SYS_SIGNAL_ENABLED
 #ifdef HAVE_EVENTFD
     platform->signal_fd = -1;
