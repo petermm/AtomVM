@@ -1,7 +1,9 @@
 //! Properties for the generic unix socket port driver in
 //! `src/platforms/generic_unix/lib/socket_driver.c`.
 
+use atomvm_ephyra::socket_driver::{socket_driver_cases, SocketDriverScenario};
 use atomvm_ephyra::{encode_compare_desc, ffi, parse_compare_desc_prefix, CompareTerm};
+use std::sync::Mutex;
 
 const SLOTS: u8 = 8;
 
@@ -119,6 +121,8 @@ impl Script {
     }
 
     fn execute(self) -> Results {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = vec![0u8; 1 << 20];
         let mut out_len = 0usize;
         let ok = unsafe {
@@ -1035,7 +1039,7 @@ fn socket_driver_tcp_passive_accept_and_recv() {
         }
         other => panic!("unexpected accept reply {other:?}"),
     };
-    assert!(accepted_id > 3);
+    assert_eq!(accepted_id, 5);
     // recv buffer
     assert!(!r.run());
     assert!(!r.run());
@@ -1164,15 +1168,8 @@ fn socket_driver_tcp_active_send_and_close() {
     );
     assert!(r.capture());
     let accept_reply = payloads(r.drain());
-    let accepted_id = match &accept_reply[0] {
-        CompareTerm::Tuple(items) if items.len() == 2 && items[0] == atom("ok") => {
-            match &items[1] {
-                CompareTerm::Port(id) => *id,
-                other => panic!("expected accepted port, got {other:?}"),
-            }
-        }
-        other => panic!("unexpected accept reply {other:?}"),
-    };
+    assert_eq!(accept_reply, vec![ok(CompareTerm::Port(4))]);
+    let accepted_id = 4;
     assert!(!r.run());
     assert_eq!(payloads(r.drain()), vec![ok(int(9))]);
     let tcp_message = r.drain();
@@ -1256,19 +1253,28 @@ fn socket_driver_defaults_and_lookup_error() {
     assert_eq!(payloads(r.drain()), vec![atom("ok")]);
     assert!(!r.run());
     let lookup = payloads(r.drain());
-    assert_eq!(lookup.len(), 1);
-    match &lookup[0] {
-        CompareTerm::Tuple(items)
-            if items.len() == 2 && items[0] == atom("error") =>
-        {
-            match &items[1] {
-                CompareTerm::Tuple(reason)
-                    if reason.len() == 2 && reason[0] == atom("getaddrinfo") => {}
-                other => panic!("unexpected lookup error {other:?}"),
-            }
+    let expected_status = unsafe {
+        let mut hints: libc::addrinfo = std::mem::zeroed();
+        hints.ai_family = libc::AF_INET;
+        hints.ai_socktype = libc::SOCK_STREAM;
+        hints.ai_protocol = libc::IPPROTO_TCP;
+        let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+        let status = libc::getaddrinfo(
+            b"a..b\0".as_ptr().cast(),
+            b"80\0".as_ptr().cast(),
+            &hints,
+            &mut res,
+        );
+        if !res.is_null() {
+            libc::freeaddrinfo(res);
         }
-        other => panic!("unexpected lookup result {other:?}"),
-    }
+        status
+    };
+    assert_ne!(expected_status, 0);
+    assert_eq!(
+        lookup,
+        vec![sys_error("getaddrinfo", i64::from(expected_status))]
+    );
     assert!(r.run());
     assert_eq!(payloads(r.drain()), vec![atom("ok")]);
 }
@@ -1626,12 +1632,535 @@ fn socket_driver_tcp_passive_binary() {
     assert_eq!(payloads(r.drain()), vec![atom("ok")]);
     assert!(r.capture());
     let accept_reply = payloads(r.drain());
-    assert_eq!(accept_reply.len(), 1);
+    assert_eq!(accept_reply, vec![ok(CompareTerm::Port(4))]);
     assert!(!r.run());
     assert!(!r.run());
     assert_eq!(payloads(r.drain()), vec![ok(int(2))]);
     let replies = payloads(r.drain());
     assert_eq!(replies, vec![ok(binary(b"hi"))]);
+    assert!(r.run());
+    assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+    assert!(r.run());
+    assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+    assert!(r.run());
+    assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+}
+
+#[ephyra::test(gen = socket_driver_cases())]
+fn socket_driver_matches_model(case: SocketDriverScenario) {
+    match case {
+        SocketDriverScenario::TcpPassiveEcho {
+            active_binary,
+            buffer,
+            payloads: chunks,
+            recv_lens,
+        } => {
+            let port = free_port();
+            let mut s = Script::new();
+            s.open(0); // server (port 2)
+            s.open(1); // client (port 3)
+            s.call(
+                0,
+                "init",
+                &[init_params(
+                    "tcp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("listen", atom("true")),
+                        prop("backlog", int(5)),
+                        prop("address", ipv4(127, 0, 0, 1)),
+                        prop("port", int(i64::from(port))),
+                        prop("active", atom("false")),
+                        prop("binary", atom(if active_binary { "true" } else { "false" })),
+                        prop("buffer", int(i64::from(buffer))),
+                    ],
+                )],
+            );
+            s.run(0);
+            s.drain();
+            s.call(0, "accept", &[atom("infinity")]);
+            s.run(0);
+            s.call(
+                1,
+                "init",
+                &[init_params(
+                    "tcp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("connect", atom("true")),
+                        prop("address", string(b"127.0.0.1")),
+                        prop("port", int(i64::from(port))),
+                        prop("active", atom("false")),
+                        prop("binary", atom("true")),
+                    ],
+                )],
+            );
+            s.run(1);
+            s.drain();
+            s.poll(20);
+            s.capture(2); // accepted (port 4)
+            s.drain();
+
+            let mut total_bytes = Vec::new();
+            for chunk in &chunks {
+                total_bytes.extend_from_slice(chunk);
+                s.call(1, "send", &[binary(chunk)]);
+                s.run(1);
+                s.drain();
+            }
+            let fixed_lens: Vec<u16> = recv_lens.iter().copied().filter(|&l| l > 0).collect();
+            let fixed_sum: usize = fixed_lens.iter().map(|&l| usize::from(l)).sum();
+            let has_zero = recv_lens.contains(&0) && fixed_sum < total_bytes.len();
+            for &rlen in &fixed_lens {
+                s.call(2, "recv", &[int(i64::from(rlen)), atom("infinity")]);
+                s.run(2);
+                for _ in 0..chunks.len() {
+                    s.poll(20);
+                }
+                s.drain();
+            }
+            if has_zero {
+                s.call(2, "recv", &[int(0), atom("infinity")]);
+                s.run(2);
+                s.poll(20);
+                s.drain();
+            }
+            s.call0(1, "close");
+            s.run(1);
+            s.drain();
+            s.call0(0, "close");
+            s.run(0);
+            s.drain();
+            s.call0(2, "close");
+            s.run(2);
+            s.drain();
+
+            let mut r = s.execute();
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(!r.run());
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(r.capture());
+            assert_eq!(payloads(r.drain()), vec![ok(CompareTerm::Port(4))]);
+            for chunk in &chunks {
+                assert!(!r.run());
+                assert_eq!(payloads(r.drain()), vec![ok(int(chunk.len() as i64))]);
+            }
+            let mut stream = total_bytes;
+            let decode_recv = |got: Vec<CompareTerm>| -> Vec<u8> {
+                assert_eq!(got.len(), 1);
+                match &got[0] {
+                    CompareTerm::Tuple(items) if items.len() == 2 && items[0] == atom("ok") => {
+                        match (&items[1], active_binary) {
+                            (CompareTerm::Binary(b), true) => b.clone(),
+                            (CompareTerm::List(xs, tail), false) if **tail == CompareTerm::Nil => {
+                                xs.iter()
+                                    .map(|x| match x {
+                                        CompareTerm::Int(v) => *v as u8,
+                                        other => panic!("unexpected list byte {other:?}"),
+                                    })
+                                    .collect()
+                            }
+                            other => panic!("unexpected recv payload {other:?}"),
+                        }
+                    }
+                    other => panic!("unexpected recv reply {other:?}"),
+                }
+            };
+            for &rlen in &fixed_lens {
+                assert!(!r.run());
+                let recv_bytes = decode_recv(payloads(r.drain()));
+                assert_eq!(recv_bytes.len(), usize::from(rlen));
+                let taken: Vec<u8> = stream.drain(..recv_bytes.len()).collect();
+                assert_eq!(recv_bytes, taken);
+            }
+            if has_zero {
+                assert!(!r.run());
+                let recv_bytes = decode_recv(payloads(r.drain()));
+                let max_len = stream.len().min(usize::from(buffer));
+                assert!(
+                    !recv_bytes.is_empty() && recv_bytes.len() <= max_len,
+                    "recv(0) len {} not in [1, {max_len}]",
+                    recv_bytes.len()
+                );
+                let taken: Vec<u8> = stream.drain(..recv_bytes.len()).collect();
+                assert_eq!(recv_bytes, taken);
+            }
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+        }
+        SocketDriverScenario::TcpActiveEcho {
+            server_binary,
+            client_binary,
+            to_server,
+            to_client,
+        } => {
+            let port = free_port();
+            let mut s = Script::new();
+            s.open(0);
+            s.open(1);
+            s.call(
+                0,
+                "init",
+                &[init_params(
+                    "tcp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("listen", atom("true")),
+                        prop("backlog", int(5)),
+                        prop("address", ipv4(127, 0, 0, 1)),
+                        prop("port", int(i64::from(port))),
+                        prop("active", atom("true")),
+                        prop("binary", atom(if server_binary { "true" } else { "false" })),
+                    ],
+                )],
+            );
+            s.run(0);
+            s.drain();
+            s.call(0, "accept", &[atom("infinity")]);
+            s.run(0);
+            s.call(
+                1,
+                "init",
+                &[init_params(
+                    "tcp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("connect", atom("true")),
+                        prop("address", string(b"127.0.0.1")),
+                        prop("port", int(i64::from(port))),
+                        prop("active", atom("true")),
+                        prop("binary", atom(if client_binary { "true" } else { "false" })),
+                    ],
+                )],
+            );
+            s.run(1);
+            s.drain();
+            s.poll(20);
+            s.capture(2);
+            s.drain();
+            s.call(1, "send", &[binary(&to_server)]);
+            s.run(1);
+            s.drain();
+            s.poll(20);
+            s.drain();
+            s.call(2, "send", &[string(&to_client)]);
+            s.run(2);
+            s.drain();
+            s.poll(20);
+            s.drain();
+            s.call0(1, "close");
+            s.run(1);
+            s.drain();
+            s.poll(20);
+            s.drain();
+            s.run(2);
+            s.call0(0, "close");
+            s.run(0);
+            s.drain();
+
+            let mut r = s.execute();
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(!r.run());
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(r.capture());
+            assert_eq!(payloads(r.drain()), vec![ok(CompareTerm::Port(4))]);
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![ok(int(to_server.len() as i64))]);
+            let exp_srv = if server_binary {
+                binary(&to_server)
+            } else {
+                string(&to_server)
+            };
+            assert_eq!(
+                r.drain(),
+                vec![tuple(vec![atom("tcp"), tcp_wrapper(4), exp_srv])]
+            );
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![ok(int(to_client.len() as i64))]);
+            let exp_cli = if client_binary {
+                binary(&to_client)
+            } else {
+                string(&to_client)
+            };
+            assert_eq!(
+                r.drain(),
+                vec![tuple(vec![atom("tcp"), tcp_wrapper(3), exp_cli])]
+            );
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert_eq!(
+                r.drain(),
+                vec![tuple(vec![atom("tcp_closed"), tcp_wrapper(4)])]
+            );
+            assert!(r.run());
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+        }
+        SocketDriverScenario::UdpExchange {
+            server_binary,
+            buffer,
+            packets,
+        } => {
+            let port = free_port();
+            let mut s = Script::new();
+            s.open(0);
+            s.open(1);
+            s.call(
+                0,
+                "init",
+                &[init_params(
+                    "udp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("address", ipv4(127, 0, 0, 1)),
+                        prop("port", int(i64::from(port))),
+                        prop("active", atom("true")),
+                        prop("binary", atom(if server_binary { "true" } else { "false" })),
+                        prop("buffer", int(i64::from(buffer))),
+                    ],
+                )],
+            );
+            s.run(0);
+            s.drain();
+            s.call(
+                1,
+                "init",
+                &[init_params(
+                    "udp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("address", ipv4(127, 0, 0, 1)),
+                        prop("port", int(0)),
+                        prop("active", atom("false")),
+                    ],
+                )],
+            );
+            s.run(1);
+            s.drain();
+            s.call0(1, "get_port");
+            s.run(1);
+            s.drain();
+            for pkt in &packets {
+                s.call(
+                    1,
+                    "sendto",
+                    &[ipv4(127, 0, 0, 1), int(i64::from(port)), binary(pkt)],
+                );
+                s.run(1);
+                s.drain();
+                s.poll(20);
+                s.drain();
+            }
+            s.call0(1, "close");
+            s.run(1);
+            s.drain();
+            s.call0(0, "close");
+            s.run(0);
+            s.drain();
+
+            let mut r = s.execute();
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(!r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(!r.run());
+            let client_port = match &payloads(r.drain())[0] {
+                CompareTerm::Tuple(items) if items.len() == 2 && items[0] == atom("ok") => {
+                    match items[1] {
+                        CompareTerm::Int(p) => p,
+                        ref other => panic!("unexpected udp client port {other:?}"),
+                    }
+                }
+                other => panic!("unexpected get_port reply {other:?}"),
+            };
+            for pkt in &packets {
+                assert!(!r.run());
+                assert_eq!(payloads(r.drain()), vec![ok(int(pkt.len() as i64))]);
+                let truncated = &pkt[..pkt.len().min(usize::from(buffer))];
+                let payload = if server_binary {
+                    binary(truncated)
+                } else {
+                    string(truncated)
+                };
+                assert_eq!(
+                    r.drain(),
+                    vec![tuple(vec![
+                        atom("udp"),
+                        tuple(vec![
+                            atom("$avm_gen_udp"),
+                            CompareTerm::Port(2),
+                            atom("gen_udp_inet"),
+                        ]),
+                        ipv4(127, 0, 0, 1),
+                        int(client_port),
+                        payload,
+                    ])]
+                );
+            }
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+        }
+        SocketDriverScenario::InvalidCommand { proto_tcp, kind } => {
+            let mut s = Script::new();
+            s.open(0);
+            let params_list = match kind {
+                0 => init_params(
+                    if proto_tcp { "tcp" } else { "udp" },
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("listen", atom("true")),
+                        prop("address", ipv4(127, 0, 0, 1)),
+                        prop("port", int(0)),
+                    ],
+                ),
+                1 => init_params(
+                    "tcp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("connect", atom("true")),
+                        prop("address", atom("bad")),
+                        prop("port", int(80)),
+                    ],
+                ),
+                2 => init_params(
+                    "tcp",
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("connect", atom("true")),
+                        prop("address", list(vec![int(256)])),
+                        prop("port", int(80)),
+                    ],
+                ),
+                3 => params(vec![prop("proto", atom("sctp"))]),
+                _ => init_params(
+                    if proto_tcp { "tcp" } else { "udp" },
+                    CompareTerm::Pid(1),
+                    vec![
+                        prop("address", ipv4(127, 0, 0, 1)),
+                        prop("port", int(0)),
+                    ],
+                ),
+            };
+            s.call(0, "init", &[params_list]);
+            s.run(0);
+            s.drain();
+            s.call0(0, "close");
+            s.run(0);
+            s.drain();
+
+            let mut r = s.execute();
+            assert!(!r.run());
+            let reply = payloads(r.drain());
+            let expected = match kind {
+                0 if proto_tcp => error(atom("badarg")),
+                0 => atom("ok"),
+                1 | 2 => error(atom("badarg")),
+                3 => error(atom("badarg")),
+                _ if proto_tcp => error(atom("badarg")),
+                _ => atom("ok"),
+            };
+            assert_eq!(reply, vec![expected]);
+            assert!(r.run());
+            assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+        }
+    }
+}
+
+#[test]
+fn socket_driver_tcp_passive_recv_accumulates_across_chunks() {
+    let port = free_port();
+    let mut s = Script::new();
+    s.open(0); // server (port 2)
+    s.open(1); // client (port 3)
+    s.call(
+        0,
+        "init",
+        &[init_params(
+            "tcp",
+            CompareTerm::Pid(1),
+            vec![
+                prop("listen", atom("true")),
+                prop("backlog", int(5)),
+                prop("address", ipv4(127, 0, 0, 1)),
+                prop("port", int(i64::from(port))),
+                prop("active", atom("false")),
+                prop("binary", atom("true")),
+            ],
+        )],
+    );
+    s.run(0);
+    s.drain();
+    s.call(0, "accept", &[atom("infinity")]);
+    s.run(0);
+    s.call(
+        1,
+        "init",
+        &[init_params(
+            "tcp",
+            CompareTerm::Pid(1),
+            vec![
+                prop("connect", atom("true")),
+                prop("address", string(b"127.0.0.1")),
+                prop("port", int(i64::from(port))),
+                prop("active", atom("false")),
+                prop("binary", atom("true")),
+            ],
+        )],
+    );
+    s.run(1);
+    s.drain();
+    s.poll(20);
+    s.capture(2);
+    s.drain();
+    // Send only 2 bytes, issue recv(5), poll (must accumulate without EAGAIN),
+    // then send remaining 3 bytes and receive the exact combined payload.
+    s.call(1, "send", &[binary(b"ab")]);
+    s.run(1);
+    s.drain();
+    s.call(2, "recv", &[int(5), atom("infinity")]);
+    s.run(2);
+    s.poll(5);
+    s.drain();
+    s.call(1, "send", &[binary(b"XYZ")]);
+    s.run(1);
+    s.drain();
+    s.poll(20);
+    s.drain();
+    s.call0(1, "close");
+    s.run(1);
+    s.drain();
+    s.call0(0, "close");
+    s.run(0);
+    s.drain();
+    s.call0(2, "close");
+    s.run(2);
+    s.drain();
+
+    let mut r = s.execute();
+    assert!(!r.run());
+    assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+    assert!(!r.run());
+    assert!(!r.run());
+    assert_eq!(payloads(r.drain()), vec![atom("ok")]);
+    assert!(r.capture());
+    assert_eq!(payloads(r.drain()), vec![ok(CompareTerm::Port(4))]);
+    assert!(!r.run());
+    assert_eq!(payloads(r.drain()), vec![ok(int(2))]);
+    assert!(!r.run());
+    assert!(payloads(r.drain()).is_empty(), "partial recv must keep waiting");
+    assert!(!r.run());
+    assert_eq!(payloads(r.drain()), vec![ok(int(3))]);
+    assert_eq!(payloads(r.drain()), vec![ok(binary(b"abXYZ"))]);
     assert!(r.run());
     assert_eq!(payloads(r.drain()), vec![atom("ok")]);
     assert!(r.run());

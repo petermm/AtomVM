@@ -17,6 +17,7 @@ pub mod jit;
 pub mod jit_stream;
 pub mod posix;
 pub mod socket;
+pub mod socket_driver;
 
 pub mod ffi {
     unsafe extern "C" {
