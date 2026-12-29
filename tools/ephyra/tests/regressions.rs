@@ -825,18 +825,18 @@ fn term_compare_improper_list_tails_compare_against_nil() {
 // iff.c
 // ---------------------------------------------------------------------------
 
-fn scan_iff_tables(buf: &[u8]) -> ([usize; 12], [usize; 12]) {
+fn scan_iff_tables(buf: &[u8]) -> (bool, [usize; 12], [usize; 12]) {
     let mut offsets = [usize::MAX; 12];
     let mut sizes = [usize::MAX; 12];
-    unsafe {
+    let ok = unsafe {
         ffi::avm_shim_scan_iff(
             buf.as_ptr(),
-            buf.len() as i32,
+            buf.len(),
             offsets.as_mut_ptr(),
             sizes.as_mut_ptr(),
         )
     };
-    (offsets, sizes)
+    (ok, offsets, sizes)
 }
 
 #[test]
@@ -845,7 +845,8 @@ fn scan_iff_header_only_beam_does_not_read_past_buffer() {
     // 12 unconditionally, reading past a header-only (zero-chunk) BEAM.
     let beam = encode_beam(&IffCase { chunks: Vec::new() });
     let boxed: Box<[u8]> = beam.into_boxed_slice();
-    let (offsets, sizes) = scan_iff_tables(&boxed);
+    let (ok, offsets, sizes) = scan_iff_tables(&boxed);
+    assert!(ok);
     assert_eq!(offsets, [0; 12]);
     assert_eq!(sizes, [0; 12]);
 }
@@ -861,9 +862,12 @@ fn scan_iff_wrapping_chunk_size_does_not_loop_forever() {
         }],
     });
     beam[12 + 4..12 + 8].copy_from_slice(&0xFFFF_FFF8u32.to_be_bytes());
-    let (offsets, sizes) = scan_iff_tables(&beam);
+    let (ok, offsets, sizes) = scan_iff_tables(&beam);
+    assert!(!ok);
     assert_eq!(offsets[0], 12);
+    assert_eq!(&offsets[1..], &[0; 11]);
     assert_eq!(sizes[0], 0xFFFF_FFF8);
+    assert_eq!(&sizes[1..], &[0; 11]);
 }
 
 // ---------------------------------------------------------------------------
@@ -887,9 +891,11 @@ fn memory_estimate_usage_counts_empty_tuple() {
     };
     assert!(ok);
     // Original descriptor is the 3-byte empty-tuple encoding.
+    assert_eq!(out_len, 14);
     assert_eq!(&out[..3], &desc[..]);
     let estimate = u64::from_le_bytes(out[3..11].try_into().unwrap());
     assert_eq!(estimate, 1);
+    assert_eq!(&out[11..14], &desc[..]);
 }
 
 // ---------------------------------------------------------------------------
@@ -924,7 +930,20 @@ fn module_load_unknown_import_does_not_deref_null_nif() {
     };
     unsafe { ffi::avm_shim_global_destroy(glb) };
     assert!(ok);
-    assert_eq!(out[0], 1, "module with unresolved import must load");
+    let mut expected = vec![1u8];
+    let push_atom = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    push_atom(&mut expected, b"somesuchmod");
+    expected.extend_from_slice(&2u64.to_le_bytes());
+    push_atom(&mut expected, b"somesuchmod");
+    push_atom(&mut expected, b"somefun");
+    expected.extend_from_slice(&1u64.to_le_bytes());
+    push_atom(&mut expected, b"somesuchmod");
+    push_atom(&mut expected, b"somefun");
+    expected.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(&out[..out_len], &expected[..], "module with unresolved import must load");
 }
 
 #[test]
@@ -957,7 +976,20 @@ fn module_load_long_import_names_stay_unresolved() {
     };
     unsafe { ffi::avm_shim_global_destroy(glb) };
     assert!(ok);
-    assert_eq!(out[0], 1, "module with long unresolved import must load");
+    let mut expected = vec![1u8];
+    let push_atom = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    push_atom(&mut expected, b"m");
+    expected.extend_from_slice(&2u64.to_le_bytes());
+    push_atom(&mut expected, b"m");
+    push_atom(&mut expected, &vec![b'x'; 300]);
+    expected.extend_from_slice(&1u64.to_le_bytes());
+    push_atom(&mut expected, &vec![b'x'; 300]);
+    push_atom(&mut expected, b"m");
+    expected.extend_from_slice(&0u64.to_le_bytes());
+    assert_eq!(&out[..out_len], &expected[..], "module with long unresolved import must load");
 }
 
 #[test]
@@ -1001,22 +1033,23 @@ fn module_line_table_truncated_line_refs_does_not_read_past_chunk() {
     line_data.extend_from_slice(&1u32.to_be_bytes()); // num_refs
     line_data.extend_from_slice(&0u32.to_be_bytes()); // num_filenames
     let beam = encode_module_beam_with_line(&line_data);
-    let glb = unsafe { ffi::avm_shim_global_new() };
-    assert!(!glb.is_null());
+    let offsets = [0u32, 1u32];
     let mut out = vec![0u8; 4096];
     let mut out_len = 0usize;
     let ok = unsafe {
-        ffi::avm_shim_module_load(
-            glb,
+        ffi::avm_shim_module_line_run(
             beam.as_ptr(),
             beam.len(),
+            offsets.as_ptr(),
+            offsets.len(),
             out.as_mut_ptr(),
             out.len(),
             &mut out_len,
         )
     };
-    unsafe { ffi::avm_shim_global_destroy(glb) };
-    assert!(ok, "module load shim failed");
+    assert!(ok, "module line shim failed");
+    out.truncate(out_len);
+    assert_eq!(out, vec![1, 0, 0, 0], "expected loaded, no line chunk, two misses");
 }
 
 fn run_module_literal_beam(beam: &[u8], indices: &[i32]) -> Vec<u8> {
@@ -1208,6 +1241,8 @@ fn external_term_safe_long_export_atoms_do_not_abort() {
     out.truncate(out_len);
     assert_eq!(out[0], 1, "atoms exist, so validation succeeds");
     // bytes_read, required_stack_ok, descriptor_ok
+    assert_eq!(u64::from_le_bytes(out[1..9].try_into().unwrap()), body.len() as u64);
+    assert_eq!(out[9], 1, "required_stack must be >= 1");
     let mut pos = 1 + 8 + 1;
     assert_eq!(out[pos], 0, "unresolved export must fail deserialization");
     pos += 1;
@@ -1306,5 +1341,10 @@ fn ssl_init_resource_cleanup_on_heap_limit_is_safe() {
             CompareTerm::Atom(b"out_of_memory".to_vec()),
             "{name}"
         );
+        let trailer = 3 + len;
+        assert_eq!(out_len, trailer + 9, "{name}: unexpected output length");
+        assert_eq!(out[trailer], 0, "{name}: leaked resource or binary");
+        let leaked_fds = i64::from_le_bytes(out[trailer + 1..out_len].try_into().unwrap());
+        assert_eq!(leaked_fds, 0, "{name}: leaked {leaked_fds} file descriptors");
     }
 }

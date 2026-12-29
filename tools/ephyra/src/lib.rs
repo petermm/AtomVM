@@ -683,7 +683,13 @@ pub mod ffi {
         ) -> usize;
         pub fn avm_shim_valueshashtable_has_key(table: *mut core::ffi::c_void, key: usize) -> i32;
         pub fn avm_shim_iff_is_valid_beam(buf: *const u8, len: usize) -> bool;
-        pub fn avm_shim_scan_iff(buf: *const u8, size: i32, offsets: *mut usize, sizes: *mut usize);
+        pub fn avm_shim_scan_iff(buf: *const u8, size: usize, offsets: *mut usize, sizes: *mut usize) -> bool;
+        pub fn avm_shim_scan_beam_module(
+            buf: *const u8,
+            size: usize,
+            offsets: *mut usize,
+            sizes: *mut usize,
+        ) -> bool;
         pub fn avm_shim_temp_stack_new(capacity: i64) -> *mut core::ffi::c_void;
         pub fn avm_shim_temp_stack_destroy(handle: *mut core::ffi::c_void);
         pub fn avm_shim_temp_stack_push(handle: *mut core::ffi::c_void, value: u64) -> bool;
@@ -25610,4 +25616,283 @@ pub fn crypto_mlkem768_cases() -> impl Gen<Value = Mlkem768Case> {
         Mlkem768Case { ops }
     })
     .with_shrink(shrink_mlkem768)
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4C-2: iff_malformed, avmpack_corrupt, module_introspect
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IffRawCase {
+    pub bytes: Vec<u8>,
+}
+
+#[ephyra::generator]
+pub fn iff_malformed_case_support(case: &IffRawCase) -> bool {
+    case.bytes.len() <= 8192
+}
+
+pub fn iff_malformed_case_metrics(case: &IffRawCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("len", case.bytes.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_iff_malformed(case: &IffRawCase) -> Vec<IffRawCase> {
+    let mut out = Vec::new();
+    if !case.bytes.is_empty() {
+        out.push(IffRawCase { bytes: Vec::new() });
+        let half = case.bytes.len() / 2;
+        if half < case.bytes.len() {
+            out.push(IffRawCase {
+                bytes: case.bytes[..half].to_vec(),
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(iff_malformed_case_support, metrics = iff_malformed_case_metrics)]
+pub fn iff_malformed_cases() -> impl Gen<Value = IffRawCase> {
+    (|g: &mut Source| {
+        let mut bytes = match g.index(8) {
+            0 => {
+                // Short buffers 0..=15
+                let len = g.int(0usize..=15);
+                let mut b = draw_bytes(g, len);
+                if len >= 4 && g.bool_with(0.5) {
+                    b[..4].copy_from_slice(b"FOR1");
+                }
+                b
+            }
+            1 => {
+                // Valid BEAM with mutated iff_size (past EOF, legacy clamp, exact, small)
+                let base = IffCase {
+                    chunks: vec![
+                        IffChunk {
+                            name: *b"AtU8",
+                            data: vec![0, 0, 0, 1, 1, b'm'],
+                        },
+                        IffChunk {
+                            name: *b"Code",
+                            data: vec![0u8; 20],
+                        },
+                    ],
+                };
+                let mut b = encode_beam(&base);
+                let len = b.len() as u32;
+                let new_size = match g.index(5) {
+                    0 => len.saturating_add(g.int(1u32..=64)),
+                    1 => len.saturating_sub(g.int(0u32..=7)), // legacy clamp
+                    2 => len.saturating_sub(8),
+                    3 => len.saturating_sub(g.int(9u32..=len)),
+                    _ => g.int(0u32..=11),
+                };
+                b[4..8].copy_from_slice(&new_size.to_be_bytes());
+                b
+            }
+            2 => {
+                // Valid BEAM with mutated chunk size (past EOF, wrapping, 0)
+                let base = IffCase {
+                    chunks: vec![
+                        IffChunk {
+                            name: *b"AtU8",
+                            data: vec![0, 0, 0, 1, 1, b'm'],
+                        },
+                        IffChunk {
+                            name: *b"StrT",
+                            data: vec![1, 2, 3, 4],
+                        },
+                    ],
+                };
+                let mut b = encode_beam(&base);
+                let bogus = match g.index(4) {
+                    0 => 0u32,
+                    1 => g.int(1u32..=4096),
+                    2 => g.int(0xFFFF_FFF8u32..=0xFFFF_FFFF),
+                    _ => 0x8000_0000u32,
+                };
+                b[16..20].copy_from_slice(&bogus.to_be_bytes());
+                b
+            }
+            3 => {
+                // Valid BEAM with truncated trailing chunk header (1..=7 bytes)
+                let base = IffCase {
+                    chunks: vec![IffChunk {
+                        name: *b"AtU8",
+                        data: vec![0, 0, 0, 1, 1, b'm'],
+                    }],
+                };
+                let mut b = encode_beam(&base);
+                let extra = g.int(1usize..=7);
+                let tail = draw_bytes(g, extra);
+                b.extend_from_slice(&tail);
+                b
+            }
+            4 => {
+                // Duplicate & unknown chunks + optional avmN
+                let names: [&[u8; 4]; 14] = [
+                    b"AtU8", b"Code", b"ExpT", b"LocT", b"ImpT", b"LitT", b"LitU", b"FunT",
+                    b"StrT", b"Line", b"avmN", b"Type", b"ZZZZ", b"Dbgi",
+                ];
+                let count = g.int(0usize..=6);
+                let mut chunks = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let name = **g.pick(&names);
+                    let len = g.int(0usize..=24);
+                    let data = draw_bytes(g, len);
+                    chunks.push(IffChunk { name, data });
+                }
+                encode_beam(&IffCase { chunks })
+            }
+            5 => {
+                // Valid-ish BEAM module for scan_beam_module edge cases
+                let mut chunks = Vec::new();
+                if g.bool_with(0.85) {
+                    let mut atoms = Vec::new();
+                    let long = g.bool_with(0.4);
+                    let n = g.int(0u32..=3);
+                    let count_word = if long { n.wrapping_neg() } else { n };
+                    atoms.extend_from_slice(&count_word.to_be_bytes());
+                    for i in 0..n {
+                        let alen = if g.bool_with(0.8) { 1 } else { 20 };
+                        if long {
+                            if alen < 16 {
+                                atoms.push((alen << 4) as u8);
+                            } else {
+                                atoms.push((((alen >> 8) << 5) | 0x08) as u8);
+                                atoms.push((alen & 0xFF) as u8);
+                            }
+                        } else {
+                            atoms.push(alen as u8);
+                        }
+                        for _ in 0..alen {
+                            atoms.push(b'a' + (i as u8 % 26));
+                        }
+                    }
+                    chunks.push(IffChunk {
+                        name: *b"AtU8",
+                        data: atoms,
+                    });
+                }
+                if g.bool_with(0.85) {
+                    let mut impt = 0u32.to_be_bytes().to_vec();
+                    if g.bool_with(0.4) {
+                        impt = 1u32.to_be_bytes().to_vec();
+                        let m = g.int(0u32..=4);
+                        let f = g.int(0u32..=4);
+                        impt.extend_from_slice(&m.to_be_bytes());
+                        impt.extend_from_slice(&f.to_be_bytes());
+                        impt.extend_from_slice(&0u32.to_be_bytes());
+                    }
+                    chunks.push(IffChunk {
+                        name: *b"ImpT",
+                        data: impt,
+                    });
+                }
+                if g.bool_with(0.85) {
+                    let mut expt = 0u32.to_be_bytes().to_vec();
+                    if g.bool_with(0.4) {
+                        expt = 1u32.to_be_bytes().to_vec();
+                        expt.extend_from_slice(&g.int(0u32..=4).to_be_bytes());
+                        expt.extend_from_slice(&0u32.to_be_bytes());
+                        expt.extend_from_slice(&g.int(0u32..=4).to_be_bytes());
+                    }
+                    chunks.push(IffChunk {
+                        name: *b"ExpT",
+                        data: expt,
+                    });
+                }
+                if g.bool_with(0.4) {
+                    let mut loct = Vec::new();
+                    if g.bool_with(0.3) {
+                        loct.extend_from_slice(&[0, 0]); // truncated
+                    } else {
+                        loct.extend_from_slice(&1u32.to_be_bytes());
+                        loct.extend_from_slice(&g.int(0u32..=4).to_be_bytes());
+                        loct.extend_from_slice(&0u32.to_be_bytes());
+                        loct.extend_from_slice(&g.int(0u32..=4).to_be_bytes());
+                    }
+                    chunks.push(IffChunk {
+                        name: *b"LocT",
+                        data: loct,
+                    });
+                }
+                if g.bool_with(0.4) {
+                    let mut funt = Vec::new();
+                    if g.bool_with(0.3) {
+                        funt.extend_from_slice(&[0, 0]); // truncated
+                    } else {
+                        funt.extend_from_slice(&1u32.to_be_bytes());
+                        funt.extend_from_slice(&g.int(0u32..=4).to_be_bytes());
+                        funt.extend_from_slice(&0u32.to_be_bytes());
+                        funt.extend_from_slice(&g.int(0u32..=4).to_be_bytes());
+                        funt.extend_from_slice(&0u32.to_be_bytes());
+                        funt.extend_from_slice(&0u32.to_be_bytes());
+                        funt.extend_from_slice(&0u32.to_be_bytes());
+                    }
+                    chunks.push(IffChunk {
+                        name: *b"FunT",
+                        data: funt,
+                    });
+                }
+                if g.bool_with(0.7) {
+                    let mut code = vec![0u8; 20];
+                    let labels = g.int(0u32..=4);
+                    code[12..16].copy_from_slice(&labels.to_be_bytes());
+                    if g.bool_with(0.25) {
+                        code.truncate(g.int(0usize..=19));
+                    }
+                    chunks.push(IffChunk {
+                        name: *b"Code",
+                        data: code,
+                    });
+                } else if g.bool_with(0.6) {
+                    chunks.push(IffChunk {
+                        name: *b"avmN",
+                        data: vec![1, 2, 3, 4],
+                    });
+                }
+                encode_beam(&IffCase { chunks })
+            }
+            6 => {
+                // Random byte flip on a valid minimal module
+                let mut b = encode_beam(&IffCase {
+                    chunks: vec![
+                        IffChunk {
+                            name: *b"AtU8",
+                            data: vec![0, 0, 0, 1, 1, b'm'],
+                        },
+                        IffChunk {
+                            name: *b"ImpT",
+                            data: vec![0, 0, 0, 0],
+                        },
+                        IffChunk {
+                            name: *b"ExpT",
+                            data: vec![0, 0, 0, 0],
+                        },
+                        IffChunk {
+                            name: *b"Code",
+                            data: vec![0u8; 20],
+                        },
+                    ],
+                });
+                let flips = g.int(1usize..=4);
+                for _ in 0..flips {
+                    let idx = g.int(0usize..b.len());
+                    b[idx] ^= g.int(1u8..=255);
+                }
+                b
+            }
+            _ => {
+                // Pure arbitrary bytes
+                let len = g.int(0usize..=96);
+                draw_bytes(g, len)
+            }
+        };
+        if bytes.len() > 8192 {
+            bytes.truncate(8192);
+        }
+        IffRawCase { bytes }
+    })
+    .with_shrink(shrink_iff_malformed)
 }

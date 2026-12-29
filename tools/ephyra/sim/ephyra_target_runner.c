@@ -1229,7 +1229,7 @@ static bool suite_iff(Reader *r, Writer *w)
         uint32_t iff_size = ((uint32_t) data[4] << 24) | ((uint32_t) data[5] << 16)
             | ((uint32_t) data[6] << 8) | (uint32_t) data[7];
         if (iff_size <= len) {
-            avm_shim_scan_iff(data, (int32_t) len, offsets, sizes);
+            (void) avm_shim_scan_iff(data, len, offsets, sizes);
         }
     }
     bool ok = wr_u8(w, valid ? 1 : 0);

@@ -1051,9 +1051,24 @@ bool avm_shim_iff_is_valid_beam(const uint8_t *buf, size_t len)
     return iff_is_valid_beam(buf);
 }
 
-void avm_shim_scan_iff(const uint8_t *buf, int32_t size, uintptr_t *offsets, uintptr_t *sizes)
+bool avm_shim_scan_iff(const uint8_t *buf, size_t size, uintptr_t *offsets, uintptr_t *sizes)
 {
-    scan_iff(buf, (int) size, (unsigned long *) offsets, (unsigned long *) sizes);
+    return scan_iff(buf, size, (unsigned long *) offsets, (unsigned long *) sizes);
+}
+
+bool avm_shim_scan_beam_module(
+    const uint8_t *buf, size_t size, uintptr_t *offsets, uintptr_t *sizes)
+{
+    unsigned long c_offsets[MAX_OFFS];
+    unsigned long c_sizes[MAX_SIZES];
+    bool ok = scan_beam_module(buf, size, c_offsets, c_sizes);
+    for (size_t i = 0; i < MAX_OFFS; i++) {
+        offsets[i] = (uintptr_t) c_offsets[i];
+    }
+    for (size_t i = 0; i < MAX_SIZES; i++) {
+        sizes[i] = (uintptr_t) c_sizes[i];
+    }
+    return ok;
 }
 
 struct AvmShimTempStack
