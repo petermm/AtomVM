@@ -16870,6 +16870,34 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
     }
     return ok;
 }
+int32_t avm_shim_intn_to_string_oom_sweep(void)
+{
+    intn_digit_t num[2] = { 0x12345678u, 0x00000001u };
+    for (int fail_at = 1; fail_at <= 3; fail_at++) {
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        size_t slen = 0;
+        avm_shim_set_malloc_fail_at(fail_at);
+        char *s = intn_to_string(num, 2, IntNPositiveInteger, 10, &slen);
+        bool triggered = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (s != NULL) {
+            free(s);
+        }
+        avm_shim_count_blocks(NULL);
+        if (block_count != 0) {
+            return 100 + fail_at;
+        }
+        if (triggered && s != NULL) {
+            return 200 + fail_at;
+        }
+        if (!triggered && s == NULL) {
+            return 300 + fail_at;
+        }
+    }
+    return 0;
+}
+
 int32_t avm_shim_bitstring_slice_oom_sweep(void)
 {
     GlobalContext *glb = globalcontext_new();

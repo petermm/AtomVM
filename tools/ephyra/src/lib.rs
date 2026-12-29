@@ -1156,6 +1156,7 @@ pub mod ffi {
         pub fn avm_shim_int64_neg_unsigned(u64: u64) -> i64;
         pub fn avm_shim_int32_cond_neg_unsigned(u32: u32, negative: bool) -> i32;
         pub fn avm_shim_int64_cond_neg_unsigned(u64: u64, negative: bool) -> i64;
+        pub fn avm_shim_intn_to_string_oom_sweep() -> i32;
         pub fn avm_shim_bitstring_slice_oom_sweep() -> i32;
     }
 }
@@ -20359,6 +20360,193 @@ pub fn intn_value_cases() -> impl Gen<Value = IntnValueCase> {
         IntnValueCase { value }
     })
     .with_shrink(shrink_intn_value_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntnParseStringCase {
+    pub bytes: Vec<u8>,
+    pub base: u32,
+}
+
+impl IntnParseStringCase {
+    pub fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn intn_parse_string_case_support(case: &IntnParseStringCase) -> bool {
+    case.bytes.len() <= 300 && (2..=36).contains(&case.base)
+}
+
+pub fn intn_parse_string_case_metrics(
+    case: &IntnParseStringCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("len", case.bytes.len() as f64), ("base", case.base as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_intn_parse_string_case(case: &IntnParseStringCase) -> Vec<IntnParseStringCase> {
+    let mut out = Vec::new();
+    if !case.bytes.is_empty() {
+        out.push(IntnParseStringCase {
+            bytes: Vec::new(),
+            base: case.base,
+        });
+        if case.bytes.len() > 1 {
+            out.push(IntnParseStringCase {
+                bytes: case.bytes[..case.bytes.len() / 2].to_vec(),
+                base: case.base,
+            });
+        }
+    }
+    out
+}
+
+#[ephyra::generator(
+    intn_parse_string_case_support,
+    metrics = intn_parse_string_case_metrics
+)]
+pub fn intn_parse_string_cases() -> impl Gen<Value = IntnParseStringCase> {
+    (|g: &mut Source| {
+        let base = match g.index(4) {
+            0 => *g.pick(&[2u32, 8, 10, 16, 36]),
+            _ => g.int(2u32..=36),
+        };
+        let bytes = match g.index(7) {
+            0 => (*g.pick(&[
+                &b""[..],
+                b"0",
+                b"-0",
+                b"+0",
+                b"000",
+                b"+",
+                b"-",
+                b" 1",
+                b"1 ",
+                b"\0",
+                b"1\x002",
+            ]))
+            .to_vec(),
+            1 => {
+                let len = g.int(1usize..=80);
+                let mut v = Vec::with_capacity(len + 2);
+                if g.bool_with(0.4) {
+                    v.push(if g.bool() { b'-' } else { b'+' });
+                }
+                if g.bool_with(0.3) {
+                    let z = g.int(1usize..=5);
+                    v.extend(std::iter::repeat(b'0').take(z));
+                }
+                for _ in 0..len {
+                    let d = g.int(0u32..base);
+                    let ch = if d < 10 {
+                        b'0' + d as u8
+                    } else if g.bool() {
+                        b'a' + (d - 10) as u8
+                    } else {
+                        b'A' + (d - 10) as u8
+                    };
+                    v.push(ch);
+                }
+                v.truncate(300);
+                v
+            }
+            2 => {
+                // Overflow >256 bits
+                let mut v = Vec::new();
+                if g.bool() {
+                    v.push(b'-');
+                }
+                let len = g.int(65usize..=280);
+                for _ in 0..len {
+                    v.push(if base == 2 { b'1' } else { b'0' + (base.min(10) - 1) as u8 });
+                }
+                v
+            }
+            _ => {
+                let len = g.int(0usize..=40);
+                (0..len)
+                    .map(|_| {
+                        *g.pick(&[
+                            b'0', b'1', b'9', b'a', b'z', b'A', b'Z', b'+', b'-', b' ', b'\0',
+                            b'/', b':', b'@', b'[', b'`', b'{', 0xFF,
+                        ])
+                    })
+                    .collect()
+            }
+        };
+        IntnParseStringCase { bytes, base }
+    })
+    .with_shrink(shrink_intn_parse_string_case)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntnInt64PairCase {
+    pub a: i64,
+    pub b: i64,
+}
+
+impl IntnInt64PairCase {
+    pub fn size(&self) -> u64 {
+        (self.a.unsigned_abs().leading_zeros() + self.b.unsigned_abs().leading_zeros()) as u64
+    }
+}
+
+#[ephyra::generator]
+pub fn intn_int64_pair_case_support(_case: &IntnInt64PairCase) -> bool {
+    true
+}
+
+pub fn intn_int64_pair_case_metrics(
+    _case: &IntnInt64PairCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    Vec::new()
+}
+
+#[ephyra::shrinker]
+fn shrink_intn_int64_pair_case(case: &IntnInt64PairCase) -> Vec<IntnInt64PairCase> {
+    let mut out = Vec::new();
+    if case.a != 0 {
+        out.push(IntnInt64PairCase { a: 0, b: case.b });
+    }
+    if case.b != 0 {
+        out.push(IntnInt64PairCase { a: case.a, b: 0 });
+    }
+    out
+}
+
+#[ephyra::generator(
+    intn_int64_pair_case_support,
+    metrics = intn_int64_pair_case_metrics
+)]
+pub fn intn_int64_pair_cases() -> impl Gen<Value = IntnInt64PairCase> {
+    (|g: &mut Source| {
+        let pick = |g: &mut Source| match g.index(5) {
+            0 => *g.pick(&[
+                0i64,
+                1,
+                -1,
+                i64::MAX,
+                i64::MIN,
+                i64::MAX - 1,
+                i64::MIN + 1,
+                i32::MAX as i64,
+                i32::MIN as i64,
+                0x1_0000_0000,
+                -0x1_0000_0000,
+            ]),
+            1 => g.int(-10_000i32..=10_000) as i64,
+            _ => draw_u64(g) as i64,
+        };
+        IntnInt64PairCase {
+            a: pick(g),
+            b: pick(g),
+        }
+    })
+    .with_shrink(shrink_intn_int64_pair_case)
 }
 
 // ---------------------------------------------------------------------------

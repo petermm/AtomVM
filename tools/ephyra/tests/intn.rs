@@ -64,7 +64,7 @@ fn intn_addu_and_add_match_reference(case: IntnBinaryCase) {
     let a = parse_big_input(&case.a, case.a_sign);
     let b = parse_big_input(&case.b, case.b_sign);
     let out_cap = case.a.len().max(case.b.len()) + 1;
-    let mut addu = vec![0xDEAD_BEEFu32; out_cap];
+    let mut addu = vec![0xDEAD_BEEFu32; out_cap + 2];
     let addu_len = unsafe {
         ffi::avm_shim_intn_addu(
             case.a.as_ptr(),
@@ -75,13 +75,14 @@ fn intn_addu_and_add_match_reference(case: IntnBinaryCase) {
         )
     };
     assert!(addu_len <= out_cap);
+    assert_eq!(&addu[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     let expected_u = Big {
         neg: false,
         mag: Big::add_mag(&normalize(case.a.clone()), &normalize(case.b.clone())),
     };
     assert_big_result(&addu[..addu_len], INTN_POSITIVE, &expected_u, "intn_addu");
 
-    let mut add_out = vec![0xDEAD_BEEFu32; out_cap];
+    let mut add_out = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut add_sign = 123;
     let add_len = unsafe {
         ffi::avm_shim_intn_add(
@@ -96,6 +97,7 @@ fn intn_addu_and_add_match_reference(case: IntnBinaryCase) {
         )
     };
     assert!(add_len <= out_cap);
+    assert_eq!(&add_out[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(&add_out[..add_len], add_sign, &a.add(&b), "intn_add");
 }
 
@@ -105,7 +107,7 @@ fn intn_subu_and_sub_match_reference(case: IntnBinaryCase) {
     let b = parse_big_input(&case.b, case.b_sign);
     let out_cap = case.a.len().max(case.b.len()) + 1;
     if a.cmp_mag(&b) >= 0 {
-        let mut subu = vec![0xDEAD_BEEFu32; out_cap];
+        let mut subu = vec![0xDEAD_BEEFu32; out_cap + 2];
         let subu_len = unsafe {
             ffi::avm_shim_intn_subu(
                 case.a.as_ptr(),
@@ -116,6 +118,7 @@ fn intn_subu_and_sub_match_reference(case: IntnBinaryCase) {
             )
         };
         assert!(subu_len <= out_cap);
+        assert_eq!(&subu[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
         let expected_u = Big {
             neg: false,
             mag: Big::sub_mag(&normalize(case.a.clone()), &normalize(case.b.clone())),
@@ -123,7 +126,7 @@ fn intn_subu_and_sub_match_reference(case: IntnBinaryCase) {
         assert_big_result(&subu[..subu_len], INTN_POSITIVE, &expected_u, "intn_subu");
     }
 
-    let mut sub_out = vec![0xDEAD_BEEFu32; out_cap];
+    let mut sub_out = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut sub_sign = 123;
     let sub_len = unsafe {
         ffi::avm_shim_intn_sub(
@@ -138,6 +141,7 @@ fn intn_subu_and_sub_match_reference(case: IntnBinaryCase) {
         )
     };
     assert!(sub_len <= out_cap);
+    assert_eq!(&sub_out[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(&sub_out[..sub_len], sub_sign, &a.sub(&b), "intn_sub");
 }
 
@@ -146,7 +150,7 @@ fn intn_mul_matches_reference(case: IntnBinaryCase) {
     let a = parse_big_input(&case.a, case.a_sign);
     let b = parse_big_input(&case.b, case.b_sign);
     let out_cap = case.a.len() + case.b.len();
-    let mut mulu = vec![0xDEAD_BEEFu32; out_cap];
+    let mut mulu = vec![0xDEAD_BEEFu32; out_cap + 2];
     unsafe {
         ffi::avm_shim_intn_mulu(
             case.a.as_ptr(),
@@ -156,6 +160,7 @@ fn intn_mul_matches_reference(case: IntnBinaryCase) {
             mulu.as_mut_ptr(),
         )
     };
+    assert_eq!(&mulu[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     let expected_u = Big {
         neg: false,
         mag: Big {
@@ -168,9 +173,9 @@ fn intn_mul_matches_reference(case: IntnBinaryCase) {
         })
         .mag,
     };
-    assert_big_result(&mulu, INTN_POSITIVE, &expected_u, "intn_mulu");
+    assert_big_result(&mulu[..out_cap], INTN_POSITIVE, &expected_u, "intn_mulu");
 
-    let mut mul = vec![0xDEAD_BEEFu32; out_cap];
+    let mut mul = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut mul_sign = 123;
     unsafe {
         ffi::avm_shim_intn_mul(
@@ -184,7 +189,8 @@ fn intn_mul_matches_reference(case: IntnBinaryCase) {
             &mut mul_sign,
         )
     };
-    assert_big_result(&mul, mul_sign, &a.mul(&b), "intn_mul");
+    assert_eq!(&mul[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
+    assert_big_result(&mul[..out_cap], mul_sign, &a.mul(&b), "intn_mul");
 }
 
 fn division_sign(a_sign: i32, b_sign: i32) -> i32 {
@@ -202,8 +208,8 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
     let (expected_q, expected_r) = a.div_rem_mag(&b);
     let q_cap = case.a.len() - case.b.len() + 2;
 
-    let mut q = vec![0xDEAD_BEEFu32; q_cap];
-    let mut r = vec![0xDEAD_BEEFu32; case.b.len()];
+    let mut q = vec![0xDEAD_BEEFu32; q_cap + 2];
+    let mut r = vec![0xDEAD_BEEFu32; case.b.len() + 2];
     let mut r_len = usize::MAX;
     let q_len = unsafe {
         ffi::avm_shim_intn_divu(
@@ -218,6 +224,8 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
     };
     assert!(q_len <= q_cap);
     assert!(r_len <= case.b.len());
+    assert_eq!(&q[q_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
+    assert_eq!(&r[case.b.len()..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     let expected_q_big = Big {
         neg: false,
         mag: expected_q.clone(),
@@ -230,7 +238,7 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
     assert_big_result(&r[..r_len], INTN_POSITIVE, &expected_r_big, "intn_divu r");
 
     // r_out == NULL path.
-    let mut q_only = vec![0xDEAD_BEEFu32; q_cap];
+    let mut q_only = vec![0xDEAD_BEEFu32; q_cap + 2];
     let q_only_len = unsafe {
         ffi::avm_shim_intn_divu(
             case.a.as_ptr(),
@@ -243,6 +251,7 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
         )
     };
     assert_eq!(q_only_len, q_len);
+    assert_eq!(&q_only[q_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(
         &q_only[..q_only_len],
         INTN_POSITIVE,
@@ -250,8 +259,8 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
         "intn_divu q only",
     );
 
-    let mut qs = vec![0xDEAD_BEEFu32; q_cap];
-    let mut rs = vec![0xDEAD_BEEFu32; case.b.len()];
+    let mut qs = vec![0xDEAD_BEEFu32; q_cap + 2];
+    let mut rs = vec![0xDEAD_BEEFu32; case.b.len() + 2];
     let mut qs_sign = 123;
     let mut rs_len = usize::MAX;
     let qs_len = unsafe {
@@ -270,6 +279,8 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
     };
     assert!(qs_len <= q_cap);
     assert!(rs_len <= case.b.len());
+    assert_eq!(&qs[q_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
+    assert_eq!(&rs[case.b.len()..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_eq!(qs_sign, division_sign(case.a_sign, case.b_sign));
     let expected_q_signed = Big {
         neg: (case.a_sign == INTN_NEGATIVE) != (case.b_sign == INTN_NEGATIVE)
@@ -278,6 +289,28 @@ fn intn_div_matches_reference(case: IntnDivisionCase) {
     };
     assert_big_result(&qs[..qs_len], qs_sign, &expected_q_signed, "intn_div q");
     assert_big_result(&rs[..rs_len], INTN_POSITIVE, &expected_r_big, "intn_div r");
+
+    // intn_div with r_out == NULL, r_len_out == NULL path.
+    let mut qs_only = vec![0xDEAD_BEEFu32; q_cap + 2];
+    let mut qs_only_sign = 123;
+    let qs_only_len = unsafe {
+        ffi::avm_shim_intn_div(
+            case.a.as_ptr(),
+            case.a.len(),
+            case.a_sign,
+            case.b.as_ptr(),
+            case.b.len(),
+            case.b_sign,
+            qs_only.as_mut_ptr(),
+            &mut qs_only_sign,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(qs_only_len, qs_len);
+    assert_eq!(qs_only_sign, qs_sign);
+    assert_eq!(&qs_only[q_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
+    assert_big_result(&qs_only[..qs_only_len], qs_only_sign, &expected_q_signed, "intn_div q only");
 }
 
 #[ephyra::test(gen = intn_binary_cases())]
@@ -286,7 +319,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
     let b = parse_big_input(&case.b, case.b_sign);
     let out_cap = case.a.len().max(case.b.len()) + 1;
 
-    let mut out = vec![0xDEAD_BEEFu32; out_cap];
+    let mut out = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut sign = 123;
     let len = unsafe {
         ffi::avm_shim_intn_bor(
@@ -301,6 +334,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         )
     };
     assert!(len <= out_cap);
+    assert_eq!(&out[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(
         &out[..len],
         sign,
@@ -308,7 +342,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         "intn_bor",
     );
 
-    let mut out = vec![0xDEAD_BEEFu32; out_cap];
+    let mut out = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut sign = 123;
     let len = unsafe {
         ffi::avm_shim_intn_band(
@@ -323,6 +357,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         )
     };
     assert!(len <= out_cap);
+    assert_eq!(&out[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(
         &out[..len],
         sign,
@@ -330,7 +365,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         "intn_band",
     );
 
-    let mut out = vec![0xDEAD_BEEFu32; out_cap];
+    let mut out = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut sign = 123;
     let len = unsafe {
         ffi::avm_shim_intn_bxor(
@@ -345,6 +380,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
         )
     };
     assert!(len <= out_cap);
+    assert_eq!(&out[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(
         &out[..len],
         sign,
@@ -357,7 +393,7 @@ fn intn_bitwise_matches_reference(case: IntnBinaryCase) {
 fn intn_bnot_and_shifts_match_reference(case: IntnUnaryCase) {
     let a = parse_big_input(&case.digits, case.sign);
     let out_cap = case.digits.len() + 2;
-    let mut out = vec![0xDEAD_BEEFu32; out_cap];
+    let mut out = vec![0xDEAD_BEEFu32; out_cap + 2];
     let mut sign = 123;
     let len = unsafe {
         ffi::avm_shim_intn_bnot(
@@ -369,6 +405,7 @@ fn intn_bnot_and_shifts_match_reference(case: IntnUnaryCase) {
         )
     };
     assert!(len <= out_cap);
+    assert_eq!(&out[out_cap..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_big_result(
         &out[..len],
         sign,
@@ -404,7 +441,7 @@ fn intn_bnot_and_shifts_match_reference(case: IntnUnaryCase) {
     }
 
     let out_cap2 = case.digits.len() + 2;
-    let mut bsr = vec![0xDEAD_BEEFu32; out_cap2];
+    let mut bsr = vec![0xDEAD_BEEFu32; out_cap2 + 2];
     let bsr_len = unsafe {
         ffi::avm_shim_intn_bsr(
             case.digits.as_ptr(),
@@ -415,6 +452,7 @@ fn intn_bnot_and_shifts_match_reference(case: IntnUnaryCase) {
         )
     };
     assert!(bsr_len <= out_cap2);
+    assert_eq!(&bsr[out_cap2..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     let expected_bsr = arithmetic_shift_right(&a, case.shift);
     assert_big_result(&bsr[..bsr_len], case.sign, &expected_bsr, "intn_bsr");
 }
@@ -436,8 +474,9 @@ fn intn_count_digits_and_double_match_reference(case: IntnUnaryCase) {
     let actual_double =
         unsafe { ffi::avm_shim_intn_to_double(case.digits.as_ptr(), case.digits.len(), case.sign) };
     let expected_double = a.to_f64();
-    assert!(
-        actual_double == expected_double,
+    assert_eq!(
+        actual_double.to_bits(),
+        expected_double.to_bits(),
         "digits={:?} sign={} got={actual_double} expected={expected_double}",
         case.digits,
         case.sign
@@ -804,7 +843,7 @@ fn intn_inline_conversion_helpers_match_reference(case: IntnValueCase) {
     );
     assert_eq!(out[0], magnitude as u32);
     assert_eq!(out[1], (magnitude >> 32) as u32);
-    assert_eq!(out[2], 0xDEAD_BEEF);
+    assert_eq!(&out[2..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     let normalized = normalized_u64_digits(magnitude);
     let len = normalized.len();
     assert_eq!(
@@ -819,7 +858,7 @@ fn intn_inline_conversion_helpers_match_reference(case: IntnValueCase) {
     unsafe { ffi::avm_shim_intn_from_uint64(unsigned_value, out.as_mut_ptr()) };
     assert_eq!(out[0], unsigned_value as u32);
     assert_eq!(out[1], (unsigned_value >> 32) as u32);
-    assert_eq!(out[2], 0xDEAD_BEEF);
+    assert_eq!(&out[2..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
     assert_eq!(
         unsafe { ffi::avm_shim_intn_to_uint64(out.as_ptr()) },
         unsigned_value
@@ -922,6 +961,11 @@ fn intn_int64_helpers_match_reference() {
 }
 
 #[test]
+fn intn_to_string_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_intn_to_string_oom_sweep() }, 0);
+}
+
+#[test]
 fn intn_zero_string_and_non_normalized_is_uint64() {
     let zero = [0u32];
     for base in 2..=36 {
@@ -948,4 +992,100 @@ fn intn_zero_string_and_non_normalized_is_uint64() {
     assert!(unsafe { ffi::avm_shim_intn_is_uint64(non_norm_2.as_ptr(), 3) });
     let too_wide = [0u32, 0, 1, 0];
     assert!(!unsafe { ffi::avm_shim_intn_is_uint64(too_wide.as_ptr(), 4) });
+}
+
+fn reference_intn_parse(bytes: &[u8], base: u32) -> Option<Big> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if bytes[0] == b'-' {
+        neg = true;
+        i = 1;
+    } else if bytes[0] == b'+' {
+        i = 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let mut mag: Vec<u32> = Vec::new();
+    for &b in &bytes[i..] {
+        let d = if b.is_ascii_digit() {
+            (b - b'0') as u32
+        } else {
+            let up = b & 0xDF;
+            if up.is_ascii_uppercase() {
+                10 + (up - b'A') as u32
+            } else {
+                36
+            }
+        };
+        if d >= base {
+            return None;
+        }
+        let mut carry = d as u64;
+        for limb in &mut mag {
+            let v = (*limb as u64) * (base as u64) + carry;
+            *limb = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            mag.push(carry as u32);
+        }
+        if mag.len() > INTN_MAX_IN_LEN {
+            return None;
+        }
+    }
+    let mag = normalize(mag);
+    if mag.is_empty() {
+        neg = false;
+    }
+    Some(Big { neg, mag })
+}
+
+#[ephyra::test(gen = atomvm_ephyra::intn_parse_string_cases())]
+fn intn_parse_arbitrary_strings_match_reference(case: atomvm_ephyra::IntnParseStringCase) {
+    let mut out = vec![0xDEAD_BEEFu32; INTN_MAX_RES_LEN];
+    let mut sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_parse(
+            case.bytes.as_ptr(),
+            case.bytes.len(),
+            case.base as i32,
+            out.as_mut_ptr(),
+            &mut sign,
+        )
+    };
+    match reference_intn_parse(&case.bytes, case.base) {
+        None => assert!(len < 0, "expected error for {:?} base={}, got len={len}", String::from_utf8_lossy(&case.bytes), case.base),
+        Some(expected) => {
+            assert!(len >= 0, "expected {expected:?} for {:?} base={}, got {len}", String::from_utf8_lossy(&case.bytes), case.base);
+            assert_big_result(&out[..len as usize], sign, &expected, "intn_parse_arbitrary");
+        }
+    }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::intn_int64_pair_cases())]
+fn intn_int64_pair_helpers_match_reference(case: atomvm_ephyra::IntnInt64PairCase) {
+    let (a, b) = (case.a, case.b);
+    let mut out = [0xDEAD_BEEFu32; INTN_MAX_RES_LEN + 2];
+    let mut sign = 123;
+    let len = unsafe { ffi::avm_shim_intn_add_int64(a, b, out.as_mut_ptr(), &mut sign) };
+    assert!(len <= 3);
+    assert_eq!(&out[3..], &[0xDEAD_BEEF; INTN_MAX_RES_LEN - 1]);
+    assert_big_result(&out[..len], sign, &Big::from_i128(a as i128 + b as i128), "intn_add_int64");
+
+    let mut out = [0xDEAD_BEEFu32; INTN_MAX_RES_LEN + 2];
+    let mut sign = 123;
+    let len = unsafe { ffi::avm_shim_intn_sub_int64(a, b, out.as_mut_ptr(), &mut sign) };
+    assert!(len <= 3);
+    assert_eq!(&out[3..], &[0xDEAD_BEEF; INTN_MAX_RES_LEN - 1]);
+    assert_big_result(&out[..len], sign, &Big::from_i128(a as i128 - b as i128), "intn_sub_int64");
+
+    let mut out = [0xDEAD_BEEFu32; 6];
+    let mut sign = 123;
+    unsafe { ffi::avm_shim_intn_mul_int64(a, b, out.as_mut_ptr(), &mut sign) };
+    assert_eq!(&out[4..], &[0xDEAD_BEEF, 0xDEAD_BEEF]);
+    assert_big_result(&out[..4], sign, &Big::from_i128(a as i128 * b as i128), "intn_mul_int64");
 }
