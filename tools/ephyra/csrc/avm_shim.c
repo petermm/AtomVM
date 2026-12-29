@@ -274,9 +274,6 @@ static void avm_shim_stack_heap_destroy(struct AvmShimStackHeap *sh)
 bool avm_shim_bitstring_extract_integer(const uint8_t *src, size_t src_size, size_t offset,
     size_t n, int32_t bs_flags, uint64_t *out)
 {
-    if (offset > src_size * 8) {
-        return false;
-    }
     struct AvmShimStackHeap sh;
     term bin = avm_shim_make_binary(src, src_size, &sh);
     if (term_is_invalid_term(bin)) {
@@ -366,9 +363,6 @@ bool avm_shim_bitstring_insert_utf32(const uint8_t *initial, size_t binary_size,
 bool avm_shim_bitstring_match_utf8(const uint8_t *src, size_t src_size, size_t offset,
     uint32_t *c, size_t *out_size)
 {
-    if (offset > src_size * 8) {
-        return false;
-    }
     struct AvmShimStackHeap sh;
     term bin = avm_shim_make_binary(src, src_size, &sh);
     if (term_is_invalid_term(bin)) {
@@ -383,9 +377,6 @@ bool avm_shim_bitstring_match_utf8(const uint8_t *src, size_t src_size, size_t o
 bool avm_shim_bitstring_match_utf16(const uint8_t *src, size_t src_size, size_t offset,
     int32_t *c, size_t *out_size, int32_t bs_flags)
 {
-    if (offset > src_size * 8) {
-        return false;
-    }
     struct AvmShimStackHeap sh;
     term bin = avm_shim_make_binary(src, src_size, &sh);
     if (term_is_invalid_term(bin)) {
@@ -401,9 +392,6 @@ bool avm_shim_bitstring_match_utf16(const uint8_t *src, size_t src_size, size_t 
 bool avm_shim_bitstring_match_utf32(const uint8_t *src, size_t src_size, size_t offset,
     int32_t *c, int32_t bs_flags)
 {
-    if (offset > src_size * 8) {
-        return false;
-    }
     struct AvmShimStackHeap sh;
     term bin = avm_shim_make_binary(src, src_size, &sh);
     if (term_is_invalid_term(bin)) {
@@ -418,9 +406,6 @@ bool avm_shim_bitstring_match_utf32(const uint8_t *src, size_t src_size, size_t 
 bool avm_shim_bitstring_extract_float(int32_t width, const uint8_t *src, size_t src_size,
     size_t offset, int32_t n, int32_t bs_flags, double *out)
 {
-    if (offset > src_size * 8) {
-        return false;
-    }
     struct AvmShimStackHeap sh;
     term bin = avm_shim_make_binary(src, src_size, &sh);
     if (term_is_invalid_term(bin)) {
@@ -474,7 +459,7 @@ bool avm_shim_bitstring_insert_float(int32_t width, const uint8_t *initial, size
             ok = false;
             break;
     }
-    if (ok && binary_size != 0) {
+    if (binary_size != 0) {
         memcpy(out, term_binary_data(bin), binary_size);
     }
     avm_shim_stack_heap_destroy(&sh);
@@ -508,9 +493,6 @@ bool avm_shim_bitstring_insert_bigint(const uint8_t *initial, size_t binary_size
 bool avm_shim_bitstring_extract_bigint_bytes(const uint8_t *src, size_t src_size, size_t offset,
     size_t n, int32_t bs_flags, uint8_t *out, size_t *out_size)
 {
-    if (offset > src_size * 8) {
-        return false;
-    }
     struct AvmShimStackHeap sh;
     term bin = avm_shim_make_binary(src, src_size, &sh);
     if (term_is_invalid_term(bin)) {

@@ -498,15 +498,16 @@ fn known_integer_field_boundaries() {
                             *b = (i as u8).wrapping_mul(37).wrapping_add(11);
                         }
                         let mut out = !0u64;
-                        unsafe {
+                        let ok = unsafe {
                             ffi::avm_shim_bitstring_extract_any_integer(
                                 src.as_ptr(),
                                 offset,
                                 n,
                                 flags as i32,
                                 &mut out,
-                            );
-                        }
+                            )
+                        };
+                        assert!(ok, "extract offset={offset} n={n} flags={flags}");
                         assert_eq!(
                             out,
                             reference_extract_any_integer(&src, offset, n, flags),
@@ -1172,11 +1173,14 @@ fn bitstring_extract_float_matches_reference(case: FloatFieldExtractCase) {
                 case.flags
             );
         }
-        None => assert!(
-            !ok,
-            "bytes={:?} offset={} width={} flags={}",
-            case.bytes, case.offset, case.width, case.flags
-        ),
+        None => {
+            assert!(
+                !ok,
+                "bytes={:?} offset={} width={} flags={}",
+                case.bytes, case.offset, case.width, case.flags
+            );
+            assert_eq!(out.to_bits(), 123.25f64.to_bits());
+        }
     }
 }
 
@@ -1471,7 +1475,7 @@ fn bitstring_match_utf_matches_reference(case: EncodedBytesCase) {
     offsets.dedup();
     for &offset in &offsets {
         let source = unit_source(&case.bytes, offset);
-        let mut codepoint = 0u32;
+        let mut codepoint = 0xDEAD_BEEFu32;
         let mut out_size = usize::MAX;
         let ok = unsafe {
             ffi::avm_shim_bitstring_match_utf8(
@@ -1487,7 +1491,11 @@ fn bitstring_match_utf_matches_reference(case: EncodedBytesCase) {
                 assert!(ok, "bytes={:?} offset={offset}", case.bytes);
                 assert_eq!((codepoint, out_size), (expected_cp, expected_size));
             }
-            None => assert!(!ok, "bytes={:?} offset={offset}", case.bytes),
+            None => {
+                assert!(!ok, "bytes={:?} offset={offset}", case.bytes);
+                assert_eq!(codepoint, 0xDEAD_BEEFu32);
+                assert_eq!(out_size, usize::MAX);
+            }
         }
 
         for flags in [
@@ -1514,7 +1522,11 @@ fn bitstring_match_utf_matches_reference(case: EncodedBytesCase) {
                     assert_eq!(c as u32, expected_c);
                     assert_eq!(out_size, expected_size);
                 }
-                None => assert!(!ok, "bytes={:?} offset={offset} flags={flags}", case.bytes),
+                None => {
+                    assert!(!ok, "bytes={:?} offset={offset} flags={flags}", case.bytes);
+                    assert_eq!(c, -12345i32);
+                    assert_eq!(out_size, usize::MAX);
+                }
             }
 
             let mut c = i32::MIN;
@@ -1532,7 +1544,10 @@ fn bitstring_match_utf_matches_reference(case: EncodedBytesCase) {
                     assert!(ok, "bytes={:?} offset={offset} flags={flags}", case.bytes);
                     assert_eq!(c as u32, expected_c);
                 }
-                None => assert!(!ok, "bytes={:?} offset={offset} flags={flags}", case.bytes),
+                None => {
+                    assert!(!ok, "bytes={:?} offset={offset} flags={flags}", case.bytes);
+                    assert_eq!(c, i32::MIN);
+                }
             }
         }
     }
@@ -1572,17 +1587,92 @@ fn bitstring_edge_float_and_bigint_paths() {
             out.as_mut_ptr(),
         ));
         // Out-of-range destination for a float insert.
-        let mut out_guarded = [0xA5u8; 16];
+        let init_guarded = [0xA5u8; 16];
+        let mut out_guarded = [0x5Au8; 16];
         assert!(!ffi::avm_shim_bitstring_insert_float(
             32,
-            src.as_ptr(),
+            init_guarded.as_ptr(),
             1,
             0,
             1.0,
             0,
             out_guarded.as_mut_ptr(),
         ));
-        assert_eq!(out_guarded, [0xA5u8; 16], "rejected float insert must not write");
+        assert_eq!(out_guarded[0], 0xA5, "rejected float insert must not write");
+        assert_eq!(
+            &out_guarded[1..],
+            &[0x5Au8; 15],
+            "rejected float insert must not write past destination"
+        );
+        // Offsets past the end of the source/destination must fail cleanly
+        // without size_t underflow in bitstring.{h,c}.
+        let mut ext_int = 0u64;
+        assert!(!ffi::avm_shim_bitstring_extract_integer(
+            src.as_ptr(),
+            1,
+            16,
+            8,
+            0,
+            &mut ext_int,
+        ));
+        let mut utf_size = 0usize;
+        let mut utf8_c = 0u32;
+        assert!(!ffi::avm_shim_bitstring_match_utf8(
+            src.as_ptr(),
+            1,
+            16,
+            &mut utf8_c,
+            &mut utf_size,
+        ));
+        let mut utf_c = 0i32;
+        assert!(!ffi::avm_shim_bitstring_match_utf16(
+            src.as_ptr(),
+            1,
+            16,
+            &mut utf_c,
+            &mut utf_size,
+            0,
+        ));
+        assert!(!ffi::avm_shim_bitstring_match_utf32(
+            src.as_ptr(),
+            1,
+            16,
+            &mut utf_c,
+            0,
+        ));
+        let mut ext_float = 0.0f64;
+        assert!(!ffi::avm_shim_bitstring_extract_float(
+            32,
+            src.as_ptr(),
+            1,
+            16,
+            32,
+            0,
+            &mut ext_float,
+        ));
+        let mut out_past = [0x5Au8; 16];
+        assert!(!ffi::avm_shim_bitstring_insert_float(
+            32,
+            init_guarded.as_ptr(),
+            1,
+            16,
+            1.0,
+            0,
+            out_past.as_mut_ptr(),
+        ));
+        assert_eq!(out_past[0], 0xA5);
+        assert_eq!(&out_past[1..], &[0x5Au8; 15]);
+        let mut big_bytes = [0u8; 64];
+        let mut big_size = 0usize;
+        assert!(!ffi::avm_shim_bitstring_extract_bigint_bytes(
+            src.as_ptr(),
+            1,
+            16,
+            8,
+            0,
+            big_bytes.as_mut_ptr(),
+            &mut big_size,
+        ));
         // f64 -> f32 rounding that overflows to infinity after mantissa carry.
         // ulp(f32::MAX) is 2^104, so +0.75*2^104 exceeds half-ulp and carries.
         let max_f32 = f32::MAX as f64;
