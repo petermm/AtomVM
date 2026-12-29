@@ -1200,6 +1200,49 @@ void test_resource_down_stops_select_when_global_is_destroyed(void)
     close(fds[1]);
 }
 
+static int wrong_resource_down_calls = 0;
+
+static void record_wrong_resource_down(ErlNifEnv *caller_env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon)
+{
+    UNUSED(caller_env);
+    UNUSED(obj);
+    UNUSED(pid);
+    UNUSED(mon);
+    wrong_resource_down_calls++;
+}
+
+static void test_resource_demonitor_wrong_resource_same_type(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+    ErlNifEnv *env = erl_nif_env_from_context(ctx);
+
+    ErlNifResourceTypeInit init;
+    init.members = 3;
+    init.dtor = NULL;
+    init.stop = NULL;
+    init.down = record_wrong_resource_down;
+    ErlNifResourceFlags flags;
+    ErlNifResourceType *resource_type = enif_init_resource_type(env, "same_type_rsrc", &init, ERL_NIF_RT_CREATE, &flags);
+    assert(resource_type != NULL);
+
+    int *r1 = enif_alloc_resource(resource_type, sizeof(int));
+    int *r2 = enif_alloc_resource(resource_type, sizeof(int));
+    assert(r1 != NULL && r2 != NULL);
+
+    int32_t pid = ctx->process_id;
+    ErlNifMonitor mon;
+    VERIFY(enif_monitor_process(env, r1, &pid, &mon) == 0);
+    assert(enif_demonitor_process(env, r2, &mon) != 0);
+    assert(enif_demonitor_process(env, r1, &mon) == 0);
+
+    wrong_resource_down_calls = 0;
+    enif_release_resource(r1);
+    enif_release_resource(r2);
+    globalcontext_destroy(glb);
+    assert(wrong_resource_down_calls == 0);
+}
+
 int main(int argc, char **argv)
 {
     UNUSED(argc);
@@ -1222,6 +1265,7 @@ int main(int argc, char **argv)
     test_resource_select_read_write_independent_refs();
     test_resource_select_cancel();
     test_resource_down_stops_select_when_global_is_destroyed();
+    test_resource_demonitor_wrong_resource_same_type();
 
     return EXIT_SUCCESS;
 }

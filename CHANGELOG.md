@@ -482,6 +482,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `socket_driver` accepting negative `{buffer, N}` values and leaking `addrinfo` or double-closing sockets on initialization errors
 - Fixed `ssl:nif_read/2` crashing with a NULL pointer dereference when called with length `0` before `ssl:nif_setup/2`, rejected duplicate `ssl:nif_setup/2` and `ssl:nif_ctr_drbg_seed/3` calls, and released replaced RNG resources in `ssl:nif_conf_rng/2`
 - Fixed overflow checks in `binary_to_integer/1,2`, `list_to_integer/1,2`, and `intn_from_integer_bytes` for integers exceeding 256 bits, and handled zero/empty inputs in `intn_to_string` and `intn_from_integer_bytes`
+- Fixed `enif_demonitor_process` removing another resource's monitor when called with a different resource of the same type
 
 ## [0.7.0-beta.0] - 2026-09-28
 

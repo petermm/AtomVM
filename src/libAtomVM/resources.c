@@ -615,7 +615,7 @@ int enif_demonitor_process(ErlNifEnv *env, void *obj, const ErlNifMonitor *mon)
     LIST_FOR_EACH (item, monitors) {
         struct ResourceMonitor *monitor = GET_LIST_ENTRY(item, struct ResourceMonitor, resource_list_head);
         if (monitor->ref_ticks == mon->ref_ticks) {
-            if (resource->resource_type != mon->resource_type) {
+            if (resource->resource_type != mon->resource_type || monitor->resource != resource) {
                 synclist_unlock(&resource_type->monitors);
                 return -1;
             }
