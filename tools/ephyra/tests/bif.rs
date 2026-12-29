@@ -4477,7 +4477,7 @@ fn list_to_bitstring_reports_out_of_memory_when_heap_cannot_grow() {
 fn os_getenv_reports_out_of_memory_when_heap_cannot_grow() {
     let mut call = BifCall::new(
         "os:getenv/1",
-        vec![BifArg::Term(byte_list(b"EPHYRA_ENV_CHECK"))],
+        vec![BifArg::Term(byte_list(b"PATH"))],
     );
     call.deny_growth = true;
     let results = run(&BifCase {
@@ -4523,8 +4523,8 @@ fn atomvm_get_start_beam_reports_out_of_memory_when_heap_cannot_grow() {
             limited(b"missingpack"),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(parse_value(&results[1]), atom("ok"));
     for result in &results[2..] {
         match &result.outcome {
             Outcome::Raise { class, reason, .. } => {
@@ -4570,8 +4570,11 @@ fn garbage_collect_signals_another_process() {
         ),
     ];
     let results = run(&BifCase { ref_ticks: 0, calls });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Value(value) => {
             assert_eq!(parse_compare_desc(value), Some(CompareTerm::Pid(2)));
@@ -4610,8 +4613,11 @@ fn code_all_available_unlocks_and_reports_out_of_memory_when_heap_cannot_grow() 
         call,
     ];
     let results = run(&BifCase { ref_ticks: 0, calls });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -5122,7 +5128,10 @@ fn code_server_type_resolver_reports_any_when_type_allocation_fails() {
         ref_ticks: 0,
         calls: vec![load, query(0), query(1), query(2)],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("m")])
+    );
     for (i, result) in results[1..].iter().enumerate() {
         match &result.outcome {
             Outcome::Value(value) => {
@@ -6184,7 +6193,7 @@ fn process_info_call_value(name: &str, args: Vec<BifArg>) -> CompareTerm {
     }
 }
 
-fn assert_process_info_size(result: &CompareTerm, key: &str) {
+fn assert_process_info_size(result: &CompareTerm, key: &str) -> i64 {
     let CompareTerm::Tuple(parts) = result else {
         panic!("expected a tuple for {key}, got {result:?}");
     };
@@ -6195,6 +6204,7 @@ fn assert_process_info_size(result: &CompareTerm, key: &str) {
     };
     let minimum = if key == "stack_size" { 0 } else { 1 };
     assert!(value >= minimum, "process_info({key}) = {value}");
+    value
 }
 
 #[test]
@@ -6309,7 +6319,7 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
     assert!(!results[0].leaked);
     error(&results[1]);
     assert!(!results[1].leaked);
-    assert!(matches!(results[2].outcome, Outcome::Value(_)));
+    assert!(matches!(parse_value(&results[2]), CompareTerm::Port(_)));
     error(&results[3]);
     assert!(!results[3].leaked);
 }
@@ -6441,11 +6451,14 @@ fn process_flag_3_validates_pid_and_raises_badarg() {
 #[test]
 fn process_info_all_keys() {
     let pid = BifArg::Term(CompareTerm::Pid(1));
+    let mut single_sizes = std::collections::BTreeMap::new();
     for key in ["heap_size", "total_heap_size", "stack_size", "memory"] {
         let result =
             process_info_call_value("erlang:process_info/2", vec![pid.clone(), BifArg::atom(key.as_bytes())]);
-        assert_process_info_size(&result, key);
+        single_sizes.insert(key, assert_process_info_size(&result, key));
     }
+    assert!(single_sizes["total_heap_size"] >= single_sizes["heap_size"]);
+    assert!(single_sizes["memory"] >= single_sizes["total_heap_size"]);
     let exact = [
         ("current_stacktrace", CompareTerm::Nil),
         ("registered_name", CompareTerm::Nil),
@@ -6482,9 +6495,11 @@ fn process_info_all_keys() {
     };
     assert_eq!(*tail, CompareTerm::Nil);
     assert_eq!(items.len(), keys.len());
+    let mut list_sizes = std::collections::BTreeMap::new();
     for (item, key) in items.iter().zip(keys) {
         if matches!(key, "heap_size" | "total_heap_size" | "stack_size" | "memory") {
-            assert_process_info_size(item, key);
+            let v = assert_process_info_size(item, key);
+            list_sizes.insert(key, v);
         } else {
             let expected = match key {
                 "current_stacktrace" | "registered_name" | "links" | "monitored_by" => {
@@ -6495,6 +6510,10 @@ fn process_info_all_keys() {
             assert_eq!(*item, expected);
         }
     }
+    assert!(list_sizes["total_heap_size"] >= list_sizes["heap_size"]);
+    assert!(list_sizes["memory"] >= list_sizes["total_heap_size"]);
+    assert!(list_sizes["heap_size"] >= single_sizes["heap_size"]);
+    assert_eq!(list_sizes["stack_size"], single_sizes["stack_size"]);
 }
 
 #[test]
@@ -6636,7 +6655,7 @@ fn float_to_binary_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), CompareTerm::Binary(b"1.50000000000000000000e+00".to_vec()));
     match &results[1].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -6659,7 +6678,7 @@ fn float_to_list_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), byte_list(b"1.50000000000000000000e+00"));
     match &results[1].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7124,7 +7143,7 @@ fn get_reports_out_of_memory_when_heap_cannot_grow() {
             limited,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("undefined"));
     match &results[1].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7184,8 +7203,11 @@ fn code_ensure_loaded_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7221,8 +7243,11 @@ fn code_all_loaded_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7258,8 +7283,11 @@ fn loaded_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7298,8 +7326,11 @@ fn get_module_info_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7338,8 +7369,11 @@ fn code_get_object_code_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7612,7 +7646,7 @@ fn binary_to_float_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), CompareTerm::Float(1.5f64.to_bits()));
     match &results[1].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7703,7 +7737,7 @@ fn exit_2_reports_out_of_memory_when_heap_cannot_grow() {
             call,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("false"));
     match &results[1].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -7879,10 +7913,10 @@ fn system_info_port_count_counts_native_ports() {
             BifCall::new("erlang:system_info/1", vec![BifArg::atom(b"port_count")]),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(matches!(parse_value(&results[0]), CompareTerm::Port(_)));
     match &results[1].outcome {
         Outcome::Value(value) => match parse_compare_desc(value) {
-            Some(CompareTerm::Int(count)) => assert!(count >= 1, "unexpected port count {count}"),
+            Some(CompareTerm::Int(count)) => assert_eq!(count, 1, "unexpected port count {count}"),
             other => panic!("expected an integer port count, got {other:?}"),
         },
         other => panic!("expected a value, got {other:?}"),
@@ -7946,14 +7980,12 @@ fn spawn_opt_accepts_module_with_native_code() {
             ),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
-    match &results[2].outcome {
-        Outcome::Value(value) => {
-            assert!(matches!(parse_compare_desc(value), Some(CompareTerm::Pid(_))));
-        }
-        other => panic!("expected a pid, got {other:?}"),
-    }
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("nat_spawn")])
+    );
+    assert_eq!(parse_value(&results[1]), atom("ok"));
+    assert_eq!(parse_value(&results[2]), CompareTerm::Pid(2));
     assert!(results.iter().all(|result| !result.leaked));
 }
 
@@ -8002,14 +8034,12 @@ fn spawn_fun_opt_accepts_module_with_native_code() {
             ),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
-    match &results[2].outcome {
-        Outcome::Value(value) => {
-            assert!(matches!(parse_compare_desc(value), Some(CompareTerm::Pid(_))));
-        }
-        other => panic!("expected a pid, got {other:?}"),
-    }
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("nat_fun")])
+    );
+    assert_eq!(parse_value(&results[1]), atom("ok"));
+    assert_eq!(parse_value(&results[2]), CompareTerm::Pid(2));
     assert!(results.iter().all(|result| !result.leaked));
 }
 
@@ -8133,9 +8163,9 @@ fn binary_copy_rejects_size_above_term_max_binary_size() {
     match &results[0].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
-            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("system_limit")));
         }
-        other => panic!("expected out_of_memory, got {other:?}"),
+        other => panic!("expected system_limit, got {other:?}"),
     }
     assert!(!results[0].leaked);
 }
@@ -8173,7 +8203,10 @@ fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
             BifCall::new("erlang:system_info/1", vec![BifArg::atom(b"machine")]),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("sysinfo_loaded")])
+    );
     for result in &results[1..=6] {
         match &result.outcome {
             Outcome::Raise { class, reason, .. } => {
@@ -8183,7 +8216,7 @@ fn system_info_reports_out_of_memory_when_heap_cannot_grow() {
             other => panic!("expected out_of_memory, got {other:?}"),
         }
     }
-    assert!(matches!(results[7].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[7]), byte_list(b"ATOM"));
     assert!(results.iter().all(|result| !result.leaked));
 }
 
@@ -9076,8 +9109,8 @@ fn ets_update_counter_list_form_reports_allocation_failure() {
             counter,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("t1"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
     match &results[2].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));
@@ -9306,8 +9339,8 @@ fn ets_wrappers_report_allocation_failures() {
             unnamed_new,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("t1"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
     for index in [2, 3, 4, 7] {
         match &results[index].outcome {
             Outcome::Raise { class, reason, .. } => {
@@ -9317,8 +9350,17 @@ fn ets_wrappers_report_allocation_failures() {
             other => panic!("call {index}: expected out_of_memory, got {other:?}"),
         }
     }
-    assert!(matches!(results[5].outcome, Outcome::Value(_)));
-    assert!(matches!(results[6].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_value(&results[5]),
+        list(
+            vec![CompareTerm::Tuple(vec![
+                atom("a"),
+                CompareTerm::Tuple(vec![CompareTerm::Int(1), CompareTerm::Int(2)]),
+            ])],
+            CompareTerm::Nil,
+        )
+    );
+    assert!(matches!(parse_value(&results[6]), CompareTerm::Ref(_)));
     assert!(results.iter().all(|result| !result.leaked));
 }
 
@@ -9407,8 +9449,11 @@ fn group_leader_updates_another_process_by_signal() {
         ),
     ];
     let results = run(&BifCase { ref_ticks: 0, calls });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[1]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_probe")])
+    );
     match &results[2].outcome {
         Outcome::Value(value) => {
             assert_eq!(parse_compare_desc(value), Some(CompareTerm::Pid(2)));
@@ -9557,23 +9602,24 @@ fn crypto_hash_equals_and_info_lib() {
         }
     }
     for index in [2usize, 4, 5] {
-        match &results[index].outcome {
-            Outcome::Raise { class, .. } => {
-                assert_eq!(parse_compare_desc(class), Some(atom("error")));
-            }
-            other => panic!("expected raise, got {other:?}"),
-        }
+        expect_crypto_error3_or_reason(&results[index], "badarg", &format!("hash_equals call {index}"));
     }
     match &results[6].outcome {
         Outcome::Value(value) => match parse_compare_desc(value) {
             Some(CompareTerm::List(entries, tail)) => {
                 assert_eq!(*tail, CompareTerm::Nil);
-                assert!(!entries.is_empty());
+                assert_eq!(entries.len(), 1);
                 match &entries[0] {
                     CompareTerm::Tuple(fields) if fields.len() == 3 => {
                         assert_eq!(fields[0], CompareTerm::Binary(b"mbedtls".to_vec()));
-                        assert!(matches!(fields[1], CompareTerm::Int(_)));
-                        assert!(matches!(fields[2], CompareTerm::Binary(_)));
+                        assert!(matches!(fields[1], CompareTerm::Int(v) if v > 0));
+                        match &fields[2] {
+                            CompareTerm::Binary(ver) => {
+                                let s = std::str::from_utf8(ver).expect("utf8 version");
+                                assert!(s.starts_with("Mbed TLS ") || !s.is_empty(), "ver={s}");
+                            }
+                            other => panic!("unexpected version binary {other:?}"),
+                        }
                     }
                     other => panic!("unexpected info_lib entry {other:?}"),
                 }
@@ -9700,6 +9746,15 @@ fn crypto_one_time_rejects_bad_arguments() {
 
 #[test]
 fn crypto_key_generation_signing_and_stream_errors() {
+    // Warm up one-time PSA crypto initialization so the per-call leak check
+    // below only measures calls under test.
+    let _ = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![BifCall::new(
+            "crypto:hash_init/1",
+            vec![BifArg::atom(b"sha256")],
+        )],
+    });
     let key_pair_list = CompareTerm::List(
         vec![
             CompareTerm::Binary(vec![1; 32]),
@@ -9807,23 +9862,25 @@ fn crypto_key_generation_signing_and_stream_errors() {
     let results = run(&BifCase { ref_ticks: 0, calls });
     let raises = [0usize, 1, 2, 3, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16];
     for index in raises {
-        match &results[index].outcome {
-            Outcome::Raise { class, .. } => {
-                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {index}");
-            }
-            other => panic!("expected raise for call {index}, got {other:?}"),
+        match index {
+            15 => expect_error_badarg(&results[index], "strong_rand_bytes bad"),
+            6 | 7 => expect_crypto_error3_or_reason(&results[index], "error", &format!("call {index}")),
+            _ => expect_crypto_error3_or_reason(&results[index], "badarg", &format!("call {index}")),
         }
     }
-    for index in [4usize, 5] {
-        assert!(
-            !matches!(results[index].outcome, Outcome::Fail),
-            "call {index} should return a value or raise: {:?}",
-            results[index].outcome
-        );
+    match parse_value(&results[4]) {
+        CompareTerm::Tuple(items) if items.len() == 2 => {
+            assert!(matches!(&items[0], CompareTerm::Binary(b) if b.len() == 32), "call 4 pub");
+            assert!(matches!(&items[1], CompareTerm::Binary(b) if b.len() == 32), "call 4 priv");
+        }
+        other => panic!("call 4: expected 32-byte keypair tuple, got {other:?}"),
     }
+    expect_crypto_error3_or_reason(&results[5], "badarg", "call 5");
     match &results[14].outcome {
         Outcome::Value(value) => match parse_compare_desc(value) {
-            Some(CompareTerm::Binary(bytes)) => assert_eq!(bytes.len(), 4),
+            Some(CompareTerm::Binary(bytes)) => {
+                assert_eq!(bytes.len(), 4);
+            }
             other => panic!("expected binary, got {other:?}"),
         },
         other => panic!("expected binary, got {other:?}"),
@@ -10287,10 +10344,16 @@ fn is_function_local_fun_arity_and_atom_errors() {
         Outcome::Value(bytes) => assert_eq!(parse_compare_desc(bytes), Some(atom(expected))),
         other => panic!("expected {expected}, got {other:?}"),
     };
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("nat_fun")])
+    );
     value_is(&results[1], "false");
-    assert!(matches!(results[2].outcome, Outcome::Value(_)));
-    assert!(matches!(results[3].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[2]), atom("ok"));
+    assert_eq!(
+        parse_value(&results[3]),
+        CompareTerm::Tuple(vec![atom("module"), atom("ephyra_fun")])
+    );
     value_is(&results[4], "true");
     value_is(&results[5], "false");
 }
@@ -10518,7 +10581,7 @@ fn term_to_binary_serializes_local_funs_and_resources() {
         imports: vec![[1, 2, 0]],
         exports: vec![[2, 0, 1]],
         locals: Some(vec![[2, 1, 2]]),
-        funs: Some(vec![[2, 0, 2, 0, 0, 42]]),
+        funs: Some(vec![[2, 2, 2, 0, 2, 42]]),
         labels_count: 3,
         code_labels: vec![1, 2],
         corruption: None,
@@ -10548,15 +10611,48 @@ fn term_to_binary_serializes_local_funs_and_resources() {
             ),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    for index in [1, 2] {
-        match &results[index].outcome {
-            Outcome::Value(bytes) => {
-                assert!(matches!(parse_compare_desc(bytes), Some(CompareTerm::Binary(data)) if !data.is_empty()), "call {index}");
-            }
-            other => panic!("call {index}: expected binary, got {other:?}"),
-        }
-    }
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("nat_fun")])
+    );
+    let fun_bin = match parse_value(&results[1]) {
+        CompareTerm::Binary(data) => data,
+        other => panic!("call 1: expected binary, got {other:?}"),
+    };
+    let res_bin = match parse_value(&results[2]) {
+        CompareTerm::Binary(data) => data,
+        other => panic!("call 2: expected binary, got {other:?}"),
+    };
+    assert_eq!(fun_bin.first(), Some(&131));
+    assert_eq!(fun_bin.get(1), Some(&112), "expected NEW_FUN_EXT: {fun_bin:?}");
+    let fun_size = u32::from_be_bytes([fun_bin[2], fun_bin[3], fun_bin[4], fun_bin[5]]) as usize;
+    assert_eq!(fun_size + 2, fun_bin.len(), "NEW_FUN_EXT size mismatch: {fun_bin:?}");
+    let fun_arity = fun_bin[6];
+    let fun_index = u32::from_be_bytes([fun_bin[23], fun_bin[24], fun_bin[25], fun_bin[26]]);
+    let fun_num_free = u32::from_be_bytes([fun_bin[27], fun_bin[28], fun_bin[29], fun_bin[30]]);
+    assert_eq!(fun_arity, 0, "local fun arity");
+    assert_eq!(fun_index, 0, "local fun index");
+    assert_eq!(fun_num_free, 2, "local fun num_free");
+    let roundtrip = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new(
+                "erlang:binary_to_term/1",
+                vec![BifArg::Term(CompareTerm::Binary(fun_bin))],
+            ),
+            BifCall::new(
+                "erlang:binary_to_term/1",
+                vec![BifArg::Term(CompareTerm::Binary(res_bin.clone()))],
+            ),
+        ],
+    });
+    assert_eq!(
+        parse_value(&roundtrip[0]),
+        CompareTerm::Tuple(vec![atom("fun"), atom("nat_fun"), CompareTerm::Int(0), CompareTerm::Int(0)])
+    );
+    assert_eq!(res_bin.first(), Some(&131));
+    assert_eq!(res_bin.get(1), Some(&90), "expected NEWER_REFERENCE_EXT: {res_bin:?}");
+    assert!(matches!(parse_value(&roundtrip[1]), CompareTerm::Ref(_)));
 }
 
 fn ext_small_int(value: u8) -> Vec<u8> {
@@ -11246,6 +11342,56 @@ fn expect_oom(result: &CallResult, label: &str) {
     }
 }
 
+fn parse_value(result: &CallResult) -> CompareTerm {
+    match &result.outcome {
+        Outcome::Value(bytes) => parse_compare_desc(bytes).expect("valid value descriptor"),
+        other => panic!("expected Value, got {other:?}"),
+    }
+}
+
+fn expect_error_badarg(result: &CallResult, label: &str) {
+    match &result.outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{label}");
+            assert_eq!(
+                parse_compare_desc(reason),
+                Some(atom("badarg")),
+                "{label}: {:?}",
+                result.outcome
+            );
+        }
+        other => panic!("{label}: expected error:badarg, got {other:?}"),
+    }
+}
+
+fn expect_crypto_error3_or_reason(result: &CallResult, expected_tag: &str, label: &str) {
+    match &result.outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{label}");
+            match parse_compare_desc(reason) {
+                Some(CompareTerm::Atom(a)) if a == expected_tag.as_bytes() => {}
+                Some(CompareTerm::Tuple(items)) if items.len() == 2 => {
+                    assert_eq!(items[0], atom(expected_tag), "{label}: {items:?}");
+                    assert!(matches!(&items[1], CompareTerm::List(chars, tail) if !chars.is_empty() && **tail == CompareTerm::Nil), "{label}: {:?}", items[1]);
+                }
+                Some(CompareTerm::Tuple(items)) if items.len() == 3 => {
+                    assert_eq!(items[0], atom(expected_tag), "{label}: {items:?}");
+                    match &items[1] {
+                        CompareTerm::Tuple(loc) if loc.len() == 2 => {
+                            assert!(matches!(&loc[0], CompareTerm::List(chars, tail) if !chars.is_empty() && **tail == CompareTerm::Nil), "{label}: {loc:?}");
+                            assert!(matches!(&loc[1], CompareTerm::Int(n) if *n > 0), "{label}: {loc:?}");
+                        }
+                        other => panic!("{label}: bad crypto location {other:?}"),
+                    }
+                    assert!(matches!(&items[2], CompareTerm::List(chars, tail) if !chars.is_empty() && **tail == CompareTerm::Nil), "{label}: {:?}", items[2]);
+                }
+                other => panic!("{label}: unexpected reason {other:?}"),
+            }
+        }
+        other => panic!("{label}: expected error:{expected_tag}, got {other:?}"),
+    }
+}
+
 #[test]
 fn nifs_more_allocation_and_validation_edges() {
     let pack_options = || {
@@ -11485,12 +11631,12 @@ fn ets_malloc_failures_cover_allocation_error_paths() {
         ref_ticks: 0,
         calls: calls.clone(),
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("t1"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
     for (idx, result) in results.iter().enumerate().skip(2).take(6) {
         expect_oom(result, &format!("ets call {idx} {}", calls[idx].name));
     }
-    assert!(matches!(results[8].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[8]), atom("true"));
 }
 
 #[test]
@@ -11655,6 +11801,39 @@ fn nifs_malloc_failure_offsets_after_heap_growth() {
 
 fn sweep_malloc_failures(cases: Vec<(&str, BifCall, u16)>) {
     for (label, template, max_fail) in cases {
+        let baseline_results = run(&BifCase {
+            ref_ticks: 0,
+            calls: vec![template.clone()],
+        });
+        assert!(!baseline_results[0].leaked, "{label} baseline leaked");
+        let baseline_outcome = baseline_results[0].outcome.clone();
+        let baseline_bytes = match &baseline_outcome {
+            Outcome::Value(bytes) => Some(bytes.clone()),
+            Outcome::Raise { class, reason, .. } if template.name == "erlang:map_get/2" => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "{label} baseline");
+                let badkey_prefix = [6u8, 2, 0, 9, 6, 0, b'b', b'a', b'd', b'k', b'e', b'y'];
+                assert!(
+                    reason.starts_with(&badkey_prefix),
+                    "{label} baseline: {:?}",
+                    reason
+                );
+                None
+            }
+            other => panic!("{label} baseline: expected Value, got {other:?}"),
+        };
+        let mut saw_oom = false;
+        let is_load_binary = template.name == "code:load_binary/3";
+        let is_nondet = matches!(
+            template.name.as_str(),
+            "erlang:alias/0"
+                | "erlang:monitor/3"
+                | "crypto:generate_key/2"
+                | "crypto:sign/4"
+                | "crypto:hash_init/1"
+                | "crypto:mac_init/3"
+                | "crypto:crypto_init/4"
+                | "ets:new/2"
+        );
         for fail_at in 1..=max_fail {
             let mut call = template.clone();
             call.malloc_fail_at = fail_at;
@@ -11662,25 +11841,59 @@ fn sweep_malloc_failures(cases: Vec<(&str, BifCall, u16)>) {
                 ref_ticks: 0,
                 calls: vec![call],
             });
+            assert!(!results[0].leaked, "{label} fail_at={fail_at} leaked");
             match &results[0].outcome {
-                Outcome::Value(_) => {}
+                Outcome::Value(bytes) => {
+                    let Some(ref bbytes) = baseline_bytes else {
+                        panic!("{label} fail_at={fail_at}: expected badkey or OOM, got Value({bytes:?})");
+                    };
+                    if is_load_binary && parse_compare_desc(bytes) == Some(atom("error")) {
+                        saw_oom = true;
+                    } else if is_nondet {
+                        let baseline = parse_compare_desc(bbytes).expect("baseline desc");
+                        let term = parse_compare_desc(bytes).expect("value desc");
+                        match (&baseline, &term) {
+                            (CompareTerm::Ref(_), CompareTerm::Ref(_)) => {}
+                            (CompareTerm::Atom(a), CompareTerm::Atom(b)) => assert_eq!(a, b, "{label} fail_at={fail_at}"),
+                            (CompareTerm::Binary(a), CompareTerm::Binary(b)) => assert_eq!(a.len(), b.len(), "{label} fail_at={fail_at}"),
+                            (CompareTerm::Tuple(a), CompareTerm::Tuple(b)) if a.len() == b.len() && a.len() == 2 => {
+                                if let (
+                                    (CompareTerm::Binary(a0), CompareTerm::Binary(a1)),
+                                    (CompareTerm::Binary(b0), CompareTerm::Binary(b1)),
+                                ) = ((&a[0], &a[1]), (&b[0], &b[1]))
+                                {
+                                    assert_eq!((a0.len(), a1.len()), (b0.len(), b1.len()), "{label} fail_at={fail_at}");
+                                } else {
+                                    assert_eq!(term, baseline, "{label} fail_at={fail_at}");
+                                }
+                            }
+                            _ => assert_eq!(term, baseline, "{label} fail_at={fail_at}"),
+                        }
+                    } else {
+                        assert_eq!(bytes, bbytes, "{label} fail_at={fail_at}: wrong value on non-OOM");
+                    }
+                }
                 Outcome::Raise { class, reason, .. } => {
-                    let reason = parse_compare_desc(reason);
-                    let oom = reason == Some(atom("out_of_memory"))
-                        || matches!(
-                            &reason,
-                            Some(CompareTerm::Tuple(items))
-                                if items.iter().any(|item| *item == atom("out_of_memory"))
-                        );
-                    assert!(
-                        parse_compare_desc(class) == Some(atom("error")) && oom,
-                        "{label} fail_at={fail_at}: unexpected outcome {:?}",
+                    if baseline_bytes.is_none() && results[0].outcome == baseline_outcome {
+                        continue;
+                    }
+                    assert_eq!(
+                        parse_compare_desc(class),
+                        Some(atom("error")),
+                        "{label} fail_at={fail_at}: class"
+                    );
+                    assert_eq!(
+                        parse_compare_desc(reason),
+                        Some(atom("out_of_memory")),
+                        "{label} fail_at={fail_at}: unexpected reason {:?}",
                         results[0].outcome
                     );
+                    saw_oom = true;
                 }
                 other => panic!("{label} fail_at={fail_at}: unexpected {other:?}"),
             }
         }
+        assert!(saw_oom, "{label}: sweep over 1..={max_fail} never triggered out_of_memory");
     }
 }
 
@@ -12223,14 +12436,9 @@ fn binary_to_term_uses_distributed_node_identity() {
             ),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
-    match &results[2].outcome {
-        Outcome::Raise { reason, .. } => {
-            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
-        }
-        other => panic!("bad port: {other:?}"),
-    }
+    assert_eq!(parse_value(&results[0]), atom("true"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
+    expect_error_badarg(&results[2], "bad port");
     match &results[3].outcome {
         Outcome::Value(value) => {
             assert!(matches!(
@@ -12271,7 +12479,10 @@ fn code_server_literal_resolver_reports_heap_allocation_failure() {
             query,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("m")])
+    );
     expect_oom(&results[1], "literal heap init");
 }
 
@@ -12331,21 +12542,38 @@ fn binary_to_term_new_fun_resolution_and_temp_stack_oom() {
         ));
     }
     let results = run(&BifCase { ref_ticks: 0, calls });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![atom("module"), atom("m")])
+    );
+    // 0: arity=0, index=0, num_free=0, uniq=42 (resolved)
+    // 1: arity=0, index=1, num_free=0, uniq=42 (unresolved/different index)
+    // 2: arity=1, index=0, num_free=0, uniq=42 (wrong arity)
+    // 3: arity=0, index=0, num_free=1, uniq=42 (with free var)
+    // 4: arity=0, index=0, num_free=0, uniq=41 (different uniq)
     for (i, result) in results[1..].iter().enumerate() {
-        assert!(
-            matches!(result.outcome, Outcome::Value(_)),
-            "new fun {i}: {:?}",
-            result.outcome
-        );
+        assert!(!result.leaked, "new fun {i} leaked");
+        let term = parse_value(result);
+        let expected = match i {
+            0 => CompareTerm::Tuple(vec![atom("local_fun"), atom("m"), CompareTerm::Int(0)]),
+            1 => CompareTerm::Tuple(vec![atom("fun"), atom("m"), CompareTerm::Int(1), CompareTerm::Int(0)]),
+            2 => CompareTerm::Tuple(vec![atom("fun"), atom("m"), CompareTerm::Int(0), CompareTerm::Int(1)]),
+            3 => CompareTerm::Tuple(vec![atom("fun"), atom("m"), CompareTerm::Int(0), CompareTerm::Int(0)]),
+            _ => CompareTerm::Tuple(vec![atom("fun"), atom("m"), CompareTerm::Int(0), CompareTerm::Int(0)]),
+        };
+        assert_eq!(term, expected, "new fun {i}");
     }
 
     // A deeply nested external term needs a heap-allocated temp stack.
     let mut nested = vec![131];
+    let mut expected_nested_bytes = Vec::new();
     for _ in 0..20 {
         nested.extend_from_slice(&[104, 1]);
+        expected_nested_bytes.extend_from_slice(&[6, 1, 0]);
     }
     nested.extend_from_slice(&[97, 0]);
+    expected_nested_bytes.push(1);
+    expected_nested_bytes.extend_from_slice(&0i64.to_le_bytes());
     for fail_at in 1..=4u16 {
         let mut call = BifCall::new(
             "erlang:binary_to_term/1",
@@ -12356,9 +12584,13 @@ fn binary_to_term_new_fun_resolution_and_temp_stack_oom() {
             ref_ticks: 0,
             calls: vec![call],
         });
-        match &result[0].outcome {
-            Outcome::Value(_) | Outcome::Raise { .. } => {}
-            other => panic!("fail_at={fail_at}: unexpected {other:?}"),
+        assert!(!result[0].leaked, "nested fail_at={fail_at}");
+        match fail_at {
+            1..=2 => expect_oom(&result[0], &format!("nested fail_at={fail_at}")),
+            _ => match &result[0].outcome {
+                Outcome::Value(bytes) => assert_eq!(bytes, &expected_nested_bytes, "nested fail_at={fail_at}"),
+                other => panic!("nested fail_at={fail_at}: expected Value, got {other:?}"),
+            },
         }
     }
 }
@@ -12372,7 +12604,9 @@ fn code_load_binary_malloc_failure_sweep() {
         exports: Vec::new(),
     });
     let mut loaded = false;
-    for fail_at in 1..=12u16 {
+    let mut saw_error_atom = false;
+    let mut saw_oom = false;
+    for fail_at in 1..=20u16 {
         let mut call = BifCall::new(
             "code:load_binary/3",
             vec![
@@ -12386,19 +12620,20 @@ fn code_load_binary_malloc_failure_sweep() {
             ref_ticks: 0,
             calls: vec![call],
         });
+        assert!(!results[0].leaked, "fail_at={fail_at}");
         match &results[0].outcome {
             Outcome::Value(value) => {
-                // Either loaded or an error atom when module insertion failed.
                 let term = parse_compare_desc(value).expect("value desc");
                 if term == atom("error") {
-                    continue;
+                    saw_error_atom = true;
+                } else {
+                    assert_eq!(
+                        term,
+                        CompareTerm::Tuple(vec![atom("module"), atom("module_oom_sweep")]),
+                        "fail_at={fail_at}"
+                    );
+                    loaded = true;
                 }
-                assert!(
-                    matches!(&term, CompareTerm::Tuple(items) if items.len() == 2 && items[0] == atom("module")),
-                    "fail_at={fail_at}: unexpected value {term:?}"
-                );
-                loaded = true;
-                break;
             }
             Outcome::Raise { class, reason, .. } => {
                 assert_eq!(parse_compare_desc(class), Some(atom("error")), "fail_at={fail_at}");
@@ -12408,11 +12643,13 @@ fn code_load_binary_malloc_failure_sweep() {
                     "fail_at={fail_at}: {:?}",
                     results[0].outcome
                 );
+                saw_oom = true;
             }
             other => panic!("fail_at={fail_at}: unexpected {other:?}"),
         }
     }
     assert!(loaded, "module load must eventually succeed");
+    assert!(saw_oom || saw_error_atom, "expected OOM or error atom during sweep");
 }
 
 #[test]
@@ -12482,8 +12719,9 @@ fn bif_comparison_map_and_atom_allocation_failures() {
                 get,
             ],
         });
+        assert!(!results[1].leaked, "get fail_at={fail_at}");
         match &results[1].outcome {
-            Outcome::Value(_) => {}
+            Outcome::Value(v) => assert_eq!(parse_compare_desc(v), Some(CompareTerm::Int(1)), "get fail_at={fail_at}"),
             Outcome::Raise { class, reason, .. } => {
                 assert_eq!(parse_compare_desc(class), Some(atom("error")));
                 assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
@@ -12504,7 +12742,13 @@ fn bif_comparison_map_and_atom_allocation_failures() {
             vec![BifArg::Big(max_big.clone())],
         )],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert!(!results[0].leaked);
+    let max_big_f64 = max_big.to_f64();
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Float(max_big_f64.to_bits()),
+        "float(max_big)"
+    );
 
     // Atom conversion allocation failures.
     for fail_at in 1..=3u16 {
@@ -12518,8 +12762,17 @@ fn bif_comparison_map_and_atom_allocation_failures() {
             calls: vec![list_to_atom],
         });
         match &results[0].outcome {
-            Outcome::Value(_) => {}
+            Outcome::Value(v) => {
+                assert!(!results[0].leaked, "list_to_atom fail_at={fail_at}");
+                assert_eq!(
+                    parse_compare_desc(v),
+                    Some(atom("ephyra_unique_oom_atom_1")),
+                    "list_to_atom fail_at={fail_at}"
+                );
+            }
             Outcome::Raise { class, reason, .. } => {
+                // atom_table_ensure_atom may retain an HNodeGroup allocated before
+                // the failing atom copy; GlobalContext destroy frees it.
                 assert_eq!(parse_compare_desc(class), Some(atom("error")));
                 assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
             }
@@ -12540,7 +12793,14 @@ fn bif_comparison_map_and_atom_allocation_failures() {
             calls: vec![binary_to_atom],
         });
         match &results[0].outcome {
-            Outcome::Value(_) => {}
+            Outcome::Value(v) => {
+                assert!(!results[0].leaked, "binary_to_atom fail_at={fail_at}");
+                assert_eq!(
+                    parse_compare_desc(v),
+                    Some(CompareTerm::Atom(vec![0xC3, 0xA9])),
+                    "binary_to_atom fail_at={fail_at}"
+                );
+            }
             Outcome::Raise { class, reason, .. } => {
                 assert_eq!(parse_compare_desc(class), Some(atom("error")));
                 assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
@@ -12603,9 +12863,10 @@ fn live_process_monitor_and_link_allocation_failures() {
         let mut calls = probe_loaded_spawn_setup();
         calls.push(call);
         let results = run(&BifCase { ref_ticks: 0, calls });
-        assert!(matches!(results[2].outcome, Outcome::Value(_)));
+        assert_eq!(parse_value(&results[2]), CompareTerm::Pid(2));
+        assert!(!results[3].leaked, "monitor fail_at={fail_at}");
         match &results[3].outcome {
-            Outcome::Value(_) => {}
+            Outcome::Value(v) => assert!(matches!(parse_compare_desc(v), Some(CompareTerm::Ref(_))), "monitor fail_at={fail_at}: {v:?}"),
             Outcome::Raise { class, reason, .. } => {
                 assert_eq!(parse_compare_desc(class), Some(atom("error")));
                 assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
@@ -12622,9 +12883,10 @@ fn live_process_monitor_and_link_allocation_failures() {
         let mut calls = probe_loaded_spawn_setup();
         calls.push(call);
         let results = run(&BifCase { ref_ticks: 0, calls });
-        assert!(matches!(results[2].outcome, Outcome::Value(_)));
+        assert_eq!(parse_value(&results[2]), CompareTerm::Pid(2));
+        assert!(!results[3].leaked, "link fail_at={fail_at}");
         match &results[3].outcome {
-            Outcome::Value(_) => {}
+            Outcome::Value(v) => assert_eq!(parse_compare_desc(v), Some(atom("true")), "link fail_at={fail_at}"),
             Outcome::Raise { class, reason, .. } => {
                 assert_eq!(parse_compare_desc(class), Some(atom("error")));
                 assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
@@ -12718,20 +12980,9 @@ fn nifs_remaining_allocation_and_edge_paths() {
     for idx in 0..9 {
         expect_oom(&results[idx], &format!("nif edge call {idx}"));
     }
-    // The list_to_bitstring and self garbage_collect heap-limit paths must
-    // either report out_of_memory or succeed without leaking.
-    for idx in [9usize, 11] {
-        match &results[idx].outcome {
-            Outcome::Raise { class, reason, .. } => {
-                assert_eq!(parse_compare_desc(class), Some(atom("error")));
-                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
-            }
-            Outcome::Value(_) => {}
-            other => panic!("call {idx}: {other:?}"),
-        }
-        assert!(!results[idx].leaked);
-    }
-    assert!(matches!(results[10].outcome, Outcome::Value(_)));
+    expect_oom(&results[9], "list_to_bitstring/1 hard limit");
+    assert_eq!(parse_value(&results[11]), atom("true"));
+    assert_eq!(parse_value(&results[10]), atom("true"));
     for result in &results {
         assert!(!result.leaked);
     }
@@ -12783,10 +13034,22 @@ fn ets_multimap_insert_revert_and_update_counter_edges() {
     }
 
     // Batch inserts at every allocation position: failures after partially
-    // inserting must revert the batch without leaking entries.
-    for (name, entries_call) in [
+    // inserting must revert the batch without leaking entries or disturbing
+    // pre-existing rows.
+    let sentinel = || {
+        BifCall::new(
+            "ets:insert/2",
+            vec![
+                table(),
+                BifArg::Term(CompareTerm::Tuple(vec![atom("existing"), CompareTerm::Int(99)])),
+            ],
+        )
+    };
+    let lookup_call = |k: &[u8]| BifCall::new("ets:lookup/2", vec![table(), BifArg::atom(k)]);
+    for (name, keys, entries_call) in [
         (
             "ets:insert/2",
+            vec![&b"a"[..], &b"b"[..], &b"c"[..]],
             BifCall::new(
                 "ets:insert/2",
                 vec![table(), entries(&[("a", 1), ("b", 2), ("c", 3)])],
@@ -12794,6 +13057,7 @@ fn ets_multimap_insert_revert_and_update_counter_edges() {
         ),
         (
             "ets:insert_new/2",
+            vec![&b"d"[..], &b"e"[..], &b"f"[..]],
             BifCall::new(
                 "ets:insert_new/2",
                 vec![table(), entries(&[("d", 4), ("e", 5), ("f", 6)])],
@@ -12803,13 +13067,31 @@ fn ets_multimap_insert_revert_and_update_counter_edges() {
         for fail_at in 1..=24u16 {
             let mut call = entries_call.clone();
             call.malloc_fail_at = fail_at;
+            let mut calls = vec![create(), sentinel(), call, lookup_call(b"existing")];
+            for k in &keys {
+                calls.push(lookup_call(k));
+            }
             let results = run(&BifCase {
                 ref_ticks: 0,
-                calls: vec![create(), call],
+                calls,
             });
-            assert!(matches!(results[0].outcome, Outcome::Value(_)));
-            match &results[1].outcome {
-                Outcome::Value(_) => {}
+            assert_eq!(parse_value(&results[0]), atom("t_mm"));
+            assert_eq!(parse_value(&results[1]), atom("true"));
+            assert_eq!(
+                parse_value(&results[3]),
+                list(vec![CompareTerm::Tuple(vec![atom("existing"), CompareTerm::Int(99)])], CompareTerm::Nil),
+                "{name} fail_at={fail_at}: sentinel lost"
+            );
+            match &results[2].outcome {
+                Outcome::Value(v) => {
+                    assert_eq!(parse_compare_desc(v), Some(atom("true")), "{name} fail_at={fail_at}");
+                    for (ki, k) in keys.iter().enumerate() {
+                        match parse_value(&results[4 + ki]) {
+                            CompareTerm::List(items, tail) if items.len() == 1 && *tail == CompareTerm::Nil => {}
+                            other => panic!("{name} fail_at={fail_at} key={k:?}: expected inserted row, got {other:?}"),
+                        }
+                    }
+                }
                 Outcome::Raise { class, reason, .. } => {
                     assert_eq!(parse_compare_desc(class), Some(atom("error")));
                     assert_eq!(
@@ -12817,10 +13099,17 @@ fn ets_multimap_insert_revert_and_update_counter_edges() {
                         Some(atom("out_of_memory")),
                         "{name} fail_at={fail_at}"
                     );
+                    for (ki, k) in keys.iter().enumerate() {
+                        assert_eq!(
+                            parse_value(&results[4 + ki]),
+                            CompareTerm::Nil,
+                            "{name} fail_at={fail_at} key={k:?}: partial insert NOT reverted"
+                        );
+                    }
                 }
                 other => panic!("{name} fail_at={fail_at}: {other:?}"),
             }
-            assert!(!results[1].leaked, "{name} fail_at={fail_at}");
+            assert!(!results[2].leaked, "{name} fail_at={fail_at}");
         }
     }
 
@@ -12937,18 +13226,13 @@ fn ets_multimap_insert_revert_and_update_counter_edges() {
         ),
     ];
     let results = run(&BifCase { ref_ticks: 0, calls });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    assert!(matches!(results[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("t_mm"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
     for idx in [2usize, 3, 4, 7] {
         expect_oom(&results[idx], &format!("ets edge call {idx}"));
     }
     for idx in [8usize, 9, 10] {
-        match &results[idx].outcome {
-            Outcome::Raise { class, .. } => {
-                assert_eq!(parse_compare_desc(class), Some(atom("error")), "call {idx}")
-            }
-            other => panic!("call {idx}: {other:?}"),
-        }
+        expect_error_badarg(&results[idx], &format!("ets edge call {idx}"));
     }
     for result in &results {
         assert!(!result.leaked);
@@ -12959,7 +13243,7 @@ fn ets_multimap_insert_revert_and_update_counter_edges() {
         ref_ticks: 0,
         calls: vec![create()],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("t_mm"));
     assert!(!results[0].leaked);
 }
 
@@ -13064,32 +13348,23 @@ fn crypto_compute_key_aead_decrypt_and_pbkdf2_error_paths() {
         ),
     ];
     let results = run(&BifCase { ref_ticks: 0, calls });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    match parse_value(&results[0]) {
+        CompareTerm::Binary(secret) => assert_eq!(secret.len(), 32, "p256 shared secret len"),
+        other => panic!("call 0: expected 32-byte shared secret, got {other:?}"),
+    }
     expect_oom(&results[1], "compute_key heap limit");
     expect_oom(&results[2], "compute_key malloc");
     for idx in [3usize, 4, 13] {
-        assert!(
-            matches!(results[idx].outcome, Outcome::Raise { .. }),
-            "call {idx}: {:?}",
-            results[idx].outcome
-        );
+        expect_crypto_error3_or_reason(&results[idx], "badarg", &format!("call {idx}"));
     }
-    assert!(!matches!(results[12].outcome, Outcome::Fail));
-    for idx in [5usize, 6] {
-        assert!(
-            !matches!(results[idx].outcome, Outcome::Fail),
-            "call {idx}: {:?}",
-            results[idx].outcome
-        );
-    }
-    assert!(matches!(results[7].outcome, Outcome::Value(_)));
     assert_eq!(
-        parse_compare_desc(match &results[7].outcome {
-            Outcome::Value(v) => v,
-            _ => unreachable!(),
-        }),
-        Some(CompareTerm::Binary(b"".to_vec()))
+        parse_value(&results[12]),
+        CompareTerm::Binary(vec![183, 37, 37, 139, 18, 94, 11, 172, 176, 226, 48, 126, 52, 254, 177, 106])
     );
+    for idx in [5usize, 6] {
+        expect_crypto_error3_or_reason(&results[idx], "badarg", &format!("call {idx}"));
+    }
+    assert_eq!(parse_value(&results[7]), CompareTerm::Binary(b"".to_vec()));
     expect_oom(&results[8], "aead decrypt heap limit");
     expect_oom(&results[9], "aead decrypt combined malloc");
     expect_oom(&results[10], "aead decrypt out malloc");
@@ -13133,8 +13408,13 @@ fn term_compare_allocation_failure_push_edges() {
                 ref_ticks: 0,
                 calls: vec![call],
             });
+            assert!(!results[0].leaked, "compare fail_at={fail_at}");
             match &results[0].outcome {
-                Outcome::Value(_) => {}
+                Outcome::Value(v) => assert_eq!(
+                    parse_compare_desc(v),
+                    Some(atom("false")),
+                    "compare fail_at={fail_at}"
+                ),
                 Outcome::Raise { class, reason, .. } => {
                     assert_eq!(parse_compare_desc(class), Some(atom("error")));
                     assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
@@ -13240,12 +13520,12 @@ fn nifs_hard_heap_limit_and_malloc_sweeps() {
             read_priv_missing_pack,
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&results[0]), atom("undefined"));
     expect_oom(&results[1], "garbage_collect/0 hard limit");
     expect_oom(&results[2], "garbage_collect/1 hard limit");
-    assert!(matches!(results[3].outcome, Outcome::Value(_)));
-    assert!(matches!(results[4].outcome, Outcome::Value(_)));
-    assert!(matches!(results[5].outcome, Outcome::Raise { .. }));
+    assert_eq!(parse_value(&results[3]), CompareTerm::Int(100));
+    assert_eq!(parse_value(&results[4]), CompareTerm::Int(0));
+    expect_error_badarg(&results[5], "read_priv missing pack hard limit");
 
     let hundred = BifArg::Term(CompareTerm::List(
         (0..100i64).map(CompareTerm::Int).collect(),
@@ -13291,19 +13571,80 @@ fn nifs_hard_heap_limit_and_malloc_sweeps() {
             },
         ],
     });
-    assert!(matches!(creation_after_put[0].outcome, Outcome::Value(_)));
-    assert!(matches!(creation_after_put[1].outcome, Outcome::Value(_)));
+    assert_eq!(parse_value(&creation_after_put[0]), atom("undefined"));
+    assert_eq!(parse_value(&creation_after_put[1]), CompareTerm::Int(0));
 }
 
 fn expect_crypto_outcome(result: &CallResult, label: &str) {
+    assert!(!result.leaked, "{label}: leaked memory");
+    if label.contains("hash_equals error oom") || label.contains("aead unknown cipher oom") {
+        expect_oom(result, label);
+        return;
+    }
     match &result.outcome {
-        Outcome::Value(_) => {}
+        Outcome::Value(bytes) => {
+            let term = parse_compare_desc(bytes).expect("valid crypto value desc");
+            if label.starts_with("verify ") {
+                assert!(
+                    term == atom("true") || term == atom("false"),
+                    "{label}: expected boolean, got {term:?}"
+                );
+            } else if label.starts_with("hash_init ") || label.starts_with("mac_init ") || label.starts_with("crypto_init ") {
+                assert!(matches!(term, CompareTerm::Ref(_)), "{label}: expected resource, got {term:?}");
+            } else if label.starts_with("generate_key combo:") {
+                match term {
+                    CompareTerm::Tuple(items) if items.len() == 2 => {
+                        assert!(matches!(&items[0], CompareTerm::Binary(b) if !b.is_empty()), "{label}: pub");
+                        assert!(matches!(&items[1], CompareTerm::Binary(b) if !b.is_empty()), "{label}: priv");
+                    }
+                    other => panic!("{label}: expected keypair tuple, got {other:?}"),
+                }
+            } else if label.starts_with("one_time_aead combo:") || label.starts_with("one_time_aead7 combo:") {
+                assert!(
+                    term == atom("error")
+                        || matches!(&term, CompareTerm::Binary(_))
+                        || matches!(&term, CompareTerm::Tuple(items) if items.len() == 2 && matches!(&items[0], CompareTerm::Binary(_)) && matches!(&items[1], CompareTerm::Binary(_))),
+                    "{label}: unexpected AEAD value {term:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&term, CompareTerm::Binary(_)),
+                    "{label}: expected binary, got {term:?}"
+                );
+            }
+        }
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(
                 parse_compare_desc(class),
                 Some(atom("error")),
                 "{label} class: {reason:?}"
             );
+            let parsed = parse_compare_desc(reason).expect("valid error reason");
+            match &parsed {
+                CompareTerm::Atom(tag) => {
+                    assert!(
+                        matches!(tag.as_slice(), b"badarg" | b"notsup"),
+                        "{label}: unexpected error atom {:?}",
+                        String::from_utf8_lossy(tag)
+                    );
+                }
+                CompareTerm::Tuple(items) if items.len() == 2 => {
+                    assert!(
+                        matches!(&items[0], CompareTerm::Atom(t) if matches!(t.as_slice(), b"badarg" | b"notsup" | b"error")),
+                        "{label}: unexpected crypto error tuple {items:?}"
+                    );
+                    assert!(matches!(&items[1], CompareTerm::List(chars, tail) if !chars.is_empty() && **tail == CompareTerm::Nil), "{label}: bad msg {items:?}");
+                }
+                CompareTerm::Tuple(items) if items.len() == 3 => {
+                    assert!(
+                        matches!(&items[0], CompareTerm::Atom(t) if matches!(t.as_slice(), b"badarg" | b"notsup" | b"error")),
+                        "{label}: unexpected crypto error tuple {items:?}"
+                    );
+                    assert!(matches!(&items[1], CompareTerm::Tuple(loc) if loc.len() == 2), "{label}: bad loc {items:?}");
+                    assert!(matches!(&items[2], CompareTerm::List(chars, tail) if !chars.is_empty() && **tail == CompareTerm::Nil), "{label}: bad msg {items:?}");
+                }
+                other => panic!("{label}: unexpected error reason {other:?}"),
+            }
         }
         other => panic!("{label}: unexpected outcome {other:?}"),
     }
@@ -13817,10 +14158,26 @@ fn localtime_unique_integer_and_resource_serialization_failures() {
         ref_ticks: 0,
         calls: vec![serialize_resource],
     });
+    let serialized = match parse_value(&result[0]) {
+        CompareTerm::Binary(data) => data,
+        other => panic!("expected serialized binary, got {other:?}"),
+    };
+    assert_eq!(serialized.first(), Some(&131), "ETF version: {serialized:?}");
+    assert_eq!(serialized.get(1), Some(&90), "expected NEWER_REFERENCE_EXT: {serialized:?}");
+    // NEWER_REFERENCE_EXT: [90, len_hi, len_lo, node_atom..., creation(4), id_words...]
+    assert!(serialized.len() >= 10, "truncated ref binary: {serialized:?}");
+    let len = u16::from_be_bytes([serialized[2], serialized[3]]) as usize;
+    assert_eq!(len, 4, "expected 4 id words for resource ref");
+    let id_start = serialized.len() - len * 4;
     assert!(
-        matches!(result[0].outcome, Outcome::Value(_)),
-        "resource serialization failure must fall back to reference 0: {:?}",
-        result[0].outcome
+        serialized[id_start..id_start + 8].iter().any(|&b| b != 0),
+        "expected non-zero resource_type pointer in ref id, got {:?}",
+        &serialized[id_start..id_start + 8]
+    );
+    assert_eq!(
+        &serialized[id_start + 8..],
+        &[0u8; 8],
+        "fallback resource serialize_ref must be 0"
     );
     assert!(!result[0].leaked);
 }
@@ -13900,13 +14257,8 @@ fn ets_duplicate_names_and_lookup_allocation_failures() {
             BifCall::new("ets:new/2", vec![BifArg::atom(b"dup_tab"), named()]),
         ],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    match &results[1].outcome {
-        Outcome::Raise { class, .. } => {
-            assert_eq!(parse_compare_desc(class), Some(atom("error")));
-        }
-        other => panic!("expected duplicate name error, got {other:?}"),
-    }
+    assert_eq!(parse_value(&results[0]), atom("dup_tab"));
+    expect_error_badarg(&results[1], "duplicate ets table name");
 
     for fail_at in 1..=4u16 {
         let mut lookup = BifCall::new(
@@ -13928,11 +14280,17 @@ fn ets_duplicate_names_and_lookup_allocation_failures() {
                 lookup,
             ],
         });
-        assert!(matches!(results[0].outcome, Outcome::Value(_)));
-        assert!(matches!(results[1].outcome, Outcome::Value(_)));
-        match &results[2].outcome {
-            Outcome::Value(_) | Outcome::Raise { .. } => {}
-            other => panic!("lookup fail_at={fail_at}: {other:?}"),
+        assert_eq!(parse_value(&results[0]), atom("t_lookup"));
+        assert_eq!(parse_value(&results[1]), atom("true"));
+        assert!(!results[2].leaked, "lookup fail_at={fail_at}");
+        match fail_at {
+            1..=3 => expect_oom(&results[2], &format!("lookup fail_at={fail_at}")),
+            4 => assert_eq!(
+                parse_value(&results[2]),
+                list(vec![CompareTerm::Tuple(vec![atom("k"), CompareTerm::Int(1)])], CompareTerm::Nil),
+                "lookup fail_at=4"
+            ),
+            _ => unreachable!(),
         }
     }
 }
@@ -13949,11 +14307,8 @@ fn extra_nif_and_distribution_edge_paths() {
         ref_ticks: 0,
         calls: vec![memory_call],
     });
-    assert!(
-        matches!(results[0].outcome, Outcome::Value(_) | Outcome::Raise { .. }),
-        "memory: {:?}",
-        results[0].outcome
-    );
+    assert_eq!(parse_value(&results[0]), CompareTerm::Int(0));
+    assert!(!results[0].leaked);
 
     // erlang:setnode/3 validates the creation tuple and handles allocation
     // failures while creating and monitoring the connection resource.
@@ -14119,7 +14474,15 @@ fn extra_nif_and_distribution_edge_paths() {
         ref_ticks: 0,
         calls: vec![unicode],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_) | Outcome::Raise { .. }));
+    assert_eq!(
+        parse_value(&results[0]),
+        CompareTerm::Tuple(vec![
+            atom("incomplete"),
+            CompareTerm::Binary(vec![]),
+            list(vec![CompareTerm::Binary(vec![0xE2]), CompareTerm::Nil], CompareTerm::Nil),
+        ])
+    );
+    assert!(!results[0].leaked);
 }
 
 #[test]
@@ -14149,21 +14512,16 @@ fn nifs_read_priv_and_load_abs_oom_edges() {
         ref_ticks: 0,
         calls: vec![add_pack, read_priv],
     });
-    assert!(matches!(results[0].outcome, Outcome::Value(_)));
-    match &results[1].outcome {
-        Outcome::Raise { class, reason, .. } => {
-            assert_eq!(parse_compare_desc(class), Some(atom("error")));
-            assert_eq!(parse_compare_desc(reason), Some(atom("badarg")));
-        }
-        other => panic!("expected badarg, got {other:?}"),
-    }
+    assert_eq!(parse_value(&results[0]), atom("ok"));
+    expect_error_badarg(&results[1], "read_priv malloc fail");
     assert!(!results[1].leaked);
 
     // Sweep allocation failures while loading a valid module through
     // code:load_abs, including insert failure cleanup.
     let path = load_abs_fixture_path(LoadAbsFixtureKind::Valid, b"nifs_load_oom");
     let mut saw_insert_failure = false;
-    for fail_at in 1..=12u16 {
+    let mut saw_loaded = false;
+    for fail_at in 1..=20u16 {
         let mut call = BifCall::new(
             "code:load_abs/1",
             vec![BifArg::Term(byte_list(&path))],
@@ -14174,14 +14532,32 @@ fn nifs_read_priv_and_load_abs_oom_edges() {
         let results = run(&case);
         assert!(!results[0].leaked, "fail_at={fail_at}");
         match &results[0].outcome {
-            Outcome::Value(value) if parse_compare_desc(value) == Some(atom("error")) => {
-                saw_insert_failure = true;
+            Outcome::Value(value) => {
+                let term = parse_compare_desc(value).expect("valid value");
+                if term == atom("error") {
+                    saw_insert_failure = true;
+                } else {
+                    assert_eq!(
+                        term,
+                        CompareTerm::Tuple(vec![atom("module"), atom("nifs_load_oom")]),
+                        "load_abs fail_at={fail_at}"
+                    );
+                    saw_loaded = true;
+                }
             }
-            Outcome::Value(_) | Outcome::Raise { .. } => {}
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "load_abs fail_at={fail_at}");
+                if fail_at == 1 {
+                    assert_eq!(parse_compare_desc(reason), Some(atom("badarg")), "load_abs fail_at=1");
+                } else {
+                    assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")), "load_abs fail_at={fail_at}");
+                }
+            }
             other => panic!("unexpected outcome at fail_at={fail_at}: {other:?}"),
         }
     }
     assert!(saw_insert_failure, "expected a module insert allocation failure");
+    assert!(saw_loaded, "expected load_abs to eventually succeed");
 }
 
 #[test]
@@ -14202,8 +14578,20 @@ fn nifs_deep_temp_stack_and_update_counter_list_failures() {
                 ref_ticks: 0,
                 calls: vec![call],
             });
+            assert!(!results[0].leaked, "{name} fail_at={fail_at}");
             match &results[0].outcome {
-                Outcome::Value(_) | Outcome::Raise { .. } => {}
+                Outcome::Value(v) => {
+                    let expected = if name == "lists:flatten/1" {
+                        list(vec![CompareTerm::Binary(b"AAAA".to_vec())], CompareTerm::Nil)
+                    } else {
+                        CompareTerm::Binary(b"AAAA".to_vec())
+                    };
+                    assert_eq!(parse_compare_desc(v), Some(expected), "{name} fail_at={fail_at}");
+                }
+                Outcome::Raise { class, reason, .. } => {
+                    assert_eq!(parse_compare_desc(class), Some(atom("error")), "{name} fail_at={fail_at}");
+                    assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")), "{name} fail_at={fail_at}");
+                }
                 other => panic!("{name} fail_at={fail_at}: {other:?}"),
             }
         }
@@ -14235,12 +14623,30 @@ fn nifs_deep_temp_stack_and_update_counter_list_failures() {
                     ],
                 ),
                 update,
+                BifCall::new("ets:lookup/2", vec![BifArg::atom(b"t_counter"), BifArg::atom(b"k")]),
             ],
         });
-        assert!(matches!(results[0].outcome, Outcome::Value(_)));
-        assert!(matches!(results[1].outcome, Outcome::Value(_)));
+        assert_eq!(parse_value(&results[0]), atom("t_counter"));
+        assert_eq!(parse_value(&results[1]), atom("true"));
+        assert!(!results[2].leaked, "update_counter fail_at={fail_at}");
         match &results[2].outcome {
-            Outcome::Value(_) | Outcome::Raise { .. } => {}
+            Outcome::Value(v) => {
+                assert_eq!(parse_compare_desc(v), Some(list(vec![CompareTerm::Int(2)], CompareTerm::Nil)), "update_counter fail_at={fail_at}");
+                assert_eq!(
+                    parse_value(&results[3]),
+                    list(vec![CompareTerm::Tuple(vec![atom("k"), CompareTerm::Int(2)])], CompareTerm::Nil),
+                    "update_counter state fail_at={fail_at}"
+                );
+            }
+            Outcome::Raise { class, reason, .. } => {
+                assert_eq!(parse_compare_desc(class), Some(atom("error")), "update_counter fail_at={fail_at}");
+                assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")), "update_counter fail_at={fail_at}");
+                assert_eq!(
+                    parse_value(&results[3]),
+                    list(vec![CompareTerm::Tuple(vec![atom("k"), CompareTerm::Int(1)])], CompareTerm::Nil),
+                    "update_counter rollback state fail_at={fail_at}"
+                );
+            }
             other => panic!("update_counter fail_at={fail_at}: {other:?}"),
         }
     }
@@ -14277,4 +14683,302 @@ fn crypto_and_ets_lock_allocation_failure_sweeps() {
         ("crypto crypto_init", cipher, 12),
         ("ets new", ets_new, 10),
     ]);
+}
+
+#[ephyra::test(gen = atomvm_ephyra::bif_fuzz::bifs_and_nifs_oom_cases())]
+fn bifs_and_nifs_oom_invariant(case: atomvm_ephyra::bif_fuzz::BifOomCase) {
+    use atomvm_ephyra::bif_fuzz::OomBifKind;
+    let payload: Vec<u8> = (0..case.payload_len as usize)
+        .map(|i| ((i * 29 + 7) & 0x7f) as u8)
+        .collect();
+    let payload = if payload.is_empty() { b"abc".to_vec() } else { payload };
+    let depth = (case.depth as usize).max(1);
+    let call = match case.kind {
+        OomBifKind::ListToAtom => BifCall::new(
+            "erlang:list_to_atom/1",
+            vec![BifArg::Term(byte_list(&payload[..payload.len().min(32)]))],
+        ),
+        OomBifKind::BinaryToAtom => BifCall::new(
+            "erlang:binary_to_atom/2",
+            vec![
+                BifArg::Term(CompareTerm::Binary(payload[..payload.len().min(32)].to_vec())),
+                BifArg::atom(b"latin1"),
+            ],
+        ),
+        OomBifKind::BinaryToInteger => BifCall::new(
+            "erlang:binary_to_integer/1",
+            vec![BifArg::Term(CompareTerm::Binary(
+                b"123456789012345678901234567890".to_vec(),
+            ))],
+        ),
+        OomBifKind::FloatToBinary => BifCall::new(
+            "erlang:float_to_binary/1",
+            vec![BifArg::Term(CompareTerm::Float(1.5f64.to_bits()))],
+        ),
+        OomBifKind::FloatToList => BifCall::new(
+            "erlang:float_to_list/1",
+            vec![BifArg::Term(CompareTerm::Float(1.5f64.to_bits()))],
+        ),
+        OomBifKind::UniqueInteger => BifCall::new("erlang:unique_integer/0", vec![]),
+        OomBifKind::MemoryBinary => BifCall::new("erlang:memory/1", vec![BifArg::atom(b"binary")]),
+        OomBifKind::ListToBinary => BifCall::new(
+            "erlang:list_to_binary/1",
+            vec![BifArg::Term(byte_list(&payload))],
+        ),
+        OomBifKind::ListToBitstring => BifCall::new(
+            "erlang:list_to_bitstring/1",
+            vec![BifArg::Term(nested_list(depth, CompareTerm::Binary(payload[..payload.len().min(8)].to_vec())))],
+        ),
+        OomBifKind::ListsFlatten => BifCall::new(
+            "lists:flatten/1",
+            vec![BifArg::Term(nested_list(depth, CompareTerm::Int(1)))],
+        ),
+        OomBifKind::ZlibCompress => BifCall::new(
+            "zlib:compress/1",
+            vec![BifArg::Term(CompareTerm::Binary(payload))],
+        ),
+        OomBifKind::CryptoHashInit => BifCall::new(
+            "crypto:hash_init/1",
+            vec![BifArg::atom(b"sha256")],
+        ),
+        OomBifKind::CryptoMacInit => BifCall::new(
+            "crypto:mac_init/3",
+            vec![
+                BifArg::atom(b"hmac"),
+                BifArg::atom(b"sha256"),
+                BifArg::Term(CompareTerm::Binary(vec![0u8; 16])),
+            ],
+        ),
+        OomBifKind::CryptoCipherInit => BifCall::new(
+            "crypto:crypto_init/4",
+            vec![
+                BifArg::atom(b"aes_128_cbc"),
+                BifArg::Term(CompareTerm::Binary(vec![0u8; 16])),
+                BifArg::Term(CompareTerm::Binary(vec![0u8; 16])),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        OomBifKind::CryptoPbkdf2 => BifCall::new(
+            "crypto:pbkdf2_hmac/5",
+            vec![
+                BifArg::atom(b"sha256"),
+                BifArg::Term(CompareTerm::Binary(b"pw".to_vec())),
+                BifArg::Term(CompareTerm::Binary(b"salt".to_vec())),
+                int(1),
+                int(16),
+            ],
+        ),
+        OomBifKind::CryptoAeadGcm => BifCall::new(
+            "crypto:crypto_one_time_aead/6",
+            vec![
+                BifArg::atom(b"aes_128_gcm"),
+                BifArg::Term(CompareTerm::Binary(vec![0u8; 16])),
+                BifArg::Term(CompareTerm::Binary(vec![0u8; 12])),
+                BifArg::Term(CompareTerm::Binary(payload[..payload.len().min(16)].to_vec())),
+                BifArg::Term(CompareTerm::Binary(b"aad".to_vec())),
+                BifArg::atom(b"true"),
+            ],
+        ),
+        OomBifKind::EtsNewNamed => BifCall::new(
+            "ets:new/2",
+            vec![
+                BifArg::atom(b"fuzz_oom_tab"),
+                BifArg::Term(list(vec![atom("named_table")], CompareTerm::Nil)),
+            ],
+        ),
+        OomBifKind::SystemInfoMachine => BifCall::new(
+            "erlang:system_info/1",
+            vec![BifArg::atom(b"machine")],
+        ),
+    };
+    let baseline = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![call.clone()],
+    });
+    assert!(!baseline[0].leaked, "{case:?} baseline leaked");
+    let baseline_bytes = match &baseline[0].outcome {
+        Outcome::Value(bytes) => bytes.clone(),
+        other => panic!("{case:?} baseline: expected Value, got {other:?}"),
+    };
+
+    let mut target = call;
+    target.malloc_fail_at = case.fail_at;
+    target.deny_growth = case.deny_growth;
+    let res = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![target],
+    });
+    assert!(!res[0].leaked || matches!(case.kind, OomBifKind::ListToAtom | OomBifKind::BinaryToAtom), "{case:?} leaked");
+    match &res[0].outcome {
+        Outcome::Value(bytes) => {
+            if matches!(
+                case.kind,
+                OomBifKind::CryptoHashInit
+                    | OomBifKind::CryptoMacInit
+                    | OomBifKind::CryptoCipherInit
+                    | OomBifKind::UniqueInteger
+            ) {
+                let baseline_val = parse_compare_desc(&baseline_bytes).expect("baseline desc");
+                let term = parse_compare_desc(bytes).expect("value desc");
+                assert!(
+                    matches!((&baseline_val, &term), (CompareTerm::Ref(_), CompareTerm::Ref(_)) | (CompareTerm::Int(_), CompareTerm::Int(_))),
+                    "{case:?}: baseline={baseline_val:?} actual={term:?}"
+                );
+            } else {
+                assert_eq!(bytes, &baseline_bytes, "{case:?}: value changed under OOM");
+            }
+        }
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{case:?}");
+            assert_eq!(
+                parse_compare_desc(reason),
+                Some(atom("out_of_memory")),
+                "{case:?}: unexpected reason {:?}",
+                res[0].outcome
+            );
+        }
+        other => panic!("{case:?}: unexpected {other:?}"),
+    }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::bif_fuzz::ets_multimap_oom_cases())]
+fn ets_multimap_oom_rollback_matches_model(case: atomvm_ephyra::bif_fuzz::EtsMultimapOomCase) {
+    let table = || BifArg::atom(b"fuzz_mm");
+    let opts = BifArg::Term(list(
+        vec![atom("named_table"), atom(case.table_type.atom_name())],
+        CompareTerm::Nil,
+    ));
+    let key_atom = |k: u8| {
+        let name = format!("k{k}");
+        atom(&name)
+    };
+    let sentinel = CompareTerm::Tuple(vec![atom("sentinel"), CompareTerm::Int(777)]);
+    let batch_terms: Vec<CompareTerm> = case
+        .batch
+        .iter()
+        .map(|&(k, v)| CompareTerm::Tuple(vec![key_atom(k), CompareTerm::Int(v as i64)]))
+        .collect();
+    let op_name = if case.insert_new {
+        "ets:insert_new/2"
+    } else {
+        "ets:insert/2"
+    };
+    let mut op = BifCall::new(op_name, vec![table(), BifArg::Term(list(batch_terms.clone(), CompareTerm::Nil))]);
+    op.malloc_fail_at = case.fail_at;
+
+    let mut calls = vec![
+        BifCall::new("ets:new/2", vec![table(), opts]),
+        BifCall::new("ets:insert/2", vec![table(), BifArg::Term(sentinel.clone())]),
+        op,
+        BifCall::new("ets:lookup/2", vec![table(), BifArg::atom(b"sentinel")]),
+    ];
+    for k in 0..6u8 {
+        let name = format!("k{k}");
+        calls.push(BifCall::new("ets:lookup/2", vec![table(), BifArg::atom(name.as_bytes())]));
+    }
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert_eq!(parse_value(&results[0]), atom("fuzz_mm"));
+    assert_eq!(parse_value(&results[1]), atom("true"));
+    assert_eq!(
+        parse_value(&results[3]),
+        list(vec![sentinel], CompareTerm::Nil),
+        "{case:?}: sentinel disturbed"
+    );
+    for r in &results {
+        assert!(!r.leaked, "{case:?}: leaked");
+    }
+    match &results[2].outcome {
+        Outcome::Value(v) => {
+            assert_eq!(parse_compare_desc(v), Some(atom("true")), "{case:?}");
+            // Verify every key in batch is present according to table type.
+            for k in 0..6u8 {
+                let matching: Vec<&CompareTerm> = batch_terms
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| case.batch[*i].0 == k)
+                    .map(|(_, t)| t)
+                    .collect();
+                let got = parse_value(&results[4 + k as usize]);
+                if matching.is_empty() {
+                    assert_eq!(got, CompareTerm::Nil, "{case:?} k={k}");
+                } else {
+                    match got {
+                        CompareTerm::List(items, tail) => {
+                            assert_eq!(*tail, CompareTerm::Nil);
+                            assert!(!items.is_empty(), "{case:?} k={k}: missing inserted row");
+                        }
+                        other => panic!("{case:?} k={k}: expected list, got {other:?}"),
+                    }
+                }
+            }
+        }
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{case:?}");
+            assert_eq!(
+                parse_compare_desc(reason),
+                Some(atom("out_of_memory")),
+                "{case:?}: {:?}",
+                results[2].outcome
+            );
+            // Rollback invariant: ALL batch keys must remain absent!
+            for k in 0..6u8 {
+                assert_eq!(
+                    parse_value(&results[4 + k as usize]),
+                    CompareTerm::Nil,
+                    "{case:?} k={k}: partial insert not reverted"
+                );
+            }
+        }
+        other => panic!("{case:?}: unexpected {other:?}"),
+    }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::bif_fuzz::term_compare_oom_cases())]
+fn term_compare_and_binary_to_term_deep_oom(case: atomvm_ephyra::bif_fuzz::DeepCompareOomCase) {
+    let (a, b) = case.build_terms();
+    let ord = compare_term_values(&a, &b, false);
+    let expected = if case.compare_lt {
+        ord == Ordering::Less
+    } else {
+        ord == Ordering::Equal
+    };
+    let op = if case.compare_lt { "erlang:</2" } else { "erlang:==/2" };
+    let mut cmp_call = BifCall::new(op, vec![BifArg::Term(a), BifArg::Term(b)]);
+    cmp_call.malloc_fail_at = case.fail_at;
+    cmp_call.deny_growth = case.deny_growth;
+
+    let (etf, expected_term) = case.build_etf();
+    let mut decode_call = BifCall::new(
+        "erlang:binary_to_term/1",
+        vec![BifArg::Term(CompareTerm::Binary(etf))],
+    );
+    decode_call.malloc_fail_at = case.fail_at;
+    decode_call.deny_growth = case.deny_growth;
+
+    let res = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![cmp_call, decode_call],
+    });
+    assert!(!res[0].leaked, "{case:?} cmp leaked");
+    assert!(!res[1].leaked, "{case:?} decode leaked");
+    match &res[0].outcome {
+        Outcome::Value(v) => assert_eq!(
+            parse_compare_desc(v),
+            Some(atom(if expected { "true" } else { "false" })),
+            "{case:?} cmp"
+        ),
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{case:?} cmp");
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")), "{case:?} cmp");
+        }
+        other => panic!("{case:?} cmp: unexpected {other:?}"),
+    }
+    match &res[1].outcome {
+        Outcome::Value(v) => assert_eq!(parse_compare_desc(v), Some(expected_term), "{case:?} decode"),
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")), "{case:?} decode");
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")), "{case:?} decode");
+        }
+        other => panic!("{case:?} decode: unexpected {other:?}"),
+    }
 }

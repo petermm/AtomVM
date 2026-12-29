@@ -15,7 +15,8 @@
 
 use atomvm_ephyra::{
     compare_term_values, encode_bif_calls, ffi, nif_erlang_pack, nif_local_fun_pack,
-    nif_probe_pack, parse_compare_desc_prefix, spawn_cases, BifArg, BifCall, BifCase, CompareTerm,
+    nif_probe_pack, parse_compare_desc_prefix, spawn_cases, spawn_oom_cases, BifArg, BifCall,
+    BifCase, CompareTerm, SpawnOomCase,
 };
 use std::cmp::Ordering;
 
@@ -717,40 +718,165 @@ fn spawn_opt_unresolved_local_fun_raises_badarg() {
 }
 
 
+fn exact_equal(a: &CompareTerm, b: &CompareTerm) -> bool {
+    compare_term_values(a, b, true) == Ordering::Equal
+}
+
+fn assert_setup_ok(results: &[CallResult]) {
+    assert_eq!(results.len(), 4, "expected 2 setup + spawn + process_info");
+    assert!(!results[0].leaked && !results[1].leaked);
+    match &results[0].outcome {
+        Outcome::Value(v) => assert!(
+            exact_equal(v, &atom("ok")),
+            "add_avm_pack_binary setup: {v:?}"
+        ),
+        other => panic!("add_avm_pack_binary setup failed: {other:?}"),
+    }
+    match &results[1].outcome {
+        Outcome::Value(v) => assert!(
+            exact_equal(v, &tuple(vec![atom("module"), atom("ephyra_fun")])),
+            "ensure_loaded setup: {v:?}"
+        ),
+        other => panic!("ensure_loaded setup failed: {other:?}"),
+    }
+}
+
+fn check_spawn_oom_case(
+    link: bool,
+    monitor: bool,
+    monitor_alias: bool,
+    bad_monitor_opt: bool,
+    min_heap_size: u16,
+    fail_at: u16,
+) {
+    let mut opts = Vec::new();
+    if link {
+        opts.push(atom("link"));
+    }
+    if monitor_alias {
+        opts.push(tuple(vec![
+            atom("monitor"),
+            list(vec![tuple(vec![atom("alias"), atom("reply_demonitor")])]),
+        ]));
+    } else if bad_monitor_opt {
+        opts.push(tuple(vec![atom("monitor"), list(vec![atom("bad")])]));
+    } else if monitor {
+        opts.push(atom("monitor"));
+    }
+    if min_heap_size > 0 {
+        opts.push(tuple(vec![
+            atom("min_heap_size"),
+            CompareTerm::Int(min_heap_size as i64),
+        ]));
+    }
+    let opts_term = if opts.is_empty() {
+        CompareTerm::Nil
+    } else {
+        list(opts)
+    };
+    let mut calls = local_fun_pack_calls();
+    let mut call = BifCall::new(
+        "erlang:spawn_opt/2",
+        vec![
+            BifArg::LocalFun {
+                module: b"ephyra_fun".to_vec(),
+                index: 0,
+                free: vec![CompareTerm::Int(42)],
+            },
+            BifArg::Term(opts_term.clone()),
+        ],
+    );
+    call.malloc_fail_at = fail_at;
+    calls.push(call);
+    calls.push(BifCall::new(
+        "erlang:process_info/2",
+        vec![
+            BifArg::Term(CompareTerm::Pid(1)),
+            BifArg::Term(list(vec![atom("links")])),
+        ],
+    ));
+    let results = run(&BifCase { ref_ticks: 0, calls });
+    assert_setup_ok(&results);
+    assert!(
+        results.iter().all(|r| !r.leaked),
+        "link={link} mon={monitor} alias={monitor_alias} bad={bad_monitor_opt} min_heap={min_heap_size} fail_at={fail_at} leaked"
+    );
+
+    // validate_spawn_options calls parse_monitor_opts before context_new_spawning.
+    // context_new_spawning performs 2 allocations; do_spawn performs:
+    //   2 * link + is_alias + 4 * monitor (new_monitor, self_monitor, 2 GC allocs for result tuple).
+    let do_spawn_mallocs = 2 * (link as u16) + (monitor_alias as u16) + 4 * (monitor as u16);
+    let total_mallocs = 2 + do_spawn_mallocs;
+    let spawn_outcome = &results[2].outcome;
+    let links_outcome = &results[3].outcome;
+    let empty_links = list(vec![tuple(vec![atom("links"), CompareTerm::Nil])]);
+    let ctx_desc = format!(
+        "link={link} mon={monitor} alias={monitor_alias} bad={bad_monitor_opt} min_heap={min_heap_size} fail_at={fail_at} total={total_mallocs}"
+    );
+    if bad_monitor_opt {
+        assert!(
+            matches!(spawn_outcome, Outcome::Raise { class, reason } if exact_equal(class, &atom("error")) && exact_equal(reason, &atom("badarg"))),
+            "{ctx_desc}: expected error:badarg, got {spawn_outcome:?}"
+        );
+        assert!(
+            matches!(links_outcome, Outcome::Value(v) if exact_equal(v, &empty_links)),
+            "{ctx_desc}: expected empty links, got {links_outcome:?}"
+        );
+    } else if fail_at <= total_mallocs {
+        assert!(
+            matches!(spawn_outcome, Outcome::Raise { class, reason } if exact_equal(class, &atom("error")) && exact_equal(reason, &atom("out_of_memory"))),
+            "{ctx_desc}: expected error:out_of_memory, got {spawn_outcome:?}"
+        );
+        assert!(
+            matches!(links_outcome, Outcome::Value(v) if exact_equal(v, &empty_links)),
+            "{ctx_desc}: expected empty links, got {links_outcome:?}"
+        );
+    } else {
+        let expected_spawn = if monitor {
+            tuple(vec![CompareTerm::Pid(2), CompareTerm::Ref(1)])
+        } else {
+            CompareTerm::Pid(2)
+        };
+        assert!(
+            matches!(spawn_outcome, Outcome::Value(v) if exact_equal(v, &expected_spawn)),
+            "{ctx_desc}: expected {expected_spawn:?}, got {spawn_outcome:?}"
+        );
+        let expected_links = if link {
+            list(vec![tuple(vec![atom("links"), list(vec![CompareTerm::Pid(2)])])])
+        } else {
+            empty_links
+        };
+        assert!(
+            matches!(links_outcome, Outcome::Value(v) if exact_equal(v, &expected_links)),
+            "{ctx_desc}: expected {expected_links:?}, got {links_outcome:?}"
+        );
+    }
+}
+
 #[test]
 fn spawn_opt_monitor_and_link_allocation_failures() {
-    let alias = tuple(vec![
-        atom("monitor"),
-        list(vec![tuple(vec![atom("alias"), atom("reply_demonitor")])]),
-    ]);
-    let options = [
-        list(vec![atom("link")]),
-        list(vec![atom("monitor")]),
-        list(vec![tuple(vec![atom("monitor"), list(vec![atom("bad")])])]),
-        list(vec![alias]),
-        list(vec![atom("link"), atom("monitor")]),
+    let configs = [
+        (true, false, false, false),
+        (false, true, false, false),
+        (false, true, false, true),
+        (false, true, true, false),
+        (true, true, false, false),
     ];
-    for opts in options {
-        for fail_at in 3..=14u16 {
-            let mut calls = local_fun_pack_calls();
-            let mut call = BifCall::new(
-                "erlang:spawn_opt/2",
-                vec![
-                    BifArg::LocalFun {
-                        module: b"ephyra_fun".to_vec(),
-                        index: 0,
-                        free: vec![CompareTerm::Int(42)],
-                    },
-                    BifArg::Term(opts.clone()),
-                ],
-            );
-            call.malloc_fail_at = fail_at;
-            calls.push(call);
-            let results = run(&BifCase { ref_ticks: 0, calls });
-            assert!(
-                results.iter().all(|result| !result.leaked),
-                "opts={opts:?} fail_at={fail_at} leaked"
-            );
+    for (link, monitor, alias, bad) in configs {
+        for fail_at in 1..=14u16 {
+            check_spawn_oom_case(link, monitor, alias, bad, 0, fail_at);
         }
     }
+}
+
+#[ephyra::test(gen = spawn_oom_cases())]
+fn spawn_opt_oom_matches_model(case: SpawnOomCase) {
+    check_spawn_oom_case(
+        case.link,
+        case.monitor,
+        case.monitor_alias,
+        case.bad_monitor_opt,
+        case.min_heap_size,
+        case.fail_at,
+    );
 }

@@ -14784,13 +14784,8 @@ static bool avm_shim_bif_step(
     bool raised = ctx->exception_class != 0;
     uint8_t kind = !failed ? 0 : !fail_label ? 1 : !raised ? 2 : 3;
     if (raised != (failed && !fail_label) && kind != 3) {
+        avm_shim_count_blocks(NULL);
         return false;
-    }
-    // A helper that raises out of memory while building an error term can
-    // leave an invalid term as the outer exception reason. Report it as an
-    // out-of-memory error so the result can still be encoded.
-    if (failed && term_is_invalid_term(ctx->exception_reason)) {
-        ctx->exception_reason = OUT_OF_MEMORY_ATOM;
     }
     // Registers are no longer live after an error or a call of a NIF
     ctx->x[0] = kind == 1 || func->type == NIFFunctionType ? term_nil() : ctx->x[argc];

@@ -10,6 +10,7 @@
 use big::Big;
 use ephyra::{Gen, GenExt, Source};
 
+pub mod bif_fuzz;
 pub mod big;
 pub mod bytecode;
 pub mod jit;
