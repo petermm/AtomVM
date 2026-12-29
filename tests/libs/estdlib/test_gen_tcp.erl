@@ -34,7 +34,8 @@ test() ->
     case erlang:system_info(machine) of
         "ATOM" ->
             ok = test_send_backpressure(),
-            ok = test_recv_negative_length();
+            ok = test_recv_negative_length(),
+            ok = test_passive_recv_partial_chunks();
         "BEAM" ->
             ok
     end,
@@ -522,6 +523,22 @@ test_recv_negative_length() ->
     ok = gen_tcp:send(Server, <<"hello">>),
     {error, badarg} = gen_tcp:recv(Client, -1, 5000),
     {ok, <<"hello">>} = gen_tcp:recv(Client, 5, 5000),
+    ok = gen_tcp:close(Client),
+    ok = gen_tcp:close(Server),
+    ok = gen_tcp:close(ListenSocket).
+
+test_passive_recv_partial_chunks() ->
+    Options = [{inet_backend, inet}, binary, {active, false}],
+    {ok, ListenSocket} = gen_tcp:listen(0, Options),
+    {ok, {_Address, Port}} = inet:sockname(ListenSocket),
+    {ok, Client} = gen_tcp:connect({127, 0, 0, 1}, Port, Options),
+    {ok, Server} = gen_tcp:accept(ListenSocket),
+    spawn_link(fun() ->
+        ok = gen_tcp:send(Server, <<"hello">>),
+        timer:sleep(50),
+        ok = gen_tcp:send(Server, <<" world!">>)
+    end),
+    {ok, <<"hello world!">>} = gen_tcp:recv(Client, 12, 5000),
     ok = gen_tcp:close(Client),
     ok = gen_tcp:close(Server),
     ok = gen_tcp:close(ListenSocket).

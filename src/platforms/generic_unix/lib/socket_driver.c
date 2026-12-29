@@ -71,6 +71,8 @@ typedef struct PassiveRecvListener
     size_t buffer;
     term controlling_process;
     uint64_t ref_ticks;
+    char *buf;
+    size_t received;
 } PassiveRecvListener;
 
 typedef struct SocketDriverData
@@ -781,25 +783,48 @@ static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *b
     //
     // allocate the receive buffer
     //
-    size_t buf_size = listener->length;
-    int flags = MSG_WAITALL;
-    if (buf_size == 0) {
-        buf_size = listener->buffer;
-        flags = 0;
+    char *buf;
+    ssize_t len;
+    if (listener->length > 0) {
+        if (IS_NULL_PTR(listener->buf)) {
+            listener->buf = malloc(listener->length);
+            if (IS_NULL_PTR(listener->buf)) {
+                fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+                AVM_ABORT();
+            }
+        }
+        buf = listener->buf;
+        len = recvfrom(listener->base.fd, buf + listener->received,
+            listener->length - listener->received, 0, NULL, NULL);
+        if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return base_listener;
+        }
+        if (len > 0) {
+            listener->received += (size_t) len;
+            if (listener->received < listener->length) {
+                return base_listener;
+            }
+            len = (ssize_t) listener->received;
+        }
+    } else {
+        buf = malloc(listener->buffer);
+        if (IS_NULL_PTR(buf)) {
+            fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
+            AVM_ABORT();
+        }
+        len = recvfrom(listener->base.fd, buf, listener->buffer, 0, NULL, NULL);
+        if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            free(buf);
+            return base_listener;
+        }
     }
-    char *buf = malloc(buf_size);
-    if (IS_NULL_PTR(buf)) {
-        fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
-        AVM_ABORT();
-    }
-    //
-    // receive the data
-    //
-    ssize_t len = recvfrom(listener->base.fd, buf, buf_size, flags, NULL, NULL);
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
     if (UNLIKELY(ctx == NULL)) {
+        free(listener->buf);
+        if (buf != listener->buf) {
+            free(buf);
+        }
         free(listener);
-        free(buf);
         return NULL;
     }
     SocketDriverData *socket_data = (SocketDriverData *) ctx->platform_data;
@@ -848,8 +873,11 @@ static EventListener *passive_recv_callback(GlobalContext *glb, EventListener *b
         socket_data->passive_listener = NULL;
     }
     globalcontext_get_process_unlock(glb, ctx);
+    free(listener->buf);
+    if (buf != listener->buf) {
+        free(buf);
+    }
     free(listener);
-    free(buf);
     // remove the EventListener from the global list
     return NULL;
 }
@@ -928,10 +956,8 @@ static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListene
     // allocate the receive buffer
     //
     size_t buf_size = listener->length;
-    int flags = MSG_WAITALL;
     if (buf_size == 0) {
         buf_size = listener->buffer;
-        flags = 0;
     }
     char *buf = malloc(buf_size);
     if (IS_NULL_PTR(buf)) {
@@ -943,7 +969,11 @@ static EventListener *passive_recvfrom_callback(GlobalContext *glb, EventListene
     //
     struct sockaddr_in clientaddr;
     socklen_t clientlen = sizeof(clientaddr);
-    ssize_t len = recvfrom(listener->base.fd, buf, buf_size, flags, (struct sockaddr *) &clientaddr, &clientlen);
+    ssize_t len = recvfrom(listener->base.fd, buf, buf_size, 0, (struct sockaddr *) &clientaddr, &clientlen);
+    if (len < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        free(buf);
+        return base_listener;
+    }
     Context *ctx = globalcontext_get_process_lock(glb, listener->process_id);
     if (UNLIKELY(ctx == NULL)) {
         free(listener);
@@ -1017,7 +1047,7 @@ static void do_recv(Context *ctx, term pid, term ref, term length, term timeout,
     //
     // Create an event listener with request-specific data, and append to the global list
     //
-    PassiveRecvListener *listener = malloc(sizeof(PassiveRecvListener));
+    PassiveRecvListener *listener = calloc(1, sizeof(PassiveRecvListener));
     if (IS_NULL_PTR(listener)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         AVM_ABORT();
@@ -1143,7 +1173,7 @@ void socket_driver_do_accept(Context *ctx, term pid, term ref, term timeout)
     //
     // Create an event listener with request-specific data, and append to the global list
     //
-    PassiveRecvListener *listener = malloc(sizeof(PassiveRecvListener));
+    PassiveRecvListener *listener = calloc(1, sizeof(PassiveRecvListener));
     if (IS_NULL_PTR(listener)) {
         fprintf(stderr, "Failed to allocate memory: %s:%i.\n", __FILE__, __LINE__);
         AVM_ABORT();
@@ -1250,7 +1280,10 @@ static NativeHandlerResult socket_consume_mailbox(Context *ctx)
         }
         synclist_unlock(&glb->listeners);
         free(active_listener);
-        free(passive_listener);
+        if (passive_listener) {
+            free(passive_listener->buf);
+            free(passive_listener);
+        }
         socket_driver_do_close(ctx);
         // We don't need to remove message.
         return NativeTerminate;
