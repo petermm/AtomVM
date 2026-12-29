@@ -14,6 +14,7 @@ pub mod bif_fuzz;
 pub mod big;
 pub mod bytecode;
 pub mod jit;
+pub mod jit_stream;
 pub mod posix;
 pub mod socket;
 
