@@ -14712,6 +14712,21 @@ static term avm_shim_ecdsa_slot_key(GlobalContext *glb, const char *prefix, size
     return globalcontext_insert_atom_maybe_copy(glb, (const uint8_t *) name, (size_t) len, true);
 }
 
+static bool avm_shim_ecdsa_store_sig_slot(Context *ctx, size_t slot, term sig)
+{
+    term old;
+    term sig_key = avm_shim_ecdsa_slot_key(ctx->global, "sig", slot);
+    return !term_is_invalid_term(sig_key)
+        && dictionary_put(&ctx->dictionary, sig_key, sig, &old, ctx->global) == DictionaryOk;
+}
+
+static bool avm_shim_ecdsa_load_sig_slot(Context *ctx, size_t slot, term *sig)
+{
+    term sig_key = avm_shim_ecdsa_slot_key(ctx->global, "sig", slot);
+    return !term_is_invalid_term(sig_key)
+        && dictionary_get(&ctx->dictionary, sig_key, sig, ctx->global) == DictionaryOk;
+}
+
 static bool avm_shim_ecdsa_store_slot(Context *ctx, size_t slot, term keys, term curve)
 {
     term old;
@@ -14821,6 +14836,22 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                 }
                 break;
             }
+            case AVM_SHIM_ECDSA_VERIFY_SLOT: {
+                if (end - scan < 3) {
+                    return false;
+                }
+                scan += 3;
+                uint16_t len;
+                if (!avm_shim_take_u16le(&scan, end, &len) || len > 254
+                    || (size_t) (end - scan) < len) {
+                    return false;
+                }
+                scan += len;
+                if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_bound, true)) {
+                    return false;
+                }
+                break;
+            }
             default:
                 return false;
         }
@@ -14856,6 +14887,7 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
     }
 
     size_t slot_count = 0;
+    size_t sig_slot_count = 0;
     struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
     const uint8_t *p = ops;
     bool ok = true;
@@ -15055,6 +15087,80 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                     && avm_shim_desc_write_u64le(&writer, (uint64_t) secret_len)
                     && avm_shim_desc_write(&writer, term_binary_data(ret), secret_len);
             }
+        } else if (opcode == AVM_SHIM_ECDSA_VERIFY_SLOT) {
+            if (end - p < 3) {
+                ok = false;
+                break;
+            }
+            uint8_t key_slot = *p++;
+            uint8_t sig_slot = *p++;
+            uint8_t tamper_sig = *p++;
+            uint16_t hash_len;
+            if (!avm_shim_take_u16le(&p, end, &hash_len) || hash_len > 254
+                || (size_t) (end - p) < hash_len) {
+                ok = false;
+                break;
+            }
+            term hash = globalcontext_insert_atom_maybe_copy(glb, p, hash_len, true);
+            p += hash_len;
+            term data = avm_shim_build_external_desc(&p, end, &heap, glb, 0);
+            term keys;
+            term curve;
+            term sig_bin;
+            if (UNLIKELY(term_is_invalid_term(hash) || term_is_invalid_term(data)
+                    || key_slot >= slot_count || sig_slot >= sig_slot_count
+                    || !avm_shim_ecdsa_load_slot(ctx, key_slot, &keys, &curve)
+                    || !avm_shim_ecdsa_load_sig_slot(ctx, sig_slot, &sig_bin))) {
+                ok = false;
+                break;
+            }
+            term sig_to_use = sig_bin;
+            if (tamper_sig) {
+                size_t slen = term_binary_size(sig_bin);
+                if (slen == 0) {
+                    uint8_t one = 0x01;
+                    sig_to_use = term_from_literal_binary(&one, 1, &heap, glb);
+                } else {
+                    uint8_t *copy = malloc(slen);
+                    if (IS_NULL_PTR(copy)) {
+                        ok = false;
+                        break;
+                    }
+                    memcpy(copy, term_binary_data(sig_bin), slen);
+                    copy[slen - 1] ^= 0x01;
+                    sig_to_use = term_from_literal_binary(copy, slen, &heap, glb);
+                    free(copy);
+                }
+            }
+            term ecdsa_atom = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) "ecdsa", 5, true);
+            term pub = term_get_tuple_element(keys, 0);
+            term key_list = avm_shim_ecdsa_key_list(&heap, pub, curve);
+            term argv[5] = { ecdsa_atom, hash, data, sig_to_use, key_list };
+            ctx->exception_class = 0;
+            ctx->exception_reason = term_invalid_term();
+            term ret = verify_nif->nif_ptr(ctx, 5, argv);
+            if (term_is_invalid_term(ret)) {
+                if (ctx->exception_class == 0) {
+                    ok = false;
+                    break;
+                }
+                term exc_class = context_exception_class(ctx);
+                term reason = ctx->exception_reason;
+                ctx->exception_class = 0;
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 0)
+                    && avm_shim_write_term_desc(&writer, exc_class, glb, 0)
+                    && avm_shim_write_term_desc(&writer, reason, glb, 0);
+            } else {
+                if (ctx->exception_class != 0) {
+                    ok = false;
+                    break;
+                }
+                ctx->exception_reason = term_invalid_term();
+                ok = avm_shim_desc_write_u8(&writer, 1)
+                    && avm_shim_write_term_desc(&writer, ret, glb, 0);
+            }
         } else {
             uint8_t slot = *p++;
             uint16_t hash_len;
@@ -15106,6 +15212,12 @@ bool avm_shim_crypto_sign_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
                         break;
                     }
                     ctx->exception_reason = term_invalid_term();
+                    if (sig_slot_count >= 255
+                        || !avm_shim_ecdsa_store_sig_slot(ctx, sig_slot_count, ret)) {
+                        ok = false;
+                        break;
+                    }
+                    sig_slot_count++;
                     size_t sig_len = term_binary_size(ret);
                     ok = avm_shim_desc_write_u8(&writer, 1)
                         && avm_shim_desc_write_u64le(&writer, (uint64_t) sig_len)

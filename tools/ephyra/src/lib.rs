@@ -13411,6 +13411,13 @@ pub enum CryptoSignOp {
         signature: Vec<u8>,
         key_list: CompareTerm,
     },
+    VerifySlot {
+        key_slot: u8,
+        sig_slot: u8,
+        hash: Vec<u8>,
+        data: CompareTerm,
+        tamper_sig: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13473,6 +13480,21 @@ pub fn encode_crypto_sign_ops(case: &CryptoSignCase) -> Vec<u8> {
                 out.extend_from_slice(signature);
                 encode_compare_term(key_list, &mut out);
             }
+            CryptoSignOp::VerifySlot {
+                key_slot,
+                sig_slot,
+                hash,
+                data,
+                tamper_sig,
+            } => {
+                out.push(6);
+                out.push(*key_slot);
+                out.push(*sig_slot);
+                out.push(u8::from(*tamper_sig));
+                out.extend_from_slice(&(hash.len() as u16).to_le_bytes());
+                out.extend_from_slice(hash);
+                encode_compare_term(data, &mut out);
+            }
         }
     }
     out
@@ -13480,14 +13502,71 @@ pub fn encode_crypto_sign_ops(case: &CryptoSignCase) -> Vec<u8> {
 
 #[ephyra::generator]
 pub fn crypto_sign_case_support(case: &CryptoSignCase) -> bool {
-    case.ops.len() <= 64
-        && case.ops.iter().all(|op| match op {
-            CryptoSignOp::GenerateKey { curve } => curve.len() <= 254,
-            CryptoSignOp::Sign { hash, .. } => hash.len() <= 254,
-            CryptoSignOp::Verify { hash, .. } => hash.len() <= 254,
-            CryptoSignOp::SignWithKey { hash, .. } => hash.len() <= 254,
-            CryptoSignOp::VerifyWithKey { hash, .. } => hash.len() <= 254,
-        })
+    if case.ops.len() > 64 {
+        return false;
+    }
+    let mut key_curves: Vec<Vec<u8>> = Vec::new();
+    let mut sig_count: usize = 0;
+    for op in &case.ops {
+        match op {
+            CryptoSignOp::GenerateKey { curve } => {
+                if curve.len() > 254 {
+                    return false;
+                }
+                if matches!(
+                    curve.as_slice(),
+                    b"secp256r1"
+                        | b"secp384r1"
+                        | b"secp521r1"
+                        | b"secp256k1"
+                        | b"brainpoolP256r1"
+                        | b"brainpoolP384r1"
+                        | b"brainpoolP512r1"
+                        | b"x25519"
+                ) {
+                    key_curves.push(curve.clone());
+                }
+            }
+            CryptoSignOp::Sign { slot, hash, data } => {
+                if hash.len() > 254 || (*slot as usize) >= key_curves.len() {
+                    return false;
+                }
+                let valid_curve = key_curves[*slot as usize] != b"x25519";
+                let valid_hash = matches!(
+                    hash.as_slice(),
+                    b"sha256" | b"sha384" | b"sha512" | b"sha" | b"md5"
+                );
+                if valid_curve && valid_hash && flatten_iolist_bytes(data).is_some() {
+                    sig_count += 1;
+                }
+            }
+            CryptoSignOp::Verify { slot, hash, .. } => {
+                if hash.len() > 254 || (*slot as usize) >= key_curves.len() {
+                    return false;
+                }
+            }
+            CryptoSignOp::SignWithKey { hash, .. }
+            | CryptoSignOp::VerifyWithKey { hash, .. } => {
+                if hash.len() > 254 {
+                    return false;
+                }
+            }
+            CryptoSignOp::VerifySlot {
+                key_slot,
+                sig_slot,
+                hash,
+                ..
+            } => {
+                if hash.len() > 254
+                    || (*key_slot as usize) >= key_curves.len()
+                    || (*sig_slot as usize) >= sig_count
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 pub fn crypto_sign_case_metrics(case: &CryptoSignCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -13512,19 +13591,22 @@ pub fn crypto_sign_cases() -> impl Gen<Value = CryptoSignCase> {
             1 => g.int(0usize..=4),
             _ => g.int(0usize..=16),
         };
-        let mut valid_slots = 0u8;
+        let mut key_curves: Vec<Vec<u8>> = Vec::new();
+        let mut sig_slots: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new(); // (key_slot, hash, flat_data)
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
-            match g.index(10) {
+            match g.index(12) {
                 0..=2 => {
-                    let curve = match g.index(9) {
+                    let curve = match g.index(11) {
                         0 => b"secp256r1".to_vec(),
                         1 => b"secp384r1".to_vec(),
                         2 => b"secp521r1".to_vec(),
                         3 => b"secp256k1".to_vec(),
                         4 => b"brainpoolP256r1".to_vec(),
-                        5 => b"x25519".to_vec(),
-                        6 => b"ed25519".to_vec(),
+                        5 => b"brainpoolP384r1".to_vec(),
+                        6 => b"brainpoolP512r1".to_vec(),
+                        7 => b"x25519".to_vec(),
+                        8 => b"ed25519".to_vec(),
                         _ => b"bogus".to_vec(),
                     };
                     let valid = matches!(
@@ -13534,15 +13616,19 @@ pub fn crypto_sign_cases() -> impl Gen<Value = CryptoSignCase> {
                             | b"secp521r1"
                             | b"secp256k1"
                             | b"brainpoolP256r1"
+                            | b"brainpoolP384r1"
+                            | b"brainpoolP512r1"
                             | b"x25519"
                     );
-                    ops.push(CryptoSignOp::GenerateKey { curve });
+                    ops.push(CryptoSignOp::GenerateKey {
+                        curve: curve.clone(),
+                    });
                     if valid {
-                        valid_slots += 1;
+                        key_curves.push(curve);
                     }
                 }
-                3..=6 if valid_slots > 0 => {
-                    let slot = g.int(0u8..valid_slots);
+                3..=6 if !key_curves.is_empty() => {
+                    let slot = g.int(0usize..key_curves.len()) as u8;
                     let hash = match g.index(6) {
                         0 => b"sha256".to_vec(),
                         1 => b"sha384".to_vec(),
@@ -13551,14 +13637,97 @@ pub fn crypto_sign_cases() -> impl Gen<Value = CryptoSignCase> {
                         4 => b"bogus".to_vec(),
                         _ => b"md5".to_vec(),
                     };
-                    ops.push(CryptoSignOp::Sign {
-                        slot,
-                        hash,
-                        data: gen_iolist(g, 0),
-                    });
+                    let data = gen_iolist(g, 0);
+                    let valid_curve = key_curves[slot as usize] != b"x25519";
+                    let valid_hash = matches!(
+                        hash.as_slice(),
+                        b"sha256" | b"sha384" | b"sha512" | b"sha" | b"md5"
+                    );
+                    if valid_curve && valid_hash {
+                        if let Some(flat) = flatten_iolist_bytes(&data) {
+                            sig_slots.push((slot, hash.clone(), flat));
+                        }
+                    }
+                    ops.push(CryptoSignOp::Sign { slot, hash, data });
                 }
-                _ if valid_slots > 0 => {
-                    let slot = g.int(0u8..valid_slots);
+                7..=9 if !sig_slots.is_empty() => {
+                    let sig_slot = g.int(0usize..sig_slots.len());
+                    let (orig_key, orig_hash, orig_data) = sig_slots[sig_slot].clone();
+                    match g.index(6) {
+                        0..=1 => {
+                            // Exact match (binary or equivalent split iolist).
+                            let data = if g.bool() || orig_data.is_empty() {
+                                CompareTerm::Binary(orig_data)
+                            } else {
+                                let mid = orig_data.len() / 2;
+                                CompareTerm::List(
+                                    vec![
+                                        CompareTerm::Binary(orig_data[..mid].to_vec()),
+                                        CompareTerm::Binary(orig_data[mid..].to_vec()),
+                                    ],
+                                    Box::new(CompareTerm::Nil),
+                                )
+                            };
+                            ops.push(CryptoSignOp::VerifySlot {
+                                key_slot: orig_key,
+                                sig_slot: sig_slot as u8,
+                                hash: orig_hash,
+                                data,
+                                tamper_sig: false,
+                            });
+                        }
+                        2 => {
+                            // Tampered signature.
+                            ops.push(CryptoSignOp::VerifySlot {
+                                key_slot: orig_key,
+                                sig_slot: sig_slot as u8,
+                                hash: orig_hash,
+                                data: CompareTerm::Binary(orig_data),
+                                tamper_sig: true,
+                            });
+                        }
+                        3 => {
+                            // Tampered data.
+                            let mut bad = orig_data;
+                            bad.push(0xA5);
+                            ops.push(CryptoSignOp::VerifySlot {
+                                key_slot: orig_key,
+                                sig_slot: sig_slot as u8,
+                                hash: orig_hash,
+                                data: CompareTerm::Binary(bad),
+                                tamper_sig: false,
+                            });
+                        }
+                        4 => {
+                            // Mismatched hash.
+                            let hash = if orig_hash == b"sha256" {
+                                b"sha384".to_vec()
+                            } else {
+                                b"sha256".to_vec()
+                            };
+                            ops.push(CryptoSignOp::VerifySlot {
+                                key_slot: orig_key,
+                                sig_slot: sig_slot as u8,
+                                hash,
+                                data: CompareTerm::Binary(orig_data),
+                                tamper_sig: false,
+                            });
+                        }
+                        _ => {
+                            // Possibly different key slot.
+                            let key_slot = g.int(0usize..key_curves.len()) as u8;
+                            ops.push(CryptoSignOp::VerifySlot {
+                                key_slot,
+                                sig_slot: sig_slot as u8,
+                                hash: orig_hash,
+                                data: CompareTerm::Binary(orig_data),
+                                tamper_sig: false,
+                            });
+                        }
+                    }
+                }
+                _ if !key_curves.is_empty() => {
+                    let slot = g.int(0usize..key_curves.len()) as u8;
                     let hash = match g.index(5) {
                         0 => b"sha256".to_vec(),
                         1 => b"sha384".to_vec(),
@@ -13579,7 +13748,7 @@ pub fn crypto_sign_cases() -> impl Gen<Value = CryptoSignCase> {
                     });
                 }
                 _ => {
-                    valid_slots += 1;
+                    key_curves.push(b"secp256r1".to_vec());
                     ops.push(CryptoSignOp::GenerateKey {
                         curve: b"secp256r1".to_vec(),
                     });

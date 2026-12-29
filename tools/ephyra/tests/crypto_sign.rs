@@ -78,7 +78,9 @@ fn run_ops(case: &CryptoSignCase) -> Vec<SignResult> {
                 0 => SignResult::Raise(read_exception(&out, &mut pos)),
                 other => panic!("unexpected shim status {other}"),
             },
-            CryptoSignOp::Verify { .. } | CryptoSignOp::VerifyWithKey { .. } => match status {
+            CryptoSignOp::Verify { .. }
+            | CryptoSignOp::VerifyWithKey { .. }
+            | CryptoSignOp::VerifySlot { .. } => match status {
                 1 => {
                     let (term, consumed) =
                         parse_compare_desc_prefix(&out[pos..]).expect("result must parse");
@@ -133,6 +135,8 @@ const VALID_CURVES: &[&[u8]] = &[
     b"secp521r1",
     b"secp256k1",
     b"brainpoolP256r1",
+    b"brainpoolP384r1",
+    b"brainpoolP512r1",
 ];
 
 const VALID_HASHES: &[&[u8]] = &[b"sha256", b"sha384", b"sha512", b"sha", b"md5"];
@@ -188,15 +192,35 @@ fn der_signature_well_formed(sig: &[u8]) -> bool {
 fn crypto_sign_matches_model(case: CryptoSignCase) {
     let results = run_ops(&case);
     let mut slots: Vec<Vec<u8>> = Vec::new();
+    let mut sig_slots: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new(); // (key_slot, hash, flat_data)
 
     for (op, actual) in case.ops.iter().zip(results.iter()) {
         match op {
             CryptoSignOp::GenerateKey { curve } => {
                 if VALID_CURVES.contains(&curve.as_slice()) || curve.as_slice() == b"x25519" {
+                    let (pub_len, priv_len, prefix) = match curve.as_slice() {
+                        b"secp256r1" | b"prime256v1" | b"secp256k1" | b"brainpoolP256r1" => {
+                            (65, 32, Some(0x04))
+                        }
+                        b"secp384r1" | b"brainpoolP384r1" => (97, 48, Some(0x04)),
+                        b"secp521r1" => (133, 66, Some(0x04)),
+                        b"brainpoolP512r1" => (129, 64, Some(0x04)),
+                        b"x25519" => (32, 32, None),
+                        other => panic!("unexpected curve {other:?}"),
+                    };
                     match actual {
                         SignResult::Ok(CompareTerm::Tuple(items)) if items.len() == 2 => {
-                            assert!(matches!(&items[0], CompareTerm::Binary(b) if !b.is_empty()));
-                            assert!(matches!(&items[1], CompareTerm::Binary(b) if !b.is_empty()));
+                            let CompareTerm::Binary(pub_k) = &items[0] else {
+                                panic!("bad pubkey for {op:?}: {items:?}");
+                            };
+                            assert_eq!(pub_k.len(), pub_len, "curve={curve:?}");
+                            if let Some(p) = prefix {
+                                assert_eq!(pub_k[0], p, "curve={curve:?}");
+                            }
+                            let CompareTerm::Binary(priv_k) = &items[1] else {
+                                panic!("bad privkey for {op:?}: {items:?}");
+                            };
+                            assert_eq!(priv_k.len(), priv_len, "curve={curve:?}");
                         }
                         other => panic!("expected keypair tuple for {op:?}, got {other:?}"),
                     }
@@ -224,6 +248,9 @@ fn crypto_sign_matches_model(case: CryptoSignCase) {
                             der_signature_well_formed(sig),
                             "op={op:?} sig={sig:?} case={case:?}"
                         );
+                        if let Some(flat) = flatten(data) {
+                            sig_slots.push((*slot, hash.clone(), flat));
+                        }
                     }
                     (SignResult::Raise(exc), Some(msg)) => {
                         assert_crypto_error_3tuple(exc, "badarg", msg);
@@ -235,6 +262,45 @@ fn crypto_sign_matches_model(case: CryptoSignCase) {
             }
             CryptoSignOp::SignWithKey { .. } | CryptoSignOp::VerifyWithKey { .. } => {
                 unreachable!("generator does not emit explicit-key ops")
+            }
+            CryptoSignOp::VerifySlot {
+                key_slot,
+                sig_slot,
+                hash,
+                data,
+                tamper_sig,
+            } => {
+                let expected_err = if !VALID_HASHES.contains(&hash.as_slice()) {
+                    Some("Bad digest type")
+                } else if !VALID_CURVES.contains(&slots[*key_slot as usize].as_slice()) {
+                    Some("Couldn't get ECDSA public key")
+                } else if flatten(data).is_none() {
+                    Some("Expected a binary or a list")
+                } else {
+                    None
+                };
+                match (actual, expected_err) {
+                    (SignResult::Bytes(bytes), None) => {
+                        let (orig_key, orig_hash, orig_data) = &sig_slots[*sig_slot as usize];
+                        let flat = flatten(data).unwrap();
+                        let should_verify = !*tamper_sig
+                            && key_slot == orig_key
+                            && hash == orig_hash
+                            && flat == *orig_data;
+                        let exp = if should_verify {
+                            b"true".as_slice()
+                        } else {
+                            b"false".as_slice()
+                        };
+                        assert_eq!(bytes, exp, "op={op:?} case={case:?}");
+                    }
+                    (SignResult::Raise(exc), Some(msg)) => {
+                        assert_crypto_error_3tuple(exc, "badarg", msg);
+                    }
+                    (actual, expected_err) => {
+                        panic!("op={op:?} actual={actual:?} expected_err={expected_err:?}")
+                    }
+                }
             }
             CryptoSignOp::Verify {
                 slot,
@@ -505,5 +571,25 @@ fn ecdsa_sign_verify_reject_malformed_keys() {
                 "verify case {idx}: expected Couldn't get ECDSA public key, got {other:?}"
             ),
         }
+    }
+}
+
+#[test]
+fn ecdsa_generate_and_sign_oom_sweep() {
+    for (label, kind) in [("generate_key", 7u8), ("sign", 11u8)] {
+        let mut saw_oom = false;
+        let mut saw_ok = false;
+        for fail_at in 1..=16 {
+            let mut oom = false;
+            let mut ok_res = false;
+            let mut leaked = false;
+            assert!(unsafe {
+                ffi::avm_shim_crypto_oom_sweep_run(kind, fail_at, &mut oom, &mut ok_res, &mut leaked)
+            });
+            assert!(!leaked, "{label} leaked at fail_at={fail_at}");
+            saw_oom |= oom;
+            saw_ok |= ok_res;
+        }
+        assert!(saw_oom && saw_ok, "{label}: saw_oom={saw_oom} saw_ok={saw_ok}");
     }
 }
