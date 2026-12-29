@@ -661,6 +661,27 @@ static void test_module_type_chunk(void)
     }
 }
 
+#ifdef AVM_NO_EMU
+static void test_module_label_code_offset_without_native_code(void)
+{
+    Module empty_mod;
+    memset(&empty_mod, 0, sizeof(empty_mod));
+    assert(module_label_code_offset(&empty_mod, 1) == 0);
+
+    size_t beam_size = 0;
+    uint8_t *beam = build_minimal_beam_with_type(NULL, 0, &beam_size);
+    GlobalContext *glb = globalcontext_new();
+    Module *mod = module_new_from_iff_binary(glb, beam, beam_size);
+    assert(mod != NULL);
+    assert(mod->native_code == NULL);
+    assert(module_label_code_offset(mod, 1) == 0);
+
+    module_destroy(mod);
+    globalcontext_destroy(glb);
+    free(beam);
+}
+#endif
+
 static void test_intn_subu_shorter_minuend(void)
 {
     intn_digit_t *a = malloc(sizeof(intn_digit_t));
@@ -883,6 +904,9 @@ int main(int argc, char **argv)
     test_term_alloc_refc_binary_oversize_preserves_heap();
     test_external_term_const_literal_invalid_no_fragment();
     test_module_type_chunk();
+#ifdef AVM_NO_EMU
+    test_module_label_code_offset_without_native_code();
+#endif
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();
     test_int64_parse_ascii_buf_trailing_invalid();

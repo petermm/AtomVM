@@ -2882,8 +2882,13 @@ uint32_t module_label_code_offset(Module *mod, int label)
 #endif
     } else {
 #endif
+#ifndef AVM_NO_EMU
         uint8_t *code = &mod->code->code[0];
         return mod->labels[label] - code;
+#else
+    UNUSED(label);
+    return 0;
+#endif
 #ifndef AVM_NO_JIT
     }
 #endif

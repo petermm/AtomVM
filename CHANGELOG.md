@@ -489,6 +489,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `spawn_opt/2,4` aborting the VM when initial arguments exceed `max_heap_size`, checked `dist_monitor` before replying to `spawn_request`, and guarded `open_port/2` against OOM
 - Fixed `erlang:term_to_binary/1,2` aborting the VM on serialization buffer OOM and avoided appending failed heap fragments in `external_term_from_const_literal`
 - Fixed a file descriptor leak when loading local files on Emscripten
+- Fixed `module_label_code_offset` dereferencing NULL pointers when called on a module without native code under `AVM_NO_EMU`
 
 ## [0.7.0-beta.0] - 2026-09-28
 
