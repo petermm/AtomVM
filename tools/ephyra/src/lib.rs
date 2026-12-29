@@ -284,6 +284,14 @@ pub mod ffi {
             exact: bool,
             fail_at: i32,
             result: *mut i32,
+            leaked_out: *mut bool,
+            malloc_calls_out: *mut i32,
+        ) -> bool;
+        pub fn avm_shim_term_compare_resource_refs(
+            glb: *mut core::ffi::c_void,
+            words_a: *mut u32,
+            words_b: *mut u32,
+            results: *mut i32,
         ) -> bool;
         pub fn avm_shim_term_format(
             desc: *const u8,

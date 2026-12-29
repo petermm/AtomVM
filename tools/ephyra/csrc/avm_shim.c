@@ -100,10 +100,19 @@
 // the wrappers below, while this shim keeps calling libc directly.
 static _Thread_local int avm_shim_malloc_fail_at;
 static _Thread_local int avm_shim_malloc_calls;
+static _Thread_local bool avm_shim_track_malloc_calls;
+static _Thread_local int avm_shim_malloc_total_calls;
+static _Thread_local int32_t avm_shim_realloc_indices[32];
+static _Thread_local size_t avm_shim_realloc_count;
+
+static void avm_shim_count_blocks(int *count);
 
 void avm_shim_set_malloc_fail_at(int fail_at)
 {
     avm_shim_malloc_calls = 0;
+    avm_shim_malloc_total_calls = 0;
+    avm_shim_realloc_count = 0;
+    avm_shim_track_malloc_calls = true;
     avm_shim_malloc_fail_at = fail_at;
 }
 
@@ -111,10 +120,14 @@ void avm_shim_clear_malloc_fail(void)
 {
     avm_shim_malloc_fail_at = 0;
     avm_shim_malloc_calls = 0;
+    avm_shim_track_malloc_calls = false;
 }
 
 static bool avm_shim_malloc_should_fail(void)
 {
+    if (avm_shim_track_malloc_calls) {
+        avm_shim_malloc_total_calls++;
+    }
     if (avm_shim_malloc_fail_at <= 0) {
         return false;
     }
@@ -144,6 +157,10 @@ void *avm_shim_calloc(size_t count, size_t size)
 
 void *avm_shim_realloc(void *ptr, size_t size)
 {
+    if (avm_shim_track_malloc_calls && avm_shim_realloc_count < 32) {
+        avm_shim_realloc_indices[avm_shim_realloc_count++]
+            = (int32_t) (avm_shim_malloc_total_calls + 1);
+    }
     if (avm_shim_malloc_should_fail()) {
         return NULL;
     }
@@ -3216,10 +3233,12 @@ bool avm_shim_term_compare_desc(void *glb_ptr, const uint8_t *a, size_t a_len,
 }
 
 bool avm_shim_term_compare_fail(void *glb_ptr, const uint8_t *a, size_t a_len,
-    const uint8_t *b, size_t b_len, bool exact, int32_t fail_at, int32_t *result)
+    const uint8_t *b, size_t b_len, bool exact, int32_t fail_at, int32_t *result,
+    bool *leaked_out, int32_t *malloc_calls_out)
 {
-    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(result) || IS_NULL_PTR(a) || a_len == 0
-        || a_len > 4096 || IS_NULL_PTR(b) || b_len == 0 || b_len > 4096 || fail_at <= 0) {
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(result) || IS_NULL_PTR(leaked_out)
+        || IS_NULL_PTR(malloc_calls_out) || IS_NULL_PTR(a) || a_len == 0 || a_len > 4096
+        || IS_NULL_PTR(b) || b_len == 0 || b_len > 4096 || fail_at < 0) {
         return false;
     }
     GlobalContext *glb = (GlobalContext *) glb_ptr;
@@ -3256,10 +3275,15 @@ bool avm_shim_term_compare_fail(void *glb_ptr, const uint8_t *a, size_t a_len,
         && q == b_end && heap.heap_ptr <= heap.heap_end;
     bool ok = false;
     if (LIKELY(built)) {
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
         avm_shim_set_malloc_fail_at(fail_at);
         TermCompareResult cmp = term_compare(
             ta, tb, exact ? TermCompareExact : TermCompareNoOpts, glb);
+        *malloc_calls_out = avm_shim_malloc_total_calls;
         avm_shim_clear_malloc_fail();
+        avm_shim_count_blocks(NULL);
+        *leaked_out = block_count != 0;
         if (cmp != TermCompareMemoryAllocFail) {
             *result = (int32_t) cmp;
             ok = true;
@@ -3270,6 +3294,77 @@ bool avm_shim_term_compare_fail(void *glb_ptr, const uint8_t *a, size_t a_len,
     }
     memory_destroy_heap(&heap, glb);
     return ok;
+}
+
+bool avm_shim_term_compare_resource_refs(void *glb_ptr, uint32_t words_a[4], uint32_t words_b[4],
+    int32_t results[7])
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(words_a) || IS_NULL_PTR(words_b)
+        || IS_NULL_PTR(results)) {
+        return false;
+    }
+    GlobalContext *glb = (GlobalContext *) glb_ptr;
+    ErlNifEnv env;
+    erl_nif_env_partial_init_from_globalcontext(&env, glb);
+    ErlNifResourceTypeInit init = { .members = 1, .dtor = NULL, .stop = NULL, .down = NULL };
+    ErlNifResourceType *rtype = enif_init_resource_type(
+        &env, "ephyra_cmp_rsrc", &init, ERL_NIF_RT_CREATE, NULL);
+    if (IS_NULL_PTR(rtype)) {
+        return false;
+    }
+    void *obj_a = enif_alloc_resource(rtype, 8);
+    void *obj_b = enif_alloc_resource(rtype, 8);
+    if (IS_NULL_PTR(obj_a) || IS_NULL_PTR(obj_b)) {
+        if (!IS_NULL_PTR(obj_a)) {
+            enif_release_resource(obj_a);
+        }
+        if (!IS_NULL_PTR(obj_b)) {
+            enif_release_resource(obj_b);
+        }
+        return false;
+    }
+    memset(obj_a, 1, 8);
+    memset(obj_b, 2, 8);
+    Heap heap;
+    if (UNLIKELY(memory_init_heap(&heap, 64) != MEMORY_GC_OK)) {
+        enif_release_resource(obj_a);
+        enif_release_resource(obj_b);
+        return false;
+    }
+    term ref_a = term_from_resource(obj_a, &heap);
+    term ref_b = term_from_resource(obj_b, &heap);
+    enif_release_resource(obj_a);
+    enif_release_resource(obj_b);
+    struct RefcBinary *rb_a = term_resource_refc_binary_ptr(ref_a);
+    struct RefcBinary *rb_b = term_resource_refc_binary_ptr(ref_b);
+    uint64_t rt_a = (uintptr_t) rb_a->resource_type;
+    uint64_t p_a = (uintptr_t) rb_a->data;
+    uint64_t rt_b = (uintptr_t) rb_b->resource_type;
+    uint64_t p_b = (uintptr_t) rb_b->data;
+    words_a[0] = (uint32_t) (rt_a >> 32);
+    words_a[1] = (uint32_t) rt_a;
+    words_a[2] = (uint32_t) (p_a >> 32);
+    words_a[3] = (uint32_t) p_a;
+    words_b[0] = (uint32_t) (rt_b >> 32);
+    words_b[1] = (uint32_t) rt_b;
+    words_b[2] = (uint32_t) (p_b >> 32);
+    words_b[3] = (uint32_t) p_b;
+    term zero_words[4] = { 0, 0, 0, 0 };
+    uint32_t zw[4] = { 0, 0, 0, 0 };
+    UNUSED(zero_words);
+    term ext_zero = term_make_external_reference(
+        globalcontext_make_atom(glb, ATOM_STR("\xD", "nonode@nohost")), 4, zw, 0, &heap);
+    term ext_same_a = term_make_external_reference(
+        globalcontext_make_atom(glb, ATOM_STR("\xD", "nonode@nohost")), 4, words_a, 0, &heap);
+    results[0] = (int32_t) term_compare(ref_a, ref_a, TermCompareNoOpts, glb);
+    results[1] = (int32_t) term_compare(ref_a, ref_b, TermCompareNoOpts, glb);
+    results[2] = (int32_t) term_compare(ref_b, ref_a, TermCompareNoOpts, glb);
+    results[3] = (int32_t) term_compare(ref_a, ext_zero, TermCompareNoOpts, glb);
+    results[4] = (int32_t) term_compare(ext_zero, ref_a, TermCompareNoOpts, glb);
+    results[5] = (int32_t) term_compare(ref_a, ext_same_a, TermCompareNoOpts, glb);
+    results[6] = (int32_t) term_compare(ext_same_a, ref_a, TermCompareNoOpts, glb);
+    memory_destroy_heap(&heap, glb);
+    return true;
 }
 
 // Builds a term from a descriptor, formats it with term_snprint, and also

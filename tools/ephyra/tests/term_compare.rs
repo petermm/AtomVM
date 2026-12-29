@@ -7,7 +7,7 @@
 
 use atomvm_ephyra::{
     compare_term_values, encode_compare_desc, encode_external_pid_desc, encode_external_port_desc,
-    encode_external_ref_desc, encode_process_ref_desc, encode_resource_ref_desc,
+    encode_external_ref_desc, encode_process_ref_desc,
     encode_unresolved_fun_desc, ffi, parse_compare_desc, term_compare_cases, CompareTerm,
     TermCompareCase,
 };
@@ -337,13 +337,33 @@ fn term_compare_external_pids_ports_and_references() {
         TERM_LESS_THAN
     );
 
-    let resource_a = encode_resource_ref_desc(8, 1);
-    let resource_b = encode_resource_ref_desc(8, 2);
-    assert_ne!(cmp(&resource_a, &resource_b), TERM_EQUALS);
-    assert_ne!(cmp(&resource_b, &resource_a), TERM_EQUALS);
-    let external_local = encode_external_ref_desc(true, 0, &[0, 0, 0, 0]);
-    assert_ne!(cmp(&resource_a, &external_local), TERM_EQUALS);
-    assert_ne!(cmp(&external_local, &resource_a), TERM_EQUALS);
+    let mut words_a = [0u32; 4];
+    let mut words_b = [0u32; 4];
+    let mut results = [0i32; 7];
+    let ok = unsafe {
+        ffi::avm_shim_term_compare_resource_refs(
+            global.0,
+            words_a.as_mut_ptr(),
+            words_b.as_mut_ptr(),
+            results.as_mut_ptr(),
+        )
+    };
+    assert!(ok, "resource ref compare shim failed");
+    let ord_to_term = |ord: std::cmp::Ordering| match ord {
+        std::cmp::Ordering::Less => TERM_LESS_THAN,
+        std::cmp::Ordering::Equal => TERM_EQUALS,
+        std::cmp::Ordering::Greater => TERM_GREATER_THAN,
+    };
+    let rev = |w: [u32; 4]| [w[3], w[2], w[1], w[0]];
+    let ab = ord_to_term(rev(words_a).cmp(&rev(words_b)));
+    let ba = ord_to_term(rev(words_b).cmp(&rev(words_a)));
+    assert_eq!(results[0], TERM_EQUALS);
+    assert_eq!(results[1], ab, "words_a={words_a:?} words_b={words_b:?}");
+    assert_eq!(results[2], ba, "words_a={words_a:?} words_b={words_b:?}");
+    assert_eq!(results[3], TERM_GREATER_THAN);
+    assert_eq!(results[4], TERM_LESS_THAN);
+    assert_eq!(results[5], TERM_EQUALS);
+    assert_eq!(results[6], TERM_EQUALS);
 }
 
 #[test]
@@ -383,6 +403,78 @@ fn term_compare_external_and_local_funs() {
     let fun1_desc = encode_compare_desc(&fun1);
     assert_eq!(cmp_raw(&fun1_desc, &base), TERM_GREATER_THAN);
     assert_eq!(cmp_raw(&base, &fun1_desc), TERM_LESS_THAN);
+}
+
+fn check_compare_oom_sweep(global: &Global, a: &[u8], b: &[u8], expected_ord: i32) {
+    let mut base_result = -99;
+    let mut leaked = true;
+    let mut total_calls = -1i32;
+    let ok = unsafe {
+        ffi::avm_shim_term_compare_fail(
+            global.0,
+            a.as_ptr(),
+            a.len(),
+            b.as_ptr(),
+            b.len(),
+            false,
+            0,
+            &mut base_result,
+            &mut leaked,
+            &mut total_calls,
+        )
+    };
+    assert!(ok, "baseline compare failed");
+    assert!(!leaked, "baseline compare leaked");
+    assert_eq!(base_result, expected_ord, "baseline ordering mismatch");
+    for fail_at in 1..=total_calls {
+        let mut result = -99;
+        let mut leaked = true;
+        let mut calls = -1i32;
+        let ok = unsafe {
+            ffi::avm_shim_term_compare_fail(
+                global.0,
+                a.as_ptr(),
+                a.len(),
+                b.as_ptr(),
+                b.len(),
+                false,
+                fail_at,
+                &mut result,
+                &mut leaked,
+                &mut calls,
+            )
+        };
+        assert!(ok, "compare fail_at={fail_at}/{total_calls}");
+        assert!(!leaked, "compare leaked at fail_at={fail_at}/{total_calls}");
+        assert_eq!(
+            result, 0,
+            "expected TermCompareMemoryAllocFail at fail_at={fail_at}/{total_calls}, got {result}"
+        );
+    }
+    let mut result = -99;
+    let mut leaked = true;
+    let mut calls = -1i32;
+    let ok = unsafe {
+        ffi::avm_shim_term_compare_fail(
+            global.0,
+            a.as_ptr(),
+            a.len(),
+            b.as_ptr(),
+            b.len(),
+            false,
+            total_calls + 1,
+            &mut result,
+            &mut leaked,
+            &mut calls,
+        )
+    };
+    assert!(ok, "compare fail_at={}", total_calls + 1);
+    assert!(!leaked, "compare leaked at fail_at={}", total_calls + 1);
+    assert_eq!(
+        result, expected_ord,
+        "expected {expected_ord} at fail_at={}, got {result}",
+        total_calls + 1
+    );
 }
 
 #[test]
@@ -450,18 +542,22 @@ fn term_compare_allocation_failure_paths() {
         if let Some(last) = right.last_mut() {
             *last = CompareTerm::Int(99);
         }
-        let free_left: Vec<_> = left.iter().map(|t| t.clone()).collect();
-        let free_right: Vec<_> = right.iter().map(|t| t.clone()).collect();
         pairs.push((
-            encode_unresolved_fun_desc(b"mod", 1, free as u8, 0, 0, &free_left),
-            encode_unresolved_fun_desc(b"mod", 1, free as u8, 0, 0, &free_right),
+            encode_unresolved_fun_desc(b"mod", 1, free as u8, 0, 0, &left),
+            encode_unresolved_fun_desc(b"mod", 1, free as u8, 0, 0, &right),
         ));
     }
+    let mut arity_pairs: Vec<(Vec<u8>, Vec<u8>, i32)> = Vec::new();
     for arity_l in 0..=3u8 {
         for arity_r in 0..=3u8 {
             if arity_l == arity_r {
                 continue;
             }
+            let expected = if arity_l < arity_r {
+                TERM_LESS_THAN
+            } else {
+                TERM_GREATER_THAN
+            };
             let left = CompareTerm::Tuple(vec![
                 CompareTerm::Fun(arity_l),
                 CompareTerm::Int(1),
@@ -474,7 +570,7 @@ fn term_compare_allocation_failure_paths() {
                 CompareTerm::Int(2),
                 CompareTerm::Int(3),
             ]);
-            pairs.push((encode_compare_desc(&left), encode_compare_desc(&right)));
+            arity_pairs.push((encode_compare_desc(&left), encode_compare_desc(&right), expected));
             let left_map = CompareTerm::Map(vec![
                 (CompareTerm::Int(1), CompareTerm::Fun(arity_l)),
                 (CompareTerm::Int(2), CompareTerm::Int(2)),
@@ -485,36 +581,18 @@ fn term_compare_allocation_failure_paths() {
                 (CompareTerm::Int(2), CompareTerm::Int(2)),
                 (CompareTerm::Int(3), CompareTerm::Int(3)),
             ]);
-            pairs.push((
+            arity_pairs.push((
                 encode_compare_desc(&left_map),
                 encode_compare_desc(&right_map),
+                expected,
             ));
         }
     }
     for (a, b) in &pairs {
-        for fail_at in 1..=8 {
-            let mut result = -99;
-            let ok = unsafe {
-                ffi::avm_shim_term_compare_fail(
-                    global.0,
-                    a.as_ptr(),
-                    a.len(),
-                    b.as_ptr(),
-                    b.len(),
-                    false,
-                    fail_at,
-                    &mut result,
-                )
-            };
-            assert!(ok, "compare fail_at={fail_at} a={a:?} b={b:?}");
-            assert!(
-                result == 0
-                    || result == TERM_EQUALS
-                    || result == TERM_LESS_THAN
-                    || result == TERM_GREATER_THAN,
-                "unexpected result {result} for fail_at={fail_at}"
-            );
-        }
+        check_compare_oom_sweep(&global, a, b, TERM_LESS_THAN);
+    }
+    for (a, b, expected) in &arity_pairs {
+        check_compare_oom_sweep(&global, a, b, *expected);
     }
 }
 
@@ -581,28 +659,19 @@ fn term_compare_push_failures_at_deeper_nesting() {
         encode_unresolved_fun_desc(b"mod", 5, 8, 7, 9, &free_right),
     ));
     for (a, b) in &pairs {
-        for fail_at in 1..=40 {
-            let mut result = -99;
-            let ok = unsafe {
-                ffi::avm_shim_term_compare_fail(
-                    global.0,
-                    a.as_ptr(),
-                    a.len(),
-                    b.as_ptr(),
-                    b.len(),
-                    false,
-                    fail_at,
-                    &mut result,
-                )
-            };
-            assert!(ok, "compare fail_at={fail_at} a={a:?} b={b:?}");
-            assert!(
-                result == 0
-                    || result == TERM_EQUALS
-                    || result == TERM_LESS_THAN
-                    || result == TERM_GREATER_THAN,
-                "unexpected result {result} for fail_at={fail_at}"
-            );
-        }
+        check_compare_oom_sweep(&global, a, b, TERM_LESS_THAN);
     }
+}
+
+#[ephyra::test(gen = atomvm_ephyra::term_compare_cases())]
+fn term_compare_oom_matches_model(case: atomvm_ephyra::TermCompareCase) {
+    let global = Global::new();
+    let a = atomvm_ephyra::parse_compare_desc_prefix(&case.a).unwrap().0;
+    let b = atomvm_ephyra::parse_compare_desc_prefix(&case.b).unwrap().0;
+    let expected = match atomvm_ephyra::compare_term_values(&a, &b, false) {
+        std::cmp::Ordering::Less => TERM_LESS_THAN,
+        std::cmp::Ordering::Equal => TERM_EQUALS,
+        std::cmp::Ordering::Greater => TERM_GREATER_THAN,
+    };
+    check_compare_oom_sweep(&global, &case.a, &case.b, expected);
 }
