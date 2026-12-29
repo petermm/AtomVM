@@ -60,6 +60,9 @@ static inline term *memory_rewrite_pointer(term *ptr, const term *old_start, con
 
 enum MemoryGCResult memory_init_heap(Heap *heap, size_t size)
 {
+    if (UNLIKELY(size > MEMORY_HEAP_MAX_TERMS)) {
+        return MEMORY_GC_ERROR_FAILED_ALLOCATION;
+    }
     HeapFragment *fragment = (HeapFragment *) malloc(sizeof(HeapFragment) + size * sizeof(term));
     if (IS_NULL_PTR(fragment)) {
         return MEMORY_GC_ERROR_FAILED_ALLOCATION;
@@ -81,6 +84,9 @@ void memory_init_heap_root_fragment(Heap *heap, HeapFragment *root, size_t size)
 #ifdef ENABLE_REALLOC_GC
 static inline enum MemoryGCResult memory_realloc_heap_root(Heap *heap, size_t size)
 {
+    if (UNLIKELY(size > MEMORY_HEAP_MAX_TERMS)) {
+        return MEMORY_GC_ERROR_FAILED_ALLOCATION;
+    }
     uintptr_t used_size = heap->heap_ptr - heap->heap_start;
     HeapFragment *new_root = (HeapFragment *) realloc(heap->root, sizeof(HeapFragment) + size * sizeof(term));
     if (IS_NULL_PTR(new_root)) {
