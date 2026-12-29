@@ -777,6 +777,13 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_memory_fragments_and_overflow_run() -> bool;
+        pub fn avm_shim_refc_resource_run(
+            ops: *const u8,
+            ops_len: usize,
+            out: *mut u8,
+            out_cap: usize,
+            out_len: *mut usize,
+        ) -> bool;
         pub fn avm_shim_resources_extra_fuzz_run(
             ops: *const u8,
             ops_len: usize,
@@ -784,6 +791,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_resource_oom_run() -> bool;
         pub fn avm_shim_term_reuse_binary_run(
             input: *const u8,
             input_len: usize,
@@ -10951,9 +10959,12 @@ pub fn resource_cases() -> impl Gen<Value = ResourceCase> {
             1 => g.int(0usize..=6),
             _ => g.int(0usize..=48),
         };
-        // Simulate slots (refcount, alive, marked) so operations target
-        // live objects and unserialize queries use refs seen so far.
-        let mut slots: Vec<(u64, bool, bool)> = Vec::new();
+        // Simulate slots (refcount, alive, serialize ref) so operations target
+        // live objects and unserialize queries cover live, unmarked/destroyed,
+        // and bogus high-bit refs.
+        let mut slots: Vec<(u64, bool, Option<u64>)> = Vec::new();
+        let mut seen_refs: Vec<u64> = Vec::new();
+        let mut next_ref_ticks: u64 = 1;
         let mut ops = Vec::with_capacity(count);
         for _ in 0..count {
             let live: Vec<u8> = slots
@@ -10969,7 +10980,7 @@ pub fn resource_cases() -> impl Gen<Value = ResourceCase> {
                         1 => g.int(16u32..=64),
                         _ => g.int(16u32..=4096),
                     };
-                    slots.push((1, true, false));
+                    slots.push((1, true, None));
                     ops.push(ResourceOp::Alloc { size });
                 }
                 2 if !live.is_empty() => {
@@ -10983,36 +10994,56 @@ pub fn resource_cases() -> impl Gen<Value = ResourceCase> {
                     entry.0 -= 1;
                     if entry.0 == 0 {
                         entry.1 = false;
-                        entry.2 = false;
+                        entry.2 = None;
                     }
                     ops.push(ResourceOp::Release(slot));
                 }
                 4 if !live.is_empty() => {
                     let slot = live[g.int(0usize..live.len())];
                     ops.push(ResourceOp::Serialize(slot));
-                    slots[slot as usize].2 = true;
+                    if slots[slot as usize].2.is_none() {
+                        let r = next_ref_ticks;
+                        next_ref_ticks += 1;
+                        slots[slot as usize].2 = Some(r);
+                        seen_refs.push(r);
+                    }
                 }
                 5 => {
-                    if !live.is_empty() && g.bool_with(0.6) {
+                    if !live.is_empty() && g.bool_with(0.45) {
                         let slot = live[g.int(0usize..live.len())];
-                        slots[slot as usize].2 = true;
+                        if slots[slot as usize].2.is_none() {
+                            let r = next_ref_ticks;
+                            next_ref_ticks += 1;
+                            slots[slot as usize].2 = Some(r);
+                            seen_refs.push(r);
+                        }
                         ops.push(ResourceOp::Roundtrip(slot));
                     } else {
-                        // Serialize refs are small sequential ticks; a
-                        // high-bit pattern can never collide with one.
-                        let reference = draw_u64(g) | (1u64 << 63);
+                        let marked_refs: Vec<u64> = slots
+                            .iter()
+                            .filter_map(|s| if s.1 { s.2 } else { None })
+                            .collect();
+                        let reference = match g.index(3) {
+                            0 if !marked_refs.is_empty() => {
+                                marked_refs[g.int(0usize..marked_refs.len())]
+                            }
+                            1 if !seen_refs.is_empty() => {
+                                seen_refs[g.int(0usize..seen_refs.len())]
+                            }
+                            _ => draw_u64(g) | (1u64 << 63),
+                        };
                         ops.push(ResourceOp::Unserialize(reference));
                     }
                 }
                 6 if !live.is_empty() => {
                     let slot = live[g.int(0usize..live.len())];
-                    slots[slot as usize].2 = false;
+                    slots[slot as usize].2 = None;
                     ops.push(ResourceOp::Unmark(slot));
                 }
                 _ => {
                     if slots.is_empty() {
                         ops.push(ResourceOp::Alloc { size: 16 });
-                        slots.push((1, true, false));
+                        slots.push((1, true, None));
                     } else {
                         let slot = g.int(0usize..slots.len()) as u8;
                         ops.push(match g.index(2) {
@@ -22932,6 +22963,155 @@ pub fn gc_stack_dag_cases() -> impl Gen<Value = GcStackDagCase> {
         }
     })
     .with_shrink(shrink_gc_stack_dag_case)
+}
+
+// --- refc_resource_cases ---
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefcResourceOp {
+    IncCount,
+    DecCount,
+    AddMonitor,
+    FireMonitor,
+    GetCount,
+    RawWord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefcResourceCase {
+    pub ops: Vec<RefcResourceOp>,
+}
+
+pub fn encode_refc_resource_ops(case: &RefcResourceCase) -> Vec<u8> {
+    case.ops
+        .iter()
+        .map(|op| match op {
+            RefcResourceOp::IncCount => 0,
+            RefcResourceOp::DecCount => 1,
+            RefcResourceOp::AddMonitor => 2,
+            RefcResourceOp::FireMonitor => 3,
+            RefcResourceOp::GetCount => 4,
+            RefcResourceOp::RawWord => 5,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn refc_resource_case_support(case: &RefcResourceCase) -> bool {
+    if case.ops.len() > 64 {
+        return false;
+    }
+    let mut count: u64 = 1;
+    let mut monitors: u64 = 0;
+    let mut dying = false;
+    let mut freed = false;
+    for op in &case.ops {
+        if freed {
+            return false;
+        }
+        match op {
+            RefcResourceOp::IncCount => {
+                if dying || count >= 100 {
+                    return false;
+                }
+                count += 1;
+            }
+            RefcResourceOp::DecCount => {
+                if count == 0 {
+                    return false;
+                }
+                count -= 1;
+                if count == 0 {
+                    dying = true;
+                    if monitors == 0 {
+                        freed = true;
+                    }
+                }
+            }
+            RefcResourceOp::AddMonitor => {
+                if dying || monitors >= 20 {
+                    return false;
+                }
+                monitors += 1;
+            }
+            RefcResourceOp::FireMonitor => {
+                if monitors == 0 {
+                    return false;
+                }
+                monitors -= 1;
+                if dying && monitors == 0 {
+                    freed = true;
+                }
+            }
+            RefcResourceOp::GetCount | RefcResourceOp::RawWord => {}
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn refc_resource_case_metrics(case: &RefcResourceCase, _size: usize) -> Vec<(&'static str, f64)> {
+    vec![("ops", case.ops.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_refc_resource_case(case: &RefcResourceCase) -> Vec<RefcResourceCase> {
+    let mut out = Vec::new();
+    if !case.ops.is_empty() {
+        let mut c = case.clone();
+        c.ops.pop();
+        out.push(c);
+    }
+    out
+}
+
+#[ephyra::generator(refc_resource_case_support, metrics = refc_resource_case_metrics)]
+pub fn refc_resource_cases() -> impl Gen<Value = RefcResourceCase> {
+    (|g: &mut Source| {
+        let max_ops = g.int(0usize..=48);
+        let mut ops = Vec::with_capacity(max_ops);
+        let mut count: u64 = 1;
+        let mut monitors: u64 = 0;
+        let mut dying = false;
+        let mut freed = false;
+        for _ in 0..max_ops {
+            if freed {
+                break;
+            }
+            let op = match g.index(6) {
+                0 if !dying && count < 100 => RefcResourceOp::IncCount,
+                1 if count > 0 => RefcResourceOp::DecCount,
+                2 if !dying && monitors < 20 => RefcResourceOp::AddMonitor,
+                3 if monitors > 0 => RefcResourceOp::FireMonitor,
+                4 => RefcResourceOp::GetCount,
+                5 => RefcResourceOp::RawWord,
+                _ => RefcResourceOp::GetCount,
+            };
+            match op {
+                RefcResourceOp::IncCount => count += 1,
+                RefcResourceOp::DecCount => {
+                    count -= 1;
+                    if count == 0 {
+                        dying = true;
+                        if monitors == 0 {
+                            freed = true;
+                        }
+                    }
+                }
+                RefcResourceOp::AddMonitor => monitors += 1,
+                RefcResourceOp::FireMonitor => {
+                    monitors -= 1;
+                    if dying && monitors == 0 {
+                        freed = true;
+                    }
+                }
+                RefcResourceOp::GetCount | RefcResourceOp::RawWord => {}
+            }
+            ops.push(op);
+        }
+        RefcResourceCase { ops }
+    })
+    .with_shrink(shrink_refc_resource_case)
 }
 
 // --- resources_extra_cases ---

@@ -1410,17 +1410,21 @@ bool avm_shim_refc_info_run(size_t *total_size_out)
         return false;
     }
     bool ok = true;
+    term empty_info = refc_binary_create_binary_info(ctx);
+    ok = ok && empty_info == term_nil();
     refc_binary_dump_info(ctx);
     if (memory_ensure_free_opt(ctx, 512, MEMORY_CAN_SHRINK) != MEMORY_GC_OK) {
         ok = false;
     }
     static const size_t sizes[] = { 0, 1, 4, 17, 33, 64, 100, 7, 40, 20 };
+    term refc_terms[sizeof(sizes) / sizeof(sizes[0])];
     for (size_t i = 0; ok && i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         term refc_term = term_alloc_refc_binary(sizes[i], false, &ctx->heap, glb);
         if (term_is_invalid_term(refc_term)) {
             ok = false;
             break;
         }
+        refc_terms[i] = refc_term;
         if (sizes[i] > 0) {
             memset((void *) term_binary_data(refc_term), (int) (0x10 + i),
                 sizes[i] < 40 ? sizes[i] : 40);
@@ -1432,7 +1436,53 @@ bool avm_shim_refc_info_run(size_t *total_size_out)
         if (term_is_invalid_term(info)) {
             ok = false;
         } else {
-            *total_size_out = refc_binary_total_size(ctx);
+            bool seen[sizeof(sizes) / sizeof(sizes[0])] = { false };
+            size_t count = 0;
+            term cur = info;
+            while (ok && term_is_nonempty_list(cur)) {
+                term elem = term_get_list_head(cur);
+                if (!term_is_tuple(elem) || term_get_tuple_arity(elem) != 2) {
+                    ok = false;
+                    break;
+                }
+                term sz_term = term_get_tuple_element(elem, 0);
+                term rc_term = term_get_tuple_element(elem, 1);
+                if (!term_is_any_integer(sz_term) || !term_is_any_integer(rc_term)
+                    || term_to_int64(rc_term) != 1) {
+                    ok = false;
+                    break;
+                }
+                int64_t sz = term_to_int64(sz_term);
+                bool matched = false;
+                for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                    if (!seen[i] && (int64_t) sizes[i] == sz) {
+                        seen[i] = true;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    ok = false;
+                    break;
+                }
+                count++;
+                cur = term_get_list_tail(cur);
+            }
+            ok = ok && term_is_nil(cur) && count == sizeof(sizes) / sizeof(sizes[0]);
+            if (ok) {
+                *total_size_out = refc_binary_total_size(ctx);
+                // Shrink heap to zero free space while rooting the 10 refc binaries,
+                // then force OOM in refc_binary_create_binary_info and verify lock release.
+                ok = memory_ensure_free_with_roots(
+                         ctx, 0, sizeof(sizes) / sizeof(sizes[0]), refc_terms, MEMORY_FORCE_SHRINK)
+                    == MEMORY_GC_OK;
+                ctx->has_max_heap_size = 1;
+                ctx->max_heap_size = 0;
+                term oom_info = refc_binary_create_binary_info(ctx);
+                ctx->has_max_heap_size = 0;
+                ok = ok && term_is_invalid_term(oom_info)
+                    && refc_binary_total_size(ctx) == *total_size_out;
+            }
         }
     }
     context_destroy(ctx);
@@ -18640,6 +18690,124 @@ bool avm_shim_memory_fragments_and_overflow_run(void)
     return ok && block_count == 0;
 }
 
+// Packed [dying | monitor | count] resource decrement state machine.
+// Opcodes: 0 IncCount, 1 DecCount, 2 AddMonitor, 3 FireMonitor, 4 GetCount, 5 RawWord.
+static int avm_shim_refc_res_dtor_calls;
+static void avm_shim_refc_res_dtor(ErlNifEnv *env, void *obj)
+{
+    UNUSED(env);
+    UNUSED(obj);
+    avm_shim_refc_res_dtor_calls++;
+}
+static void avm_shim_refc_res_down(ErlNifEnv *env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon)
+{
+    UNUSED(env);
+    UNUSED(obj);
+    UNUSED(pid);
+    UNUSED(mon);
+}
+
+bool avm_shim_refc_resource_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
+    size_t out_cap, size_t *out_len)
+{
+    if ((ops_len > 0 && IS_NULL_PTR(ops)) || ops_len > 256 || IS_NULL_PTR(out)
+        || IS_NULL_PTR(out_len)) {
+        return false;
+    }
+    avm_shim_refc_res_dtor_calls = 0;
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return false;
+    }
+    Context *ctx = context_new(glb);
+    if (IS_NULL_PTR(ctx)) {
+        globalcontext_destroy(glb);
+        return false;
+    }
+    ErlNifEnv *env = erl_nif_env_from_context(ctx);
+    ErlNifResourceTypeInit init = {
+        .members = 3,
+        .dtor = avm_shim_refc_res_dtor,
+        .stop = NULL,
+        .down = avm_shim_refc_res_down,
+    };
+    ErlNifResourceType *rtype = enif_init_resource_type(
+        env, "refc_packed", &init, ERL_NIF_RT_CREATE, NULL);
+    void *obj = rtype ? enif_alloc_resource(rtype, 16) : NULL;
+    if (IS_NULL_PTR(obj)) {
+        context_destroy(ctx);
+        globalcontext_destroy(glb);
+        return false;
+    }
+    struct RefcBinary *refc = refc_binary_from_data(obj);
+    bool freed = false;
+    struct AvmShimDescWriter writer = { .out = out, .cap = out_cap, .pos = 0 };
+    bool ok = true;
+    for (size_t i = 0; ok && i < ops_len && !freed; i++) {
+        switch (ops[i]) {
+            case 0: // IncCount
+                refc_binary_increment_refcount(refc);
+                break;
+            case 1: // DecCount
+                freed = refc_binary_decrement_refcount(refc, glb);
+                ok = avm_shim_desc_write_u8(&writer, freed ? 1 : 0);
+                break;
+            case 2: // AddMonitor
+                refc_binary_add_refcount(refc, REFC_MONITOR_INC);
+                break;
+            case 3: { // FireMonitor (tail of resource_type_fire_monitor)
+                size_t val = refc_binary_sub_refcount(refc, REFC_MONITOR_INC);
+                if ((val & REFC_DYING_FLAG) && !(val & REFC_MONITOR_MASK)) {
+                    size_t expected = REFC_DYING_FLAG;
+                    if (refc_binary_cas_refcount(refc, &expected, 0)) {
+                        refc_binary_free_resource(refc, glb);
+                        freed = true;
+                    }
+                }
+                ok = avm_shim_desc_write_u8(&writer, freed ? 1 : 0);
+                break;
+            }
+            case 4: // GetCount
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) refc_binary_get_refcount(refc));
+                break;
+            case 5: // RawWord
+                ok = avm_shim_desc_write_u64le(&writer, (uint64_t) refc->ref_count);
+                break;
+            default:
+                ok = false;
+                break;
+        }
+    }
+    if (!freed) {
+        // Clear any synthetic monitor bits before releasing so teardown frees cleanly.
+        size_t mon_bits = refc->ref_count & REFC_MONITOR_MASK;
+        if (mon_bits != 0) {
+            refc_binary_sub_refcount(refc, mon_bits);
+        }
+        size_t count = refc_binary_get_refcount(refc);
+        while (count > 0) {
+            if (refc_binary_decrement_refcount(refc, glb)) {
+                freed = true;
+                break;
+            }
+            count--;
+        }
+        if (!freed && (refc->ref_count & REFC_DYING_FLAG)) {
+            size_t expected = REFC_DYING_FLAG;
+            if (refc_binary_cas_refcount(refc, &expected, 0)) {
+                refc_binary_free_resource(refc, glb);
+            }
+        }
+    }
+    ok = ok && avm_shim_desc_write_u64le(&writer, (uint64_t) avm_shim_refc_res_dtor_calls);
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+    if (ok) {
+        *out_len = writer.pos;
+    }
+    return ok;
+}
+
 // Stateful fuzzer for resources.c: monitors, demonitors, process destruction,
 // enif_select / read / write / cancel / stop, select_event_notify, and closed sweep.
 bool avm_shim_resources_extra_fuzz_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
@@ -18950,6 +19118,138 @@ bool avm_shim_resources_extra_fuzz_run(const uint8_t *ops, size_t ops_len, uint8
     globalcontext_destroy(glb);
     if (ok) {
         *out_len = writer.pos;
+    }
+    return ok;
+}
+
+bool avm_shim_resource_oom_run(void)
+{
+    bool ok = true;
+    // 1. enif_init_resource_type OOM sweep
+    bool init_succeeded = false;
+    for (int fail_at = 1; fail_at <= 6 && !init_succeeded; fail_at++) {
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        GlobalContext *glb = globalcontext_new();
+        Context *ctx = glb ? context_new(glb) : NULL;
+        if (glb && ctx) {
+            ErlNifEnv *env = erl_nif_env_from_context(ctx);
+            ErlNifResourceTypeInit init = {
+                .members = 3,
+                .dtor = avm_shim_res_dtor,
+                .stop = avm_shim_res_stop,
+                .down = avm_shim_res_down,
+            };
+            avm_shim_set_malloc_fail_at(fail_at);
+            ErlNifResourceType *rt = enif_init_resource_type(
+                env, "oom_rt", &init, ERL_NIF_RT_CREATE, NULL);
+            avm_shim_clear_malloc_fail();
+            if (rt == NULL) {
+                ok = ok && glb->resource_type_init_failed;
+            } else {
+                init_succeeded = true;
+            }
+        } else {
+            ok = false;
+        }
+        if (ctx) {
+            context_destroy(ctx);
+        }
+        if (glb) {
+            globalcontext_destroy(glb);
+        }
+        avm_shim_count_blocks(NULL);
+        ok = ok && block_count == 0;
+    }
+    ok = ok && init_succeeded;
+
+    // 2. enif_alloc_resource, enif_monitor_process, enif_select*, resource_serialize OOM
+    {
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        GlobalContext *glb = globalcontext_new();
+        Context *ctx = glb ? context_new(glb) : NULL;
+        Context *target = glb ? context_new(glb) : NULL;
+        int fds[2] = { -1, -1 };
+        if (glb && ctx && target && pipe(fds) == 0) {
+            ctx->leader = 1;
+            target->leader = 1;
+            ErlNifEnv *env = erl_nif_env_from_context(ctx);
+            ErlNifResourceTypeInit init = {
+                .members = 3,
+                .dtor = avm_shim_res_dtor,
+                .stop = avm_shim_res_stop,
+                .down = avm_shim_res_down,
+            };
+            ErlNifResourceType *rt = enif_init_resource_type(
+                env, "oom_ops", &init, ERL_NIF_RT_CREATE, NULL);
+            ok = ok && rt != NULL;
+            if (rt) {
+                // enif_alloc_resource fail_at=1
+                avm_shim_set_malloc_fail_at(1);
+                void *bad = enif_alloc_resource(rt, 32);
+                avm_shim_clear_malloc_fail();
+                ok = ok && bad == NULL;
+
+                void *obj = enif_alloc_resource(rt, 32);
+                ok = ok && obj != NULL;
+                if (obj) {
+                    ErlNifPid pid = target->process_id;
+                    ErlNifMonitor mon;
+                    // enif_monitor_process fail_at=1 (ResourceMonitor) and fail_at=2 (ResourceContextMonitor)
+                    for (int fa = 1; fa <= 2; fa++) {
+                        avm_shim_set_malloc_fail_at(fa);
+                        int rc = enif_monitor_process(env, obj, &pid, &mon);
+                        avm_shim_clear_malloc_fail();
+                        ok = ok && rc != 0;
+                    }
+                    // enif_select fail_at=1 (SelectEvent)
+                    avm_shim_set_malloc_fail_at(1);
+                    int s1 = enif_select(env, fds[0], ERL_NIF_SELECT_READ, obj, &pid, UNDEFINED_ATOM);
+                    avm_shim_clear_malloc_fail();
+                    ok = ok && s1 == ERL_NIF_SELECT_FAILED;
+                    // enif_select_read fail_at=1 (Message) and fail_at=2 (SelectEvent)
+                    for (int fa = 1; fa <= 2; fa++) {
+                        avm_shim_set_malloc_fail_at(fa);
+                        int sr = enif_select_read(env, fds[0], obj, &pid, term_from_int(1), NULL);
+                        avm_shim_clear_malloc_fail();
+                        ok = ok && sr == ERL_NIF_SELECT_FAILED;
+                    }
+                    // enif_select_write fail_at=1 and fail_at=2
+                    for (int fa = 1; fa <= 2; fa++) {
+                        avm_shim_set_malloc_fail_at(fa);
+                        int sw = enif_select_write(env, fds[1], obj, &pid, term_from_int(2), NULL);
+                        avm_shim_clear_malloc_fail();
+                        ok = ok && sw == ERL_NIF_SELECT_FAILED;
+                    }
+                    // resource_serialize fail_at=1 returns 0 and leaves resource unmarked
+                    avm_shim_set_malloc_fail_at(1);
+                    uint64_t sr0 = resource_serialize(obj, rt);
+                    avm_shim_clear_malloc_fail();
+                    ok = ok && sr0 == 0;
+                    uint64_t sr1 = resource_serialize(obj, rt);
+                    ok = ok && sr1 != 0 && resource_unserialize(rt, sr1) == obj;
+                    enif_release_resource(obj);
+                }
+            }
+        } else {
+            ok = false;
+        }
+        if (fds[0] >= 0) {
+            close(fds[0]);
+            close(fds[1]);
+        }
+        if (target) {
+            context_destroy(target);
+        }
+        if (ctx) {
+            context_destroy(ctx);
+        }
+        if (glb) {
+            globalcontext_destroy(glb);
+        }
+        avm_shim_count_blocks(NULL);
+        ok = ok && block_count == 0;
     }
     return ok;
 }

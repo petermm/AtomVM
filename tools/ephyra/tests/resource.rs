@@ -80,6 +80,7 @@ fn resources_match_model(case: ResourceCase) {
     let results = run_ops(&case);
     let mut slots: Vec<SlotModel> = Vec::new();
     let mut refs: HashMap<u64, usize> = HashMap::new();
+    let mut next_ref_ticks: u64 = 1;
 
     for (op, result) in case.ops.iter().zip(results.iter()) {
         match op {
@@ -114,31 +115,21 @@ fn resources_match_model(case: ResourceCase) {
             ResourceOp::Serialize(slot) => {
                 let model = &mut slots[*slot as usize];
                 assert!(model.alive, "generator serializes live slots only");
-                match result {
-                    ResourceResult::Word(reference) => {
-                        assert_ne!(*reference, 0, "serialize ref must be nonzero");
-                        match model.serialize_ref {
-                            Some(u64::MAX) => {
-                                // Learned lazily after a roundtrip-only mark.
-                                model.serialize_ref = Some(*reference);
-                                refs.insert(*reference, *slot as usize);
-                            }
-                            Some(existing) => assert_eq!(
-                                *reference, existing,
-                                "serialize must be idempotent while marked: op={op:?}"
-                            ),
-                            None => {
-                                assert!(
-                                    !refs.contains_key(reference),
-                                    "distinct/live objects must not share a ref: op={op:?}"
-                                );
-                                model.serialize_ref = Some(*reference);
-                                refs.insert(*reference, *slot as usize);
-                            }
-                        }
+                let expected = match model.serialize_ref {
+                    Some(existing) => existing,
+                    None => {
+                        let r = next_ref_ticks;
+                        next_ref_ticks += 1;
+                        model.serialize_ref = Some(r);
+                        refs.insert(r, *slot as usize);
+                        r
                     }
-                    other => panic!("expected Word(ref), got {other:?} op={op:?}"),
-                }
+                };
+                assert_eq!(
+                    result,
+                    &ResourceResult::Word(expected),
+                    "op={op:?} case={case:?}"
+                );
             }
             ResourceOp::Unserialize(reference) => {
                 let expected = refs.get(reference).map(|&s| s as i64).unwrap_or(-1);
@@ -156,21 +147,17 @@ fn resources_match_model(case: ResourceCase) {
                 );
                 let model = &mut slots[*slot as usize];
                 if model.serialize_ref.is_none() {
-                    // The ref value is unknown to the model; mark presence
-                    // with a sentinel that collides with nothing (refs are
-                    // small sequential ticks, and bogus queries use the top
-                    // bit, which this sentinel deliberately avoids by being
-                    // learned lazily on the next Serialize).
-                    model.serialize_ref = Some(u64::MAX);
+                    let r = next_ref_ticks;
+                    next_ref_ticks += 1;
+                    model.serialize_ref = Some(r);
+                    refs.insert(r, *slot as usize);
                 }
             }
             ResourceOp::Unmark(slot) => {
                 assert_eq!(result, &ResourceResult::Unit, "op={op:?}");
                 let model = &mut slots[*slot as usize];
                 if let Some(reference) = model.serialize_ref.take() {
-                    if reference != u64::MAX {
-                        refs.remove(&reference);
-                    }
+                    refs.remove(&reference);
                 }
             }
             ResourceOp::RefCount(slot) => {
@@ -199,25 +186,34 @@ fn resource_lifecycle_and_serialize() {
         ResourceOp::Roundtrip(0),
         ResourceOp::Release(0),
         ResourceOp::DtorCount(0),
+        ResourceOp::Unserialize(1),
         ResourceOp::Unserialize(0x8000_0000_0000_0001),
     ];
     let case = ResourceCase { ops };
     let results = run_ops(&case);
     assert_eq!(results[0], ResourceResult::Alloc(true));
     assert_eq!(results[1], ResourceResult::Word(1));
+    assert_eq!(results[2], ResourceResult::Word(1));
     assert_eq!(results[3], ResourceResult::Word(2));
-    match (&results[5], &results[6]) {
-        (ResourceResult::Word(a), ResourceResult::Word(b)) => {
-            assert_ne!(*a, 0);
-            assert_eq!(a, b, "serialize is idempotent while marked");
-        }
-        other => panic!("expected serialize refs, got {other:?}"),
-    }
+    assert_eq!(results[4], ResourceResult::Word(1));
+    assert_eq!(results[5], ResourceResult::Word(1));
+    assert_eq!(results[6], ResourceResult::Word(1), "serialize is idempotent while marked");
     assert_eq!(results[7], ResourceResult::Slot(0));
+    assert_eq!(results[8], ResourceResult::Word(1));
     assert_eq!(results[9], ResourceResult::Word(1), "dtor ran once at zero");
     assert_eq!(
         results[10],
         ResourceResult::Slot(-1),
+        "destroyed resource's old ref resolves nowhere"
+    );
+    assert_eq!(
+        results[11],
+        ResourceResult::Slot(-1),
         "bogus ref resolves nowhere"
     );
+}
+
+#[test]
+fn resource_oom_sweeps() {
+    assert!(unsafe { ffi::avm_shim_resource_oom_run() });
 }

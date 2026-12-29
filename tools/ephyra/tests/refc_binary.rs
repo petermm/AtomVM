@@ -164,3 +164,75 @@ fn refc_global_info_covers_empty_and_populated_lists() {
     assert!(ok);
     assert_eq!(total_size, 0 + 1 + 4 + 17 + 33 + 64 + 100 + 7 + 40 + 20);
 }
+
+#[ephyra::test(gen = atomvm_ephyra::refc_resource_cases())]
+fn refc_resource_packed_decrement_matches_model(case: atomvm_ephyra::RefcResourceCase) {
+    let encoded = atomvm_ephyra::encode_refc_resource_ops(&case);
+    let mut out = vec![0u8; 4096];
+    let mut out_len = 0usize;
+    assert!(unsafe {
+        ffi::avm_shim_refc_resource_run(
+            encoded.as_ptr(),
+            encoded.len(),
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    });
+    out.truncate(out_len);
+    let count_bits = std::mem::size_of::<usize>() * 6;
+    let monitor_inc = 1u64 << count_bits;
+    let dying_bit = 1u64 << (usize::BITS - 1) as u64;
+    let mut count: u64 = 1;
+    let mut monitors: u64 = 0;
+    let mut dying = false;
+    let mut freed = false;
+    let mut pos = 0usize;
+    for (step, op) in case.ops.iter().enumerate() {
+        if freed {
+            break;
+        }
+        match op {
+            atomvm_ephyra::RefcResourceOp::IncCount => count += 1,
+            atomvm_ephyra::RefcResourceOp::DecCount => {
+                count -= 1;
+                let actual_freed = out[pos] != 0;
+                pos += 1;
+                if count == 0 {
+                    dying = true;
+                    let expected_freed = monitors == 0;
+                    assert_eq!(actual_freed, expected_freed, "step={step} case={case:?}");
+                    freed = expected_freed;
+                } else {
+                    assert!(!actual_freed, "step={step} case={case:?}");
+                }
+            }
+            atomvm_ephyra::RefcResourceOp::AddMonitor => monitors += 1,
+            atomvm_ephyra::RefcResourceOp::FireMonitor => {
+                monitors -= 1;
+                let actual_freed = out[pos] != 0;
+                pos += 1;
+                let expected_freed = dying && monitors == 0;
+                assert_eq!(actual_freed, expected_freed, "step={step} case={case:?}");
+                freed = expected_freed;
+            }
+            atomvm_ephyra::RefcResourceOp::GetCount => {
+                let actual = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                assert_eq!(actual, count, "step={step} case={case:?}");
+            }
+            atomvm_ephyra::RefcResourceOp::RawWord => {
+                let actual = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap());
+                pos += 8;
+                let exp_word = (if dying { dying_bit } else { 0 })
+                    | (monitors * monitor_inc)
+                    | count;
+                assert_eq!(actual, exp_word, "step={step} case={case:?}");
+            }
+        }
+    }
+    let dtor_calls = u64::from_le_bytes(out[pos..pos + 8].try_into().unwrap());
+    pos += 8;
+    assert_eq!(pos, out.len());
+    assert_eq!(dtor_calls, 1, "dtor must run exactly once");
+}
