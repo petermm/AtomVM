@@ -234,8 +234,18 @@ fn main() {
             }
         }
     }
-    if let Ok(extra) = env::var("EPHYRA_ATOMVM_CMAKE_ARGS") {
-        for arg in extra.split_whitespace() {
+    let extra_cmake = env::var("EPHYRA_ATOMVM_CMAKE_ARGS").unwrap_or_default();
+    let has_libsodium_flag = extra_cmake.contains("AVM_USE_LIBSODIUM");
+    let pkg_has_libsodium = !has_libsodium_flag
+        && Command::new("pkg-config")
+            .args(["--exists", "libsodium"])
+            .status()
+            .is_ok_and(|s| s.success());
+    if pkg_has_libsodium {
+        configure.arg("-DAVM_USE_LIBSODIUM=ON");
+    }
+    if !extra_cmake.is_empty() {
+        for arg in extra_cmake.split_whitespace() {
             configure.arg(arg);
         }
     }
@@ -319,6 +329,43 @@ fn main() {
         println!("cargo:rustc-link-lib=mbedtls");
         println!("cargo:rustc-link-lib=mbedx509");
         println!("cargo:rustc-link-lib=mbedcrypto");
+    }
+
+    let mut libsodium_includes: Vec<PathBuf> = Vec::new();
+    let use_libsodium = cmake_cache_value(&cache, "AVM_USE_LIBSODIUM").as_deref() == Some("ON");
+    println!("cargo:rustc-check-cfg=cfg(has_libsodium)");
+    if use_libsodium {
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--libs-only-L", "libsodium"])
+            .output()
+        {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    println!("cargo:rustc-link-search=native={dir}");
+                }
+            }
+        }
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--libs-only-l", "libsodium"])
+            .output()
+        {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(lib) = tok.strip_prefix("-l") {
+                    println!("cargo:rustc-link-lib={lib}");
+                }
+            }
+        }
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--cflags-only-I", "libsodium"])
+            .output()
+        {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-I") {
+                    libsodium_includes.push(PathBuf::from(dir));
+                }
+            }
+        }
+        println!("cargo:rustc-cfg=has_libsodium");
     }
 
     if sanitize {
@@ -424,6 +471,12 @@ fn main() {
         .include(atomvm_root.join("src/platforms/generic_unix/lib"))
         .flag("-std=c11")
         .warnings(true);
+    if use_libsodium {
+        shim.define("HAVE_LIBSODIUM", None);
+        for inc in &libsodium_includes {
+            shim.include(inc);
+        }
+    }
     let mut generic_unix_shim = cc::Build::new();
     generic_unix_shim
         .file(manifest_dir.join("csrc/generic_unix_shim.c"))
