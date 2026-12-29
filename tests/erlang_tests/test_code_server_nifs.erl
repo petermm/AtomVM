@@ -37,6 +37,7 @@ start() ->
                     ok = test_import_resolver(),
                     ok = test_code_chunk(),
                     ok = test_set_native_code(),
+                    ok = test_jit_stream_mmap_bounds(),
                     ok = test_error_cases();
                 emu ->
                     ok
@@ -244,6 +245,9 @@ test_set_native_code() ->
     ok = code_server:set_native_code(set_native_mod, 1, Stream0),
     true = code_server:is_loaded(set_native_mod),
     ok = expect_badarg(fun() -> jit_stream_mmap:flush(Stream0) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:append(Stream0, <<"a">>) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:replace(Stream0, 0, <<"a">>) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:read(Stream0, 0, 1) end),
     % A consumed stream is rejected for a module without native code.
     ok = expect_badarg(fun() ->
         code_server:set_native_code(set_native_two, 1, Stream0)
@@ -261,6 +265,22 @@ test_set_native_code() ->
     Stream3 = jit_stream_mmap:new(64),
     ok = code_server:set_native_code(set_native_three, 16#FFFFFFFF, Stream3),
     ok = expect_badarg(fun() -> jit_stream_mmap:flush(Stream3) end),
+    ok.
+
+test_jit_stream_mmap_bounds() ->
+    ok = expect_badarg(fun() -> jit_stream_mmap:new(-1) end),
+    S = jit_stream_mmap:new(16),
+    S = jit_stream_mmap:append(S, <<"abcd">>),
+    ok = expect_badarg(fun() -> jit_stream_mmap:append(S, <<0:136>>) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:replace(S, -1, <<"x">>) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:replace(S, 3, <<"xy">>) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:replace(S, 5, <<>>) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:read(S, 0, 0) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:read(S, -1, 1) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:read(S, 0, -1) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:read(S, 3, 2) end),
+    ok = expect_badarg(fun() -> jit_stream_mmap:read(S, 5, 1) end),
+    <<"abcd">> = jit_stream_mmap:read(S, 0, 4),
     ok.
 
 set_native_beam(Name) ->

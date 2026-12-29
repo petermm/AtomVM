@@ -73,7 +73,11 @@ static term nif_jit_stream_mmap_new(Context *ctx, int argc, term argv[])
     UNUSED(argc);
     VALIDATE_VALUE(argv[0], term_is_integer);
 
-    size_t size = term_to_int(argv[0]);
+    avm_int_t size_int = term_to_int(argv[0]);
+    if (UNLIKELY(size_int < 0 || (uint64_t) size_int > SIZE_MAX - JIT_MMAP_HEADER_SIZE)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+    size_t size = (size_t) size_int;
     size_t total = JIT_MMAP_HEADER_SIZE + size;
 
     int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
@@ -141,10 +145,13 @@ static term nif_jit_stream_mmap_append(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     struct JITStreamMMap *js_obj = (struct JITStreamMMap *) js_obj_ptr;
+    if (UNLIKELY(IS_NULL_PTR(js_obj->stream_base))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
 
     size_t binary_size = term_binary_size(argv[1]);
     const uint8_t *binary_data = (const uint8_t *) term_binary_data(argv[1]);
-    if (UNLIKELY(js_obj->stream_offset + binary_size > js_obj->stream_size)) {
+    if (UNLIKELY(binary_size > js_obj->stream_size - js_obj->stream_offset)) {
         RAISE_ERROR(BADARG_ATOM);
     }
 
@@ -171,12 +178,16 @@ static term nif_jit_stream_mmap_replace(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     struct JITStreamMMap *js_obj = (struct JITStreamMMap *) js_obj_ptr;
+    if (UNLIKELY(IS_NULL_PTR(js_obj->stream_base))) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
 
     size_t binary_size = term_binary_size(argv[2]);
     const uint8_t *binary_data = (const uint8_t *) term_binary_data(argv[2]);
-    int offset = term_to_int(argv[1]);
+    avm_int_t offset = term_to_int(argv[1]);
 
-    if (UNLIKELY(offset < 0 || binary_size + offset > js_obj->stream_offset)) {
+    if (UNLIKELY(offset < 0 || (size_t) offset > js_obj->stream_offset
+            || binary_size > js_obj->stream_offset - (size_t) offset)) {
         RAISE_ERROR(BADARG_ATOM);
     }
 
@@ -202,19 +213,23 @@ static term nif_jit_stream_mmap_read(Context *ctx, int argc, term argv[])
         RAISE_ERROR(BADARG_ATOM);
     }
     struct JITStreamMMap *js_obj = (struct JITStreamMMap *) js_obj_ptr;
-
-    int offset = term_to_int(argv[1]);
-    int len = term_to_int(argv[2]);
-
-    if (UNLIKELY(memory_ensure_free_opt(ctx, TERM_BINARY_HEAP_SIZE(len), MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
-    }
-
-    if (UNLIKELY(len <= 0 || offset < 0 || (size_t) (offset + len) > js_obj->stream_offset)) {
+    if (UNLIKELY(IS_NULL_PTR(js_obj->stream_base))) {
         RAISE_ERROR(BADARG_ATOM);
     }
 
-    return term_from_literal_binary(js_obj->stream_base + offset, len, &ctx->heap, ctx->global);
+    avm_int_t offset = term_to_int(argv[1]);
+    avm_int_t len = term_to_int(argv[2]);
+
+    if (UNLIKELY(len <= 0 || offset < 0 || (size_t) offset > js_obj->stream_offset
+            || (size_t) len > js_obj->stream_offset - (size_t) offset)) {
+        RAISE_ERROR(BADARG_ATOM);
+    }
+
+    if (UNLIKELY(memory_ensure_free_opt(ctx, TERM_BINARY_HEAP_SIZE((size_t) len), MEMORY_CAN_SHRINK) != MEMORY_GC_OK)) {
+        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+    }
+
+    return term_from_literal_binary(js_obj->stream_base + (size_t) offset, (size_t) len, &ctx->heap, ctx->global);
 }
 
 static term nif_jit_stream_mmap_flush(Context *ctx, int argc, term argv[])
