@@ -25,6 +25,16 @@
  * pointers and scalar values.
  */
 
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#elif !defined(__APPLE__)
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <poll.h>

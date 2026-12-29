@@ -324,7 +324,8 @@ fn main() {
     }
 
     println!("cargo:rustc-link-lib=m");
-    // Keep zlib after the AtomVM archives so --as-needed sees their references.
+    // Use link-arg for archive dependencies: rustc puts link-lib before the
+    // AtomVM archives, where --as-needed can discard them too early.
     println!("cargo:rustc-link-arg=-lz");
     if target_os == "linux" {
         println!("cargo:rustc-link-lib=pthread");
@@ -341,9 +342,9 @@ fn main() {
             println!("cargo:rustc-link-search=native={}", lib_dir.display());
             mbedtls_prefix = lib_dir.parent().map(Path::to_path_buf);
         }
-        println!("cargo:rustc-link-lib=mbedtls");
-        println!("cargo:rustc-link-lib=mbedx509");
-        println!("cargo:rustc-link-lib=mbedcrypto");
+        println!("cargo:rustc-link-arg=-lmbedtls");
+        println!("cargo:rustc-link-arg=-lmbedx509");
+        println!("cargo:rustc-link-arg=-lmbedcrypto");
     } else if cache.lines().any(|line| line.starts_with("MBEDTLS:")) {
         if let Some(mbedtls) = cmake_cache_value(&cache, "MBEDTLS") {
             if let Some(lib_dir) = Path::new(&mbedtls).parent() {
@@ -351,9 +352,9 @@ fn main() {
                 mbedtls_prefix = lib_dir.parent().map(Path::to_path_buf);
             }
         }
-        println!("cargo:rustc-link-lib=mbedtls");
-        println!("cargo:rustc-link-lib=mbedx509");
-        println!("cargo:rustc-link-lib=mbedcrypto");
+        println!("cargo:rustc-link-arg=-lmbedtls");
+        println!("cargo:rustc-link-arg=-lmbedx509");
+        println!("cargo:rustc-link-arg=-lmbedcrypto");
     }
 
     let mut libsodium_includes: Vec<PathBuf> = Vec::new();
@@ -375,8 +376,8 @@ fn main() {
             .output()
         {
             for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
-                if let Some(lib) = tok.strip_prefix("-l") {
-                    println!("cargo:rustc-link-lib={lib}");
+                if tok.starts_with("-l") {
+                    println!("cargo:rustc-link-arg={tok}");
                 }
             }
         }
