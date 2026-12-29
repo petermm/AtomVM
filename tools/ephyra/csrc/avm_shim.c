@@ -5025,12 +5025,8 @@ bool avm_shim_dictionary_run(const uint8_t *ops, size_t ops_len, uint8_t *out,
             ok = false;
             break;
         }
-        if (!avm_shim_desc_write_u8(&writer, present ? 1 : 0)) {
-            ok = false;
-            break;
-        }
-        if (present
-            && !avm_shim_write_term_desc(&writer, old, glb, 0)) {
+        if (!avm_shim_desc_write_u8(&writer, present ? 1 : 0)
+            || !avm_shim_write_term_desc(&writer, old, glb, 0)) {
             ok = false;
             break;
         }
@@ -6169,16 +6165,17 @@ bool avm_shim_map_run(const uint8_t *input, size_t input_len, uint8_t *out,
 }
 
 // Exercises small term.h helpers directly on heap fragments and resources.
-bool avm_shim_term_inline_helpers_run(void)
+// Returns 0 on success or a nonzero check ID on failure.
+uint32_t avm_shim_term_inline_helpers_run(void)
 {
     GlobalContext *glb = globalcontext_new();
     if (IS_NULL_PTR(glb)) {
-        return false;
+        return 1;
     }
     Context *ctx = context_new(glb);
     if (IS_NULL_PTR(ctx)) {
         globalcontext_destroy(glb);
-        return false;
+        return 2;
     }
     Heap heap;
     if (UNLIKELY(memory_init_heap(&heap, 2048) != MEMORY_GC_OK)) {
@@ -17467,6 +17464,160 @@ int32_t avm_shim_valueshashtable_oom_sweep(void)
     return 0;
 }
 
+static term avm_shim_build_deep_tuple(Heap *heap, int depth, term leaf)
+{
+    term t = leaf;
+    for (int i = 0; i < depth; i++) {
+        term box = term_alloc_tuple(2, heap);
+        term_put_tuple_element(box, 0, t);
+        term_put_tuple_element(box, 1, term_from_int(i));
+        t = box;
+    }
+    return t;
+}
+
+int32_t avm_shim_dictionary_oom_sweep(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return 1;
+    }
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    Heap heap;
+    if (memory_init_heap(&heap, 512) != MEMORY_GC_OK) {
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 2;
+    }
+    struct ListHead dict;
+    list_init(&dict);
+
+    term old = term_invalid_term();
+    term k1 = term_from_int(1);
+    term v1 = term_from_int(11);
+    if (dictionary_put(&dict, k1, v1, &old, glb) != DictionaryOk) {
+        dictionary_destroy(&dict);
+        memory_destroy_heap(&heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 3;
+    }
+    // 1. DictEntry malloc fail on new key
+    avm_shim_set_malloc_fail_at(1);
+    DictionaryFunctionResult res = dictionary_put(&dict, term_from_int(2), term_from_int(22), &old, glb);
+    avm_shim_clear_malloc_fail();
+    if (res != DictionaryMemoryAllocFail) {
+        dictionary_destroy(&dict);
+        memory_destroy_heap(&heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 4;
+    }
+    // Existing entry still intact
+    if (dictionary_get(&dict, k1, &old, glb) != DictionaryOk || old != v1) {
+        dictionary_destroy(&dict);
+        memory_destroy_heap(&heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 5;
+    }
+    // 2. Deep-key term_compare OOM during put/get/erase
+    term deep_a = avm_shim_build_deep_tuple(&heap, 20, term_from_int(1));
+    term deep_b = avm_shim_build_deep_tuple(&heap, 20, term_from_int(2));
+    if (dictionary_put(&dict, deep_a, term_from_int(99), &old, glb) != DictionaryOk) {
+        dictionary_destroy(&dict);
+        memory_destroy_heap(&heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 6;
+    }
+    bool saw_put_oom = false;
+    bool saw_get_oom = false;
+    bool saw_erase_oom = false;
+    for (int fail_at = 1; fail_at <= 4; fail_at++) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        DictionaryFunctionResult rp = dictionary_put(&dict, deep_b, term_from_int(100), &old, glb);
+        bool trig_p = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (trig_p) {
+            if (rp != DictionaryMemoryAllocFail) {
+                dictionary_destroy(&dict);
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 10 + fail_at;
+            }
+            saw_put_oom = true;
+        } else if (rp != DictionaryOk) {
+            dictionary_destroy(&dict);
+            memory_destroy_heap(&heap, glb);
+            avm_shim_count_blocks(NULL);
+            globalcontext_destroy(glb);
+            return 15 + fail_at;
+        }
+        avm_shim_set_malloc_fail_at(fail_at);
+        DictionaryFunctionResult rg = dictionary_get(&dict, deep_b, &old, glb);
+        bool trig_g = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (trig_g) {
+            if (rg != DictionaryMemoryAllocFail) {
+                dictionary_destroy(&dict);
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 20 + fail_at;
+            }
+            saw_get_oom = true;
+        } else if (rg != DictionaryOk) {
+            dictionary_destroy(&dict);
+            memory_destroy_heap(&heap, glb);
+            avm_shim_count_blocks(NULL);
+            globalcontext_destroy(glb);
+            return 25 + fail_at;
+        }
+        avm_shim_set_malloc_fail_at(fail_at);
+        DictionaryFunctionResult re = dictionary_erase(&dict, deep_b, &old, glb);
+        bool trig_e = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (trig_e) {
+            if (re != DictionaryMemoryAllocFail) {
+                dictionary_destroy(&dict);
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 30 + fail_at;
+            }
+            saw_erase_oom = true;
+        } else if (re != DictionaryOk) {
+            dictionary_destroy(&dict);
+            memory_destroy_heap(&heap, glb);
+            avm_shim_count_blocks(NULL);
+            globalcontext_destroy(glb);
+            return 35 + fail_at;
+        }
+    }
+    if (!saw_put_oom || !saw_get_oom || !saw_erase_oom) {
+        dictionary_destroy(&dict);
+        memory_destroy_heap(&heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 39;
+    }
+    if (dictionary_get(&dict, deep_a, &old, glb) != DictionaryOk || old != term_from_int(99)) {
+        dictionary_destroy(&dict);
+        memory_destroy_heap(&heap, glb);
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 40;
+    }
+    dictionary_destroy(&dict);
+    memory_destroy_heap(&heap, glb);
+    avm_shim_count_blocks(NULL);
+    globalcontext_destroy(glb);
+    return block_count == 0 ? 0 : 50;
+}
+
 int32_t avm_shim_temp_stack_oom_sweep(void)
 {
     int block_count = 0;
@@ -17721,6 +17872,59 @@ int32_t avm_shim_bitstring_slice_oom_sweep(void)
     avm_shim_count_blocks(NULL);
     globalcontext_destroy(glb);
     if (!empty) {
+        return 30;
+    }
+    return block_count == 0 ? 0 : 40;
+}
+
+int32_t avm_shim_map_find_pos_oom_sweep(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        return 1;
+    }
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    Heap heap;
+    if (memory_init_heap(&heap, 512) != MEMORY_GC_OK) {
+        avm_shim_count_blocks(NULL);
+        globalcontext_destroy(glb);
+        return 2;
+    }
+    term key_in_map = avm_shim_build_deep_tuple(&heap, 20, term_from_int(1));
+    term key_lookup = avm_shim_build_deep_tuple(&heap, 20, term_from_int(1));
+    term map = term_alloc_map(1, &heap);
+    term_set_map_assoc(map, 0, key_in_map, term_from_int(42));
+
+    bool saw_oom = false;
+    bool saw_ok = false;
+    for (int fail_at = 1; fail_at <= 4; fail_at++) {
+        avm_shim_set_malloc_fail_at(fail_at);
+        int pos = term_find_map_pos(map, key_lookup, glb);
+        bool triggered = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (triggered) {
+            if (pos != TERM_MAP_MEMORY_ALLOC_FAIL) {
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 10 + fail_at;
+            }
+            saw_oom = true;
+        } else {
+            if (pos != 0) {
+                memory_destroy_heap(&heap, glb);
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 20 + fail_at;
+            }
+            saw_ok = true;
+        }
+    }
+    memory_destroy_heap(&heap, glb);
+    avm_shim_count_blocks(NULL);
+    globalcontext_destroy(glb);
+    if (!saw_oom || !saw_ok) {
         return 30;
     }
     return block_count == 0 ? 0 : 40;

@@ -1235,10 +1235,12 @@ pub mod ffi {
         ) -> bool;
         pub fn avm_shim_atom_table_oom_sweep() -> i32;
         pub fn avm_shim_valueshashtable_oom_sweep() -> i32;
+        pub fn avm_shim_dictionary_oom_sweep() -> i32;
         pub fn avm_shim_temp_stack_oom_sweep() -> i32;
         pub fn avm_shim_term_reuse_oom_sweep() -> i32;
         pub fn avm_shim_intn_to_string_oom_sweep() -> i32;
         pub fn avm_shim_bitstring_slice_oom_sweep() -> i32;
+        pub fn avm_shim_map_find_pos_oom_sweep() -> i32;
         pub fn avm_shim_global_insert_atom_oom_sweep() -> i32;
     }
 }

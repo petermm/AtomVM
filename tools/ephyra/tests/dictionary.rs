@@ -15,7 +15,7 @@ use atomvm_ephyra::{
 };
 use std::cmp::Ordering;
 
-fn run_ops(case: &DictCase) -> Vec<Option<CompareTerm>> {
+fn run_ops(case: &DictCase) -> Vec<(bool, CompareTerm)> {
     let ops = encode_dict_ops(case);
     let mut out = vec![0u8; 1 << 18];
     let mut out_len = usize::MAX;
@@ -34,19 +34,15 @@ fn run_ops(case: &DictCase) -> Vec<Option<CompareTerm>> {
     let mut results = Vec::with_capacity(case.ops.len());
     let mut pos = 0usize;
     while pos < out.len() {
-        match out[pos] {
-            0 => {
-                results.push(None);
-                pos += 1;
-            }
-            1 => {
-                let (value, consumed) =
-                    parse_compare_desc_prefix(&out[pos + 1..]).expect("old value must parse");
-                results.push(Some(value));
-                pos += 1 + consumed;
-            }
+        let present = match out[pos] {
+            0 => false,
+            1 => true,
             other => panic!("unexpected status byte {other}"),
-        }
+        };
+        let (value, consumed) =
+            parse_compare_desc_prefix(&out[pos + 1..]).expect("old value must parse");
+        results.push((present, value));
+        pos += 1 + consumed;
     }
     assert_eq!(results.len(), case.ops.len(), "case={case:?}");
     results
@@ -90,10 +86,16 @@ fn dictionary_matches_model(case: DictCase) {
     }
 }
 
-fn assert_old(actual: &Option<CompareTerm>, expected: &Option<CompareTerm>, case: &DictCase) {
+fn assert_old(actual: &(bool, CompareTerm), expected: &Option<CompareTerm>, case: &DictCase) {
     match (actual, expected) {
-        (None, None) => {}
-        (Some(actual), Some(expected)) => {
+        ((false, old), None) => {
+            assert_eq!(
+                old,
+                &CompareTerm::Atom(b"undefined".to_vec()),
+                "absent key must return undefined atom: actual={old:?} case={case:?}"
+            );
+        }
+        ((true, actual), Some(expected)) => {
             assert_eq!(
                 compare_term_values(actual, expected, true),
                 Ordering::Equal,
@@ -104,8 +106,12 @@ fn assert_old(actual: &Option<CompareTerm>, expected: &Option<CompareTerm>, case
     }
 }
 
-fn run_single(ops: Vec<DictOp>) -> Vec<Option<CompareTerm>> {
+fn run_single(ops: Vec<DictOp>) -> Vec<(bool, CompareTerm)> {
     run_ops(&DictCase { ops })
+}
+
+fn absent() -> (bool, CompareTerm) {
+    (false, CompareTerm::Atom(b"undefined".to_vec()))
 }
 
 #[test]
@@ -126,10 +132,10 @@ fn dictionary_exact_key_semantics() {
         },
         DictOp::Get { key: float_one },
     ]);
-    assert_eq!(results[0], None);
-    assert_eq!(results[1], None, "1.0 is a different exact key than 1");
-    assert_eq!(results[2], Some(CompareTerm::Atom(b"int".to_vec())));
-    assert_eq!(results[3], Some(CompareTerm::Atom(b"float".to_vec())));
+    assert_eq!(results[0], absent());
+    assert_eq!(results[1], absent(), "1.0 is a different exact key than 1");
+    assert_eq!(results[2], (true, CompareTerm::Atom(b"int".to_vec())));
+    assert_eq!(results[3], (true, CompareTerm::Atom(b"float".to_vec())));
 }
 
 #[test]
@@ -147,10 +153,10 @@ fn dictionary_signed_zero_keys_differ() {
             key: CompareTerm::Float(0.0f64.to_bits()),
         },
     ]);
-    assert_eq!(results[0], None);
-    assert_eq!(results[1], None, "-0.0 is a different exact key than 0.0");
-    assert_eq!(results[2], Some(CompareTerm::Int(1)));
-    assert_eq!(results[3], None);
+    assert_eq!(results[0], absent());
+    assert_eq!(results[1], absent(), "-0.0 is a different exact key than 0.0");
+    assert_eq!(results[2], (true, CompareTerm::Int(1)));
+    assert_eq!(results[3], absent());
 }
 
 #[test]
@@ -171,16 +177,16 @@ fn dictionary_undefined_value_is_present() {
         DictOp::Erase { key: key.clone() },
         DictOp::Erase { key },
     ]);
-    assert_eq!(results[0], None);
-    assert_eq!(results[1], None);
+    assert_eq!(results[0], absent());
+    assert_eq!(results[1], absent());
     assert_eq!(
         results[2],
-        Some(undefined),
+        (true, undefined),
         "stored undefined must read back present"
     );
-    assert_eq!(results[3], Some(CompareTerm::Atom(b"undefined".to_vec())));
-    assert_eq!(results[4], Some(CompareTerm::Int(7)));
-    assert_eq!(results[5], None);
+    assert_eq!(results[3], (true, CompareTerm::Atom(b"undefined".to_vec())));
+    assert_eq!(results[4], (true, CompareTerm::Int(7)));
+    assert_eq!(results[5], absent());
 }
 
 #[test]
@@ -207,8 +213,13 @@ fn dictionary_structural_keys() {
         },
         DictOp::Get { key: list },
     ]);
-    assert_eq!(results[0], None);
-    assert_eq!(results[1], None, "[1,2] and [1,2|3] are different keys");
-    assert_eq!(results[2], None);
-    assert_eq!(results[3], Some(CompareTerm::Atom(b"proper".to_vec())));
+    assert_eq!(results[0], absent());
+    assert_eq!(results[1], absent(), "[1,2] and [1,2|3] are different keys");
+    assert_eq!(results[2], absent());
+    assert_eq!(results[3], (true, CompareTerm::Atom(b"proper".to_vec())));
+}
+
+#[test]
+fn dictionary_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_dictionary_oom_sweep() }, 0);
 }

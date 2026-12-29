@@ -518,3 +518,8 @@ fn map_empty_keys_gc_canonicalizes_shared_empty_tuple() {
     };
     check_map_case(&case);
 }
+
+#[test]
+fn map_find_pos_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_map_find_pos_oom_sweep() }, 0);
+}
