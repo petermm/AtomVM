@@ -333,3 +333,133 @@ fn atom_table_ensure_atoms_rejects_invalid_long_length() {
     assert_eq!(result, -3);
     assert_eq!(table.count(), 0);
 }
+
+#[test]
+fn atom_table_rejects_overlong_atom_and_invalid_is_equal() {
+    let table = Table::new();
+    let probe = atom_string(b"abc");
+    assert!(!table.is_equal(0, &probe));
+    assert!(!table.is_equal(u32::MAX, &probe));
+
+    let (res, idx) = table.ensure_atom(b"abc", ATOM_TABLE_COPY_ATOM);
+    assert_eq!(res, 0);
+    assert!(table.is_equal(idx, &probe));
+    assert!(!table.is_equal(table.count() as u32, &probe));
+    assert!(!table.is_equal(u32::MAX, &probe));
+
+    let over4096 = vec![b'x'; 4096];
+    let over5000 = vec![b'y'; 5000];
+    let before = table.count();
+    assert_eq!(table.ensure_atom(&over4096, ATOM_TABLE_COPY_ATOM).0, -3);
+    assert_eq!(table.count(), before);
+    assert_eq!(table.ensure_atom(&over5000, ATOM_TABLE_NO_OPTS).0, -3);
+    assert_eq!(table.count(), before);
+}
+
+#[test]
+fn atom_table_write_mfa_formats_and_preserves_sentinel() {
+    let table = Table::new();
+    let (_, m_idx) = table.ensure_atom(b"mymod", ATOM_TABLE_COPY_ATOM);
+    let (_, f_idx) = table.ensure_atom(b"myfun", ATOM_TABLE_COPY_ATOM);
+    let (_, e_idx) = table.ensure_atom(b"", ATOM_TABLE_COPY_ATOM);
+    for (mi, fi, arity, expected) in [
+        (m_idx, f_idx, 3u32, b"mymod:myfun/3\0".as_slice()),
+        (e_idx, e_idx, 0u32, b":/0\0".as_slice()),
+        (m_idx, f_idx, u32::MAX, b"mymod:myfun/4294967295\0".as_slice()),
+    ] {
+        let mut buf = vec![0xA5u8; expected.len() + 8];
+        unsafe {
+            ffi::avm_shim_atom_table_write_mfa(table.0, buf.as_mut_ptr(), expected.len(), mi, fi, arity);
+        }
+        assert_eq!(&buf[..expected.len()], expected);
+        assert!(buf[expected.len()..].iter().all(|&b| b == 0xA5));
+    }
+}
+
+#[ephyra::test(gen = atom_table_cases())]
+fn atom_table_multi_batch_mixed_state_machine(case: AtomTableCase) {
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    let table = Table::new();
+    let mut model = Model::default();
+
+    // Seed >24 distinct atoms in mixed ensure_atom / ensure_atoms batches.
+    let mut extra: Vec<Vec<u8>> = (0..32u8)
+        .map(|i| format!("mb_atom_{i:02}").into_bytes())
+        .collect();
+    extra.extend(case.atoms.iter().cloned());
+
+    let mut pos = 0usize;
+    let mut batch_no = 0usize;
+    while pos < extra.len() {
+        match batch_no % 3 {
+            0 => {
+                let end = (pos + 5).min(extra.len());
+                let slice = &extra[pos..end];
+                let copy = (batch_no & 1) == 0;
+                for atom in slice {
+                    let (_, exp_idx) = model.ensure(atom);
+                    let opts = if copy {
+                        ATOM_TABLE_COPY_ATOM
+                    } else {
+                        ATOM_TABLE_NO_OPTS
+                    };
+                    let (r, idx) = table.ensure_atom(atom, opts);
+                    assert_eq!(r, 0);
+                    assert_eq!(idx, exp_idx);
+                }
+                pos = end;
+            }
+            1 => {
+                let end = (pos + 9).min(extra.len());
+                let slice: Vec<Vec<u8>> = extra[pos..end]
+                    .iter()
+                    .filter(|a| a.len() <= 255)
+                    .cloned()
+                    .collect();
+                if !slice.is_empty() {
+                    let encoded = encode_atoms_short(&slice);
+                    let (r, translate) = table.ensure_atoms(&encoded, slice.len(), ENSURE_ATOMS_NO_OPTS);
+                    assert_eq!(r, 0);
+                    let expected: Vec<u32> = slice.iter().map(|a| model.ensure(a).1).collect();
+                    assert_eq!(translate, expected);
+                    buffers.push(encoded);
+                }
+                pos = end;
+            }
+            _ => {
+                let end = (pos + 9).min(extra.len());
+                let slice: Vec<Vec<u8>> = extra[pos..end]
+                    .iter()
+                    .filter(|a| a.len() <= 2047)
+                    .cloned()
+                    .collect();
+                if !slice.is_empty() {
+                    let encoded = encode_atoms_long(&slice);
+                    let (r, translate) = table.ensure_atoms(&encoded, slice.len(), ENSURE_LONG_ENCODING);
+                    assert_eq!(r, 0);
+                    let expected: Vec<u32> = slice.iter().map(|a| model.ensure(a).1).collect();
+                    assert_eq!(translate, expected);
+                    buffers.push(encoded);
+                }
+                pos = end;
+            }
+        }
+        assert_eq!(table.count(), model.unique.len());
+        batch_no += 1;
+    }
+
+    assert!(model.unique.len() >= 32);
+    for (i, atom) in model.unique.iter().enumerate() {
+        assert_eq!(table.get(i as u32).as_deref(), Some(atom.as_slice()));
+        assert_eq!(table.get_ptr_len(i as u32).as_deref(), Some(atom.as_slice()));
+        if atom.len() <= 255 {
+            assert!(table.is_equal(i as u32, &atom_string(atom)));
+        }
+    }
+    assert_eq!(table.cmp(0, 1).signum(), ordering_sign(model.unique[0].cmp(&model.unique[1])));
+}
+
+#[test]
+fn atom_table_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_atom_table_oom_sweep() }, 0);
+}

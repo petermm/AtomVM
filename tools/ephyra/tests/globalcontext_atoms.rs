@@ -9,19 +9,26 @@ use atomvm_ephyra::{ffi, global_atom_cases, GlobalAtomCase};
 use std::collections::HashMap;
 use std::ffi::c_void;
 
-struct Global(*mut c_void);
+struct Global {
+    ptr: *mut c_void,
+    // Keep borrowed AtomString buffers alive for globalcontext_make_atom (copy = false).
+    borrowed: std::cell::RefCell<Vec<Box<[u8]>>>,
+}
 
 impl Global {
     fn new() -> Self {
         let ptr = unsafe { ffi::avm_shim_global_new() };
         assert!(!ptr.is_null(), "globalcontext_new failed");
-        Self(ptr)
+        Self {
+            ptr,
+            borrowed: std::cell::RefCell::new(Vec::new()),
+        }
     }
 
     fn insert(&self, bytes: &[u8], copy: bool) -> Option<u32> {
         let mut index = u32::MAX;
         let ok = unsafe {
-            ffi::avm_shim_global_insert_atom(self.0, bytes.as_ptr(), bytes.len(), copy, &mut index)
+            ffi::avm_shim_global_insert_atom(self.ptr, bytes.as_ptr(), bytes.len(), copy, &mut index)
         };
         ok.then_some(index)
     }
@@ -29,14 +36,46 @@ impl Global {
     fn existing(&self, bytes: &[u8]) -> Option<u32> {
         let mut index = u32::MAX;
         let ok = unsafe {
-            ffi::avm_shim_global_existing_atom(self.0, bytes.as_ptr(), bytes.len(), &mut index)
+            ffi::avm_shim_global_existing_atom(self.ptr, bytes.as_ptr(), bytes.len(), &mut index)
         };
         ok.then_some(index)
     }
 
+    fn existing_atom_string(&self, bytes: &[u8]) -> Option<u32> {
+        let mut s = Vec::with_capacity(bytes.len() + 1);
+        s.push(bytes.len() as u8);
+        s.extend_from_slice(bytes);
+        let mut index = u32::MAX;
+        let ok = unsafe {
+            ffi::avm_shim_global_existing_term_from_atom_string(self.ptr, s.as_ptr(), &mut index)
+        };
+        ok.then_some(index)
+    }
+
+    fn make_atom_string(&self, bytes: &[u8]) -> Option<u32> {
+        let mut s = Vec::with_capacity(bytes.len() + 1);
+        s.push(bytes.len() as u8);
+        s.extend_from_slice(bytes);
+        let boxed = s.into_boxed_slice();
+        let ptr = boxed.as_ptr();
+        self.borrowed.borrow_mut().push(boxed);
+        let mut index = u32::MAX;
+        let ok = unsafe { ffi::avm_shim_global_make_atom(self.ptr, ptr, &mut index) };
+        ok.then_some(index)
+    }
+
+    fn is_term_equal_atom_string(&self, index: u32, bytes: &[u8], non_atom: bool) -> bool {
+        let mut s = Vec::with_capacity(bytes.len() + 1);
+        s.push(bytes.len() as u8);
+        s.extend_from_slice(bytes);
+        unsafe {
+            ffi::avm_shim_global_is_term_equal_to_atom_string(self.ptr, index, s.as_ptr(), non_atom)
+        }
+    }
+
     fn is_equal(&self, index: u32, bytes: &[u8]) -> bool {
         let result = unsafe {
-            ffi::avm_shim_global_is_atom_equal(self.0, index, bytes.as_ptr(), bytes.len())
+            ffi::avm_shim_global_is_atom_equal(self.ptr, index, bytes.as_ptr(), bytes.len())
         };
         assert!(
             result >= 0,
@@ -49,7 +88,7 @@ impl Global {
 
 impl Drop for Global {
     fn drop(&mut self) {
-        unsafe { ffi::avm_shim_global_destroy(self.0) };
+        unsafe { ffi::avm_shim_global_destroy(self.ptr) };
     }
 }
 
@@ -94,26 +133,45 @@ fn global_atoms_match_model(case: GlobalAtomCase) {
         }
         assert!(global.is_equal(index, &insert.bytes), "case={case:?}");
         assert_eq!(global.existing(&insert.bytes), Some(index), "case={case:?}");
+        if insert.bytes.len() <= 255 {
+            assert_eq!(global.existing_atom_string(&insert.bytes), Some(index));
+            assert_eq!(global.make_atom_string(&insert.bytes), Some(index));
+            assert!(global.is_term_equal_atom_string(index, &insert.bytes, false));
+            assert!(!global.is_term_equal_atom_string(index, &insert.bytes, true));
+        }
     }
 
     for query in &case.queries {
         match (global.existing(query), model.get(query)) {
-            (Some(index), Some(&expected)) => assert_eq!(index, expected, "query={query:?}"),
-            (None, None) => {}
+            (Some(index), Some(&expected)) => {
+                assert_eq!(index, expected, "query={query:?}");
+                if query.len() <= 255 {
+                    assert_eq!(global.existing_atom_string(query), Some(expected));
+                }
+            }
+            (None, None) => {
+                if query.len() <= 255 {
+                    assert_eq!(global.existing_atom_string(query), None);
+                }
+            }
             (actual, expected) => {
                 panic!("query={query:?} actual={actual:?} expected={expected:?} case={case:?}")
             }
         }
     }
 
-    // Cross-checks: an index is not equal to any other distinct atom's bytes.
+    // Cross-checks: every index is equal only to its own atom's bytes.
     let distinct: Vec<(&Vec<u8>, &u32)> = model.iter().collect();
-    if let Some((bytes, &index)) = distinct.first() {
-        for (other, _) in distinct.iter().skip(1) {
-            assert!(!global.is_equal(index, other), "case={case:?}");
-            assert!(global.is_equal(index, bytes));
+    for (i, (bytes, &index)) in distinct.iter().enumerate() {
+        assert!(global.is_equal(index, bytes), "case={case:?}");
+        for (j, (other, _)) in distinct.iter().enumerate() {
+            if i != j {
+                assert!(!global.is_equal(index, other), "case={case:?}");
+            }
         }
     }
+    let out_of_range = model.values().copied().max().unwrap_or(0).saturating_add(10_000);
+    assert!(!global.is_equal(out_of_range, b"undefined"), "case={case:?}");
 }
 
 #[test]
@@ -124,20 +182,61 @@ fn global_atom_defaults_and_limits() {
     let true_index = global.existing(b"true").expect("true is a default atom");
     assert!(global.is_equal(true_index, b"true"));
     assert!(!global.is_equal(true_index, b"false"));
-    assert!(global.existing(b"undefined").is_some());
+    let undef_index = global
+        .existing(b"undefined")
+        .expect("undefined is a default atom");
+    assert!(global.is_equal(undef_index, b"undefined"));
+    assert!(!global.is_equal(undef_index, b"true"));
+    assert_ne!(undef_index, true_index);
 
     // Empty atom round-trips through copy and borrowed insertion.
     let empty = global.insert(b"", true).expect("insert empty");
     assert_eq!(global.existing(b""), Some(empty));
     assert_eq!(global.insert(b"", false), Some(empty));
 
-    // Maximum length is accepted, one past it is rejected and not found.
+    // Max AtomString payload (255 bytes) round-trips through is_equal; 256 is rejected by the shim.
+    let len255: Vec<u8> = vec![b'b'; 255];
+    let len255_index = global.insert(&len255, true).expect("insert 255-byte atom");
+    assert!(global.is_equal(len255_index, &len255));
+    let mut len255_other = len255.clone();
+    len255_other[254] = b'c';
+    assert!(!global.is_equal(len255_index, &len255_other));
+    let len256: Vec<u8> = vec![b'b'; 256];
+    let res256 = unsafe {
+        ffi::avm_shim_global_is_atom_equal(global.ptr, len255_index, len256.as_ptr(), len256.len())
+    };
+    assert_eq!(res256, -1);
+
+    // Maximum length is accepted, one past it is rejected and not found (both copy=true and copy=false).
     let max: Vec<u8> = vec![b'a'; 4095];
     let max_index = global.insert(&max, true).expect("insert 4095-byte atom");
     assert_eq!(global.existing(&max), Some(max_index));
+    assert_eq!(global.insert(&max, false), Some(max_index));
+    let max_borrow: Vec<u8> = vec![b'z'; 4095];
+    let max_borrow_idx = global.insert(&max_borrow, false).expect("insert borrowed 4095-byte atom");
+    assert_eq!(global.existing(&max_borrow), Some(max_borrow_idx));
     let over: Vec<u8> = vec![b'a'; 4096];
     assert_eq!(global.insert(&over, true), None);
+    assert_eq!(global.insert(&over, false), None);
     assert_eq!(global.existing(&over), None);
+
+    // AtomString helpers: missing, default, newly created, 255-byte, non-atom, invalid index.
+    assert_eq!(global.existing_atom_string(b"missing_glb_atom_xyz"), None);
+    assert_eq!(global.existing_atom_string(b"true"), Some(true_index));
+    let created = global
+        .make_atom_string(b"created_via_make_atom")
+        .expect("make_atom");
+    assert_eq!(global.existing_atom_string(b"created_via_make_atom"), Some(created));
+    assert!(global.is_term_equal_atom_string(created, b"created_via_make_atom", false));
+    assert!(!global.is_term_equal_atom_string(created, b"created_via_make_atom", true));
+    assert!(!global.is_term_equal_atom_string(u32::MAX, b"true", false));
+    assert_eq!(global.existing_atom_string(&len255), Some(len255_index));
+    assert!(global.is_term_equal_atom_string(len255_index, &len255, false));
+}
+
+#[test]
+fn globalcontext_insert_atom_oom_sweep() {
+    assert_eq!(unsafe { ffi::avm_shim_global_insert_atom_oom_sweep() }, 0);
 }
 
 #[test]

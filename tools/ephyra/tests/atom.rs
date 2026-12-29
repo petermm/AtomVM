@@ -45,7 +45,15 @@ fn atom_are_equals_matches_reference(case: AtomPairCase) {
 
 #[ephyra::test(gen = atom_mfa_cases())]
 fn atom_write_mfa_matches_reference(case: AtomMfaCase) {
-    let mut out = vec![SENTINEL; 128];
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&case.module);
+    expected.push(b':');
+    expected.extend_from_slice(&case.function);
+    expected.push(b'/');
+    expected.extend_from_slice(case.arity.to_string().as_bytes());
+    expected.push(0);
+
+    let mut out = vec![SENTINEL; 600];
     unsafe {
         ffi::avm_shim_atom_write_mfa(
             out.as_mut_ptr(),
@@ -57,13 +65,6 @@ fn atom_write_mfa_matches_reference(case: AtomMfaCase) {
             case.arity,
         );
     }
-    let mut expected = Vec::new();
-    expected.extend_from_slice(&case.module);
-    expected.push(b':');
-    expected.extend_from_slice(&case.function);
-    expected.push(b'/');
-    expected.extend_from_slice(case.arity.to_string().as_bytes());
-    expected.push(0);
     assert_eq!(
         &out[..expected.len()],
         expected.as_slice(),
@@ -75,6 +76,35 @@ fn atom_write_mfa_matches_reference(case: AtomMfaCase) {
     assert!(
         out[expected.len()..].iter().all(|&b| b == SENTINEL),
         "write past mfa string: module={:?} function={:?} arity={}",
+        case.module,
+        case.function,
+        case.arity
+    );
+
+    // Exact-fit buffer (buf_size == expected.len()) must write all bytes + NUL without overrun.
+    let mut exact = vec![SENTINEL; expected.len() + 8];
+    unsafe {
+        ffi::avm_shim_atom_write_mfa(
+            exact.as_mut_ptr(),
+            expected.len(),
+            case.module.as_ptr(),
+            case.module.len(),
+            case.function.as_ptr(),
+            case.function.len(),
+            case.arity,
+        );
+    }
+    assert_eq!(
+        &exact[..expected.len()],
+        expected.as_slice(),
+        "exact-fit module={:?} function={:?} arity={}",
+        case.module,
+        case.function,
+        case.arity
+    );
+    assert!(
+        exact[expected.len()..].iter().all(|&b| b == SENTINEL),
+        "exact-fit overrun: module={:?} function={:?} arity={}",
         case.module,
         case.function,
         case.arity

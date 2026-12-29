@@ -3238,10 +3238,10 @@ bool avm_shim_global_existing_atom(
 int32_t avm_shim_global_is_atom_equal(
     void *glb_ptr, uint32_t index, const uint8_t *data, size_t len)
 {
-    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(data) || len > 254) {
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(data) || len > 255) {
         return -1;
     }
-    uint8_t atom_string[255];
+    uint8_t atom_string[256];
     atom_string[0] = (uint8_t) len;
     memcpy(atom_string + 1, data, len);
     bool equal = globalcontext_is_atom_index_equal_to_atom_string(
@@ -5085,6 +5085,8 @@ int avm_shim_atom_table_ensure_atoms(struct AtomTable *table, const uint8_t *ato
 #define AVM_SHIM_INTEROP_TERM_TO_STRING 7
 #define AVM_SHIM_INTEROP_CHARDATA_SIZE 8
 #define AVM_SHIM_INTEROP_CHARDATA_BYTES 9
+#define AVM_SHIM_INTEROP_PROPLIST_GET_NO_DEFAULT 10
+#define AVM_SHIM_INTEROP_ATOM_SELECT_INT 11
 
 static bool avm_shim_interop_write_bytes_result(
     struct AvmShimDescWriter *writer, const char *data, size_t len)
@@ -17079,6 +17081,202 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
     }
     return ok;
 }
+void avm_shim_atom_table_write_mfa(struct AtomTable *table, char *buf, size_t buf_size,
+    uint32_t module, uint32_t function, uint32_t arity)
+{
+    atom_table_write_mfa(table, buf, buf_size, (atom_index_t) module, (atom_index_t) function,
+        (unsigned int) arity);
+}
+
+bool avm_shim_global_existing_term_from_atom_string(
+    void *glb_ptr, const uint8_t *atom_string, uint32_t *index_out)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(atom_string) || IS_NULL_PTR(index_out)) {
+        return false;
+    }
+    term t = globalcontext_existing_term_from_atom_string(
+        (GlobalContext *) glb_ptr, (AtomString) atom_string);
+    if (term_is_invalid_term(t) || !term_is_atom(t)) {
+        return false;
+    }
+    *index_out = term_to_atom_index(t);
+    return true;
+}
+
+bool avm_shim_global_make_atom(
+    void *glb_ptr, const uint8_t *atom_string, uint32_t *index_out)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(atom_string) || IS_NULL_PTR(index_out)) {
+        return false;
+    }
+    term t = globalcontext_make_atom((GlobalContext *) glb_ptr, (AtomString) atom_string);
+    if (term_is_invalid_term(t) || !term_is_atom(t)) {
+        return false;
+    }
+    *index_out = term_to_atom_index(t);
+    return true;
+}
+
+bool avm_shim_global_is_term_equal_to_atom_string(
+    void *glb_ptr, uint32_t index, const uint8_t *atom_string, bool non_atom)
+{
+    if (IS_NULL_PTR(glb_ptr) || IS_NULL_PTR(atom_string)) {
+        return false;
+    }
+    term t = non_atom ? term_from_int((avm_int_t) index) : term_from_atom_index(index);
+    return globalcontext_is_term_equal_to_atom_string(
+        (GlobalContext *) glb_ptr, t, (AtomString) atom_string);
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4A-1 OOM sweeps (with allocation-block leak checks and state checks)
+// ---------------------------------------------------------------------------
+
+int32_t avm_shim_atom_table_oom_sweep(void)
+{
+    // 1. atom_table_new OOM sweep
+    for (int fail_at = 1; fail_at <= 16; fail_at++) {
+        int block_count = 0;
+        avm_shim_count_blocks(&block_count);
+        avm_shim_set_malloc_fail_at(fail_at);
+        struct AtomTable *t = atom_table_new();
+        bool triggered = avm_shim_malloc_fail_at == 0;
+        avm_shim_clear_malloc_fail();
+        if (t != NULL) {
+            atom_table_destroy(t);
+        }
+        avm_shim_count_blocks(NULL);
+        if (block_count != 0) {
+            return 100 + fail_at;
+        }
+        if (triggered && t != NULL) {
+            return 200 + fail_at;
+        }
+        if (!triggered) {
+            if (t == NULL) {
+                return 300 + fail_at;
+            }
+            break;
+        }
+    }
+
+    // 2. ensure_atom (copy=true and copy=false) crossing bucket/node-group growth
+    for (int copy = 0; copy <= 1; copy++) {
+        for (int fail_at = 1; fail_at <= 8; fail_at++) {
+            int block_count = 0;
+            avm_shim_count_blocks(&block_count);
+            struct AtomTable *t = atom_table_new();
+            if (t == NULL) {
+                avm_shim_count_blocks(NULL);
+                return 400;
+            }
+            // Seed atoms to approach rehash/group thresholds.
+            static char seeds[40][16];
+            atom_index_t seed_idx[40];
+            for (int i = 0; i < 40; i++) {
+                snprintf(seeds[i], sizeof(seeds[i]), "seed_%02d", i);
+                if (atom_table_ensure_atom(t, (const uint8_t *) seeds[i], strlen(seeds[i]),
+                        copy ? AtomTableCopyAtom : AtomTableNoOpts, &seed_idx[i])
+                    != AtomTableEnsureAtomOk) {
+                    atom_table_destroy(t);
+                    avm_shim_count_blocks(NULL);
+                    return 401;
+                }
+            }
+            static const char *probe = "oom_probe_atom_x";
+            atom_index_t probe_idx = 0;
+            avm_shim_set_malloc_fail_at(fail_at);
+            enum AtomTableEnsureAtomResult res = atom_table_ensure_atom(t,
+                (const uint8_t *) probe, strlen(probe),
+                copy ? AtomTableCopyAtom : AtomTableNoOpts, &probe_idx);
+            avm_shim_clear_malloc_fail();
+            if (res != AtomTableEnsureAtomOk && res != AtomTableEnsureAtomAllocFail) {
+                atom_table_destroy(t);
+                avm_shim_count_blocks(NULL);
+                return 410 + fail_at;
+            }
+            // All seeded atoms must still be intact and findable at original indices.
+            for (int i = 0; i < 40; i++) {
+                atom_index_t check = 0;
+                if (atom_table_ensure_atom(t, (const uint8_t *) seeds[i], strlen(seeds[i]),
+                        AtomTableAlreadyExisting, &check)
+                        != AtomTableEnsureAtomOk
+                    || check != seed_idx[i]) {
+                    atom_table_destroy(t);
+                    avm_shim_count_blocks(NULL);
+                    return 420 + fail_at;
+                }
+            }
+            atom_table_destroy(t);
+            avm_shim_count_blocks(NULL);
+            if (block_count != 0) {
+                return 430 + fail_at;
+            }
+        }
+    }
+
+    // 3. ensure_atoms (short and long format) OOM sweep
+    for (int is_long = 0; is_long <= 1; is_long++) {
+        uint8_t batch[512];
+        size_t pos = 0;
+        const size_t n = 30;
+        for (size_t i = 0; i < n; i++) {
+            char name[12];
+            size_t len = (size_t) snprintf(name, sizeof(name), "b_%02zu", i);
+            if (is_long) {
+                batch[pos++] = (uint8_t) (len << 4);
+            } else {
+                batch[pos++] = (uint8_t) len;
+            }
+            memcpy(batch + pos, name, len);
+            pos += len;
+        }
+        for (int fail_at = 1; fail_at <= 12; fail_at++) {
+            int block_count = 0;
+            avm_shim_count_blocks(&block_count);
+            struct AtomTable *t = atom_table_new();
+            if (t == NULL) {
+                avm_shim_count_blocks(NULL);
+                return 500;
+            }
+            atom_index_t anchor_idx = 0;
+            if (atom_table_ensure_atom(t, (const uint8_t *) "anchor", 6,
+                    AtomTableCopyAtom, &anchor_idx)
+                != AtomTableEnsureAtomOk) {
+                atom_table_destroy(t);
+                avm_shim_count_blocks(NULL);
+                return 501;
+            }
+            atom_index_t translate[30];
+            memset(translate, 0xFF, sizeof(translate));
+            avm_shim_set_malloc_fail_at(fail_at);
+            enum AtomTableEnsureAtomResult res = atom_table_ensure_atoms(t, batch, n, translate,
+                is_long ? EnsureLongEncoding : EnsureAtomsNoOpts);
+            avm_shim_clear_malloc_fail();
+            if (res != AtomTableEnsureAtomOk && res != AtomTableEnsureAtomAllocFail) {
+                atom_table_destroy(t);
+                avm_shim_count_blocks(NULL);
+                return 510 + fail_at;
+            }
+            atom_index_t check = 0;
+            if (atom_table_ensure_atom(t, (const uint8_t *) "anchor", 6,
+                    AtomTableAlreadyExisting, &check)
+                    != AtomTableEnsureAtomOk
+                || check != anchor_idx) {
+                atom_table_destroy(t);
+                avm_shim_count_blocks(NULL);
+                return 520 + fail_at;
+            }
+            atom_table_destroy(t);
+            avm_shim_count_blocks(NULL);
+            if (block_count != 0) {
+                return 530 + fail_at;
+            }
+        }
+    }
+    return 0;
+}
+
 int32_t avm_shim_intn_to_string_oom_sweep(void)
 {
     intn_digit_t num[2] = { 0x12345678u, 0x00000001u };
@@ -17156,6 +17354,58 @@ int32_t avm_shim_bitstring_slice_oom_sweep(void)
         return 30;
     }
     return block_count == 0 ? 0 : 40;
+}
+
+int32_t avm_shim_global_insert_atom_oom_sweep(void)
+{
+    for (int copy = 0; copy <= 1; copy++) {
+        for (int fail_at = 1; fail_at <= 6; fail_at++) {
+            int block_count = 0;
+            avm_shim_count_blocks(&block_count);
+            GlobalContext *glb = globalcontext_new();
+            if (IS_NULL_PTR(glb)) {
+                avm_shim_count_blocks(NULL);
+                return 1;
+            }
+            static char seeds[32][20];
+            term seed_terms[32];
+            for (int i = 0; i < 32; i++) {
+                snprintf(seeds[i], sizeof(seeds[i]), "glb_seed_%02d", i);
+                seed_terms[i] = globalcontext_insert_atom_maybe_copy(
+                    glb, (const uint8_t *) seeds[i], strlen(seeds[i]), copy != 0);
+                if (!term_is_atom(seed_terms[i])) {
+                    avm_shim_count_blocks(NULL);
+                    globalcontext_destroy(glb);
+                    return 2;
+                }
+            }
+            static const char *probe = "glb_oom_probe_atom";
+            avm_shim_set_malloc_fail_at(fail_at);
+            term res = globalcontext_insert_atom_maybe_copy(
+                glb, (const uint8_t *) probe, strlen(probe), copy != 0);
+            avm_shim_clear_malloc_fail();
+            if (!term_is_invalid_term(res) && !term_is_atom(res)) {
+                avm_shim_count_blocks(NULL);
+                globalcontext_destroy(glb);
+                return 10 + fail_at;
+            }
+            for (int i = 0; i < 32; i++) {
+                term found = globalcontext_existing_atom_from_buf(
+                    glb, (const uint8_t *) seeds[i], strlen(seeds[i]));
+                if (found != seed_terms[i]) {
+                    avm_shim_count_blocks(NULL);
+                    globalcontext_destroy(glb);
+                    return 20 + fail_at;
+                }
+            }
+            globalcontext_destroy(glb);
+            avm_shim_count_blocks(NULL);
+            if (block_count != 0) {
+                return 30 + fail_at;
+            }
+        }
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------

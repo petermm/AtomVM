@@ -1193,8 +1193,34 @@ pub mod ffi {
         pub fn avm_shim_int64_neg_unsigned(u64: u64) -> i64;
         pub fn avm_shim_int32_cond_neg_unsigned(u32: u32, negative: bool) -> i32;
         pub fn avm_shim_int64_cond_neg_unsigned(u64: u64, negative: bool) -> i64;
+        pub fn avm_shim_atom_table_write_mfa(
+            table: *mut core::ffi::c_void,
+            buf: *mut u8,
+            buf_size: usize,
+            module: u32,
+            function: u32,
+            arity: u32,
+        );
+        pub fn avm_shim_global_existing_term_from_atom_string(
+            glb: *mut core::ffi::c_void,
+            atom_string: *const u8,
+            index_out: *mut u32,
+        ) -> bool;
+        pub fn avm_shim_global_make_atom(
+            glb: *mut core::ffi::c_void,
+            atom_string: *const u8,
+            index_out: *mut u32,
+        ) -> bool;
+        pub fn avm_shim_global_is_term_equal_to_atom_string(
+            glb: *mut core::ffi::c_void,
+            index: u32,
+            atom_string: *const u8,
+            non_atom: bool,
+        ) -> bool;
+        pub fn avm_shim_atom_table_oom_sweep() -> i32;
         pub fn avm_shim_intn_to_string_oom_sweep() -> i32;
         pub fn avm_shim_bitstring_slice_oom_sweep() -> i32;
+        pub fn avm_shim_global_insert_atom_oom_sweep() -> i32;
     }
 }
 
@@ -20845,7 +20871,7 @@ impl AtomCStringCase {
 
 #[ephyra::generator]
 pub fn atom_cstring_case_support(case: &AtomCStringCase) -> bool {
-    case.data.len() <= 32 && (1..=64).contains(&case.bufsize)
+    case.data.len() <= 255 && (1..=300).contains(&case.bufsize)
 }
 
 pub fn atom_cstring_case_metrics(case: &AtomCStringCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -20884,11 +20910,12 @@ fn draw_atom_bytes(g: &mut Source) -> Vec<u8> {
         b'a', b'b', b'z', b'A', b'0', b'_', b'-', b'@', 0x00, 0x7F, 0x80, 0xC3, 0xA9, 0xFF, 0x01,
         b' ',
     ];
-    let len = match g.index(4) {
-        0 => *g.pick(&[0usize, 1, 2, 3, 4, 8, 16, 32]),
+    let len = match g.index(5) {
+        0 => *g.pick(&[0usize, 1, 2, 3, 4, 8, 16, 32, 64, 127, 128, 254, 255]),
         1 => g.int(0usize..=4),
-        2 => g.int(0usize..=16),
-        _ => g.int(0usize..=32),
+        2 => g.int(0usize..=32),
+        3 => g.int(0usize..=128),
+        _ => g.int(0usize..=255),
     };
     (0..len)
         .map(|_| {
@@ -20913,10 +20940,10 @@ pub fn atom_cstring_cases() -> impl Gen<Value = AtomCStringCase> {
             1 => 2,
             2 => data.len().max(1),
             3 => data.len() + 1,
-            4 => *g.pick(&[3usize, 5, 8, 16, 32, 64]),
-            _ => g.int(1usize..=64),
+            4 => *g.pick(&[3usize, 5, 8, 16, 32, 64, 128, 255, 256, 264]),
+            _ => g.int(1usize..=264),
         };
-        let bufsize = bufsize.min(64).max(1);
+        let bufsize = bufsize.min(300).max(1);
         AtomCStringCase { data, bufsize }
     })
     .with_shrink(shrink_atom_cstring_case)
@@ -20936,7 +20963,7 @@ impl AtomPairCase {
 
 #[ephyra::generator]
 pub fn atom_pair_case_support(case: &AtomPairCase) -> bool {
-    case.a.len() <= 32 && case.b.len() <= 32
+    case.a.len() <= 255 && case.b.len() <= 255
 }
 
 pub fn atom_pair_case_metrics(case: &AtomPairCase, _size: usize) -> Vec<(&'static str, f64)> {
@@ -20987,7 +21014,7 @@ pub fn atom_pair_cases() -> impl Gen<Value = AtomPairCase> {
                 if g.bool_with(0.5) && !b.is_empty() {
                     let idx = g.int(0usize..b.len());
                     b[idx] ^= 1 << g.int(0u32..=7);
-                } else if g.bool_with(0.5) && b.len() < 32 {
+                } else if g.bool_with(0.5) && b.len() < 255 {
                     b.push(g.int(0u8..=255));
                 } else {
                     b.truncate(b.len().saturating_sub(1));
@@ -21028,7 +21055,7 @@ impl AtomMfaCase {
 
 #[ephyra::generator]
 pub fn atom_mfa_case_support(case: &AtomMfaCase) -> bool {
-    case.module.len() <= 32 && case.function.len() <= 32
+    case.module.len() <= 255 && case.function.len() <= 255
 }
 
 pub fn atom_mfa_case_metrics(case: &AtomMfaCase, _size: usize) -> Vec<(&'static str, f64)> {
