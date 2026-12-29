@@ -2716,8 +2716,25 @@ static term nif_crypto_crypto_update(Context *ctx, int argc, term argv[])
         goto cleanup;
     }
 
-    /* 3. Encrypt/decrypt via PSA - PSA handles internal block buffering */
-    size_t out_size = PSA_CIPHER_UPDATE_OUTPUT_MAX_SIZE(data_len);
+    /* 3. Encrypt/decrypt via PSA - PSA handles internal block buffering.
+     *    Short-circuit zero-length updates: PSA may require output buffer space
+     *    for a buffered block (e.g. CBC-PKCS7 decrypt) even with data_len == 0,
+     *    which would fail with PSA_ERROR_BUFFER_TOO_SMALL. */
+    if (data_len == 0) {
+        SMP_MUTEX_UNLOCK(cipher_state->mutex);
+        if (UNLIKELY(memory_ensure_free(ctx, TERM_BINARY_HEAP_SIZE(0)) != MEMORY_GC_OK)) {
+            result = OUT_OF_MEMORY_ATOM;
+            goto cleanup;
+        }
+        success = true;
+        result = term_from_literal_binary("", 0, &ctx->heap, glb);
+        goto cleanup;
+    }
+
+    /* Add one block of slack: MbedTLS CBC-PKCS7 decrypt can hold a full block
+     * buffered from an earlier update and require output space for it in
+     * addition to the new input bytes. */
+    size_t out_size = PSA_CIPHER_UPDATE_OUTPUT_MAX_SIZE(data_len) + PSA_BLOCK_CIPHER_BLOCK_MAX_SIZE;
     if (out_size == 0) {
         out_size = 1; /* ensure valid malloc even for zero-length input */
     }
@@ -2801,6 +2818,9 @@ static term nif_crypto_crypto_final(Context *ctx, int argc, term argv[])
     size_t out_len = 0;
     psa_status_t status = psa_cipher_finish(&cipher_state->psa_op, out_buf, out_size, &out_len);
     cipher_state->finalized = true;
+    if (status == PSA_ERROR_INVALID_ARGUMENT) {
+        psa_cipher_abort(&cipher_state->psa_op);
+    }
     SMP_MUTEX_UNLOCK(cipher_state->mutex);
 
     if (status == PSA_SUCCESS) {
@@ -2816,7 +2836,6 @@ static term nif_crypto_crypto_final(Context *ctx, int argc, term argv[])
         /* Block cipher with a partial last block: behaviour depends on padding.
          * Note: CipherPaddingPkcs uses PSA_ALG_CBC_PKCS7 which PSA handles
          * natively, so this branch should never be reached for PKCS padding. */
-        psa_cipher_abort(&cipher_state->psa_op);
         switch (cipher_state->padding) {
             case CipherPaddingNone:
                 result = make_crypto_error_tag(

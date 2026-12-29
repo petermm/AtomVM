@@ -29,6 +29,8 @@
     test_use_after_final_cbc/0,
     test_ecb_less_than_one_block/0,
     test_cbc_final_padding/0,
+    test_empty_update/0,
+    test_cbc_pkcs_decrypt_multi_block_stream/0,
     test_ecb_final_no_padding/0,
     test_encrypt_aes256_ecb/0,
     test_bad_key_size/0,
@@ -53,6 +55,8 @@ start() ->
     ok = mbedtls_conditional_run(test_use_after_final_cbc, 16#03000000),
     ok = mbedtls_conditional_run(test_ecb_less_than_one_block, 16#03000000),
     ok = mbedtls_conditional_run(test_cbc_final_padding, 16#03000000),
+    ok = mbedtls_conditional_run(test_empty_update, 16#03000000),
+    ok = mbedtls_conditional_run(test_cbc_pkcs_decrypt_multi_block_stream, 16#03000000),
     ok = mbedtls_conditional_run(test_ecb_final_no_padding, 16#03000000),
     ok = mbedtls_conditional_run(test_encrypt_aes256_ecb, 16#03000000),
     ok = mbedtls_conditional_run(test_bad_key_size, 16#03000000),
@@ -267,6 +271,67 @@ test_cbc_final_padding() ->
     <<45, 86, 231, 103, 240, 183, 169, 144, 1, 145, 121, 129, 65, 23, 60, 94>> =
         crypto:crypto_final(EncryptState),
     ok.
+
+test_empty_update() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    CtrState = crypto:crypto_init(aes_128_ctr, Key, IV, [{encrypt, true}]),
+    <<>> = crypto:crypto_update(CtrState, <<>>),
+    C1 = crypto:crypto_update(CtrState, <<"Hello">>),
+    <<>> = crypto:crypto_update(CtrState, <<>>),
+    C2 = crypto:crypto_update(CtrState, <<"World">>),
+    <<>> = crypto:crypto_final(CtrState),
+    10 = byte_size(<<C1/binary, C2/binary>>),
+
+    CbcState = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, true}
+    ]),
+    <<>> = crypto:crypto_update(CbcState, <<>>),
+    E1 = crypto:crypto_update(CbcState, <<"0123456789ABCDEF">>),
+    <<>> = crypto:crypto_update(CbcState, <<>>),
+    E2 = crypto:crypto_final(CbcState),
+    CT = <<E1/binary, E2/binary>>,
+
+    DecState = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, false}
+    ]),
+    <<>> = crypto:crypto_update(DecState, <<>>),
+    D1 = crypto:crypto_update(DecState, E1),
+    <<>> = crypto:crypto_update(DecState, <<>>),
+    D2 = crypto:crypto_update(DecState, E2),
+    D3 = crypto:crypto_final(DecState),
+    <<"0123456789ABCDEF">> = <<D1/binary, D2/binary, D3/binary>>,
+    32 = byte_size(CT),
+    ok.
+
+test_cbc_pkcs_decrypt_multi_block_stream() ->
+    Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    IV = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
+    PT = <<"0123456789ABCDEF0123456789ABCDEF!">>,
+    33 = byte_size(PT),
+    Enc = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, true}
+    ]),
+    E1 = crypto:crypto_update(Enc, PT),
+    E2 = crypto:crypto_final(Enc),
+    CT = <<E1/binary, E2/binary>>,
+    48 = byte_size(CT),
+
+    <<C16:16/binary, C32:32/binary>> = CT,
+    PT = decrypt_chunks(Key, IV, [C16, C32]),
+    <<B1:16/binary, B2:16/binary, B3:16/binary>> = CT,
+    PT = decrypt_chunks(Key, IV, [B1, B2, B3]),
+    <<S1:15/binary, S2:17/binary, S3:16/binary>> = CT,
+    PT = decrypt_chunks(Key, IV, [S1, S2, S3]),
+    ok.
+
+decrypt_chunks(Key, IV, Chunks) ->
+    Dec = crypto:crypto_init(aes_128_cbc, Key, IV, [
+        {padding, pkcs_padding}, {encrypt, false}
+    ]),
+    Parts = [crypto:crypto_update(Dec, C) || C <- Chunks],
+    Final = crypto:crypto_final(Dec),
+    iolist_to_binary([Parts, Final]).
 
 test_ecb_final_no_padding() ->
     Key = <<0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15>>,
