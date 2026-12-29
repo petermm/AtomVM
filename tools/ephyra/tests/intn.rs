@@ -486,9 +486,14 @@ fn intn_from_integer_bytes_matches_reference(case: IntnByteInputCase) {
             &mut out_sign,
         )
     };
+    let should_overflow = case.bytes.len() >= INTN_MAX_RES_LEN * 4 || expected.mag.len() > INTN_MAX_IN_LEN;
+    if should_overflow {
+        assert_eq!(len, -1, "expected overflow for len={} opts={}", case.bytes.len(), case.opts);
+        return;
+    }
     assert!(len >= 0, "bytes={:?} opts={}", case.bytes, case.opts);
     let len = len as usize;
-    assert!(len <= INTN_MAX_RES_LEN);
+    assert!(len <= INTN_MAX_IN_LEN);
     assert_big_result(
         &out[..len],
         out_sign,
@@ -498,6 +503,101 @@ fn intn_from_integer_bytes_matches_reference(case: IntnByteInputCase) {
             case.bytes, case.opts
         ),
     );
+    if case.opts & 1 == 0 {
+        let mut out2 = vec![0xDEAD_BEEFu32; INTN_MAX_RES_LEN];
+        let len2 = unsafe {
+            ffi::avm_shim_intn_from_integer_bytes(
+                case.bytes.as_ptr(),
+                case.bytes.len(),
+                case.opts as i32,
+                out2.as_mut_ptr(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(len2, len as i32);
+        assert_eq!(&out2[..len], &out[..len]);
+    }
+}
+
+#[test]
+fn intn_from_integer_bytes_boundaries() {
+    // Empty input returns 0 digits.
+    let mut out = vec![0xDEAD_BEEFu32; INTN_MAX_RES_LEN];
+    let mut out_sign = 123;
+    let len = unsafe {
+        ffi::avm_shim_intn_from_integer_bytes(std::ptr::null(), 0, 0, out.as_mut_ptr(), &mut out_sign)
+    };
+    assert_eq!((len, out_sign), (0, 0));
+
+    // 33-byte positive unsigned input with leading zero byte fits in 256 bits.
+    let mut fit_be = vec![0u8; 33];
+    fit_be[1] = 1;
+    let len = unsafe {
+        ffi::avm_shim_intn_from_integer_bytes(
+            fit_be.as_ptr(),
+            fit_be.len(),
+            0,
+            out.as_mut_ptr(),
+            &mut out_sign,
+        )
+    };
+    assert_eq!(len, 8);
+
+    // 33-byte positive unsigned input exceeding 256 bits must return -1 (not truncate).
+    let mut over_be = vec![0u8; 33];
+    over_be[0] = 1;
+    let len = unsafe {
+        ffi::avm_shim_intn_from_integer_bytes(
+            over_be.as_ptr(),
+            over_be.len(),
+            0,
+            out.as_mut_ptr(),
+            &mut out_sign,
+        )
+    };
+    assert_eq!(len, -1);
+
+    // 33-byte positive little-endian input exceeding 256 bits must return -1.
+    let mut over_le = vec![0u8; 33];
+    over_le[32] = 1;
+    let len = unsafe {
+        ffi::avm_shim_intn_from_integer_bytes(
+            over_le.as_ptr(),
+            over_le.len(),
+            2,
+            out.as_mut_ptr(),
+            &mut out_sign,
+        )
+    };
+    assert_eq!(len, -1);
+
+    // 44-byte input exceeds INTN_MAX_RES_LEN * 4 and must return -1.
+    let huge = vec![0u8; 44];
+    let len = unsafe {
+        ffi::avm_shim_intn_from_integer_bytes(
+            huge.as_ptr(),
+            huge.len(),
+            0,
+            out.as_mut_ptr(),
+            &mut out_sign,
+        )
+    };
+    assert_eq!(len, -1);
+
+    // intn_parse must reject a multi-chunk >256-bit value on the multiply step.
+    let too_big = b"1".repeat(80);
+    let mut parse_out = vec![0u32; INTN_MAX_RES_LEN + 5];
+    let mut parse_sign = 0;
+    let parsed = unsafe {
+        ffi::avm_shim_intn_parse(
+            too_big.as_ptr(),
+            too_big.len(),
+            10,
+            parse_out.as_mut_ptr(),
+            &mut parse_sign,
+        )
+    };
+    assert_eq!(parsed, -1);
 }
 
 #[ephyra::test(gen = intn_byte_output_cases())]
@@ -819,4 +919,33 @@ fn intn_int64_helpers_match_reference() {
             );
         }
     }
+}
+
+#[test]
+fn intn_zero_string_and_non_normalized_is_uint64() {
+    let zero = [0u32];
+    for base in 2..=36 {
+        for (limbs_len, sign) in [(1, INTN_POSITIVE), (1, INTN_NEGATIVE), (0, INTN_POSITIVE), (0, INTN_NEGATIVE)] {
+            let mut buf = [0xA5u8; 8];
+            let len = unsafe {
+                ffi::avm_shim_intn_to_string(
+                    zero.as_ptr(),
+                    limbs_len,
+                    sign,
+                    base,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                )
+            };
+            assert_eq!(len, 1, "base={base} limbs_len={limbs_len} sign={sign}");
+            assert_eq!(buf[0], b'0', "base={base} limbs_len={limbs_len} sign={sign}");
+            assert_eq!(buf[1], 0, "base={base} limbs_len={limbs_len} sign={sign}");
+        }
+    }
+    let non_norm = [1u32, 0, 0, 0];
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(non_norm.as_ptr(), 4) });
+    let non_norm_2 = [0x1111_2222u32, 0x3333_4444, 0];
+    assert!(unsafe { ffi::avm_shim_intn_is_uint64(non_norm_2.as_ptr(), 3) });
+    let too_wide = [0u32, 0, 1, 0];
+    assert!(!unsafe { ffi::avm_shim_intn_is_uint64(too_wide.as_ptr(), 4) });
 }

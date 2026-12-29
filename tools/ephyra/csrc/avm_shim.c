@@ -854,8 +854,10 @@ int avm_shim_intn_from_integer_bytes(const uint8_t *in, size_t in_size, int32_t 
 {
     intn_integer_sign_t sign;
     int len = intn_from_integer_bytes(
-        in, in_size, (intn_from_integer_options_t) opts, out, &sign);
-    *out_sign = (int32_t) sign;
+        in, in_size, (intn_from_integer_options_t) opts, out, out_sign ? &sign : NULL);
+    if (out_sign) {
+        *out_sign = (int32_t) sign;
+    }
     return len;
 }
 

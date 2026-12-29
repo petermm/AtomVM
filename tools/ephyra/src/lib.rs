@@ -19745,7 +19745,7 @@ impl IntnByteInputCase {
 
 #[ephyra::generator]
 pub fn intn_byte_input_case_support(case: &IntnByteInputCase) -> bool {
-    !case.bytes.is_empty() && case.bytes.len() <= 32 && case.opts <= 3
+    !case.bytes.is_empty() && case.bytes.len() <= 64 && case.opts <= 3
 }
 
 pub fn intn_byte_input_case_metrics(
@@ -19790,11 +19790,11 @@ fn shrink_intn_byte_input_case(case: &IntnByteInputCase) -> Vec<IntnByteInputCas
 )]
 pub fn intn_byte_input_cases() -> impl Gen<Value = IntnByteInputCase> {
     (|g: &mut Source| {
-        let len = if g.bool_with(0.5) {
-            g.int(1usize..=32)
-        } else {
-            let edges = [1usize, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32];
-            edges[g.index(edges.len())]
+        let len = match g.index(4) {
+            0 => g.int(1usize..=32),
+            1 => g.int(33usize..=43),
+            2 => g.int(44usize..=64),
+            _ => *g.pick(&[1usize, 2, 4, 8, 16, 31, 32, 33, 40, 43, 44, 48, 64]),
         };
         let bytes = match g.index(6) {
             0 => vec![0u8; len],
