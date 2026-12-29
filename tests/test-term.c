@@ -479,6 +479,21 @@ static void test_term_alloc_refc_binary_oversize_preserves_heap(void)
     globalcontext_destroy(glb);
 }
 
+static void test_external_term_const_literal_invalid_no_fragment(void)
+{
+    GlobalContext *glb = globalcontext_new();
+    Context *ctx = context_new(glb);
+
+    assert(ctx->heap.root->next == NULL);
+    const uint8_t bad_utf8_atom[] = { 131, 119, 1, 0xFF };
+    term res = external_term_from_const_literal(bad_utf8_atom, sizeof(bad_utf8_atom), ctx);
+    assert(term_is_invalid_term(res));
+    assert(ctx->heap.root->next == NULL);
+
+    context_destroy(ctx);
+    globalcontext_destroy(glb);
+}
+
 static void write_be32(uint8_t *dst, uint32_t value)
 {
     dst[0] = (uint8_t) (value >> 24);
@@ -866,6 +881,7 @@ int main(int argc, char **argv)
     test_term_funprint_error_propagation();
     test_intn_edge_cases();
     test_term_alloc_refc_binary_oversize_preserves_heap();
+    test_external_term_const_literal_invalid_no_fragment();
     test_module_type_chunk();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();

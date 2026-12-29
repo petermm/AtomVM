@@ -175,6 +175,10 @@ term external_term_from_const_literal(const void *external_term, size_t size, Co
         return term_invalid_term();
     }
     term result = parse_external_terms(external_term_buf + 1, &eterm_size, stack_depth, false, &heap, ctx->global, ExternalTermReadNoOpts);
+    if (UNLIKELY(term_is_invalid_term(result))) {
+        memory_destroy_heap(&heap, ctx->global);
+        return result;
+    }
     memory_heap_append_heap(&ctx->heap, &heap);
     return result;
 }
@@ -185,7 +189,7 @@ static int external_term_from_term(uint8_t **buf, size_t *len, term t, GlobalCon
     *buf = malloc(*len);
     if (IS_NULL_PTR(*buf)) {
         fprintf(stderr, "Unable to allocate %zu bytes for externalized term.\n", *len);
-        AVM_ABORT();
+        return -1;
     }
     size_t k = serialize_term(*buf + 1, t, glb);
     *buf[0] = EXTERNAL_TERM_TAG;
@@ -199,7 +203,9 @@ term external_term_to_binary(Context *ctx, term t)
     //
     uint8_t *buf;
     size_t len;
-    external_term_from_term(&buf, &len, t, ctx->global);
+    if (UNLIKELY(external_term_from_term(&buf, &len, t, ctx->global) < 0)) {
+        return term_invalid_term();
+    }
     //
     // Ensure enough free space in heap for binary
     //
