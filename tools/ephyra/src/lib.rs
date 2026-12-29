@@ -974,9 +974,23 @@ pub mod ffi {
             out_len: *mut usize,
         ) -> bool;
         pub fn avm_shim_emscripten_set_fetch(status: u16, data: *const u8, len: usize);
+        pub fn avm_shim_emscripten_open_fetch_count() -> i32;
+        pub fn avm_shim_emscripten_open_avm(
+            path: *const core::ffi::c_char,
+            is_local: bool,
+            fail_at: i32,
+            result_out: *mut i32,
+            size_out: *mut u32,
+            fail_hit_out: *mut bool,
+            block_delta_out: *mut i64,
+        ) -> bool;
         pub fn avm_shim_emscripten_load_module(
             glb: *mut core::ffi::c_void,
             path: *const core::ffi::c_char,
+            name_out: *mut u8,
+            name_cap: usize,
+            name_len_out: *mut usize,
+            exports_count_out: *mut usize,
         ) -> bool;
         pub fn avm_shim_emscripten_main(path: *const core::ffi::c_char) -> i32;
         pub fn avm_shim_generic_unix_main(path: *const core::ffi::c_char) -> i32;

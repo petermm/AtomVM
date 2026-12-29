@@ -65,7 +65,24 @@
 #define sys_mbedtls_get_ctr_drbg_context_lock emscripten_sys_mbedtls_get_ctr_drbg_context_lock
 #define sys_mbedtls_ctr_drbg_context_unlock emscripten_sys_mbedtls_ctr_drbg_context_unlock
 
+extern void *avm_shim_malloc(size_t size);
+extern void *avm_shim_calloc(size_t count, size_t size);
+extern void *avm_shim_realloc(void *ptr, size_t size);
+extern void avm_shim_free(void *ptr);
+extern void avm_shim_set_malloc_fail_at(int fail_at);
+extern void avm_shim_clear_malloc_fail(void);
+extern bool avm_shim_get_malloc_fail_hit(void);
+extern void avm_shim_count_blocks_set(int *count);
+
+#define malloc avm_shim_malloc
+#define calloc avm_shim_calloc
+#define realloc avm_shim_realloc
+#define free avm_shim_free
 #include "platforms/emscripten/src/lib/sys.c"
+#undef free
+#undef realloc
+#undef calloc
+#undef malloc
 
 #define main avm_shim_emscripten_platform_main
 #include "platforms/emscripten/src/main.c"
@@ -79,6 +96,8 @@ static _Thread_local struct
     const uint8_t *data;
     size_t len;
 } fetch_result;
+
+static _Thread_local int32_t open_fetches = 0;
 
 // sys.c defines no websocket support, it only registers the resource type
 const ErlNifResourceTypeInit websocket_resource_type_init = { 0 };
@@ -105,15 +124,64 @@ emscripten_fetch_t *emscripten_fetch(emscripten_fetch_attr_t *attr, const char *
     fetch->data = data;
     fetch->numBytes = fetch_result.len;
     fetch->status = fetch_result.status;
+    open_fetches++;
     return fetch;
 }
 
 int emscripten_fetch_close(emscripten_fetch_t *fetch)
 {
+    open_fetches--;
     // The data has the same lifetime as the fetch
     free((void *) fetch->data);
     free(fetch);
     return 0;
+}
+
+int32_t avm_shim_emscripten_open_fetch_count(void)
+{
+    return open_fetches;
+}
+
+bool avm_shim_emscripten_open_avm(const char *path, bool is_local, int32_t fail_at,
+    int32_t *result_out, uint32_t *size_out, bool *fail_hit_out, int64_t *block_delta_out)
+{
+    if (IS_NULL_PTR(path) || IS_NULL_PTR(result_out) || IS_NULL_PTR(size_out)
+        || IS_NULL_PTR(fail_hit_out) || IS_NULL_PTR(block_delta_out)) {
+        return false;
+    }
+
+    int block_count = 0;
+    avm_shim_count_blocks_set(&block_count);
+
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        avm_shim_count_blocks_set(NULL);
+        return false;
+    }
+
+    struct AVMPackData *avm_data = NULL;
+    avm_shim_set_malloc_fail_at(fail_at);
+    enum OpenAVMResult res = emscripten_sys_open_avm_from_file(glb, path, &avm_data);
+    bool fail_hit = avm_shim_get_malloc_fail_hit();
+    avm_shim_clear_malloc_fail();
+
+    *size_out = 0;
+    if (res == AVM_OPEN_OK && avm_data != NULL) {
+        *size_out = avm_data->size;
+        void *raw_data = (void *) avm_data->data;
+        avmpack_data_destroy(avm_data, glb);
+        if (is_local) {
+            avm_shim_free(raw_data);
+        }
+    }
+
+    globalcontext_destroy(glb);
+    avm_shim_count_blocks_set(NULL);
+
+    *result_out = (int32_t) res;
+    *fail_hit_out = fail_hit;
+    *block_delta_out = (int64_t) block_count;
+    return true;
 }
 
 void avm_shim_emscripten_set_fetch(uint16_t status, const uint8_t *data, size_t len)
@@ -123,13 +191,29 @@ void avm_shim_emscripten_set_fetch(uint16_t status, const uint8_t *data, size_t 
     fetch_result.len = len;
 }
 
-// Returns whether the module was loaded. The data of the module is never
-// released, as atoms may reference it.
-bool avm_shim_emscripten_load_module(void *glb, const char *path)
+// Returns whether the module was loaded, plus its name and exports count on
+// success. The data of the module is never released, as atoms may reference it.
+bool avm_shim_emscripten_load_module(void *glb, const char *path,
+    uint8_t *name_out, size_t name_cap, size_t *name_len_out, size_t *exports_count_out)
 {
-    Module *mod = sys_load_module_from_file((GlobalContext *) glb, path);
+    GlobalContext *global = (GlobalContext *) glb;
+    Module *mod = sys_load_module_from_file(global, path);
     if (IS_NULL_PTR(mod)) {
         return false;
+    }
+    if (name_len_out != NULL) {
+        size_t len = 0;
+        const uint8_t *data = atom_table_get_atom_string(
+            global->atom_table, term_to_atom_index(module_get_name(mod)), &len);
+        if (data != NULL && name_out != NULL && len <= name_cap) {
+            memcpy(name_out, data, len);
+            *name_len_out = len;
+        } else {
+            *name_len_out = SIZE_MAX;
+        }
+    }
+    if (exports_count_out != NULL) {
+        *exports_count_out = module_get_exported_functions_count(mod);
     }
     module_destroy(mod);
     return true;

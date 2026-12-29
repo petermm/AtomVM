@@ -110,10 +110,20 @@ static _Thread_local size_t avm_shim_realloc_count;
 
 static void avm_shim_count_blocks(int *count);
 
+void avm_shim_free(void *ptr)
+{
+    free(ptr);
+}
+
 bool avm_shim_get_malloc_fail_hit(void)
 {
     return avm_shim_track_malloc_calls && avm_shim_malloc_calls > 0
         && avm_shim_malloc_fail_at == 0;
+}
+
+void avm_shim_count_blocks_set(int *count)
+{
+    avm_shim_count_blocks(count);
 }
 
 void avm_shim_set_malloc_fail_at(int fail_at)
