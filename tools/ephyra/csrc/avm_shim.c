@@ -3059,24 +3059,35 @@ bool avm_shim_memory_env_ensure_free_run(void)
     memset(&env, 0, sizeof(env));
     erl_nif_env_partial_init_from_globalcontext(&env, glb);
 
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
     avm_shim_set_malloc_fail_at(1);
     enum MemoryGCResult fail_init = memory_erl_nif_env_ensure_free(&env, 16);
     avm_shim_clear_malloc_fail();
-    if (fail_init == MEMORY_GC_OK) {
+    if (fail_init != MEMORY_GC_ERROR_FAILED_ALLOCATION || env.heap.root != NULL) {
         ok = false;
     }
 
     if (memory_erl_nif_env_ensure_free(&env, 16) != MEMORY_GC_OK) {
+        avm_shim_count_blocks(NULL);
         globalcontext_destroy(glb);
         return false;
     }
+    HeapFragment *root_before = env.heap.root;
+    size_t size_before = memory_heap_memory_size(&env.heap);
     avm_shim_set_malloc_fail_at(1);
     enum MemoryGCResult fail_fragment = memory_erl_nif_env_ensure_free(&env, 1024);
     avm_shim_clear_malloc_fail();
-    if (fail_fragment == MEMORY_GC_OK) {
+    if (fail_fragment != MEMORY_GC_ERROR_FAILED_ALLOCATION
+        || env.heap.root != root_before
+        || memory_heap_memory_size(&env.heap) != size_before) {
         ok = false;
     }
     memory_destroy_heap(&env.heap, glb);
+    avm_shim_count_blocks(NULL);
+    if (block_count != 0) {
+        ok = false;
+    }
     globalcontext_destroy(glb);
     return ok;
 }
@@ -16609,4 +16620,81 @@ bool avm_shim_links_run(const uint8_t *ops, size_t ops_len, uint8_t *out, size_t
         *out_len = writer.pos;
     }
     return ok;
+}
+bool avm_shim_memory_fragments_and_overflow_run(void)
+{
+    Heap dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    if (memory_init_heap(&dummy, MEMORY_HEAP_MAX_TERMS + 1) != MEMORY_GC_ERROR_FAILED_ALLOCATION) {
+        return false;
+    }
+    if (memory_init_heap(&dummy, SIZE_MAX) != MEMORY_GC_ERROR_FAILED_ALLOCATION) {
+        return false;
+    }
+
+    int block_count = 0;
+    avm_shim_count_blocks(&block_count);
+    GlobalContext *glb = globalcontext_new();
+    if (IS_NULL_PTR(glb)) {
+        avm_shim_count_blocks(NULL);
+        return false;
+    }
+    bool ok = true;
+    uint8_t payloads[4][80];
+    for (int i = 0; i < 4; i++) {
+        memset(payloads[i], 0x10 + i, sizeof(payloads[i]));
+    }
+    Heap heap_a, heap_b;
+    ok = ok && memory_init_heap(&heap_a, 32) == MEMORY_GC_OK;
+    ok = ok && memory_init_heap(&heap_b, 32) == MEMORY_GC_OK;
+    if (ok) {
+        term ba0 = term_from_literal_binary(payloads[0], 80, &heap_a, glb);
+        Heap frag_a;
+        ok = memory_init_heap(&frag_a, 32) == MEMORY_GC_OK;
+        term ba1 = term_from_literal_binary(payloads[1], 80, &frag_a, glb);
+        term mso_a = frag_a.root->mso_list;
+        frag_a.root->heap_end = frag_a.heap_end;
+        memory_heap_append_fragment(&heap_a, frag_a.root, mso_a);
+
+        term bb0 = term_from_literal_binary(payloads[2], 80, &heap_b, glb);
+        Heap frag_b;
+        ok = ok && memory_init_heap(&frag_b, 32) == MEMORY_GC_OK;
+        term bb1 = term_from_literal_binary(payloads[3], 80, &frag_b, glb);
+        term mso_b = frag_b.root->mso_list;
+        frag_b.root->heap_end = frag_b.heap_end;
+        memory_heap_append_fragment(&heap_b, frag_b.root, mso_b);
+
+        memory_heap_append_heap(&heap_a, &heap_b);
+
+        ok = ok && avm_shim_count_heap_fragments(&heap_a) == 4;
+        ok = ok && avm_shim_count_refc_binaries(glb) == 4;
+        term bins[4] = { ba0, ba1, bb0, bb1 };
+        for (int i = 0; i < 4; i++) {
+            ok = ok && term_is_binary(bins[i]) && term_binary_size(bins[i]) == 80
+                && memcmp(term_binary_data(bins[i]), payloads[i], 80) == 0;
+        }
+        memory_destroy_heap(&heap_a, glb);
+        ok = ok && avm_shim_count_refc_binaries(glb) == 0;
+    }
+
+    // Append a refc-bearing fragment onto an empty-MSO root heap and sweep explicitly.
+    Heap empty_root;
+    if (memory_init_heap(&empty_root, 16) == MEMORY_GC_OK) {
+        Heap frag;
+        if (memory_init_heap(&frag, 32) == MEMORY_GC_OK) {
+            term bf = term_from_literal_binary(payloads[0], 80, &frag, glb);
+            ok = ok && term_is_binary(bf) && avm_shim_count_refc_binaries(glb) == 1;
+            term mso_f = frag.root->mso_list;
+            frag.root->heap_end = frag.heap_end;
+            memory_heap_append_fragment(&empty_root, frag.root, mso_f);
+            ok = ok && avm_shim_count_heap_fragments(&empty_root) == 2;
+            ok = ok && avm_shim_count_refc_binaries(glb) == 1;
+        }
+        memory_destroy_heap(&empty_root, glb);
+        ok = ok && avm_shim_count_refc_binaries(glb) == 0;
+    }
+
+    globalcontext_destroy(glb);
+    avm_shim_count_blocks(NULL);
+    return ok && block_count == 0;
 }

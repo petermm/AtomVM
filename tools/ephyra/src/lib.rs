@@ -708,6 +708,7 @@ pub mod ffi {
             out_cap: usize,
             out_len: *mut usize,
         ) -> bool;
+        pub fn avm_shim_memory_fragments_and_overflow_run() -> bool;
         pub fn avm_shim_term_reuse_binary_run(
             input: *const u8,
             input_len: usize,

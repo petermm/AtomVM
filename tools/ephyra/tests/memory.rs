@@ -188,3 +188,8 @@ fn memory_estimate_known_terms() {
 fn nif_env_heap_ensure_free_failure_paths() {
     assert!(unsafe { ffi::avm_shim_memory_env_ensure_free_run() });
 }
+
+#[test]
+fn memory_fragments_mso_sweep_and_overflow_guard() {
+    assert!(unsafe { ffi::avm_shim_memory_fragments_and_overflow_run() });
+}
