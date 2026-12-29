@@ -35,7 +35,8 @@ test() ->
         "ATOM" ->
             ok = test_send_backpressure(),
             ok = test_recv_negative_length(),
-            ok = test_passive_recv_partial_chunks();
+            ok = test_passive_recv_partial_chunks(),
+            ok = test_inet_negative_buffer();
         "BEAM" ->
             ok
     end,
@@ -542,6 +543,10 @@ test_passive_recv_partial_chunks() ->
     ok = gen_tcp:close(Client),
     ok = gen_tcp:close(Server),
     ok = gen_tcp:close(ListenSocket).
+
+test_inet_negative_buffer() ->
+    {error, badarg} = gen_tcp:listen(0, [{inet_backend, inet}, {buffer, -1}]),
+    ok.
 
 %% gen_tcp:send/2 on a socket whose peer does not read blocks the sender, but
 %% not the process serving the socket: another process can still use the

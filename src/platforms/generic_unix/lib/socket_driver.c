@@ -256,6 +256,7 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
     socket_data->sockfd = sockfd;
     if (fcntl(socket_data->sockfd, F_SETFL, O_NONBLOCK) == -1) {
         close(sockfd);
+        socket_data->sockfd = -1;
         return port_create_sys_error_tuple(ctx, FCNTL_ATOM, errno);
     }
     term address = interop_proplist_get_value_default(params, ADDRESS_ATOM, UNDEFINED_ATOM);
@@ -263,6 +264,7 @@ static term init_udp_socket(Context *ctx, SocketDriverData *socket_data, term pa
     term ret = do_bind(ctx, address, port);
     if (ret != OK_ATOM) {
         close(sockfd);
+        socket_data->sockfd = -1;
     } else {
         if (socket_data->active) {
             ActiveRecvListener *listener = malloc(sizeof(ActiveRecvListener));
@@ -318,6 +320,7 @@ static term do_connect(SocketDriverData *socket_data, Context *ctx, term address
         break;
     }
     if (IS_NULL_PTR(addr)) {
+        freeaddrinfo(server_info);
         return port_create_error_tuple(ctx, NO_SUCH_HOST_ATOM);
     }
 
@@ -347,6 +350,7 @@ static term init_client_tcp_socket(Context *ctx, SocketDriverData *socket_data, 
     term ret = do_connect(socket_data, ctx, address, port);
     if (ret != OK_ATOM) {
         close(sockfd);
+        socket_data->sockfd = -1;
     } else {
         if (socket_data->active) {
             ActiveRecvListener *listener = malloc(sizeof(ActiveRecvListener));
@@ -391,6 +395,7 @@ static term init_server_tcp_socket(Context *ctx, SocketDriverData *socket_data, 
 
     if (fcntl(socket_data->sockfd, F_SETFL, O_NONBLOCK) == -1) {
         close(sockfd);
+        socket_data->sockfd = -1;
         return port_create_sys_error_tuple(ctx, FCNTL_ATOM, errno);
     }
     term address = interop_proplist_get_value_default(params, ADDRESS_ATOM, UNDEFINED_ATOM);
@@ -398,10 +403,12 @@ static term init_server_tcp_socket(Context *ctx, SocketDriverData *socket_data, 
     term ret = do_bind(ctx, address, port);
     if (ret != OK_ATOM) {
         close(sockfd);
+        socket_data->sockfd = -1;
     } else {
         ret = do_listen(socket_data, ctx, params);
         if (ret != OK_ATOM) {
             close(sockfd);
+            socket_data->sockfd = -1;
         } else {
             TRACE("socket_driver|init_server_tcp_socket: listening on port %u\n", (unsigned) term_to_int(port));
         }
@@ -467,6 +474,9 @@ term socket_driver_do_init(Context *ctx, term params)
         return port_create_error_tuple(ctx, BADARG_ATOM);
     }
     avm_int_t buffer_val = term_to_int(buffer);
+    if (buffer_val < 0) {
+        return port_create_error_tuple(ctx, BADARG_ATOM);
+    }
 #if AVM_INT_MAX > SIZE_MAX
     if (buffer_val > SIZE_MAX) {
         return port_create_error_tuple(ctx, BADARG_ATOM);
@@ -626,6 +636,9 @@ term socket_driver_do_send(Context *ctx, term data)
                 return port_create_error_tuple(ctx, BADARG_ATOM);
         }
         buf = malloc(len);
+        if (IS_NULL_PTR(buf)) {
+            return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
+        }
         switch (interop_write_iolist(data, buf)) {
             case InteropOk:
                 break;
@@ -677,6 +690,9 @@ term socket_driver_do_sendto(Context *ctx, term dest_address, term dest_port, te
                 return port_create_error_tuple(ctx, BADARG_ATOM);
         }
         buf = malloc(len);
+        if (IS_NULL_PTR(buf)) {
+            return port_create_error_tuple(ctx, OUT_OF_MEMORY_ATOM);
+        }
         switch (interop_write_iolist(data, buf)) {
             case InteropOk:
                 break;

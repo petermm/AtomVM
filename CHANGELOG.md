@@ -479,6 +479,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `code:load_binary/3` reading out of bounds when loading malformed `avmN` native code chunks
 - Fixed `jit_stream_mmap` NIFs accepting negative or overflowing sizes and offsets or operating on a consumed stream
 - Fixed `gen_tcp:recv/2,3` with a non-zero length on the legacy `inet` backend returning prematurely or failing with `eagain` on non-blocking sockets when data arrives in multiple chunks
+- Fixed `socket_driver` accepting negative `{buffer, N}` values and leaking `addrinfo` or double-closing sockets on initialization errors
 
 ## [0.7.0-beta.0] - 2026-09-28
 
