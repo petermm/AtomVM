@@ -409,6 +409,61 @@ static void test_term_funprint_error_propagation(void)
     globalcontext_destroy(glb);
 }
 
+static void test_intn_edge_cases(void)
+{
+    size_t out_len = 0;
+    char *s0 = intn_to_string(NULL, 0, IntNPositiveInteger, 10, &out_len);
+    assert(s0 != NULL && strcmp(s0, "0") == 0);
+    free(s0);
+
+    const intn_digit_t zero = 0;
+    char *s1 = intn_to_string(&zero, 1, IntNPositiveInteger, 10, &out_len);
+    assert(s1 != NULL && strcmp(s1, "0") == 0);
+    free(s1);
+
+    char *s2 = intn_to_string(&zero, 1, IntNNegativeInteger, 10, &out_len);
+    assert(s2 != NULL && strcmp(s2, "0") == 0);
+    free(s2);
+
+    const char *max256 = "115792089237316195423570985008687907853269984665640564039457584007913129639935";
+    const char *over256 = "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+    const char *over260 = "1852673427797059126777135760139006525652319754650249024631321344126610074238976";
+    intn_digit_t out[INTN_MAX_RES_LEN];
+    intn_integer_sign_t sign;
+    assert(intn_parse(max256, strlen(max256), 10, out, &sign) == 8);
+    assert(intn_parse(over256, strlen(over256), 10, out, &sign) == -1);
+    assert(intn_parse(over260, strlen(over260), 10, out, &sign) == -1);
+
+    sign = IntNNegativeInteger;
+    assert(intn_from_integer_bytes(NULL, 0, IntnUnsignedBigEndian, out, &sign) == 0);
+    assert(sign == IntNPositiveInteger);
+
+    uint8_t neg_one = 0xFF;
+    assert(intn_from_integer_bytes(&neg_one, 1, IntnUnsignedBigEndian | IntnSigned, out, NULL) == 1);
+
+    uint8_t u33_fit[33];
+    memset(u33_fit, 0xFF, sizeof(u33_fit));
+    u33_fit[0] = 0x00;
+    assert(intn_from_integer_bytes(u33_fit, sizeof(u33_fit), IntnUnsignedBigEndian, out, &sign) == 8);
+
+    uint8_t u33_over[33];
+    memset(u33_over, 0x00, sizeof(u33_over));
+    u33_over[0] = 0x01;
+    assert(intn_from_integer_bytes(u33_over, sizeof(u33_over), IntnUnsignedBigEndian, out, &sign) == -1);
+
+    uint8_t s33_fit[33];
+    memset(s33_fit, 0x00, sizeof(s33_fit));
+    s33_fit[0] = 0xFF;
+    s33_fit[1] = 0x80;
+    assert(intn_from_integer_bytes(s33_fit, sizeof(s33_fit), IntnUnsignedBigEndian | IntnSigned, out, &sign) == 8);
+    assert(sign == IntNNegativeInteger);
+
+    uint8_t s33_over[33];
+    memset(s33_over, 0x00, sizeof(s33_over));
+    s33_over[0] = 0xFF;
+    assert(intn_from_integer_bytes(s33_over, sizeof(s33_over), IntnUnsignedBigEndian | IntnSigned, out, &sign) == -1);
+}
+
 static void write_be32(uint8_t *dst, uint32_t value)
 {
     dst[0] = (uint8_t) (value >> 24);
@@ -794,6 +849,7 @@ int main(int argc, char **argv)
     test_external_size_over_int_max();
     test_reference_compare();
     test_term_funprint_error_propagation();
+    test_intn_edge_cases();
     test_module_type_chunk();
     test_intn_subu_shorter_minuend();
     test_intn_is_uint64();

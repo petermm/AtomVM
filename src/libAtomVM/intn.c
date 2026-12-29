@@ -1048,56 +1048,62 @@ char *intn_to_string(
     char *end = outbuf + (outbuf_size - 1);
     *end = '\0';
 
-    uint16_t *u;
-    size_t m;
+    uint16_t *u = (uint16_t *) tmp_buf1;
+    size_t m = len;
 
     bool negative_integer = num_sign == IntNNegativeInteger;
 
+    int m16 = 0;
+    if (len > 0) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    memcpy(tmp_buf1, num, len * sizeof(uint32_t));
+        memcpy(tmp_buf1, num, len * sizeof(uint32_t));
 #elif __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-    big_endian_digits_to_uint16(num, len, (uint16_t *) tmp_buf1);
+        big_endian_digits_to_uint16(num, len, (uint16_t *) tmp_buf1);
 #endif
-    m = len;
-    u = (uint16_t *) tmp_buf1;
+        m16 = count16(u, m * 2);
+    }
 
-    int m16 = count16(u, m * 2);
+    if (UNLIKELY(m16 == 0)) {
+        end -= 1;
+        *end = '0';
+        negative_integer = false;
+    } else {
+        uint16_t *q = (uint16_t *) tmp_buf2;
 
-    uint16_t *q = (uint16_t *) tmp_buf2;
+        do {
+            uint16_t r;
 
-    do {
-        uint16_t r;
-
-        // divide in chunks that can be converted later
-        // using a bigger divisor like 10000 reduces the calls to this function
-        // so regular division on a smaller number can be used later
-        // example: 123456789 % 10000 = 6789, 123456789 / 10000 = 12345
-        if (UNLIKELY(divmnu16(q, &r, u, &bases[base - 2], m16, 1) != 0)) {
-            abort();
-        }
-
-        size_t intlen = intptr_write_to_ascii_buf(r, base, end);
-        end -= intlen;
-
-        m16 = count16(q, m16);
-
-        // add padding: `intptr_write_to_ascii_buf(7, 10, ptr)` will write just '7',
-        // but when dealing with base 10 we need 0007
-        // in order to handle numbers such as 110007 (note: 110007  / 10000 -> 11.0007, those
-        // digits cannot be discarded)
-        if (m16) {
-            int padsize = pad[base - 2] - intlen;
-            end -= padsize;
-            for (int i = 0; i < padsize; i++) {
-                end[i] = '0';
+            // divide in chunks that can be converted later
+            // using a bigger divisor like 10000 reduces the calls to this function
+            // so regular division on a smaller number can be used later
+            // example: 123456789 % 10000 = 6789, 123456789 / 10000 = 12345
+            if (UNLIKELY(divmnu16(q, &r, u, &bases[base - 2], m16, 1) != 0)) {
+                abort();
             }
-        }
 
-        // swap q (output) and u (input) buffers
-        uint16_t *swap_tmp = u;
-        u = q;
-        q = swap_tmp;
-    } while (m16 != 0);
+            size_t intlen = intptr_write_to_ascii_buf(r, base, end);
+            end -= intlen;
+
+            m16 = count16(q, m16);
+
+            // add padding: `intptr_write_to_ascii_buf(7, 10, ptr)` will write just '7',
+            // but when dealing with base 10 we need 0007
+            // in order to handle numbers such as 110007 (note: 110007  / 10000 -> 11.0007, those
+            // digits cannot be discarded)
+            if (m16) {
+                int padsize = pad[base - 2] - intlen;
+                end -= padsize;
+                for (int i = 0; i < padsize; i++) {
+                    end[i] = '0';
+                }
+            }
+
+            // swap q (output) and u (input) buffers
+            uint16_t *swap_tmp = u;
+            u = q;
+            q = swap_tmp;
+        } while (m16 != 0);
+    }
 
     if (negative_integer) {
         end -= 1;
@@ -1182,8 +1188,8 @@ int intn_parse(
             // TODO: check overflows
             intn_mulu(out, out_len, mult, 2, new_out);
             new_out_len = MAX(2, intn_count_digits(new_out, INTN_MUL_OUT_LEN(out_len, 2)));
-            if (UNLIKELY(out_len > INTN_MAX_IN_LEN)) {
-                assert(out_len <= INTN_MAX_RES_LEN);
+            if (UNLIKELY(new_out_len > INTN_MAX_IN_LEN)) {
+                assert(new_out_len <= INTN_MAX_RES_LEN);
                 // we are above the allowed 256 bits, so it is going to be overflow
                 // if still have some room in our buffer, so we are safe
                 return -1;
@@ -1231,6 +1237,13 @@ static size_t neg_and_count_in_place(intn_digit_t out[], size_t len)
 int intn_from_integer_bytes(const uint8_t in[], size_t in_size, intn_from_integer_options_t opts,
     intn_digit_t out[], intn_integer_sign_t *out_sign)
 {
+    if (UNLIKELY(in_size == 0)) {
+        if (out_sign) {
+            *out_sign = IntNPositiveInteger;
+        }
+        return 0;
+    }
+
     size_t msb_index;
     if (opts & IntnLittleEndian) {
         msb_index = in_size - 1;
@@ -1245,7 +1258,9 @@ int intn_from_integer_bytes(const uint8_t in[], size_t in_size, intn_from_intege
             filler = 0xFF;
             sign = IntNNegativeInteger;
         }
-        *out_sign = sign;
+        if (out_sign) {
+            *out_sign = sign;
+        }
     } else if (out_sign) {
         *out_sign = IntNPositiveInteger;
     }
@@ -1259,7 +1274,7 @@ int intn_from_integer_bytes(const uint8_t in[], size_t in_size, intn_from_intege
     }
 
     if (opts & IntnLittleEndian) {
-        for (int i = in_size - 1; i >= 0; i--) {
+        for (size_t i = in_size; i-- > 0;) {
             dest_j--;
             size_t dest_block = dest_j / sizeof(intn_digit_t);
             out[dest_block] <<= 8;
@@ -1274,11 +1289,16 @@ int intn_from_integer_bytes(const uint8_t in[], size_t in_size, intn_from_intege
         }
     }
 
+    size_t digits;
     if (sign == IntNNegativeInteger) {
-        return neg_and_count_in_place(out, INTN_MAX_RES_LEN - 1);
+        digits = neg_and_count_in_place(out, INTN_MAX_RES_LEN);
     } else {
-        return intn_count_digits(out, INTN_MAX_IN_LEN);
+        digits = intn_count_digits(out, INTN_MAX_RES_LEN);
     }
+    if (UNLIKELY(digits > INTN_MAX_IN_LEN)) {
+        return -1;
+    }
+    return (int) digits;
 }
 
 int intn_to_integer_bytes(const intn_digit_t in[], size_t in_len, intn_integer_sign_t in_sign,

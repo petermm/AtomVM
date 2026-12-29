@@ -75,6 +75,19 @@ start() ->
     ok = assert_badarg(fun() -> binary_to_integer(?MODULE:id(<<"+">>), 36) end),
     ok = assert_badarg(fun() -> list_to_integer(?MODULE:id("+"), 2) end),
 
+    case erlang:system_info(machine) of
+        "ATOM" ->
+            Max256 =
+                <<"115792089237316195423570985008687907853269984665640564039457584007913129639935">>,
+            Over256 =
+                <<"115792089237316195423570985008687907853269984665640564039457584007913129639936">>,
+            true = is_integer(binary_to_integer(?MODULE:id(Max256))),
+            ok = assert_badarg(fun() -> binary_to_integer(?MODULE:id(Over256)) end),
+            ok;
+        _ ->
+            ok
+    end,
+
     0.
 
 assert_badarg(F) ->
