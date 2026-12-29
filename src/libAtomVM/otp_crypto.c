@@ -436,7 +436,7 @@ static term make_crypto_error_tag(
         + TUPLE_SIZE(3);
 
     if (UNLIKELY(memory_ensure_free(ctx, err_needed_mem) != MEMORY_GC_OK)) {
-        RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        return OUT_OF_MEMORY_ATOM;
     }
 
     term file_t = interop_bytes_to_list(file, strlen(file), &ctx->heap);
@@ -586,6 +586,7 @@ static term nif_crypto_crypto_one_time(Context *ctx, int argc, term argv[])
     temp_buf_capacity = data_size + block_size;
     temp_buf = malloc(temp_buf_capacity);
     if (IS_NULL_PTR(temp_buf)) {
+        mbedtls_cipher_free(&cipher_ctx);
         error_atom = OUT_OF_MEMORY_ATOM;
         goto raise_error;
     }
@@ -1453,7 +1454,9 @@ static term nif_crypto_sign(Context *ctx, int argc, term argv[])
     size_t data_len;
     term iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -1630,7 +1633,9 @@ static term nif_crypto_verify(Context *ctx, int argc, term argv[])
     size_t data_len;
     term iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -1737,7 +1742,9 @@ static term nif_crypto_mac(Context *ctx, int argc, term argv[])
     const void *key;
     term iodata_handle_result = handle_iodata(key_term, &key, &key_len, &maybe_allocated_key);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -1926,7 +1933,9 @@ static term nif_crypto_mac_init(Context *ctx, int argc, term argv[])
     const void *key;
     term iodata_handle_result = handle_iodata(key_term, &key, &key_len, &maybe_allocated_key);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -2058,6 +2067,9 @@ static term nif_crypto_mac_update(Context *ctx, int argc, term argv[])
     term iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
         free(maybe_allocated_data);
+        if (iodata_handle_result == OUT_OF_MEMORY_ATOM) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Bad text", ctx));
     }
 
@@ -2260,7 +2272,7 @@ static term nif_crypto_hash_update(Context *ctx, int argc, term argv[])
     const void *data;
     term iodata_handle_result = handle_iodata(data_term, &data, &data_len, &maybe_allocated_data);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = BADARG_ATOM;
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM ? OUT_OF_MEMORY_ATOM : BADARG_ATOM;
         goto cleanup;
     }
 
@@ -3036,7 +3048,9 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
     size_t intext_len;
     term iodata_result = handle_iodata(argv[3], &intext_data, &intext_len, &maybe_allocated_intext);
     if (UNLIKELY(iodata_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -3044,7 +3058,9 @@ static term nif_crypto_crypto_one_time_aead(Context *ctx, int argc, term argv[])
     size_t aad_len;
     iodata_result = handle_iodata(argv[4], &aad_data, &aad_len, &maybe_allocated_aad);
     if (UNLIKELY(iodata_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
@@ -3251,6 +3267,9 @@ static term nif_crypto_pbkdf2_hmac(Context *ctx, int argc, term argv[])
     term iodata_handle_result
         = handle_iodata(password_term, &password, &password_len, &maybe_allocated_password);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
+        if (iodata_handle_result == OUT_OF_MEMORY_ATOM) {
+            RAISE_ERROR(OUT_OF_MEMORY_ATOM);
+        }
         RAISE_ERROR(make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx));
     }
 
@@ -3260,7 +3279,9 @@ static term nif_crypto_pbkdf2_hmac(Context *ctx, int argc, term argv[])
     const void *salt;
     iodata_handle_result = handle_iodata(salt_term, &salt, &salt_len, &maybe_allocated_salt);
     if (UNLIKELY(iodata_handle_result != OK_ATOM)) {
-        result = make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
+        result = iodata_handle_result == OUT_OF_MEMORY_ATOM
+            ? OUT_OF_MEMORY_ATOM
+            : make_crypto_error(__FILE__, __LINE__, "Expected a binary or a list", ctx);
         goto cleanup;
     }
 
