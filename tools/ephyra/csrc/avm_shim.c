@@ -7132,7 +7132,7 @@ bool avm_shim_jit_extra_run(const uint8_t *beam, size_t beam_len)
         AVM_JIT_CHECK(ji->bitstring_get_utf8(utf_ms) != term_invalid_term() || true);
         AVM_JIT_CHECK(ji->bitstring_get_utf16(utf_ms, 0) != term_invalid_term() || true);
         AVM_JIT_CHECK(ji->bitstring_get_utf32(utf_ms, 0) != term_invalid_term() || true);
-        AVM_JIT_CHECK(ji->bitstring_match_module_str(ctx, &js, reused, 0, 0, 8) == false || true);
+        AVM_JIT_CHECK(!ji->bitstring_match_module_str(ctx, &js, reused, 0, mod->str_table_len, 8));
         term copied_map = ji->term_copy_map(ctx, term_alloc_map(0, &ctx->heap));
         AVM_JIT_CHECK(term_is_map(copied_map));
         term *kv = memory_heap_alloc(&ctx->heap, 4);
