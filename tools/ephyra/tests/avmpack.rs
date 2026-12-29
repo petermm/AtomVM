@@ -7,8 +7,8 @@
 //! must be handled without reading out of bounds.
 
 use atomvm_ephyra::{
-    avmpack_cases, encode_avmpack, ffi, AvmPackCase, AvmPackSection, AVMPACK_END_MARKER_SIZE,
-    AVMPACK_HEADER_SIZE,
+    avmpack_cases, avmpack_corrupt_cases, encode_avmpack, ffi, AvmPackCase, AvmPackCorruptCase,
+    AvmPackSection, AVMPACK_END_MARKER_SIZE, AVMPACK_HEADER_SIZE,
 };
 
 fn is_valid(pack: &[u8]) -> bool {
@@ -262,9 +262,47 @@ fn avmpack_matches_model(case: AvmPackCase) {
             expected_name,
             "prefix={prefix} case={case:?}"
         );
+        let mut expected_flag = None;
+        for (section, &(_, data_offset)) in &complete {
+            if section.flags & case.flag_mask == case.flag_value {
+                expected_flag = Some((
+                    data_offset as u32,
+                    section.data.len() as u32,
+                    section.name.clone(),
+                ));
+                break;
+            }
+        }
+        if expected_flag.is_none()
+            && case.include_end
+            && prefix >= end_offset + AVMPACK_END_MARKER_SIZE
+            && 0 & case.flag_mask == case.flag_value
+        {
+            expected_flag = Some((
+                (end_offset + AVMPACK_END_MARKER_SIZE) as u32,
+                0,
+                case.end_name.clone(),
+            ));
+        }
         assert_eq!(
-            fold(truncated, case.sections.len() + 2).len(),
-            complete.len(),
+            find_by_flag(truncated, case.flag_mask, case.flag_value),
+            expected_flag,
+            "prefix={prefix} case={case:?}"
+        );
+        let expected_folded: Vec<FoldedSection> = complete
+            .iter()
+            .map(|(section, &(section_offset, data_offset))| FoldedSection {
+                section_offset: section_offset as u32,
+                section_size: section_size(section) as u32,
+                flags: section.flags,
+                data_offset: data_offset as u32,
+                data_size: section.data.len() as u32,
+                name: section.name.clone(),
+            })
+            .collect();
+        assert_eq!(
+            fold(truncated, case.sections.len() + 2),
+            expected_folded,
             "prefix={prefix} case={case:?}"
         );
     }
@@ -436,4 +474,191 @@ fn avmpack_end_marker_name_is_case_insensitive() {
     let pack = encode_avmpack(&case);
     assert!(!is_complete(&pack));
     assert_eq!(compute_size(&pack), None);
+}
+
+const AVMPACK_MAGIC: [u8; 24] = [
+    0x23, 0x21, 0x2f, 0x75, 0x73, 0x72, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x65, 0x6e, 0x76, 0x20,
+    0x41, 0x74, 0x6f, 0x6d, 0x56, 0x4d, 0x0a, 0x00, 0x00,
+];
+
+enum ModelSection {
+    Invalid,
+    End {
+        data_offset: u32,
+        name: Vec<u8>,
+    },
+    Regular {
+        section_offset: u32,
+        section_size: u32,
+        flags: u32,
+        data_offset: u32,
+        data_size: u32,
+        name: Vec<u8>,
+    },
+}
+
+fn model_is_valid(pack: &[u8]) -> bool {
+    pack.len() >= 24 && pack[..24] == AVMPACK_MAGIC
+}
+
+fn model_is_end_name(name: &[u8]) -> bool {
+    name.len() >= 4
+        && (name[0] == b'e' || name[0] == b'E')
+        && (name[1] == b'n' || name[1] == b'N')
+        && (name[2] == b'd' || name[2] == b'D')
+        && name[3] == 0
+}
+
+fn model_read_section(pack: &[u8], offset: u32) -> ModelSection {
+    let pack_len = pack.len() as u32;
+    if offset > pack_len || pack_len - offset < 16 {
+        return ModelSection::Invalid;
+    }
+    let off = offset as usize;
+    let section_size = u32::from_be_bytes(pack[off..off + 4].try_into().unwrap());
+    let flags = u32::from_be_bytes(pack[off + 4..off + 8].try_into().unwrap());
+    let name_slice = &pack[off + 12..];
+    if section_size == 0 {
+        if flags == 0 && model_is_end_name(name_slice) {
+            return ModelSection::End {
+                data_offset: offset + 16,
+                name: name_slice[..3].to_vec(),
+            };
+        }
+        return ModelSection::Invalid;
+    }
+    if section_size < 16 || (section_size & 3) != 0 || section_size > pack_len - offset {
+        return ModelSection::Invalid;
+    }
+    let name_region = &pack[off + 12..off + section_size as usize];
+    let Some(nul_idx) = name_region.iter().position(|&b| b == 0) else {
+        return ModelSection::Invalid;
+    };
+    let padded_name_len = pad4(nul_idx + 1) as u32;
+    ModelSection::Regular {
+        section_offset: offset,
+        section_size,
+        flags,
+        data_offset: offset + 12 + padded_name_len,
+        data_size: section_size - 12 - padded_name_len,
+        name: name_region[..nul_idx].to_vec(),
+    }
+}
+
+fn model_is_complete(pack: &[u8]) -> bool {
+    if !model_is_valid(pack) || pack.len() < 40 || (pack.len() & 3) != 0 {
+        return false;
+    }
+    matches!(
+        model_read_section(pack, pack.len() as u32 - 16),
+        ModelSection::End { .. }
+    )
+}
+
+fn model_compute_size(pack: &[u8]) -> Option<u32> {
+    if !model_is_valid(pack) {
+        return None;
+    }
+    let mut offset = 24u32;
+    loop {
+        match model_read_section(pack, offset) {
+            ModelSection::Regular { section_size, .. } => offset += section_size,
+            ModelSection::End { .. } => return Some(offset + 16),
+            ModelSection::Invalid => return None,
+        }
+    }
+}
+
+fn model_find_by_flag(pack: &[u8], mask: u32, value: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let mut offset = 24u32;
+    loop {
+        match model_read_section(pack, offset) {
+            ModelSection::Regular {
+                section_size,
+                flags,
+                data_offset,
+                data_size,
+                name,
+                ..
+            } => {
+                if flags & mask == value {
+                    return Some((data_offset, data_size, name));
+                }
+                offset += section_size;
+            }
+            ModelSection::End { data_offset, name } => {
+                if 0 & mask == value {
+                    return Some((data_offset, 0, name));
+                }
+                return None;
+            }
+            ModelSection::Invalid => return None,
+        }
+    }
+}
+
+fn model_find_by_name(pack: &[u8], query: &[u8]) -> Option<(u32, u32)> {
+    let mut offset = 24u32;
+    loop {
+        match model_read_section(pack, offset) {
+            ModelSection::Regular {
+                section_size,
+                data_offset,
+                data_size,
+                name,
+                ..
+            } => {
+                if name == query {
+                    return Some((data_offset, data_size));
+                }
+                offset += section_size;
+            }
+            ModelSection::End { .. } | ModelSection::Invalid => return None,
+        }
+    }
+}
+
+fn model_fold(pack: &[u8]) -> Vec<FoldedSection> {
+    let mut out = Vec::new();
+    let mut offset = 24u32;
+    while let ModelSection::Regular {
+        section_offset,
+        section_size,
+        flags,
+        data_offset,
+        data_size,
+        name,
+    } = model_read_section(pack, offset)
+    {
+        out.push(FoldedSection {
+            section_offset,
+            section_size,
+            flags,
+            data_offset,
+            data_size,
+            name,
+        });
+        offset += section_size;
+    }
+    out
+}
+
+#[ephyra::test(gen = avmpack_corrupt_cases())]
+fn avmpack_corrupt_matches_model(case: AvmPackCorruptCase) {
+    let pack = &case.bytes;
+    assert_eq!(is_valid(pack), model_is_valid(pack), "case={case:?}");
+    assert_eq!(is_complete(pack), model_is_complete(pack), "case={case:?}");
+    assert_eq!(compute_size(pack), model_compute_size(pack), "case={case:?}");
+    assert_eq!(
+        find_by_flag(pack, case.flag_mask, case.flag_value),
+        model_find_by_flag(pack, case.flag_mask, case.flag_value),
+        "case={case:?}"
+    );
+    assert_eq!(
+        find_by_name(pack, &case.name_query),
+        model_find_by_name(pack, &case.name_query),
+        "case={case:?}"
+    );
+    let capacity = (pack.len() / 16) + 2;
+    assert_eq!(fold(pack, capacity), model_fold(pack), "case={case:?}");
 }

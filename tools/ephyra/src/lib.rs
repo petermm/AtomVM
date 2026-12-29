@@ -25896,3 +25896,180 @@ pub fn iff_malformed_cases() -> impl Gen<Value = IffRawCase> {
     })
     .with_shrink(shrink_iff_malformed)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvmPackCorruptCase {
+    pub bytes: Vec<u8>,
+    pub flag_mask: u32,
+    pub flag_value: u32,
+    pub name_query: Vec<u8>,
+}
+
+#[ephyra::generator]
+pub fn avmpack_corrupt_case_support(case: &AvmPackCorruptCase) -> bool {
+    case.bytes.len() <= 2048
+        && case.name_query.len() <= 256
+        && !case.name_query.contains(&0)
+}
+
+pub fn avmpack_corrupt_case_metrics(
+    case: &AvmPackCorruptCase,
+    _size: usize,
+) -> Vec<(&'static str, f64)> {
+    vec![("len", case.bytes.len() as f64)]
+}
+
+#[ephyra::shrinker]
+fn shrink_avmpack_corrupt(case: &AvmPackCorruptCase) -> Vec<AvmPackCorruptCase> {
+    let mut out = Vec::new();
+    if !case.bytes.is_empty() {
+        out.push(AvmPackCorruptCase {
+            bytes: Vec::new(),
+            flag_mask: case.flag_mask,
+            flag_value: case.flag_value,
+            name_query: case.name_query.clone(),
+        });
+    }
+    out
+}
+
+const AVMPACK_MAGIC: [u8; 24] = [
+    0x23, 0x21, 0x2f, 0x75, 0x73, 0x72, 0x2f, 0x62, 0x69, 0x6e, 0x2f, 0x65, 0x6e, 0x76, 0x20,
+    0x41, 0x74, 0x6f, 0x6d, 0x56, 0x4d, 0x0a, 0x00, 0x00,
+];
+
+#[ephyra::generator(avmpack_corrupt_case_support, metrics = avmpack_corrupt_case_metrics)]
+pub fn avmpack_corrupt_cases() -> impl Gen<Value = AvmPackCorruptCase> {
+    (|g: &mut Source| {
+        let make_base = |g: &mut Source| -> (Vec<u8>, Vec<u8>) {
+            let dup = g.bool_with(0.4);
+            let s1_name = b"a.beam".to_vec();
+            let s2_name = if dup {
+                b"a.beam".to_vec()
+            } else {
+                b"b.beam".to_vec()
+            };
+            let s1_data = if g.bool_with(0.4) {
+                Vec::new()
+            } else {
+                vec![1, 2, 3, 4]
+            };
+            let s2_data = if g.bool_with(0.4) {
+                Vec::new()
+            } else {
+                vec![5, 6, 7, 8]
+            };
+            let pack = encode_avmpack(&AvmPackCase {
+                sections: vec![
+                    AvmPackSection {
+                        name: s1_name.clone(),
+                        flags: g.int(0u32..=3),
+                        data: s1_data,
+                    },
+                    AvmPackSection {
+                        name: s2_name,
+                        flags: g.int(0u32..=3),
+                        data: s2_data,
+                    },
+                ],
+                end_name: g.pick(&[&b"end"[..], &b"END"[..], &b"EnD"[..]]).to_vec(),
+                include_end: g.bool_with(0.8),
+                trailing_len: if g.bool_with(0.2) {
+                    g.int(1usize..=8)
+                } else {
+                    0
+                },
+                flag_mask: 0,
+                flag_value: 0,
+                name_query: Vec::new(),
+            });
+            (pack, s1_name)
+        };
+
+        let mut query = b"a.beam".to_vec();
+        let bytes = match g.index(8) {
+            0 => {
+                // Valid pack with 0-byte payloads / duplicate names
+                let (p, n) = make_base(g);
+                query = n;
+                p
+            }
+            1 => {
+                // Misaligned section_size
+                let (mut p, _) = make_base(g);
+                let orig = u32::from_be_bytes(p[24..28].try_into().unwrap());
+                let mis = orig | g.int(1u32..=3);
+                p[24..28].copy_from_slice(&mis.to_be_bytes());
+                p
+            }
+            2 => {
+                // section_size < 16 or 0 with nonzero flags / bad name
+                let (mut p, _) = make_base(g);
+                let bad = match g.index(3) {
+                    0 => g.int(1u32..=15),
+                    1 => {
+                        p[28..32].copy_from_slice(&1u32.to_be_bytes());
+                        0
+                    }
+                    _ => {
+                        p[36..40].copy_from_slice(b"nope");
+                        0
+                    }
+                };
+                p[24..28].copy_from_slice(&bad.to_be_bytes());
+                p
+            }
+            3 => {
+                // Overflowing section_size
+                let (mut p, _) = make_base(g);
+                let bad = *g.pick(&[
+                    (p.len() as u32).saturating_add(4),
+                    0xFFFF_FFFC,
+                    0xFFFF_FFFF,
+                    0x8000_0000,
+                ]);
+                p[24..28].copy_from_slice(&bad.to_be_bytes());
+                p
+            }
+            4 => {
+                // Missing NUL terminator in section name region
+                let (mut p, _) = make_base(g);
+                let sec_size = u32::from_be_bytes(p[24..28].try_into().unwrap()) as usize;
+                for byte in &mut p[36..24 + sec_size] {
+                    if *byte == 0 {
+                        *byte = b'x';
+                    }
+                }
+                p
+            }
+            5 => {
+                // Truncated pack
+                let (mut p, _) = make_base(g);
+                let cut = g.int(0usize..p.len());
+                p.truncate(cut);
+                p
+            }
+            6 => {
+                // Valid magic + arbitrary bytes
+                let len = g.int(0usize..=96);
+                let mut b = AVMPACK_MAGIC.to_vec();
+                b.extend_from_slice(&draw_bytes(g, len));
+                b
+            }
+            _ => {
+                // Pure arbitrary bytes
+                let len = g.int(0usize..=96);
+                draw_bytes(g, len)
+            }
+        };
+        let flag_mask = *g.pick(&[0u32, 1, 2, 3, 0xFF]);
+        let flag_value = g.int(0u32..=3);
+        AvmPackCorruptCase {
+            bytes,
+            flag_mask,
+            flag_value,
+            name_query: query,
+        }
+    })
+    .with_shrink(shrink_avmpack_corrupt)
+}
