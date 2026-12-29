@@ -36,8 +36,8 @@ fn utf8_decode_matches_std(case: Utf8Case) {
     let expected_valid = std::str::from_utf8(&case.bytes).is_ok();
     assert_eq!(actual_valid, expected_valid);
 
-    let mut codepoint = 0u32;
-    let mut out_size = 0usize;
+    let mut codepoint = 0xDEAD_BEEFu32;
+    let mut out_size = usize::MAX;
     let raw = unsafe {
         ffi::avm_shim_unicode_utf8_decode(
             case.bytes.as_ptr(),
@@ -52,6 +52,26 @@ fn utf8_decode_matches_std(case: Utf8Case) {
     assert_eq!(actual_result, expected_result);
     if expected_result == Utf8DecodeResult::Success {
         assert_eq!((codepoint, out_size), (expected_codepoint, expected_size));
+    } else {
+        assert_eq!(codepoint, 0xDEAD_BEEFu32);
+        assert_eq!(out_size, usize::MAX);
+    }
+
+    // out_size is documented as nullable (unicode.h:59).
+    let mut null_cp = 0xDEAD_BEEFu32;
+    let raw_null = unsafe {
+        ffi::avm_shim_unicode_utf8_decode(
+            case.bytes.as_ptr(),
+            case.bytes.len(),
+            &mut null_cp,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(Utf8DecodeResult::from_raw(raw_null), expected_result);
+    if expected_result == Utf8DecodeResult::Success {
+        assert_eq!(null_cp, expected_codepoint);
+    } else {
+        assert_eq!(null_cp, 0xDEAD_BEEFu32);
     }
 }
 
