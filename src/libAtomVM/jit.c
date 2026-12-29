@@ -2446,8 +2446,6 @@ void __attribute__((noinline)) __jit_debug_register_code(void)
 
 void jit_debug_register_code(Module *mod, const void *native_code, size_t native_size, ModuleNativeEntryPoint entry_point)
 {
-    UNUSED(mod);
-
     if (!native_code || native_size < 8) {
         return;
     }
@@ -2457,13 +2455,13 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
     const uint8_t *data = (const uint8_t *) native_code;
     uint32_t info_size = READ_32_UNALIGNED(data);
 
-    if (info_size + 4 > native_size) {
+    if ((size_t) info_size > native_size - 4) {
         return;
     }
 
     // The ELF is embedded right after the info header
-    const uint8_t *elf_start = data + 4 + info_size;
-    size_t remaining = native_size - (4 + info_size);
+    const uint8_t *elf_start = data + 4 + (size_t) info_size;
+    size_t remaining = native_size - 4 - (size_t) info_size;
 
     if (remaining < sizeof(Elf_Ehdr)) {
         return;
@@ -2478,10 +2476,17 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
     // (elf_start may not be properly aligned for struct access on Xtensa)
     Elf_Ehdr ehdr_copy;
     memcpy(&ehdr_copy, elf_start, sizeof(Elf_Ehdr));
-    size_t elf_size = ehdr_copy.e_shoff + (size_t) ehdr_copy.e_shnum * ehdr_copy.e_shentsize;
-    if (elf_size > remaining) {
+    if (ehdr_copy.e_shoff > remaining) {
         return;
     }
+    if (ehdr_copy.e_shnum > 0 && ehdr_copy.e_shentsize < sizeof(Elf_Shdr)) {
+        return;
+    }
+    size_t sh_table_size = (size_t) ehdr_copy.e_shnum * (size_t) ehdr_copy.e_shentsize;
+    if (sh_table_size > remaining - ehdr_copy.e_shoff) {
+        return;
+    }
+    size_t elf_size = (size_t) ehdr_copy.e_shoff + sh_table_size;
 
     // Relocation data follows the ELF: [count:32/little][offset0:32/little]...
     // These are byte offsets within the ELF of DWARF address fields that need
@@ -2494,7 +2499,7 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
 
     if (reloc_remaining >= 4) {
         memcpy(&reloc_count, reloc_data, 4);
-        if (reloc_remaining >= 4 + (size_t) reloc_count * 4) {
+        if (reloc_count <= (reloc_remaining - 4) / 4) {
             reloc_offsets = (const uint32_t *) (reloc_data + 4);
         } else {
             reloc_count = 0;
@@ -2529,7 +2534,7 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
     for (uint32_t i = 0; i < reloc_count; i++) {
         uint32_t offset;
         memcpy(&offset, &reloc_offsets[i], 4);
-        if (offset + TERM_BYTES <= elf_size) {
+        if (elf_size >= TERM_BYTES && (size_t) offset <= elf_size - TERM_BYTES) {
 #if TERM_BYTES == 8
             uint64_t val;
             memcpy(&val, patched_elf + offset, 8);
@@ -2551,6 +2556,10 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
         return;
     }
 
+    if (mod && mod->jit_debug_entry) {
+        jit_debug_unregister_code(NULL, mod);
+    }
+
     entry->next_entry = NULL;
     entry->prev_entry = NULL;
     entry->symfile_addr = (const char *) patched_elf;
@@ -2561,6 +2570,9 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
         entry->next_entry = __jit_debug_descriptor.first_entry;
     }
     __jit_debug_descriptor.first_entry = entry;
+    if (mod) {
+        mod->jit_debug_entry = entry;
+    }
 
     __jit_debug_descriptor.action_flag = JIT_REGISTER_FN;
     __jit_debug_descriptor.relevant_entry = entry;
@@ -2570,11 +2582,30 @@ void jit_debug_register_code(Module *mod, const void *native_code, size_t native
 void jit_debug_unregister_code(Context *ctx, Module *mod)
 {
     UNUSED(ctx);
-    UNUSED(mod);
 
-    // TODO: Implement unregistration
-    // Need to store the jit_code_entry pointer in the module structure
-    // and retrieve it here to properly unregister
+    if (!mod || !mod->jit_debug_entry) {
+        return;
+    }
+
+    struct jit_code_entry *entry = mod->jit_debug_entry;
+    if (entry->prev_entry) {
+        entry->prev_entry->next_entry = entry->next_entry;
+    } else if (__jit_debug_descriptor.first_entry == entry) {
+        __jit_debug_descriptor.first_entry = entry->next_entry;
+    }
+    if (entry->next_entry) {
+        entry->next_entry->prev_entry = entry->prev_entry;
+    }
+
+    __jit_debug_descriptor.action_flag = JIT_UNREGISTER_FN;
+    __jit_debug_descriptor.relevant_entry = entry;
+    __jit_debug_register_code();
+    __jit_debug_descriptor.relevant_entry = NULL;
+    __jit_debug_descriptor.action_flag = JIT_NOACTION;
+
+    free((void *) entry->symfile_addr);
+    free(entry);
+    mod->jit_debug_entry = NULL;
 }
 
 #endif // AVM_NO_JIT_DWARF

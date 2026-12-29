@@ -92,6 +92,9 @@ typedef struct
 } __attribute__((packed)) NativeCodeChunk;
 
 struct ExportedFunction;
+#if !defined(AVM_NO_JIT) && !defined(AVM_NO_JIT_DWARF)
+struct jit_code_entry;
+#endif
 
 struct LiteralEntry
 {
@@ -140,6 +143,9 @@ struct Module
     size_t binary_size;
 #ifndef AVM_NO_JIT
     ModuleNativeEntryPoint native_code;
+#ifndef AVM_NO_JIT_DWARF
+    struct jit_code_entry *jit_debug_entry;
+#endif
 #endif
 
     unsigned int *line_refs_offsets;
