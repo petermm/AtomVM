@@ -307,6 +307,32 @@ fn assert_loopback_peername_map(outcome: &Outcome, expected_port: u16) {
     assert_eq!(get("port"), &int(i64::from(expected_port)));
 }
 
+fn baud_rate(speed: libc::speed_t) -> i64 {
+    // Linux encodes speeds as B* constants rather than bits per second.
+    match speed {
+        libc::B0 => 0,
+        libc::B50 => 50,
+        libc::B75 => 75,
+        libc::B110 => 110,
+        libc::B134 => 134,
+        libc::B150 => 150,
+        libc::B200 => 200,
+        libc::B300 => 300,
+        libc::B600 => 600,
+        libc::B1200 => 1200,
+        libc::B1800 => 1800,
+        libc::B2400 => 2400,
+        libc::B4800 => 4800,
+        libc::B9600 => 9600,
+        libc::B19200 => 19200,
+        libc::B38400 => 38400,
+        libc::B57600 => 57600,
+        libc::B115200 => 115200,
+        libc::B230400 => 230400,
+        _ => panic!("unexpected terminal speed {speed}"),
+    }
+}
+
 fn assert_term_matches_termios(term: &CompareTerm, tio: &libc::termios) {
     let CompareTerm::Map(entries) = term else {
         panic!("expected tcgetattr attribute map, got {term:?}");
@@ -340,8 +366,8 @@ fn assert_term_matches_termios(term: &CompareTerm, tio: &libc::termios) {
     assert_eq!(get_int("iflag"), tio.c_iflag as i64);
     assert_eq!(get_int("lflag"), tio.c_lflag as i64);
     assert_eq!(get_int("oflag"), tio.c_oflag as i64);
-    assert_eq!(get_int("ispeed"), unsafe { libc::cfgetispeed(tio) } as i64);
-    assert_eq!(get_int("ospeed"), unsafe { libc::cfgetospeed(tio) } as i64);
+    assert_eq!(get_int("ispeed"), baud_rate(unsafe { libc::cfgetispeed(tio) }));
+    assert_eq!(get_int("ospeed"), baud_rate(unsafe { libc::cfgetospeed(tio) }));
 }
 
 fn open_call(pty: &Pty) -> RawCall {
@@ -353,6 +379,24 @@ fn open_call(pty: &Pty) -> RawCall {
             Arg::Desc(list(vec![atom("o_rdwr"), atom("o_noctty")])),
         ],
     )
+}
+
+fn expect_missing_program(outcome: &Outcome) {
+    // posix_spawn reports ENOENT directly. With fork, execve fails in the child.
+    #[cfg(target_os = "linux")]
+    if let Outcome::Value(CompareTerm::Tuple(items)) = outcome {
+        if let [ok, CompareTerm::Int(pid), resource] = items.as_slice() {
+            assert_eq!(ok, &atom("ok"));
+            assert_eq!(resource, &atom("resource"));
+            assert!(*pid > 0);
+            let mut status = 0;
+            assert_eq!(unsafe { libc::waitpid(*pid as _, &mut status, 0) } as i64, *pid);
+            assert!(libc::WIFEXITED(status));
+            assert_eq!(libc::WEXITSTATUS(status), 1);
+            return;
+        }
+    }
+    assert_eq!(*outcome, Outcome::Value(error(atom("enoent"))));
 }
 
 #[test]
@@ -563,8 +607,7 @@ fn posix_subprocess_kill_clock_and_getcwd() {
     for outcome in &outcomes[0..6] {
         expect_raise(outcome, "badarg");
     }
-    let reason = expect_error(&outcomes[6]);
-    assert_eq!(reason, atom("enoent"), "{reason:?}");
+    expect_missing_program(&outcomes[6]);
     match &outcomes[7] {
         Outcome::Value(CompareTerm::Tuple(items)) => {
             assert_eq!(items.len(), 3);
@@ -810,7 +853,11 @@ fn posix_tcsetattr_options() {
             &mut expects,
             "tcsanow",
             map(vec![("data_bits", int(bits))]),
-            Expect::Ok,
+            if cfg!(target_os = "linux") && matches!(bits, 6 | 7) {
+                Expect::ErrAtom("einval")
+            } else {
+                Expect::Ok
+            },
         );
     }
     add_tcs(&mut calls, &mut expects, "tcsanow", map(vec![("data_bits", int(9))]), Expect::Badarg);
@@ -830,7 +877,11 @@ fn posix_tcsetattr_options() {
             &mut expects,
             "tcsanow",
             map(vec![("parity", atom(parity))]),
-            Expect::Ok,
+            if cfg!(target_os = "linux") && parity == "even" {
+                Expect::ErrAtom("einval")
+            } else {
+                Expect::Ok
+            },
         );
     }
     add_tcs(
@@ -1003,8 +1054,8 @@ fn posix_file_validation_directory_and_select_errors() {
     let mut expects = Vec::new();
     // Open flags not exercised by the generated tests.
     for (flag, exp) in [
-        ("o_exec", Expect::ErrAtom("eacces")),
-        ("o_search", Expect::ErrAtom("enotdir")),
+        ("o_exec", if cfg!(target_os = "linux") { Expect::Badarg } else { Expect::ErrAtom("eacces") }),
+        ("o_search", if cfg!(target_os = "linux") { Expect::Badarg } else { Expect::ErrAtom("enotdir") }),
         ("o_dsync", Expect::OkResource),
     ] {
         add(
@@ -1365,6 +1416,11 @@ fn socket_open(slot: u8, limit: bool) -> RawCall {
 #[test]
 fn socket_open_validation_and_limit_paths() {
     let (_outcomes, _left, _leaked) = run(&[]);
+    let protocol_error = if cfg!(target_os = "linux") {
+        int(libc::EPROTONOSUPPORT as i64)
+    } else {
+        atom("eprototype")
+    };
     let calls = vec![
         RawCall::new(
             "socket:open/3",
@@ -1434,8 +1490,8 @@ fn socket_open_validation_and_limit_paths() {
         Expect::Ok,
         Expect::OkSocket,
         Expect::Ok,
-        Expect::Value(error(atom("eprototype"))),
-        Expect::Value(error(atom("eprototype"))),
+        Expect::Value(error(protocol_error.clone())),
+        Expect::Value(error(protocol_error)),
         Expect::RaiseOutOfMemory,
         Expect::ErrAtom("closed"),
     ];
@@ -1569,8 +1625,13 @@ fn socket_options_select_and_closed_paths() {
     assert_eq!(outcomes[2], Outcome::Value(error(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), tuple(vec![atom("socket"), atom("foo")])])]))));
     assert_eq!(outcomes[3], Outcome::Value(error(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), tuple(vec![atom("otp"), atom("type")])])]))));
     assert_eq!(outcomes[4], Outcome::Value(error(tuple(vec![atom("invalid"), tuple(vec![atom("socket_option"), tuple(vec![atom("ip"), atom("add_membership")]), atom("bad")])]))));
-    assert_eq!(outcomes[5], Outcome::Value(error(atom("eopnotsupp"))));
-    assert_eq!(outcomes[6], Outcome::Value(error(atom("eopnotsupp"))));
+    let membership_error = if cfg!(target_os = "linux") {
+        int(libc::EPROTO as i64)
+    } else {
+        atom("eopnotsupp")
+    };
+    assert_eq!(outcomes[5], Outcome::Value(error(membership_error.clone())));
+    assert_eq!(outcomes[6], Outcome::Value(error(membership_error)));
     assert_eq!(outcomes[7], Outcome::Value(error(atom("enotconn"))));
     for index in 8..18 {
         assert_eq!(outcomes[index], Outcome::Value(atom("ok")), "call {index}");
@@ -1999,7 +2060,7 @@ fn socket_address_send_and_connect_error_paths() {
         &outcomes,
         &[
             Expect::OkSocket,
-            Expect::Value(error(atom("eaddrnotavail"))),
+            if cfg!(target_os = "linux") { Expect::Ok } else { Expect::ErrAtom("eaddrnotavail") },
             Expect::Value(error(atom("edestaddrreq"))),
             Expect::Ok,
         ],
@@ -2018,8 +2079,13 @@ fn socket_address_send_and_connect_error_paths() {
     assert!(!left);
     assert_eq!(leaked, 0);
     assert_eq!(outcomes[0], Outcome::Value(ok_socket()));
-    assert_eq!(outcomes[1], Outcome::Value(error(atom("eaddrnotavail"))));
-    assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+    if cfg!(target_os = "linux") {
+        assert_eq!(outcomes[1], Outcome::Value(atom("undefined")));
+        assert_eq!(outcomes[2], Outcome::Value(error(atom("econnrefused"))));
+    } else {
+        assert_eq!(outcomes[1], Outcome::Value(error(atom("eaddrnotavail"))));
+        assert_eq!(outcomes[2], Outcome::Value(atom("ok")));
+    }
     assert_eq!(outcomes[3], Outcome::Value(atom("ok")));
 }
 
@@ -2992,6 +3058,11 @@ fn net_getaddrinfo_and_socket_extra_paths() {
         other => panic!("unexpected getaddrinfo 127.0.0.1:80: {other:?}"),
     }
     match &outcomes[1] {
+        // glibc returns EAI_SERVICE, so otp_net retries without a service.
+        #[cfg(target_os = "linux")]
+        Outcome::Value(CompareTerm::Tuple(items)) if items.len() == 2 && items[0] == atom("ok") => {
+            assert!(matches!(&items[1], CompareTerm::List(entries, tail) if !entries.is_empty() && **tail == CompareTerm::Nil));
+        }
         Outcome::Value(CompareTerm::Tuple(items))
             if items.len() == 2 && items[0] == atom("error") && items[1] == atom("eainoname") => {}
         other => panic!("unexpected getaddrinfo nosuchservice: {other:?}"),
@@ -3710,10 +3781,12 @@ fn select_process_reference_and_closed_socket_select_oom_paths() {
 
 #[test]
 fn ssl_setup_error_fake_bio_and_handshake_want_write() {
-    // Setup with a config that has no RNG fails with badarg.
+    // Mbed TLS 2 accepts the empty config, while newer versions reject it.
+    // A second setup must fail in either case.
     let (outcomes, left, leaked) = run(&[
         RawCall::new("ssl:nif_init/0", 0, vec![]),
         RawCall::new("ssl:nif_config_init/0", 1, vec![]),
+        RawCall::new("ssl:nif_setup/2", 0, vec![Arg::Slot(0), Arg::Slot(1)]),
         RawCall::new("ssl:nif_setup/2", 0, vec![Arg::Slot(0), Arg::Slot(1)]),
         RawCall::new(
             "ssl:nif_set_bio/2",
@@ -3725,8 +3798,11 @@ fn ssl_setup_error_fake_bio_and_handshake_want_write() {
     assert_eq!(leaked, 0);
     assert_eq!(outcomes[0], Outcome::Value(atom("resource")));
     assert_eq!(outcomes[1], Outcome::Value(atom("resource")));
-    expect_raise(&outcomes[2], "badarg");
+    if outcomes[2] != Outcome::Value(atom("ok")) {
+        expect_raise(&outcomes[2], "badarg");
+    }
     expect_raise(&outcomes[3], "badarg");
+    expect_raise(&outcomes[4], "badarg");
 
     // A handshake write on a socket whose send buffer is full returns
     // `want_write` from the send callback.
@@ -4281,10 +4357,16 @@ fn posix_tty_matches_libc(case: PosixTtyCase) {
     assert!(!left);
     assert_eq!(leaked, 0);
     assert_eq!(outcomes[0], Outcome::Value(ok_resource()));
-    if should_ok {
-        assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
-    } else {
+    // Linux PTYs can reject unsupported character sizes or parity with EINVAL
+    // when no other terminal setting changes.
+    let pty_restriction = cfg!(target_os = "linux")
+        && (matches!(case.data_bits, Some(5..=7)) || matches!(case.parity, Some("even" | "odd")));
+    if !should_ok {
         assert_eq!(outcomes[1], Outcome::Raise(atom("badarg")));
+    } else if pty_restriction && outcomes[1] != Outcome::Value(atom("ok")) {
+        assert_eq!(outcomes[1], Outcome::Value(error(atom("einval"))));
+    } else {
+        assert_eq!(outcomes[1], Outcome::Value(atom("ok")));
     }
     let mut libc_tio: libc::termios = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(pty.slave, &mut libc_tio) }, 0);
@@ -4368,7 +4450,7 @@ fn posix_extra_ops_match_model(case: PosixExtraOpCase) {
             )]);
             assert!(!left);
             assert_eq!(leaked, 0);
-            assert_eq!(outcomes[0], Outcome::Value(error(atom("enoent"))));
+            expect_missing_program(&outcomes[0]);
         }
         PosixExtraOpCase::OpenMissing { fail_at } => {
             let (outcomes, left, leaked) = run(&[RawCall::new(
