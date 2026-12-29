@@ -1532,6 +1532,16 @@ test_function_of_missing_module() ->
             _ ->
                 expect_badarg(fun() -> spawn_opt(Fun, []) end)
         end,
+    % Unresolved NEW_FUN_EXT with free variables must preserve its arity on re-encode
+    Rest2 =
+        <<2, 0:128, 0:32, 1:32, 119, 24, "test_binary_to_term_none", 97, 7, 97, 9, 88, 119, 13,
+            "nonode@nohost", 0:96, 97, 42>>,
+    Bin2 = <<131, 112, (byte_size(Rest2) + 4):32, Rest2/binary>>,
+    Fun2 = binary_to_term(?MODULE:id(Bin2)),
+    true = is_function(Fun2),
+    true = ?MODULE:apply(fun erlang:is_function/2, [Fun2, 2]),
+    {arity, 2} = erlang:fun_info(Fun2, arity),
+    Bin2 = term_to_binary(Fun2),
     ok.
 
 %% A fun with an index that the loaded module does not have is decoded as a
