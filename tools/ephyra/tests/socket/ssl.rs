@@ -68,6 +68,8 @@ fn exchange(port: u16, data: Vec<u8>, chunk: u8) {
     ssl("ctr_drbg_init", 2, vec![], "resource");
     ssl("ctr_drbg_seed", 0, vec![slot(2), slot(1), term(CompareTerm::Binary(vec![]))], "ok");
     ssl("init", 1, vec![], "resource");
+    // The handshake must use the connected replacement, not the first socket.
+    ssl("set_bio", 0, vec![slot(1), slot(3)], "ok");
     ssl("set_bio", 0, vec![slot(1), slot(0)], "ok");
     ssl("config_init", 3, vec![], "resource");
     ssl("setup", 0, vec![slot(1), slot(2)], "badarg");
@@ -78,6 +80,7 @@ fn exchange(port: u16, data: Vec<u8>, chunk: u8) {
     ssl("setup", 0, vec![slot(1), slot(3)], "ok");
     ssl("set_hostname", 0, vec![slot(1), term(CompareTerm::Binary(b"localhost".to_vec()))], "ok");
     ssl("handshake_step", 0, vec![slot(1)], "done");
+    ssl("write", 0, vec![slot(1), term(CompareTerm::Binary(vec![]))], "ok");
     ssl("write", 0, vec![slot(1), term(CompareTerm::Binary(data.clone()))], "ok");
     ssl("read", 0, vec![slot(1), term(int(chunk.into()))], "data");
     ssl("close_notify", 0, vec![slot(1)], "ok");
@@ -109,13 +112,20 @@ fn exchange(port: u16, data: Vec<u8>, chunk: u8) {
         &[],
         &mut calls,
     );
+    encode_step(
+        &Step { slot: 3, limit: false, op: Op::Open { tcp: true } },
+        Wait::No,
+        &[],
+        &mut calls,
+    );
     calls.extend(ops);
     let (results, left, leaked) = run(&calls);
     assert!(!left);
     assert_eq!(leaked, 0);
-    assert_eq!(results.len(), 4 + expected.len());
+    assert_eq!(results.len(), 5 + expected.len());
     assert_connect_results(&results[..4], port);
-    for ((name, result), outcomes) in expected.into_iter().zip(&results[4..]) {
+    assert_eq!(results[4], vec![Outcome::Value(tuple(vec![atom("ok"), atom("socket")]))]);
+    for ((name, result), outcomes) in expected.into_iter().zip(&results[5..]) {
         if result == "data" {
             let mut received = Vec::new();
             for outcome in outcomes {
