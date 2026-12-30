@@ -3998,6 +3998,34 @@ fn bifs_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = ephyra::any::<(u8, u8)>())]
+fn dictionary_reads_follow_writes(case: (u8, u8)) {
+    let (key, byte) = case;
+    // Numeric keys compare equal under == but must stay distinct under =:=.
+    let integer = int(key.into());
+    let float = BifArg::Term(CompareTerm::Float(f64::from(key).to_bits()));
+    let get = |k: &BifArg| BifCall::new("erlang:get/1", vec![k.clone()]);
+    let put = |k: &BifArg, v| BifCall::new("erlang:put/2", vec![k.clone(), v]);
+    check(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            get(&integer),
+            put(&integer, binary(&[byte; 80])),
+            get(&integer),
+            get(&float),
+            put(&float, int(byte.into())),
+            put(&integer, binary(&[byte, key])),
+            get(&integer),
+            get(&float),
+            BifCall::new("erlang:erase/1", vec![integer.clone()]),
+            get(&integer),
+            get(&float),
+            BifCall::new("erlang:erase/0", vec![]),
+            get(&float),
+        ],
+    });
+}
+
 struct PackFile(std::path::PathBuf);
 
 impl Drop for PackFile {
@@ -11126,6 +11154,43 @@ fn dist_packet(control: Vec<u8>, payload: Option<Vec<u8>>) -> BifArg {
         body.extend_from_slice(&payload);
     }
     BifArg::Term(CompareTerm::Binary(body))
+}
+
+#[test]
+fn distribution_controller_drains_registered_sends_in_order() {
+    let handle = || BifArg::Term(CompareTerm::DistHandle);
+    let get = || BifCall::new("erlang:dist_ctrl_get_data/1", vec![handle()]);
+    let notify = || BifCall::new("erlang:dist_ctrl_get_data_notification/1", vec![handle()]);
+    let send = |payload| BifCall::new("erlang:send/2", vec![
+        BifArg::Term(CompareTerm::Tuple(vec![atom("receiver"), atom("ephyra@nohost")])),
+        int(payload),
+    ]);
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:register/2", vec![BifArg::atom(b"net_kernel"), BifArg::Term(CompareTerm::Pid(1))]),
+            BifCall::new("erlang:setnode/2", vec![BifArg::atom(b"dist@host"), int(5)]),
+            get(), notify(), send(17), send(83), notify(),
+            BifCall::new("erts_internal:abort_pending_connection/2", vec![BifArg::atom(b"ephyra@nohost"), handle()]),
+            get(), get(), get(),
+        ],
+    });
+    let control = ext_tuple(&[
+        ext_small_int(6), // REG_SEND
+        ext_pid(b"dist@host", 1, 0, 5),
+        ext_nil(),
+        ext_small_atom(b"receiver"),
+    ]);
+    let packet = |n| dist_packet(control.clone(), Some(ext_small_int(n)));
+    let expected = [
+        BifArg::atom(b"true"), BifArg::atom(b"true"), BifArg::atom(b"none"),
+        BifArg::atom(b"ok"), int(17), int(83), BifArg::atom(b"ok"),
+        BifArg::atom(b"false"), packet(17), packet(83), BifArg::atom(b"none"),
+    ];
+    assert_eq!(results.len(), expected.len());
+    for (result, value) in results.iter().zip(expected) {
+        assert_eq!(BifArg::Term(parse_value(result)), value);
+    }
 }
 
 #[test]
