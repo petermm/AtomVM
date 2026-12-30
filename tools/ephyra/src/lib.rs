@@ -15061,12 +15061,12 @@ fn gen_nif_text(g: &mut Source) -> Vec<u8> {
     } else {
         g.int(60usize..=140)
     };
-    (0..len).map(|_| *g.pick(b"aaab")).collect()
+    (0..len).map(|_| *g.pick(b"aaab\0\xc3\xa9\xff")).collect()
 }
 
 fn gen_nif_pattern(g: &mut Source) -> CompareTerm {
     let len = if g.bool_with(0.05) { 0 } else { g.int(1usize..=4) };
-    CompareTerm::Binary((0..len).map(|_| *g.pick(b"aab")).collect())
+    CompareTerm::Binary((0..len).map(|_| *g.pick(b"aab\0\xc3\xa9\xff")).collect())
 }
 
 fn gen_nif_patterns(g: &mut Source) -> CompareTerm {
@@ -15998,18 +15998,37 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         name if name.starts_with("unicode:") => {
             use CompareTerm::{Binary, Int, Nil};
             let prefix = Int(g.int(0i64..=127));
-            let data = match g.index(8) {
+            let data = match g.index(12) {
                 0 => Nil,
                 1 => Binary("café".as_bytes().to_vec()),
                 2 | 3 => {
+                    // Keep the malformed sequence in its own binary so the
+                    // model can preserve the unconverted remainder exactly.
+                    let bytes: &[u8] = *g.pick(&[
+                        &b"\xc3"[..],
+                        b"\xe2",
+                        b"\xe2\x82",
+                        b"\xf0",
+                        b"\xf0\x9f",
+                        b"\xf0\x9f\x8c",
+                        b"\xe0\x80\x80",
+                        b"\xf0\x80\x80\x80",
+                        b"\xe2(\xa1",
+                        b"\xf0\x9f(\x80",
+                    ]);
                     let tail = match g.index(4) {
                         0 => Nil,
                         1 => Binary(vec![]),
                         2 => nif_list(vec![Nil, Binary(vec![])], Nil),
                         _ => Int(65),
                     };
-                    nif_list(vec![prefix, Binary(vec![0xc3]), tail], Nil)
+                    nif_list(vec![prefix, Binary(bytes.to_vec()), tail], Nil)
                 }
+                4 => Binary(b"a\0".repeat(g.int(33usize..=70))),
+                5 => nif_list(
+                    vec![prefix, Binary(b"a\0".to_vec())],
+                    type_atom(b"improper"),
+                ),
                 _ => {
                     let c = *g.pick(&[
                         -1,
@@ -16027,11 +16046,21 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                     nif_list(vec![prefix, Int(c), Int(66)], Nil)
                 }
             };
-            let encodings: [&[u8]; 4] = [b"latin1", b"utf8", b"unicode", b"invalid"];
+            // AtomVM supports only latin1/UTF-8; UTF-16/32 tuples exercise
+            // documented encoding validation rather than conversion support.
+            let encoding = |g: &mut Source| match g.index(8) {
+                0 => type_atom(b"latin1"),
+                1..=4 => type_atom(*g.pick(&[&b"utf8"[..], b"unicode"])),
+                5..=6 => CompareTerm::Tuple(vec![
+                    type_atom(*g.pick(&[&b"utf16"[..], b"utf32"])),
+                    type_atom(*g.pick(&[&b"big"[..], b"little"])),
+                ]),
+                _ => type_atom(b"invalid"),
+            };
             vec![
                 BifArg::Term(data),
-                BifArg::atom(g.pick(&encodings)),
-                BifArg::atom(g.pick(&encodings)),
+                BifArg::Term(encoding(g)),
+                BifArg::Term(encoding(g)),
             ]
         }
         "erlang:binary_to_term/1" | "erlang:binary_to_term/2" => {
@@ -16477,18 +16506,33 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             vec![BifArg::Term(input)]
         }
         "erlang:localtime/1" => {
-            let text = b"UTC"
+            let bytes: &[u8] = *g.pick(&[
+                &b"UTC"[..],
+                b"UTC0",
+                b"UTC+5",
+                b"UTC-5:30",
+                b"JST-9",
+                b"EST5EDT,M3.2.0/2,M11.1.0/2",
+                b"not a timezone",
+                b"UTC+bad",
+                b"UTC\0ignored",
+                b"UTC+5\0UTC-9",
+                b"\0UTC",
+                b"",
+            ]);
+            let text = bytes
                 .iter()
                 .map(|byte| CompareTerm::Int((*byte).into()))
                 .collect();
-            let arg = match g.index(10) {
+            let arg = match g.index(12) {
                 0..=2 => nif_list(text, CompareTerm::Nil),
-                3..=4 => CompareTerm::Binary(b"UTC".to_vec()),
+                3..=4 => CompareTerm::Binary(bytes.to_vec()),
                 5 => CompareTerm::Nil,
                 6 => CompareTerm::Binary(vec![]),
                 7 => nif_list(vec![CompareTerm::Int(256)], CompareTerm::Nil),
                 8 => nif_list(vec![CompareTerm::Int(-1)], CompareTerm::Nil),
                 9 => type_atom(b"utc"),
+                10 => nif_list(vec![CompareTerm::Int(85)], type_atom(b"improper")),
                 _ => CompareTerm::Int(1),
             };
             vec![BifArg::Term(arg)]
@@ -17008,12 +17052,37 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 BifArg::Term(nif_list(options, gen_nif_tail(g))),
             ]
         }
-        "binary:replace/3" | "binary:replace/4" => vec![
-            BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
-            BifArg::Term(gen_nif_pattern(g)),
-            BifArg::Term(CompareTerm::Binary(gen_nif_text(g))),
-            BifArg::Term(gen_nif_options(g, &["global", "global", "global", "trim"])),
-        ],
+        "binary:replace/3" | "binary:replace/4" => {
+            let text = gen_nif_text(g);
+            let replacement = gen_nif_text(g);
+            let count = g.int(0usize..=3);
+            // Only global is supported by AtomVM. OTP's other replacement
+            // options and pattern lists must be rejected with badarg.
+            let options = (0..count)
+                .map(|_| match g.index(6) {
+                    0..=2 => type_atom(b"global"),
+                    3 => CompareTerm::Tuple(vec![
+                        type_atom(b"scope"),
+                        CompareTerm::Tuple(gen_nif_range(g, text.len()).to_vec()),
+                    ]),
+                    4 => CompareTerm::Tuple(vec![
+                        type_atom(b"insert_replaced"),
+                        if g.bool() {
+                            CompareTerm::Int(g.int(0i64..=replacement.len() as i64))
+                        } else {
+                            nif_list(vec![CompareTerm::Int(0)], CompareTerm::Nil)
+                        },
+                    ]),
+                    _ => type_atom(b"trim"),
+                })
+                .collect();
+            vec![
+                BifArg::Term(CompareTerm::Binary(text)),
+                BifArg::Term(gen_nif_patterns(g)),
+                BifArg::Term(CompareTerm::Binary(replacement)),
+                BifArg::Term(nif_list(options, gen_nif_tail(g))),
+            ]
+        }
         "console:print/1" | "console:print_err/1" => {
             vec![BifArg::Term(gen_console_print_data(g))]
         }
