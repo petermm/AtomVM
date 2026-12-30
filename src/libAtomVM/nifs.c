@@ -6979,7 +6979,6 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
         return make_badfile_error(ctx);
     }
 
-    const uint8_t *data;
     if (term_is_refc_binary(binary)) {
         if (UNLIKELY(memory_ensure_free_with_roots(
                          ctx, TUPLE_SIZE(2), 3, argv, MEMORY_CAN_SHRINK)
@@ -6988,11 +6987,6 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
         }
         module_name = argv[0];
         binary = argv[2];
-        if (!term_refc_binary_is_const(binary)) {
-            // TODO: track this and decrement when we free the Module
-            refc_binary_increment_refcount((struct RefcBinary *) term_refc_binary_ptr(binary));
-        }
-        data = (const uint8_t *) term_binary_data(binary);
     } else {
         if (UNLIKELY(memory_ensure_free_with_roots(
                          ctx, TERM_BOXED_REFC_BINARY_SIZE + TUPLE_SIZE(2), 3, argv, MEMORY_CAN_SHRINK)
@@ -7006,25 +7000,36 @@ static term nif_code_load_binary(Context *ctx, int argc, term argv[])
             RAISE_ERROR(OUT_OF_MEMORY_ATOM);
         }
         memcpy((void *) term_binary_data(copied_binary), term_binary_data(binary), bin_size);
-        // Atoms and the module point into this data after the caller's heap is
-        // gone. Keep it alive until the global context is destroyed.
-        refc_binary_increment_refcount((struct RefcBinary *) term_refc_binary_ptr(copied_binary));
-        data = (const uint8_t *) term_binary_data(copied_binary);
+        binary = copied_binary;
     }
 
+    // The caller's heap owns the binary throughout loading. Only a published
+    // module or a newly interned atom can need it after the next GC.
+    size_t atoms_before = atom_table_count(ctx->global->atom_table);
     Module *new_module;
-    enum ModuleLoadResult load_result = module_load_from_iff_binary(ctx->global, data, bin_size, &new_module);
+    enum ModuleLoadResult load_result = module_load_from_iff_binary(ctx->global, term_binary_data(binary), bin_size, &new_module);
+    bool inserted = false;
+    if (load_result == MODULE_LOAD_OK) {
+        new_module->module_platform_data = NULL;
+        inserted = globalcontext_insert_module(ctx->global, new_module) >= 0;
+        if (UNLIKELY(!inserted)) {
+            module_destroy(new_module);
+        }
+    }
+    // The atom table only grows. Concurrent insertions can conservatively
+    // retain a buffer, but an unchanged count rules out any new pointers.
+    if (!term_refc_binary_is_const(binary) && (inserted || atom_table_count(ctx->global->atom_table) != atoms_before)) {
+        // TODO: track this reference and release it when neither the module
+        // nor the atom table needs the BEAM data anymore.
+        refc_binary_increment_refcount(term_refc_binary_ptr(binary));
+    }
     if (UNLIKELY(load_result == MODULE_ERROR_INVALID)) {
-        // data is not released, as the atom table may already reference it
         return make_badfile_error(ctx);
     }
     if (UNLIKELY(load_result != MODULE_LOAD_OK)) {
         RAISE_ERROR(OUT_OF_MEMORY_ATOM);
     }
-    new_module->module_platform_data = NULL;
-
-    if (UNLIKELY(globalcontext_insert_module(ctx->global, new_module) < 0)) {
-        module_destroy(new_module);
+    if (UNLIKELY(!inserted)) {
         return ERROR_ATOM;
     }
 

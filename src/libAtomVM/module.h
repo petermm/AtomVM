@@ -279,8 +279,8 @@ void module_destroy(Module *module);
  * @param iff_binary the IFF file data.
  * @param size the size of the buffer containing the IFF data.
  * @param module the new module, set only when \c MODULE_LOAD_OK is returned.
- * @return \c MODULE_LOAD_OK, or the reason why the module was not loaded. Atoms of the module may have been
- * already added to the atom table, that references them, so \c iff_binary must not be freed on failure.
+ * @return \c MODULE_LOAD_OK, or the reason why the module was not loaded. Even on failure,
+ * newly interned atoms can reference \c iff_binary. Keep it alive if the atom table grew.
  */
 enum ModuleLoadResult module_load_from_iff_binary(
     GlobalContext *global, const void *iff_binary, unsigned long size, Module **module);

@@ -50,6 +50,13 @@ start() ->
         1:32
     >>,
     {error, badfile} = code:load_binary(test_bad_lit_module, "bad.beam", BeamLitU),
+    %% The only atom is already interned. A late rejection must not pin
+    %% a fresh copy of the BEAM after the caller drops it.
+    erlang:garbage_collect(),
+    Before = erlang:memory(binary),
+    {error, badfile} = code:load_binary(test_bad_lit_module, "bad.beam", binary:copy(BeamLitU)),
+    erlang:garbage_collect(),
+    Before = erlang:memory(binary),
     %% Minimal BEAM with a LitT chunk shorter than its header.
     BeamLitT = <<
         "FOR1",
