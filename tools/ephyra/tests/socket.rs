@@ -860,3 +860,150 @@ fn check(case: &SocketCase) {
 fn socket_nifs_match_model(case: SocketCase) {
     check(&case);
 }
+
+/// Run bytecode rather than the POSIX call stream: that shim drains select
+/// messages between calls, so successful NIF results alone cannot prove that
+/// the surviving direction actually notified its owner.
+fn check_select_direction_stop(cancel_write: bool, write_first: bool) {
+    use atomvm_ephyra::bytecode::{Arg, Module};
+    use Arg::{Atom, Int, Nil, U, X, Y};
+
+    fn call(m: &mut Module, module: &'static str, name: &'static str, args: &[Arg]) {
+        let import = m.import(module, name, args.len() as u32);
+        for (i, arg) in args.iter().enumerate() {
+            m.op(64, &[*arg, X(i as u32)]); // move
+        }
+        m.op(7, &[U(args.len() as u32), import]); // call_ext
+    }
+
+    let _lock = lock();
+    let mut m = Module::new("socket_select_direction_stop");
+    let failed = m.new_label();
+    let unexpected = m.new_label();
+    let finish = m.new_label();
+    let address = m.literal(
+        b"\x74\0\0\0\x03\x77\x06family\x77\x04inet\x77\x04addr\x77\x08loopback\x77\x04port\x61\0",
+    );
+    let payload = m.literal(b"\x6d\0\0\0\x04ping");
+    let received = m.literal(b"\x68\x02\x77\x02ok\x6d\0\0\0\x04ping");
+    m.function("start", 0);
+    m.op(12, &[U(6), U(0)]); // allocate
+    for i in 0..6 {
+        m.op(64, &[Nil, Y(i)]);
+    }
+    // Two local UDP sockets, with a kernel-assigned port: no port probing,
+    // external peer, connection races, or TCP backpressure timing is needed.
+    for socket in [Y(0), Y(1)] {
+        call(&mut m, "socket", "open", &[Atom("inet"), Atom("dgram"), Atom("udp")]);
+        m.op(66, &[X(0), U(1), socket]); // get_tuple_element
+    }
+    call(&mut m, "socket", "bind", &[Y(0), address]);
+    m.op(43, &[failed, X(0), Atom("ok")]); // is_eq_exact
+    call(&mut m, "socket", "sockname", &[Y(0)]);
+    m.op(66, &[X(0), U(1), Y(2)]);
+    for reference in [Y(3), Y(4)] {
+        call(&mut m, "erlang", "make_ref", &[]);
+        m.op(64, &[X(0), reference]);
+    }
+
+    // The module shim runs one scheduler. These straight-line calls arm both
+    // directions and cancel one before the first receive yields to polling.
+    // Distinct real references identify the direction of each notification.
+    for write in [write_first, !write_first] {
+        let name = if write { "nif_select_write" } else { "nif_select_read" };
+        let reference = if write { Y(4) } else { Y(3) };
+        call(&mut m, "socket", name, &[Y(0), reference]);
+        m.op(43, &[failed, X(0), Atom("ok")]);
+    }
+    let stop = if cancel_write { "nif_select_write_stop" } else { "nif_select_read_stop" };
+    call(&mut m, "socket", stop, &[Y(0)]);
+    m.op(43, &[failed, X(0), Atom("ok")]);
+
+    // Make the read side ready only after cancellation. The write side of a
+    // UDP socket is already writable, but cannot notify until polling runs.
+    // Thus both the surviving and the cancelled direction have real readiness.
+    call(&mut m, "socket", "nif_sendto", &[Y(1), payload, Y(2)]);
+    m.op(43, &[failed, X(0), Atom("ok")]);
+    let surviving_ref = if cancel_write { Y(3) } else { Y(4) };
+    m.op(16, &[U(5), U(0)]); // test_heap
+    m.op(164, &[Y(5), Arg::List(4), Atom("$socket"), Y(0), Atom("select"), surviving_ref]);
+    let next = m.new_label();
+    let wait = m.new_label();
+    m.label(next);
+    m.op(23, &[wait, X(0)]); // loop_rec
+    m.op(43, &[unexpected, X(0), Y(5)]);
+    m.op(21, &[]); // remove_message
+
+    // Also poll after receiving the expected notification: a cancelled event
+    // must not deliver a second message, even though its socket is ready.
+    let quiet = m.new_label();
+    let quiet_wait = m.new_label();
+    m.label(quiet);
+    m.op(23, &[quiet_wait, X(0)]);
+    m.op(61, &[unexpected]); // jump
+    m.label(quiet_wait);
+    m.op(26, &[quiet, Int(10)]); // wait_timeout
+    m.op(22, &[]); // timeout
+    call(&mut m, "socket", "nif_recv", &[Y(0), Int(4)]);
+    m.op(43, &[failed, X(0), received]);
+    for socket in [Y(0), Y(1)] {
+        call(&mut m, "socket", "close", &[socket]);
+        m.op(43, &[failed, X(0), Atom("ok")]);
+    }
+    m.op(64, &[Atom("ok"), X(0)]);
+    m.op(61, &[finish]);
+    m.label(wait);
+    m.op(26, &[next, Int(1000)]);
+    m.op(22, &[]);
+    m.op(64, &[Atom("select_timeout"), X(0)]);
+    m.op(61, &[finish]);
+    m.label(unexpected);
+    m.op(64, &[Atom("unexpected_notification"), X(0)]);
+    m.op(61, &[finish]);
+    m.label(failed);
+    m.op(64, &[Atom("unexpected_nif_result"), X(0)]);
+    m.label(finish);
+    m.op(18, &[U(6)]); // deallocate
+    m.op(19, &[]); // return
+
+    let beam = m.encode();
+    let beam = if atomvm_ephyra::avm_no_emu() {
+        atomvm_ephyra::jit::compile_host(&beam).expect("compile socket select test")
+    } else {
+        beam
+    };
+    let mut out = vec![0; 1024];
+    let mut out_len = 0;
+    let ok = unsafe {
+        ffi::avm_shim_module_run(
+            beam.as_ptr(),
+            beam.len(),
+            std::ptr::null(),
+            0,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut out_len,
+        )
+    };
+    assert!(
+        ok,
+        "socket select module failed: cancel_write={cancel_write}, write_first={write_first}"
+    );
+    let (actual, used) = parse_compare_desc_prefix(&out[..out_len]).expect("invalid result");
+    assert_eq!(used, out_len);
+    assert_eq!(actual, atom("ok"), "cancel_write={cancel_write}, write_first={write_first}");
+}
+
+#[test]
+fn socket_select_read_stop_preserves_write_readiness() {
+    for write_first in [false, true] {
+        check_select_direction_stop(false, write_first);
+    }
+}
+
+#[test]
+fn socket_select_write_stop_preserves_read_readiness() {
+    for write_first in [false, true] {
+        check_select_direction_stop(true, write_first);
+    }
+}
