@@ -946,15 +946,6 @@ impl Model {
                     self.exit2(from, target, reason);
                     return Some((target, packet));
                 }
-                if let Signal::RemoteDemonitor { reference, .. } = signal {
-                    if target < LINKS_SLOTS {
-                        if let Some(process) = self.get(target) {
-                            process
-                                .remote_monitors
-                                .retain(|monitor| monitor.reference != reference);
-                        }
-                    }
-                }
                 let (reason, dead) = (NOPROC, target);
                 match (self.send(target, signal.clone()), signal) {
                     (false, Signal::Link { from, .. }) => {
@@ -1987,6 +1978,29 @@ fn monitor_of_unregistered_name_is_answered() {
         FromRemote,
         ToRemoteDown(1),
     ]);
+}
+
+#[test]
+fn remote_demonitor_respects_queued_process_info() {
+    use LinksOp::*;
+    let query = Info(2, 0, InfoQuery::Item(InfoItem::MonitoredBy));
+    for installed in [false, true] {
+        let mut ops = vec![remote_monitor(0, true), FromRemote];
+        if installed {
+            ops.push(Process(0));
+        }
+        ops.extend([
+            RemoteDemonitor(0),
+            query,
+            FromRemote,
+            Process(0),
+            Process(2),
+            query,
+            Process(0),
+            Process(2),
+        ]);
+        check_ops(&ops);
+    }
 }
 
 #[test]
