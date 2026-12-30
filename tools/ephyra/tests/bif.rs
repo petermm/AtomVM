@@ -11738,6 +11738,47 @@ fn nifs_allocation_failures_cover_error_paths() {
     }
 }
 
+#[test]
+fn heap_limits_on_valid_calls() {
+    use CompareTerm::{Binary, Int, Map, Nil, Pid, Ref, Tuple};
+    let chars = || BifArg::Term(list(vec![Int(65), Int(233)], Nil));
+    let pair = || BifArg::Term(Tuple(vec![Int(1), Int(2)]));
+    let bin = |s: &[u8]| Binary(s.to_vec());
+    for (name, args, expected) in [
+        ("binary:copy/2", vec![binary(b"ab"), int(3)], bin(b"ababab")),
+        ("binary:match/2", vec![binary(b"abc"), binary(b"bc")], Tuple(vec![Int(1), Int(2)])),
+        ("binary:split/2", vec![binary(b"a:b"), binary(b":")], list(vec![bin(b"a"), bin(b"b")], Nil)),
+        ("binary:replace/3", vec![binary(b"abc"), binary(b"b"), binary(b"XY")], bin(b"aXYc")),
+        ("base64:encode/1", vec![binary(b"ab")], bin(b"YWI=")),
+        ("base64:decode/1", vec![binary(b"YWI=")], bin(b"ab")),
+        ("unicode:characters_to_binary/1", vec![chars()], bin("Aé".as_bytes())),
+        ("maps:from_keys/2", vec![chars(), int(7)], Map(vec![(Int(65), Int(7)), (Int(233), Int(7))])),
+        ("lists:reverse/1", vec![chars()], list(vec![Int(233), Int(65)], Nil)),
+        ("erlang:integer_to_binary/2", vec![int(255), int(16)], bin(b"FF")),
+        ("erlang:make_tuple/2", vec![int(2), int(9)], Tuple(vec![Int(9), Int(9)])),
+        ("erlang:setelement/3", vec![int(2), pair(), int(7)], Tuple(vec![Int(1), Int(7)])),
+        ("erlang:insert_element/3", vec![int(1), pair(), int(7)], Tuple(vec![Int(7), Int(1), Int(2)])),
+        ("erlang:delete_element/2", vec![int(1), pair()], Tuple(vec![Int(2)])),
+        ("erlang:split_binary/2", vec![binary(b"abc"), int(1)], Tuple(vec![bin(b"a"), bin(b"bc")])),
+        ("erlang:monitor/2", vec![BifArg::atom(b"process"), BifArg::Term(Pid(1))], Ref(1)),
+        ("erlang:alias/0", vec![], Ref(1)),
+        ("erlang:binary_to_term/1", vec![binary(&[131, 104, 2, 97, 1, 97, 2])], Tuple(vec![Int(1), Int(2)])),
+        ("erlang:term_to_binary/2", vec![pair(), BifArg::Term(Nil)], bin(&[131, 104, 2, 97, 1, 97, 2])),
+    ] {
+        let mut call = BifCall::new(name, args);
+        let normal = run(&BifCase { ref_ticks: 0, calls: vec![call.clone()] });
+        assert_eq!(parse_value(&normal[0]), expected, "{name}");
+        call.deny_growth = true;
+        let limited = run(&BifCase { ref_ticks: 0, calls: vec![call] });
+        if name == "erlang:term_to_binary/2" {
+            // As with term_to_binary/1, serialization failure raises badarg.
+            expect_error_badarg(&limited[0], name);
+        } else {
+            expect_oom(&limited[0], name);
+        }
+    }
+}
+
 fn expect_oom(result: &CallResult, label: &str) {
     match &result.outcome {
         Outcome::Raise { class, reason, .. } => {
