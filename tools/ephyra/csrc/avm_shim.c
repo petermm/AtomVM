@@ -15585,7 +15585,7 @@ bool avm_shim_bif_registry_info(const uint8_t *mfa, size_t len, int *out_type, u
 // index and freeze variables for a local fun of a loaded module,
 // AVM_SHIM_BIF_DESC_UNRESOLVED_FUN and a module name, fun index and arity for
 // a local fun of a module that was not loaded, AVM_SHIM_BIF_DESC_SUB_BINARY
-// and u16le lengths for a byte-aligned sub-binary, or
+// and u16le base length, base bytes, u32le bit offset and u16le byte length, or
 // AVM_SHIM_BIF_DESC_JIT_STREAM and a u16le size, for a fresh jit_stream_mmap
 // stream. The heap of the process has no free term when the BIF is called, so
 // that one that needs more memory than it asked for writes past the end of the
@@ -15814,16 +15814,17 @@ static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *en
             scan += module_len + 2;
         } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_SUB_BINARY) {
             scan++;
-            uint16_t base_len, offset, len;
+            uint16_t base_len, len;
+            uint32_t offset_bits;
             if (!avm_shim_take_u16le(&scan, end, &base_len)
-                || (size_t) (end - scan) < (size_t) base_len + 4
-                || !avm_shim_add_heap_bound(
-                    &heap_words, 16 + (size_t) (base_len + 7) / 8 + TERM_BOXED_SUB_BINARY_SIZE)) {
+                || (size_t) (end - scan) < base_len) {
                 return false;
             }
             scan += base_len;
-            if (!avm_shim_take_u16le(&scan, end, &offset) || !avm_shim_take_u16le(&scan, end, &len)
-                || offset > base_len || len > base_len - offset) {
+            if (!avm_shim_take_u32le(&scan, end, &offset_bits) || !avm_shim_take_u16le(&scan, end, &len)
+                || len > base_len || offset_bits > (size_t) (base_len - len) * 8
+                || !avm_shim_add_heap_bound(&heap_words, term_binary_heap_size(base_len)
+                        + (offset_bits % 8 ? term_binary_heap_size(len) : TERM_BOXED_SUB_BINARY_SIZE))) {
                 return false;
             }
         } else if (!avm_shim_external_desc_heap_bound(&scan, end, 0, &heap_words, true)) {
@@ -15930,22 +15931,28 @@ static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *en
             ctx->x[i] = ((term) boxed_value) | TERM_PRIMARY_BOXED;
         } else if (**p == AVM_SHIM_BIF_DESC_SUB_BINARY) {
             *p += 1;
-            uint16_t base_len, offset, len;
-            if (!avm_shim_take_u16le(p, end, &base_len)
-                || (size_t) (end - *p) < (size_t) base_len + 4) {
+            uint16_t base_len, len;
+            uint32_t offset_bits;
+            if (!avm_shim_take_u16le(p, end, &base_len) || (size_t) (end - *p) < base_len) {
                 return false;
             }
             const uint8_t *base_data = *p;
             *p += base_len;
-            if (!avm_shim_take_u16le(p, end, &offset) || !avm_shim_take_u16le(p, end, &len)
-                || offset > base_len || len > base_len - offset) {
+            if (!avm_shim_take_u32le(p, end, &offset_bits) || !avm_shim_take_u16le(p, end, &len)
+                || len > base_len || offset_bits > (size_t) (base_len - len) * 8) {
                 return false;
             }
             term base = term_from_literal_binary(base_data, base_len, &ctx->heap, glb);
             if (term_is_invalid_term(base)) {
                 return false;
             }
-            ctx->x[i] = term_alloc_sub_binary(base, offset, len, &ctx->heap);
+            // Keep aligned slices as views even when the VM could copy a small result.
+            ctx->x[i] = offset_bits % 8 == 0
+                ? term_alloc_sub_binary(base, offset_bits / 8, len, &ctx->heap)
+                : bitstring_slice(base, offset_bits, (size_t) len * 8, &ctx->heap, glb);
+            if (term_is_invalid_term(ctx->x[i])) {
+                return false;
+            }
         } else {
             ctx->x[i] = avm_shim_build_external_desc(p, end, &ctx->heap, glb, 0);
             if (term_is_invalid_term(ctx->x[i])) {

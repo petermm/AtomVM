@@ -14208,10 +14208,10 @@ pub enum BifArg {
         index: u8,
         arity: u8,
     },
-    /// A byte-aligned sub-binary of `bytes`, starting at `offset`.
+    /// A slice of `len` whole bytes starting at a bit offset in `bytes`.
     SubBinary {
         bytes: Vec<u8>,
-        offset: u16,
+        offset_bits: u32,
         len: u16,
     },
     /// A fresh `jit_stream_mmap` resource of this size, in bytes.
@@ -14274,11 +14274,11 @@ impl BifArg {
                 out.extend_from_slice(module);
                 out.extend_from_slice(&[*index, *arity]);
             }
-            BifArg::SubBinary { bytes, offset, len } => {
+            BifArg::SubBinary { bytes, offset_bits, len } => {
                 out.push(BIF_DESC_SUB_BINARY);
                 out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
                 out.extend_from_slice(bytes);
-                out.extend_from_slice(&offset.to_le_bytes());
+                out.extend_from_slice(&offset_bits.to_le_bytes());
                 out.extend_from_slice(&len.to_le_bytes());
             }
             BifArg::JitStream(size) => {
@@ -14393,9 +14393,10 @@ pub fn bif_case_support(case: &BifCase) -> bool {
                     | BifArg::LocalFun { .. }
                     | BifArg::UnresolvedFun { .. }
                     | BifArg::JitStream(_) => true,
-                    BifArg::SubBinary { bytes, offset, len } => {
+                    BifArg::SubBinary { bytes, offset_bits, len } => {
                         bytes.len() <= u16::MAX as usize
-                            && (usize::from(*offset) + usize::from(*len)) <= bytes.len()
+                            && usize::from(*len) <= bytes.len()
+                            && *offset_bits as usize <= (bytes.len() - usize::from(*len)) * 8
                     }
                     BifArg::ConstBinary(bytes) => bytes.len() <= u16::MAX as usize,
                 })

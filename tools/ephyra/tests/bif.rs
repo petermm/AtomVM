@@ -135,6 +135,17 @@ fn atom(name: &str) -> CompareTerm {
     CompareTerm::Atom(name.as_bytes().to_vec())
 }
 
+fn slice_bytes(bytes: &[u8], offset_bits: u32, len: u16) -> Vec<u8> {
+    let start = offset_bits as usize / 8;
+    let shift = offset_bits % 8;
+    (start..start + usize::from(len))
+        .map(|i| match shift {
+            0 => bytes[i],
+            _ => (bytes[i] << shift) | (bytes[i + 1] >> (8 - shift)),
+        })
+        .collect()
+}
+
 fn encode(arg: &BifArg) -> Vec<u8> {
     match arg {
         BifArg::Term(term) => encode_compare_desc(&canonical(term)),
@@ -152,11 +163,8 @@ fn encode(arg: &BifArg) -> Vec<u8> {
         BifArg::LocalFun { .. } | BifArg::UnresolvedFun { .. } => {
             unreachable!("local fun arguments are only used by the spawn tests")
         }
-        BifArg::SubBinary { bytes, offset, len } => {
-            let start = usize::from(*offset);
-            encode_compare_desc(&CompareTerm::Binary(
-                bytes[start..start + usize::from(*len)].to_vec(),
-            ))
+        BifArg::SubBinary { bytes, offset_bits, len } => {
+            encode_compare_desc(&CompareTerm::Binary(slice_bytes(bytes, *offset_bits, *len)))
         }
         BifArg::JitStream(size) => {
             let mut out = vec![16];
@@ -316,9 +324,8 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         | BifArg::LocalFun { .. }
         | BifArg::UnresolvedFun { .. }
         | BifArg::JitStream(_) => unreachable!("compared before"),
-        BifArg::SubBinary { bytes, offset, len } => {
-            let start = usize::from(*offset);
-            CompareTerm::Binary(bytes[start..start + usize::from(*len)].to_vec())
+        BifArg::SubBinary { bytes, offset_bits, len } => {
+            CompareTerm::Binary(slice_bytes(bytes, *offset_bits, *len))
         }
         BifArg::ConstBinary(bytes) => CompareTerm::Binary(bytes.clone()),
     };
@@ -2242,11 +2249,12 @@ fn model(
             let (BifArg::Term(Atom(module_name)), _file_name) = (&args[0], &args[1]) else {
                 return error("badarg");
             };
+            let sliced;
             let beam = match &args[2] {
-                BifArg::Term(Binary(beam)) => beam.as_slice(),
-                BifArg::SubBinary { bytes, offset, len } => {
-                    let start = usize::from(*offset);
-                    &bytes[start..start + usize::from(*len)]
+                BifArg::Term(Binary(beam)) | BifArg::ConstBinary(beam) => beam.as_slice(),
+                BifArg::SubBinary { bytes, offset_bits, len } => {
+                    sliced = slice_bytes(bytes, *offset_bits, *len);
+                    &sliced
                 }
                 _ => return error("badarg"),
             };
@@ -4415,24 +4423,34 @@ fn code_load_binary_copies_a_sub_binary_beam() {
         imports: Vec::new(),
         exports: Vec::new(),
     });
-    let mut base = vec![0xAA, 0xBB, 0xCC];
-    let offset = base.len() as u16;
-    base.extend_from_slice(&beam);
-    check(&BifCase {
-        ref_ticks: 0,
-        calls: vec![BifCall::new(
-            "code:load_binary/3",
-            vec![
-                BifArg::atom(b"sub_loaded"),
-                BifArg::Term(CompareTerm::Nil),
-                BifArg::SubBinary {
-                    bytes: base,
-                    offset,
-                    len: beam.len() as u16,
-                },
-            ],
-        )],
-    });
+    let load = |binary| {
+        check(&BifCase {
+            ref_ticks: 0,
+            calls: vec![BifCall::new(
+                "code:load_binary/3",
+                vec![BifArg::atom(b"sub_loaded"), BifArg::Term(CompareTerm::Nil), binary],
+            )],
+        });
+    };
+    load(BifArg::ConstBinary(beam.clone()));
+    for shift in 0..8 {
+        let mut bytes = vec![0xAA, 0xBB, 0xCC];
+        if shift == 0 {
+            bytes.extend_from_slice(&beam);
+        } else {
+            bytes.push(0);
+            for (i, byte) in beam.iter().enumerate() {
+                bytes[3 + i] |= byte >> shift;
+                bytes.push(byte << (8 - shift));
+            }
+        }
+        assert_eq!(slice_bytes(&bytes, 24 + shift, beam.len() as u16), beam);
+        load(BifArg::SubBinary {
+            bytes,
+            offset_bits: 24 + shift,
+            len: beam.len() as u16,
+        });
+    }
 }
 
 #[test]
@@ -4453,7 +4471,7 @@ fn code_load_binary_sub_binary_out_of_memory_when_heap_cannot_grow() {
             BifArg::Term(CompareTerm::Nil),
             BifArg::SubBinary {
                 bytes: base,
-                offset,
+                offset_bits: u32::from(offset) * 8,
                 len: beam.len() as u16,
             },
         ],
@@ -6364,6 +6382,28 @@ fn signed_zeros() {
             check_call(&format!("erlang:{name}/2"), args);
         }
     }
+}
+
+#[ephyra::test(gen = ephyra::any::<(u8, u8, u8)>())]
+fn binary_views_preserve_contents(case: (u8, u8, u8)) {
+    let (size, shift, seed) = case;
+    let len = u16::from(size) + 1;
+    let bytes: Vec<_> = (0..len + 2).map(|i| seed.wrapping_add((i * 37) as u8)).collect();
+    let offset_bits = 8 + u32::from(shift % 8);
+    let expected = slice_bytes(&bytes, offset_bits, len);
+    let view = BifArg::SubBinary { bytes, offset_bits, len };
+    let constant = BifArg::ConstBinary(expected.clone());
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:=:=/2", vec![view.clone(), constant.clone()]),
+            BifCall::new("binary:copy/2", vec![view, int(2)]),
+            BifCall::new("erlang:binary_part/3", vec![constant, int(0), int(len.into())]),
+        ],
+    });
+    assert_eq!(parse_value(&results[0]), atom("true"));
+    assert_eq!(parse_value(&results[1]), CompareTerm::Binary(expected.repeat(2)));
+    assert_eq!(parse_value(&results[2]), CompareTerm::Binary(expected));
 }
 
 #[test]
@@ -11720,7 +11760,7 @@ fn nifs_more_allocation_and_validation_edges() {
         base.extend_from_slice(&pack);
         BifArg::SubBinary {
             bytes: base,
-            offset: 1,
+            offset_bits: 8,
             len: pack.len() as u16,
         }
     };
@@ -11734,7 +11774,7 @@ fn nifs_more_allocation_and_validation_edges() {
     abort_oid_sub.extend_from_slice(&beam);
     let sub_beam = BifArg::SubBinary {
         bytes: abort_oid_sub,
-        offset: 1,
+        offset_bits: 8,
         len: beam.len() as u16,
     };
     let alias_opts = || {
@@ -11995,7 +12035,7 @@ fn nifs_malloc_failure_offsets_after_heap_growth() {
     sub_base.extend_from_slice(&beam);
     let sub_beam = BifArg::SubBinary {
         bytes: sub_base,
-        offset: 1,
+        offset_bits: 8,
         len: beam.len() as u16,
     };
     let alias_opts = || {
@@ -12401,7 +12441,7 @@ fn malloc_failure_sweeps_cover_error_paths() {
                     BifArg::Term(CompareTerm::Nil),
                     BifArg::SubBinary {
                         bytes: beam_base,
-                        offset: 1,
+                        offset_bits: 8,
                         len: beam_len,
                     },
                 ],
