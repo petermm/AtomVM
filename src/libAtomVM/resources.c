@@ -479,6 +479,11 @@ void select_event_count_and_destroy_closed(struct ListHead *select_events, size_
 
 int enif_monitor_process(ErlNifEnv *env, void *obj, const ErlNifPid *target_pid, ErlNifMonitor *mon)
 {
+    return resource_monitor_process(env, obj, target_pid, mon, 0);
+}
+
+int resource_monitor_process(ErlNifEnv *env, void *obj, const ErlNifPid *target_pid, ErlNifMonitor *mon, uint64_t controller_ref_ticks)
+{
     struct RefcBinary *resource = refc_binary_from_data(obj);
     struct ResourceType *resource_type = resource->resource_type;
     if (resource_type == NULL || resource_type->down == NULL) {
@@ -499,11 +504,12 @@ int enif_monitor_process(ErlNifEnv *env, void *obj, const ErlNifPid *target_pid,
         free(resource_monitor);
         return -1;
     }
+    struct ResourceContextMonitor *resource_context_monitor = CONTAINER_OF(monitor, struct ResourceContextMonitor, monitor);
+    resource_context_monitor->controller_ref_ticks = controller_ref_ticks;
 
     Context *target = globalcontext_get_process_lock(env->global, *target_pid);
     if (IS_NULL_PTR(target)) {
         free(resource_monitor);
-        struct ResourceContextMonitor *resource_context_monitor = CONTAINER_OF(monitor, struct ResourceContextMonitor, monitor);
         free(resource_context_monitor);
         return 1;
     }
@@ -514,7 +520,6 @@ int enif_monitor_process(ErlNifEnv *env, void *obj, const ErlNifPid *target_pid,
     if (UNLIKELY(((resource->ref_count & REFC_MONITOR_MASK) >> REFC_COUNT_BITS) >= REFC_MONITOR_MAX)) {
         synclist_unlock(&resource_type->monitors);
         free(resource_monitor);
-        struct ResourceContextMonitor *resource_context_monitor = CONTAINER_OF(monitor, struct ResourceContextMonitor, monitor);
         free(resource_context_monitor);
         globalcontext_get_process_unlock(env->global, target);
         return -1;
@@ -613,7 +618,7 @@ int enif_demonitor_process(ErlNifEnv *env, void *obj, const ErlNifMonitor *mon)
     }
 
     int32_t target_process_id = INVALID_PROCESS_ID;
-    uint64_t ref_ticks = 0;
+    struct RefSignal *signal = NULL;
 
     struct RefcBinary *resource = refc_binary_from_data(obj);
 
@@ -629,16 +634,19 @@ int enif_demonitor_process(ErlNifEnv *env, void *obj, const ErlNifMonitor *mon)
             }
 
             target_process_id = monitor->process_id;
-            ref_ticks = monitor->ref_ticks;
             list_remove(&monitor->resource_list_head);
             (void) refc_binary_sub_refcount(resource, REFC_MONITOR_INC);
-            free(monitor);
+            // Reuse the detached allocation so OOM cannot leave the target
+            // reporting a cancelled monitor through its live controller.
+            _Static_assert(sizeof(struct ResourceMonitor) >= sizeof(struct RefSignal), "Demonitor signal must fit");
+            signal = (struct RefSignal *) monitor;
+            *signal = (struct RefSignal){ .base.type = DemonitorSignal, .ref_ticks = mon->ref_ticks };
             break;
         }
     }
     synclist_unlock(&resource_type->monitors);
 
-    if (target_process_id == INVALID_PROCESS_ID) {
+    if (!signal) {
         return -1;
     }
 
@@ -646,8 +654,10 @@ int enif_demonitor_process(ErlNifEnv *env, void *obj, const ErlNifMonitor *mon)
     // This avoids lock order inversion with processes_table
     Context *target = globalcontext_get_process_lock(global, target_process_id);
     if (target) {
-        mailbox_send_ref_signal(target, DemonitorSignal, ref_ticks);
+        mailbox_post_message(target, &signal->base);
         globalcontext_get_process_unlock(global, target);
+    } else {
+        free(signal);
     }
 
     return 0;

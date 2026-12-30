@@ -238,6 +238,7 @@ struct ResourceContextMonitor
     struct Monitor monitor;
     uint64_t ref_ticks;
     struct ResourceType *resource_type;
+    uint64_t controller_ref_ticks; // Only for incoming distribution monitors.
 };
 
 struct LinkRemoteMonitor

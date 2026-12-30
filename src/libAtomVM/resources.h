@@ -167,6 +167,8 @@ void select_event_count_and_destroy_closed(struct ListHead *select_events, size_
  */
 void destroy_resource_monitors(struct RefcBinary *resource, GlobalContext *global);
 
+int resource_monitor_process(ErlNifEnv *env, void *obj, const ErlNifPid *target_pid, ErlNifMonitor *mon, uint64_t controller_ref_ticks);
+
 #define SELECT_EVENT_NOTIFICATION_SIZE (TUPLE_SIZE(4) + TERM_BOXED_REFERENCE_SHORT_SIZE + TERM_BOXED_REFERENCE_RESOURCE_SIZE)
 
 /**

@@ -34,6 +34,7 @@
 #include "list.h"
 #include "memory.h"
 #include "nifs.h"
+#include "resources.h"
 #include "synclist.h"
 #include "term.h"
 #include "utils.h"
@@ -580,9 +581,12 @@ term dist_monitor(struct DistConnection *conn_obj, term from_pid, term target_pr
     monitor->ref_len = term_get_external_reference_len(monitor_ref);
     memcpy(monitor->ref_words, term_get_external_reference_words(monitor_ref), sizeof(uint32_t) * monitor->ref_len);
     if (target_process_id) {
+        (void) synclist_rdlock(&ctx->global->dist_connections);
+        uint64_t controller_ref_ticks = dist_connection_is_pending(conn_obj) ? 0 : conn_obj->connection_process_monitor.ref_ticks;
+        synclist_unlock(&ctx->global->dist_connections);
         synclist_append(&conn_obj->remote_monitors, &monitor->head);
         ErlNifPid target_process_pid = target_process_id;
-        if (UNLIKELY(enif_monitor_process(erl_nif_env_from_context(ctx), conn_obj, &target_process_pid, &monitor->process_monitor) != 0)) {
+        if (UNLIKELY(resource_monitor_process(erl_nif_env_from_context(ctx), conn_obj, &target_process_pid, &monitor->process_monitor, controller_ref_ticks) != 0)) {
             synclist_remove(&conn_obj->remote_monitors, &monitor->head);
             dist_enqueue_monitor_exit_message(monitor, NOPROC_ATOM, conn_obj, ctx->global);
             free(monitor);

@@ -934,6 +934,12 @@ term context_get_process_info(Context *ctx, process_info_key_t key, Heap *heap)
                 } else if (monitor->monitor_type == CONTEXT_MONITOR_RESOURCE) {
                     struct ResourceContextMonitor *resource_monitor = CONTAINER_OF(monitor, struct ResourceContextMonitor, monitor);
                     term resource = resource_monitor_to_resource(resource_monitor->resource_type, resource_monitor->ref_ticks, heap);
+                    // DEMONITOR_P cancels the callback before the target handles
+                    // DemonitorSignal. Earlier queries still see the connection
+                    // while its original controller is alive.
+                    if (term_is_invalid_term(resource) && resource_monitor->controller_ref_ticks) {
+                        resource = resource_monitor_to_resource(resource_monitor->resource_type, resource_monitor->controller_ref_ticks, heap);
+                    }
                     if (LIKELY(!term_is_invalid_term(resource))) {
                         list = term_list_prepend(resource, list, heap);
                     }
@@ -1169,6 +1175,7 @@ struct Monitor *monitor_resource_monitor_new(void *resource, uint64_t ref_ticks)
     struct RefcBinary *refc = refc_binary_from_data(resource);
     monitor->resource_type = refc->resource_type;
     monitor->ref_ticks = ref_ticks;
+    monitor->controller_ref_ticks = 0;
 
     return &monitor->monitor;
 }
