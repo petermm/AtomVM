@@ -135,6 +135,8 @@ enum Expected {
     Two(Outcome, Outcome),
     /// `ok`, or `undefined` if the connection is in progress
     Connect,
+    /// BSD may reject an explicit destination once the socket is connected.
+    ConnectedSendTo,
     /// `{ok, Address}`
     Address(Local),
     /// `{ok, Data}` or `{ok, {Source, Data}}`
@@ -589,7 +591,6 @@ impl Model {
                 return one(Outcome::Value(tuple(vec![atom("ok"), atom("socket")])));
             }
             Op::Accept(listener) => return self.accept(*listener, step.slot),
-            Op::Select { .. } if step.limit => return None,
             _ => {}
         }
 
@@ -597,7 +598,9 @@ impl Model {
         let Some(socket) = self.slots[slot].clone() else {
             let badarg = Outcome::Raise(atom("badarg"));
             return match step.op {
-                Op::Select { .. } => Some((Wait::No, Expected::Two(badarg.clone(), badarg))),
+                Op::Select { .. } if !step.limit => {
+                    Some((Wait::No, Expected::Two(badarg.clone(), badarg)))
+                }
                 _ => one(badarg),
             };
         };
@@ -713,7 +716,7 @@ impl Model {
             Op::Setopt(option, new) => self.setopt(slot, option, new),
             Op::Shutdown(how) => {
                 let write = how == &atom("write");
-                if !write && how != &atom("read") {
+                if !write && how != &atom("read") && how != &atom("read_write") {
                     return raise(invalid(vec![atom("how"), how.clone()]));
                 }
                 if socket.closed {
@@ -729,10 +732,19 @@ impl Model {
                         connection.finished[side] = true;
                         value("ok")
                     }
+                    // Read shutdown and read_write are exercised with drained,
+                    // connected sockets below: queued data and later sends have
+                    // platform-dependent effects that this model cannot track.
                     _ => None,
                 }
             }
             Op::Select { .. } => {
+                // A live BSD socket allocates its notification before arming
+                // select; the encoder does not stop an unregistered event.
+                // A closed socket returns ok even if its abort cannot allocate.
+                if step.limit {
+                    return if socket.closed { value("ok") } else { raise(atom("out_of_memory")) };
+                }
                 if !socket.closed {
                     self.slots[slot].as_mut()?.selected = true;
                 }
@@ -805,7 +817,16 @@ fn check(case: &SocketCase) {
             plans.push((i, step, expected));
         }
     }
-    let (calls, left, leaked) = run(&ops);
+    check_results(case, plans, &ops, ports);
+}
+
+fn check_results(
+    case: &SocketCase,
+    plans: Vec<(usize, &Step, Expected)>,
+    ops: &[u8],
+    ports: Vec<u16>,
+) {
+    let (calls, left, leaked) = run(ops);
     let mut calls = calls.into_iter();
     let mut ports = Ports { own: ports, system: HashMap::new() };
     for (i, step, expected) in plans {
@@ -823,6 +844,12 @@ fn check(case: &SocketCase) {
             Expected::Connect => {
                 let connected = [atom("ok"), atom("undefined")].map(Outcome::Value);
                 assert!(connected.contains(&outcomes[0]), "{outcomes:?} {context}");
+            }
+            Expected::ConnectedSendTo => {
+                assert!(
+                    outcomes == [Outcome::Value(atom("ok"))] || outcomes == [errno("eisconn")],
+                    "{outcomes:?} {context}"
+                );
             }
             Expected::Address(address) => {
                 ports.check_address(ok_value(&outcomes[0], &context), address, &context);
@@ -859,6 +886,239 @@ fn check(case: &SocketCase) {
 #[ephyra::test(gen = socket_cases())]
 fn socket_nifs_match_model(case: SocketCase) {
     check(&case);
+}
+
+/// All steps run, even where the general model deliberately has no plan.
+fn check_functional(script: Vec<(u8, Op, Wait, Expected)>) {
+    let _lock = lock();
+    let ports = free_ports();
+    let case = SocketCase {
+        steps: script
+            .iter()
+            .map(|(slot, op, _, _)| Step { slot: *slot, limit: false, op: op.clone() })
+            .collect(),
+    };
+    let mut ops = Vec::new();
+    let plans = case
+        .steps
+        .iter()
+        .zip(script)
+        .enumerate()
+        .map(|(i, (step, (_, _, wait, expected)))| {
+            encode_step(step, wait, &ports, &mut ops);
+            (i, step, expected)
+        })
+        .collect();
+    check_results(&case, plans, &ops, ports);
+}
+
+fn loopback(port: atomvm_ephyra::socket::Port) -> Address {
+    Address::Map {
+        family: Some(atom("inet")),
+        addr: Some(atom("loopback")),
+        port: Some(port),
+        extra: false,
+    }
+}
+
+#[test]
+fn socket_heap_limited_select_is_not_skipped() {
+    for tcp in [false, true] {
+        for write in [false, true] {
+            let case = SocketCase {
+                steps: vec![
+                    Step { slot: 0, limit: false, op: Op::Open { tcp } },
+                    Step { slot: 0, limit: true, op: Op::Select { write } },
+                    Step { slot: 0, limit: false, op: Op::Select { write } },
+                    Step { slot: 0, limit: false, op: Op::Close },
+                    Step { slot: 0, limit: true, op: Op::Select { write } },
+                ],
+            };
+            let mut model = Model::new(vec![21000, 21001, 21002]);
+            for step in &case.steps {
+                assert!(model.plan(step).is_some(), "skipped {step:?}");
+            }
+            check(&case);
+        }
+    }
+}
+
+#[test]
+fn socket_connected_udp_send_recv_and_sendto_recvfrom() {
+    use atomvm_ephyra::socket::Port::Own;
+    let ok = Expected::One(Outcome::Value(atom("ok")));
+    let opened = Expected::One(Outcome::Value(tuple(vec![atom("ok"), atom("socket")])));
+    let mut script = Vec::new();
+    for slot in [0, 1] {
+        script.push((slot, Op::Open { tcp: false }, Wait::No, opened.clone()));
+        script.push((slot, Op::Bind(loopback(Own(slot))), Wait::No, ok.clone()));
+    }
+    script.push((0, Op::SendTo(b"unconnected".to_vec(), loopback(Own(1))), Wait::No, ok.clone()));
+    script.push((
+        1,
+        Op::Recv { len: int(0), from: true },
+        Wait::Yes,
+        Expected::Datagram(Some((Ip::Loopback, Port::Own(0))), b"unconnected".to_vec()),
+    ));
+    for slot in [0, 1] {
+        script.push((slot, Op::Connect(loopback(Own(1 - slot))), Wait::Yes, ok.clone()));
+        script.push((
+            slot,
+            Op::Peername,
+            Wait::No,
+            Expected::Address((Ip::Loopback, Port::Own(1 - slot))),
+        ));
+        script.push((
+            slot,
+            Op::Sockname,
+            Wait::No,
+            Expected::Address((Ip::Loopback, Port::Own(slot))),
+        ));
+    }
+    // Exercise recv and recvfrom, both directions, and empty datagrams. Receive
+    // each packet before sending the next: UDP truncation must discard its tail.
+    for (data, len) in [(b"connected".to_vec(), 0), (b"truncate".to_vec(), 3), (vec![], 0)] {
+        for slot in [0, 1] {
+            for from in [false, true] {
+                script.push((slot, Op::Send(data.clone()), Wait::No, ok.clone()));
+                let mut received = data.clone();
+                if len != 0 {
+                    received.truncate(len);
+                }
+                script.push((
+                    1 - slot,
+                    Op::Recv { len: int(len as i64), from },
+                    Wait::Yes,
+                    Expected::Datagram(from.then_some((Ip::Loopback, Port::Own(slot))), received),
+                ));
+            }
+        }
+    }
+    // An explicit destination on connected UDP is accepted on Linux but can
+    // return EISCONN on BSD. Test that send contract without waiting for a
+    // packet which a conforming host may not send.
+    script.push((
+        0,
+        Op::SendTo(b"connected sendto".to_vec(), loopback(Own(1))),
+        Wait::No,
+        Expected::ConnectedSendTo,
+    ));
+    for slot in [0, 1] {
+        script.push((slot, Op::Close, Wait::No, ok.clone()));
+    }
+    check_functional(script);
+}
+
+#[test]
+fn socket_connected_tcp_read_and_read_write_shutdown() {
+    use atomvm_ephyra::socket::Port::Own;
+    let ok = Expected::One(Outcome::Value(atom("ok")));
+    let opened = Expected::One(Outcome::Value(tuple(vec![atom("ok"), atom("socket")])));
+    let closed = Expected::One(errno("closed"));
+    for how in ["read", "read_write"] {
+        let mut script = vec![
+            (0, Op::Open { tcp: true }, Wait::No, opened.clone()),
+            (0, Op::Bind(loopback(Own(0))), Wait::No, ok.clone()),
+            (0, Op::Listen(int(1)), Wait::No, ok.clone()),
+            (1, Op::Open { tcp: true }, Wait::No, opened.clone()),
+            (1, Op::Connect(loopback(Own(0))), Wait::Yes, ok.clone()),
+            (2, Op::Accept(0), Wait::Yes, opened.clone()),
+        ];
+        // Drain both directions before shutdown; do not depend on how a host
+        // handles unread bytes, resets, or writes after SHUT_WR (SIGPIPE).
+        for (sender, receiver) in [(1, 2), (2, 1)] {
+            script.push((sender, Op::Send(b"before".to_vec()), Wait::No, ok.clone()));
+            script.push((
+                receiver,
+                Op::Recv { len: int(2), from: false },
+                Wait::Drain(6),
+                Expected::Stream(b"before".to_vec(), 2),
+            ));
+        }
+        script.push((1, Op::Shutdown(atom(how)), Wait::No, ok.clone()));
+        script.push((1, Op::Recv { len: int(1), from: false }, Wait::Yes, closed.clone()));
+        if how == "read" {
+            // SHUT_RD preserves this direction: data reaches the peer intact.
+            script.push((1, Op::Send(b"after".to_vec()), Wait::No, ok.clone()));
+            script.push((
+                2,
+                Op::Recv { len: int(2), from: false },
+                Wait::Drain(5),
+                Expected::Stream(b"after".to_vec(), 2),
+            ));
+            script.push((1, Op::Shutdown(atom("write")), Wait::No, ok.clone()));
+        }
+        script.push((2, Op::Recv { len: int(1), from: false }, Wait::Yes, closed.clone()));
+        for slot in [2, 1, 0] {
+            script.push((slot, Op::Close, Wait::No, ok.clone()));
+        }
+        check_functional(script);
+    }
+}
+
+#[test]
+fn socket_connected_tcp_sendto_recvfrom() {
+    use atomvm_ephyra::socket::Port::Own;
+    let _lock = lock();
+    let ports = free_ports();
+    // POSIX permits either ignoring the destination on a connected stream or
+    // returning EISCONN. A one-byte payload followed by FIN makes both paths
+    // deterministic without assuming that TCP preserves write boundaries.
+    let script = [
+        (0, Op::Open { tcp: true }, Wait::No),
+        (0, Op::Bind(loopback(Own(0))), Wait::No),
+        (0, Op::Listen(int(1)), Wait::No),
+        (1, Op::Open { tcp: true }, Wait::No),
+        (1, Op::Connect(loopback(Own(0))), Wait::Yes),
+        (2, Op::Accept(0), Wait::Yes),
+        (1, Op::SendTo(b"a".to_vec(), loopback(Own(0))), Wait::No),
+        (1, Op::Shutdown(atom("write")), Wait::No),
+        (2, Op::Recv { len: int(1), from: true }, Wait::Yes),
+        (2, Op::Send(b"b".to_vec()), Wait::No),
+        (1, Op::Recv { len: int(1), from: true }, Wait::Yes),
+        (2, Op::Shutdown(atom("write")), Wait::No),
+        (1, Op::Recv { len: int(1), from: true }, Wait::Yes),
+        (2, Op::Recv { len: int(1), from: true }, Wait::Yes),
+        (2, Op::Close, Wait::No),
+        (1, Op::Close, Wait::No),
+        (0, Op::Close, Wait::No),
+    ];
+    let mut ops = Vec::new();
+    for (slot, op, wait) in &script {
+        encode_step(&Step { slot: *slot, limit: false, op: op.clone() }, *wait, &ports, &mut ops);
+    }
+    let (calls, left, leaked) = run(&ops);
+    assert_eq!(calls.len(), script.len());
+    let ok = Outcome::Value(atom("ok"));
+    let sent = calls[6] == [ok.clone()];
+    assert!(sent || calls[6] == [errno("eisconn")], "{:?}", calls[6]);
+    for (i, outcomes) in calls.iter().enumerate() {
+        assert_eq!(outcomes.len(), 1, "step {i}: {outcomes:?}");
+        match i {
+            0 | 3 | 5 => {
+                assert_eq!(outcomes, &[Outcome::Value(tuple(vec![atom("ok"), atom("socket")]))])
+            }
+            6 => {}
+            8 if !sent => assert_eq!(outcomes, &[errno("closed")]),
+            8 | 10 => {
+                let CompareTerm::Tuple(items) = ok_value(&outcomes[0], "TCP recvfrom") else {
+                    panic!("not a recvfrom result: {outcomes:?}");
+                };
+                assert_eq!(items.len(), 2);
+                // Stream source addresses are not specified by recvfrom on
+                // every host. Verify the API envelope, not an invented peer.
+                assert!(matches!(&items[0], CompareTerm::Map(_)));
+                assert_eq!(
+                    items[1],
+                    CompareTerm::Binary(if i == 8 { b"a" } else { b"b" }.to_vec())
+                );
+            }
+            12 | 13 => assert_eq!(outcomes, &[errno("closed")]),
+            _ => assert_eq!(outcomes, &[ok.clone()], "step {i}"),
+        }
+    }
+    assert!(!left, "TCP resources left behind");
+    assert_eq!(leaked, 0, "TCP sockets left open");
 }
 
 /// Run bytecode rather than the POSIX call stream: that shim drains select

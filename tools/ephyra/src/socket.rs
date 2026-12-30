@@ -193,6 +193,11 @@ pub fn encode_step(step: &Step, wait: Wait, ports: &[u16], out: &mut Vec<u8>) {
         Op::Select { write } => {
             let name = if *write { "nif_select_write" } else { "nif_select_read" };
             encode_call(name, step, wait, &[None, Some(atom("undefined"))], from, out);
+            // A heap-limited select cannot arm a live BSD socket. Do not stop
+            // an event that was never registered after the allocation fails.
+            if step.limit {
+                return;
+            }
             ("nif_select_stop", vec![None])
         }
     };
@@ -375,6 +380,7 @@ fn gen_op(g: &mut Source) -> Op {
             0 => atom("foo"),
             1 => int(1),
             2 => atom("read"),
+            3 => atom("read_write"),
             _ => atom("write"),
         }),
         _ => Op::Select { write: g.bool_with(0.5) },
