@@ -4489,6 +4489,47 @@ fn code_load_binary_tracks_loaded_modules() {
 }
 
 #[test]
+fn code_load_binary_releases_rejected_views_but_preserves_interned_atoms() {
+    // The loader interns `m` before it finds the missing literal.
+    let beam = encode_module_beam_with_chunks(vec![IffChunk {
+        name: *b"LitU",
+        data: 1u32.to_be_bytes().to_vec(),
+    }]);
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"requested"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::SubBinary {
+                bytes: [b"prefix".as_slice(), &beam].concat(),
+                offset_bits: 48,
+                len: beam.len() as u16,
+            },
+        ],
+    );
+    let memory = BifCall::new("erlang:memory/1", vec![BifArg::atom(b"binary")]);
+    let lookup = BifCall::new(
+        "erlang:binary_to_existing_atom/1",
+        vec![BifArg::Term(CompareTerm::Binary(b"m".to_vec()))],
+    );
+    // The shim collects the caller's heap between calls. Only the first
+    // failed load can leave the atom table pointing into its copy.
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![lookup.clone(), load.clone(), memory.clone(), load, memory, lookup],
+    });
+    expect_error_badarg(&results[0], "before loading");
+    for i in [1, 3] {
+        assert_eq!(
+            parse_value(&results[i]),
+            CompareTerm::Tuple(vec![atom("error"), atom("badfile")]),
+        );
+    }
+    assert_eq!(parse_value(&results[5]), atom("m"));
+    assert_eq!(parse_value(&results[4]), parse_value(&results[2]));
+}
+
+#[test]
 fn code_load_binary_copies_a_sub_binary_beam() {
     let beam = encode_module_beam(&BeamCase {
         atoms: vec![b"sub_loaded".to_vec()],
@@ -13208,19 +13249,20 @@ fn code_load_binary_malloc_failure_sweep() {
     let mut loaded = false;
     let mut saw_error_atom = false;
     let mut saw_oom = false;
-    for fail_at in 1..=20u16 {
+    let inputs = [BifArg::ConstBinary(beam.clone()), BifArg::Term(CompareTerm::Binary(beam))];
+    for (fail_at, input) in (1..=20u16).flat_map(|n| inputs.iter().map(move |input| (n, input))) {
         let mut call = BifCall::new(
             "code:load_binary/3",
             vec![
                 BifArg::atom(b"module_oom_sweep"),
                 BifArg::Term(CompareTerm::Nil),
-                BifArg::ConstBinary(beam.clone()),
+                input.clone(),
             ],
         );
         call.malloc_fail_at = fail_at;
         let results = run(&BifCase {
             ref_ticks: 0,
-            calls: vec![call],
+            calls: vec![call, BifCall::new("erlang:memory/1", vec![BifArg::atom(b"binary")])],
         });
         assert!(!results[0].leaked, "fail_at={fail_at}");
         match &results[0].outcome {
@@ -13235,6 +13277,7 @@ fn code_load_binary_malloc_failure_sweep() {
                         "fail_at={fail_at}"
                     );
                     loaded = true;
+                    continue;
                 }
             }
             Outcome::Raise { class, reason, .. } => {
@@ -13249,6 +13292,8 @@ fn code_load_binary_malloc_failure_sweep() {
             }
             other => panic!("fail_at={fail_at}: unexpected {other:?}"),
         }
+        // The module name was already interned as an argument to load_binary.
+        assert_eq!(parse_value(&results[1]), CompareTerm::Int(0), "fail_at={fail_at}");
     }
     assert!(loaded, "module load must eventually succeed");
     assert!(saw_oom || saw_error_atom, "expected OOM or error atom during sweep");
