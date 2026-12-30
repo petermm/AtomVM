@@ -10630,6 +10630,64 @@ fn arithmetic_boundaries_and_negation_edges() {
 }
 
 #[test]
+fn closure_arity_and_environment_survive_serialization() {
+    for captures in 0..=8u32 {
+        let module = b"nat_fun";
+        let beam = encode_module_table_case(&ModuleTableCase {
+            atoms: vec![module.to_vec(), b"f".to_vec()],
+            long_format: false,
+            imports: vec![],
+            exports: vec![[2, 0, 1]],
+            locals: Some(vec![[2, 2 + captures, 2]]),
+            funs: Some(vec![[2, 2 + captures, 2, 0, captures, 42]]),
+            labels_count: 3,
+            code_labels: vec![1, 2],
+            corruption: None,
+        });
+        let fun = BifArg::LocalFun {
+            module: module.to_vec(),
+            index: 0,
+            free: (0..captures).map(|i| CompareTerm::Int(17 + i64::from(i))).collect(),
+        };
+        // An unresolved fun retains its own arity even after the module loads.
+        let unresolved = BifArg::UnresolvedFun { module: module.to_vec(), index: 0, arity: 3 };
+        let mut calls = vec![BifCall::new(
+            "code:load_binary/3",
+            vec![BifArg::atom(module), BifArg::Term(CompareTerm::Nil), binary(&beam)],
+        )];
+        for f in [fun, unresolved] {
+            calls.extend([
+                BifCall::new("erlang:is_function/1", vec![f.clone()]),
+                BifCall::new("erlang:is_function/2", vec![f.clone(), int(2)]),
+                BifCall::new("erlang:is_function/2", vec![f.clone(), int(3)]),
+                BifCall::new("erlang:fun_info/2", vec![f.clone(), BifArg::atom(b"module")]),
+                BifCall::new("erlang:=:=/2", vec![f.clone(), f.clone()]),
+                BifCall::new("erlang:fun_to_list/1", vec![f.clone()]),
+                BifCall::new("erlang:term_to_binary/1", vec![f.clone()]),
+                BifCall::new("erlang:term_to_binary/2", vec![f, BifArg::Term(CompareTerm::Nil)]),
+            ]);
+        }
+        let results = run(&BifCase { ref_ticks: 0, calls });
+        assert_eq!(parse_value(&results[0]), CompareTerm::Tuple(vec![atom("module"), atom("nat_fun")]));
+        for (r, arity, count) in [(&results[1..9], 2, captures), (&results[9..17], 3, 0)] {
+            assert_eq!(parse_value(&r[0]), atom("true"));
+            assert_eq!(parse_value(&r[1]), atom(if arity == 2 { "true" } else { "false" }));
+            assert_eq!(parse_value(&r[2]), atom(if arity == 3 { "true" } else { "false" }));
+            assert_eq!(parse_value(&r[3]), CompareTerm::Tuple(vec![atom("module"), atom("nat_fun")]));
+            assert_eq!(parse_value(&r[4]), atom("true"));
+            assert!(matches!(parse_value(&r[5]), CompareTerm::List(chars, _) if !chars.is_empty()));
+            let CompareTerm::Binary(bytes) = parse_value(&r[6]) else { panic!("expected ETF") };
+            assert_eq!(parse_value(&r[7]), CompareTerm::Binary(bytes.clone()));
+            assert_eq!(&bytes[..2], &[131, 112]); // NEW_FUN_EXT
+            assert_eq!(bytes[6], arity);
+            assert_eq!(bytes[27..31], count.to_be_bytes());
+            let env: Vec<_> = (0..count).flat_map(|i| [97, 17 + i as u8]).collect();
+            assert!(bytes.ends_with(&env));
+        }
+    }
+}
+
+#[test]
 fn is_function_local_fun_arity_and_atom_errors() {
     let options = list(
         vec![CompareTerm::Tuple(vec![atom("name"), atom("fun")])],
