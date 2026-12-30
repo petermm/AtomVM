@@ -171,12 +171,7 @@ fn encode(arg: &BifArg) -> Vec<u8> {
             out.extend_from_slice(&size.to_le_bytes());
             out
         }
-        BifArg::ConstBinary(bytes) => {
-            let mut out = vec![17];
-            out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            out.extend_from_slice(bytes);
-            out
-        }
+        BifArg::ConstBinary(bytes) => encode_compare_desc(&CompareTerm::Binary(bytes.clone())),
     }
 }
 
@@ -1438,6 +1433,17 @@ fn model(
     process: &mut Process,
 ) -> Modeled {
     use CompareTerm::{Atom, Binary, Float, Fun, List, Map, Nil, Pid, Port, Ref, Tuple};
+    // Only the VM receives views. Model all BIFs using the logical bytes.
+    let mut logical = std::borrow::Cow::Borrowed(args);
+    for (i, arg) in args.iter().enumerate() {
+        let bytes = match arg {
+            BifArg::ConstBinary(bytes) => bytes.clone(),
+            BifArg::SubBinary { bytes, offset_bits, len } => slice_bytes(bytes, *offset_bits, *len),
+            _ => continue,
+        };
+        logical.to_mut()[i] = BifArg::Term(Binary(bytes));
+    }
+    let args = logical.as_ref();
     let is = |matches: fn(&CompareTerm) -> bool| {
         boolean(matches!(&args[0], BifArg::Term(term) if matches(term)))
     };
@@ -2120,10 +2126,7 @@ fn model(
                 }
                 has_priv = true;
             } else {
-                let bytes = match &args[0] {
-                    BifArg::Term(Binary(bytes)) | BifArg::ConstBinary(bytes) => bytes,
-                    _ => return error("badarg"),
-                };
+                let BifArg::Term(Binary(bytes)) = &args[0] else { return error("badarg") };
                 if *bytes != atomvm_ephyra::nif_probe_pack(false)
                     && *bytes != atomvm_ephyra::nif_minimal_avm_pack()
                 {
@@ -2249,15 +2252,7 @@ fn model(
             let (BifArg::Term(Atom(module_name)), _file_name) = (&args[0], &args[1]) else {
                 return error("badarg");
             };
-            let sliced;
-            let beam = match &args[2] {
-                BifArg::Term(Binary(beam)) | BifArg::ConstBinary(beam) => beam.as_slice(),
-                BifArg::SubBinary { bytes, offset_bits, len } => {
-                    sliced = slice_bytes(bytes, *offset_bits, *len);
-                    &sliced
-                }
-                _ => return error("badarg"),
-            };
+            let BifArg::Term(Binary(beam)) = &args[2] else { return error("badarg") };
             let Some(loaded) = code_load_beam_module(beam) else {
                 return value(Tuple(vec![atom("error"), atom("badfile")]));
             };

@@ -14798,6 +14798,36 @@ fn gen_bif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     }
 }
 
+// Preserve the generated contents (including valid BEAM headers) while varying
+// the representation passed to the VM. A leading byte keeps aligned views
+// distinct from the complete binary.
+fn vary_binary(g: &mut Source, arg: &mut BifArg) {
+    let BifArg::Term(CompareTerm::Binary(data)) = arg else { return };
+    if data.len() > u16::MAX as usize - 2 {
+        return;
+    }
+    let shift = match g.index(6) {
+        0 => {
+            *arg = BifArg::ConstBinary(std::mem::take(data));
+            return;
+        }
+        1 => 0,
+        2 => g.int(1u32..=7),
+        _ => return,
+    };
+    let mut bytes = vec![0xa5];
+    if shift == 0 {
+        bytes.extend_from_slice(data);
+    } else {
+        bytes.push(0);
+        for (i, byte) in data.iter().enumerate() {
+            bytes[i + 1] |= byte >> shift;
+            bytes.push(byte << (8 - shift));
+        }
+    }
+    *arg = BifArg::SubBinary { bytes, offset_bits: 8 + shift, len: data.len() as u16 };
+}
+
 #[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
 pub fn bif_cases() -> impl Gen<Value = BifCase> {
     (|g: &mut Source| {
@@ -14810,6 +14840,9 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
                 if !args.is_empty() && g.bool_with(0.1) {
                     let i = g.int(0usize..args.len());
                     args[i] = gen_bif_any(g);
+                }
+                for arg in &mut args {
+                    vary_binary(g, arg);
                 }
                 BifCall {
                     name: name.clone(),
@@ -17309,6 +17342,11 @@ pub fn nif_cases() -> impl Gen<Value = BifCase> {
                 if !args.is_empty() && g.bool_with(0.1) {
                     args[0] = BifArg::Term(CompareTerm::Float(1.5f64.to_bits()));
                 }
+                if name.starts_with("binary:") || name.starts_with("base64:") {
+                    for arg in &mut args {
+                        vary_binary(g, arg);
+                    }
+                }
                 BifCall::new(name, args)
             })
             .collect();
@@ -17381,14 +17419,9 @@ pub fn code_load_binary_cases() -> impl Gen<Value = BifCase> {
                     10 => CompareTerm::Nil,
                     _ => CompareTerm::Tuple(vec![]),
                 };
-                BifCall::new(
-                    "code:load_binary/3",
-                    vec![
-                        module,
-                        BifArg::Term(file),
-                        BifArg::Term(binary),
-                    ],
-                )
+                let mut beam = BifArg::Term(binary);
+                vary_binary(g, &mut beam);
+                BifCall::new("code:load_binary/3", vec![module, BifArg::Term(file), beam])
             })
             .collect();
         BifCase { ref_ticks: 0, calls }
