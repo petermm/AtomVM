@@ -6,7 +6,7 @@ publish = false
 description = "Ephyra property tests for AtomVM's C implementation"
 
 [dependencies]
-ephyra = "0.0.1"
+ephyra = "0.0.2"
 libc = "0.2"
 
 [build-dependencies]
