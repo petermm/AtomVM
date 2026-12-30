@@ -1052,7 +1052,11 @@ fn posix_file_validation_directory_and_select_errors() {
 
     let mut calls = Vec::new();
     let mut expects = Vec::new();
-    // Open flags not exercised by the generated tests.
+    for flags in [atom("o_rdonly"), list(vec![int(0)]), list(vec![atom("o_creat")])] {
+        let args = vec![Arg::Desc(binary(&file_bytes)), Arg::Desc(flags)];
+        add(&mut calls, &mut expects, RawCall::new("atomvm:posix_open/2", 0, args), Expect::Badarg);
+    }
+    // Check the error for these flags on a device rather than a directory.
     for (flag, exp) in [
         ("o_exec", if cfg!(target_os = "linux") { Expect::Badarg } else { Expect::ErrAtom("eacces") }),
         ("o_search", if cfg!(target_os = "linux") { Expect::Badarg } else { Expect::ErrAtom("enotdir") }),
@@ -1329,7 +1333,24 @@ fn posix_file_validation_directory_and_select_errors() {
         RawCall::new("atomvm:posix_close/1", 5, vec![Arg::Slot(5)]),
         Expect::Ok,
     );
+    let args = vec![Arg::Desc(binary(&file_bytes)), Arg::Desc(list(vec![atom("o_rdwr")]))];
+    add(&mut calls, &mut expects, RawCall::new("atomvm:posix_open/2", 0, args), Expect::OkResource);
+    for payload in [atom("bad"), int(42), list(vec![int(65)]), tuple(vec![])] {
+        let mut args = vec![Arg::Slot(0), Arg::Desc(payload)];
+        add(&mut calls, &mut expects, RawCall::new("atomvm:posix_write/2", 0, args.clone()), Expect::Badarg);
+        args.push(Arg::Desc(int(0)));
+        add(&mut calls, &mut expects, RawCall::new("atomvm:posix_pwrite/3", 0, args), Expect::Badarg);
+    }
+    // Neither registration nor cancellation needs to grow the process heap.
+    for name in ["atomvm:posix_select_read/3", "atomvm:posix_select_write/3"] {
+        let args = vec![Arg::Slot(0), Arg::SelfPid, Arg::Desc(CompareTerm::Ref(42))];
+        let stop = RawCall::new("atomvm:posix_select_stop/1", 0, vec![Arg::Slot(0)]);
+        add(&mut calls, &mut expects, RawCall::new(name, 0, args).with_flags(1), Expect::Ok);
+        add(&mut calls, &mut expects, stop.with_flags(1), Expect::Ok);
+    }
+    add(&mut calls, &mut expects, RawCall::new("atomvm:posix_close/1", 0, vec![Arg::Slot(0)]), Expect::Ok);
     let (outcomes, left, leaked) = run(&calls);
+    assert_eq!(std::fs::read(&file_path).unwrap(), b"data");
     assert!(!left);
     assert_eq!(leaked, 0);
     verify(&outcomes[..readdir_idx], &expects[..readdir_idx]);

@@ -4,7 +4,7 @@
 //! run in another one. The results must be the same, and no file may be left
 //! open.
 
-use atomvm_ephyra::posix::{encode_posix_case, posix_cases, Op, Path, PosixCase, Step, SLOTS};
+use atomvm_ephyra::posix::{encode_posix_case, posix_cases, Op, Path, PathForm, PosixCase, Step, SLOTS};
 use atomvm_ephyra::{ffi, parse_compare_desc_prefix, CompareTerm};
 use std::ffi::{CStr, CString};
 use std::io::Error;
@@ -137,8 +137,8 @@ fn status(result: i32) -> Outcome {
     Outcome::Value(if result < 0 { error() } else { atom("ok") })
 }
 
-fn flag(name: &str) -> i32 {
-    match name {
+fn flag(name: &str) -> Option<i32> {
+    Some(match name {
         "o_rdonly" => libc::O_RDONLY,
         "o_wronly" => libc::O_WRONLY,
         "o_rdwr" => libc::O_RDWR,
@@ -150,8 +150,17 @@ fn flag(name: &str) -> i32 {
         "o_nofollow" => libc::O_NOFOLLOW,
         "o_cloexec" => libc::O_CLOEXEC,
         "o_sync" => libc::O_SYNC,
-        _ => unreachable!("{name}"),
-    }
+        "o_noctty" => libc::O_NOCTTY,
+        "o_dsync" => libc::O_DSYNC,
+        #[cfg(target_os = "linux")]
+        "o_rsync" => libc::O_RSYNC,
+        #[cfg(target_os = "macos")]
+        "o_exec" => libc::O_EXEC,
+        #[cfg(target_os = "macos")]
+        "o_search" => libc::O_SEARCH,
+        // These optional flags are absent from the other supported host's headers.
+        _ => return None,
+    })
 }
 
 /// What the slots of the shim keep.
@@ -250,7 +259,11 @@ impl System {
         Expected::One(unsafe {
             match &step.op {
                 Op::Open { path, flags, mode } => {
-                    let flags = flags.iter().fold(libc::O_NONBLOCK, |flags, name| flags | flag(name));
+                    let Some(flags) = flags.iter().try_fold(libc::O_NONBLOCK, |flags, name| {
+                        flag(name).map(|value| flags | value)
+                    }) else {
+                        return badarg();
+                    };
                     if mode.is_none() && flags & libc::O_CREAT != 0 {
                         return badarg();
                     }
@@ -388,6 +401,9 @@ impl System {
                         if entry.is_null() {
                             return Expected::Entries(names);
                         }
+                        if step.limit {
+                            return Expected::One(raise("out_of_memory"));
+                        }
                         names.push(CStr::from_ptr((*entry).d_name.as_ptr()).to_bytes().to_vec());
                     }
                 }
@@ -509,6 +525,47 @@ fn check(case: &PosixCase) {
 #[ephyra::test(gen = posix_cases())]
 fn posix_nifs_match_system_calls(case: PosixCase) {
     check(&case);
+}
+
+#[test]
+fn optional_open_flags_match_host_support() {
+    for name in ["o_noctty", "o_dsync", "o_rsync", "o_exec", "o_search", "o_tty_init"] {
+        let path = if name == "o_search" { Path::Name(7) } else { Path::DevNull };
+        check(&PosixCase {
+            steps: vec![Step {
+                slot: 0,
+                limit: false,
+                form: PathForm::Binary,
+                op: Op::Open { path, flags: vec![name], mode: None },
+            }],
+        });
+    }
+}
+
+#[test]
+fn long_filename_and_directory_heap_limits() {
+    let step = |op, limit| Step { slot: 0, limit, form: PathForm::Binary, op };
+    let path = Path::Name(10);
+    let dir = Path::Name(7);
+    check(&PosixCase {
+        steps: vec![
+            step(Op::Open { path, flags: vec!["o_creat", "o_rdwr"], mode: Some(0o600) }, false),
+            step(Op::Write(b"payload".to_vec()), false),
+            step(Op::Pread(7, 0), false),
+            step(Op::Close, false),
+            step(Op::Open { path, flags: vec!["o_rdonly"], mode: None }, true),
+            step(Op::Opendir(dir), false),
+            step(Op::Readdir, true),
+            // A denied read consumes one entry. Reopen before comparing names
+            // because the two directories can enumerate in different orders.
+            step(Op::Closedir, false),
+            step(Op::Opendir(dir), false),
+            step(Op::Readdir, false),
+            step(Op::Readdir, true), // EOF needs no result tuple
+            step(Op::Closedir, false),
+            step(Op::Readdir, true), // EBADF needs an error tuple
+        ],
+    });
 }
 
 #[test]

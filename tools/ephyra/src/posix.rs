@@ -14,7 +14,7 @@ const DESC_SLOT: u8 = 0xFE;
 const DESC_SELF: u8 = 0xFD;
 
 pub const ACCESS_FLAGS: [&str; 4] = ["o_rdonly", "o_wronly", "o_rdwr", "o_append"];
-pub const OTHER_FLAGS: [&str; 7] = [
+pub const OTHER_FLAGS: [&str; 13] = [
     "o_creat",
     "o_excl",
     "o_trunc",
@@ -22,10 +22,19 @@ pub const OTHER_FLAGS: [&str; 7] = [
     "o_nofollow",
     "o_cloexec",
     "o_sync",
+    "o_noctty",
+    "o_dsync",
+    "o_rsync",
+    "o_exec",
+    "o_search",
+    "o_tty_init",
 ];
 
 /// Names in the directory of a test, that can be files, directories or fifos.
-pub const PATHS: [&str; 10] = ["a", "b", "d", "e", "d/a", "d/b", "a/b", ".", "", "missing/a"];
+pub const PATHS: [&str; 11] = [
+    "a", "b", "d", "e", "d/a", "d/b", "a/b", ".", "", "missing/a",
+    "long-filename-that-uses-a-reference-counted-binary-even-with-a-short-temp-dir",
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Path {
