@@ -465,6 +465,7 @@ fn number_text(arg: &BifArg) -> Option<String> {
 
 fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
     let mut scientific = true;
+    let mut short = false;
     let mut precision = 20;
     let mut compact = false;
     if let Some(options) = options {
@@ -474,6 +475,10 @@ fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
         for option in items {
             if option == atom("compact") {
                 compact = true;
+                continue;
+            }
+            short = option == atom("short");
+            if short {
                 continue;
             }
             let CompareTerm::Tuple(pair) = option else {
@@ -489,6 +494,16 @@ fn formatted_float(bits: u64, options: Option<&BifArg>) -> Option<String> {
             };
             precision = *n as usize;
         }
+    }
+    if short {
+        // The generated short cases have exact, unambiguous spellings. The
+        // full shortest/fallback property lives in tests/float.rs.
+        let value = f64::from_bits(bits);
+        return Some(match value {
+            1000.0 => "1.0e3".into(),
+            1.0e20 => "1.0e20".into(),
+            _ => format!("{value:?}"),
+        });
     }
     let mut buf = [0; 256];
     // Darwin's printf allocates one cache for a new precision and another for
@@ -1921,7 +1936,18 @@ fn model(
                     }
                     (Float(bits), 10)
                 }
-                _ => return error("badarg"),
+                _ => {
+                    let Some((term, data)) = atomvm_ephyra::nif_etf_vectors()
+                        .into_iter().find(|(_, data)| bytes == data) else {
+                        return error("badarg");
+                    };
+                    let term = match term {
+                        CompareTerm::ExternalPid => Tuple(vec![atom("ext_pid"), atom("ephyra@nohost"), CompareTerm::Int(77), CompareTerm::Int(1), CompareTerm::Int(7)]),
+                        CompareTerm::ExternalRef => Tuple(vec![atom("ext_ref"), atom("ephyra@nohost"), CompareTerm::Int(7), CompareTerm::Int(3), CompareTerm::Int(1), CompareTerm::Int(2), CompareTerm::Int(3)]),
+                        _ => serialize_funs(&term),
+                    };
+                    (term, data.len() as i64)
+                }
             };
             value(if used {
                 Tuple(vec![term, CompareTerm::Int(size)])
@@ -1962,6 +1988,8 @@ fn model(
                     bytes.extend_from_slice(&bits.to_be_bytes());
                     bytes
                 }
+                BifArg::Term(term) => atomvm_ephyra::nif_etf_vectors().into_iter()
+                    .find(|(item, _)| item == term).expect("generated ETF term").1.to_vec(),
                 _ => unreachable!(),
             }))
         }
@@ -6273,6 +6301,22 @@ fn atomvm_read_priv_invalid_packs_and_out_of_memory() {
     });
     assert_ok(&results[0]);
     assert_error(&results[1], "out_of_memory");
+}
+
+#[test]
+fn etf_nifs_match_wire_vectors() {
+    for (term, bytes) in atomvm_ephyra::nif_etf_vectors() {
+        check(&BifCase {
+            ref_ticks: 0,
+            calls: vec![
+                BifCall::new("erlang:term_to_binary/1", vec![BifArg::Term(term)]),
+                BifCall::new("erlang:binary_to_term/2", vec![
+                    BifArg::Term(CompareTerm::Binary(bytes.to_vec())),
+                    BifArg::Term(list(vec![atom("used")], CompareTerm::Nil)),
+                ]),
+            ],
+        });
+    }
 }
 
 #[ephyra::test(gen = nif_cases())]

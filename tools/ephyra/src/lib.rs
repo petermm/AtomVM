@@ -14249,9 +14249,12 @@ impl BifArg {
 
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
+            // The nested fun tag (18) denotes a local closure at the top level.
+            BifArg::Term(CompareTerm::Fun(arity)) | BifArg::Fun(arity) => {
+                out.extend_from_slice(&[BIF_DESC_FUN, *arity]);
+            }
             BifArg::Term(term) => encode_compare_term(term, out),
             BifArg::Big(value) => encode_bif_big(value, out),
-            BifArg::Fun(arity) => out.extend_from_slice(&[BIF_DESC_FUN, *arity]),
             BifArg::LocalFun {
                 module,
                 index,
@@ -15966,6 +15969,20 @@ fn gen_ets_bif_options(g: &mut Source) -> CompareTerm {
     }
 }
 
+/// ETF vectors for both directions of the NIF model. Keep the expected bytes
+/// independent of the VM serializer, including unused bits and word order.
+pub fn nif_etf_vectors() -> [(CompareTerm, &'static [u8]); 6] {
+    use CompareTerm::*;
+    [
+        (BigInt { neg: true, digits: vec![42, 0, 1] }, b"\x83n\x09\x01*\0\0\0\0\0\0\0\x01"),
+        (BigInt { neg: false, digits: vec![1, 2, 3] }, b"\x83n\x09\0\x01\0\0\0\x02\0\0\0\x03"),
+        (Bitstring { bytes: vec![0xab, 0xc0], bits: 11 }, b"\x83M\0\0\0\x02\x03\xab\xc0"),
+        (Fun(0), b"\x83qw\x06erlangw\x04selfa\0"),
+        (ExternalPid, b"\x83Xw\rephyra@nohost\0\0\0M\0\0\0\x01\0\0\0\x07"),
+        (ExternalRef, b"\x83Z\0\x03w\rephyra@nohost\0\0\0\x07\0\0\0\x01\0\0\0\x02\0\0\0\x03"),
+    ]
+}
+
 fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
     let int = |value: i64| BifArg::Term(CompareTerm::Int(value));
     let mut args = match name {
@@ -16097,9 +16114,19 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             ]
         }
         "erlang:binary_to_term/1" | "erlang:binary_to_term/2" => {
-            let mut bytes = match g.index(4) {
+            let mut bytes = match g.index(9) {
                 0 => vec![131, 97, g.int(0u8..=255)],
                 1 => vec![131, 119, 4, b't', b'r', b'u', b'e'],
+                4 => vec![131, 116, 0, 0, 0, 2, 97, 1, 97, 2, 97, 1, 97, 3],
+                // COMPRESSED containing SMALL_INTEGER_EXT 42 (unsupported).
+                5 => vec![131, 80, 0, 0, 0, 2, 120, 156, 75, 212, 2, 0, 0, 238, 0, 140],
+                6.. => {
+                    let bytes = g.pick(&nif_etf_vectors()).1.to_vec();
+                    // Avoid dependence on which node and function atoms are already interned.
+                    let opts = if g.bool_with(0.5) { vec![type_atom(b"used")] } else { vec![] };
+                    return vec![BifArg::Term(CompareTerm::Binary(bytes)), BifArg::Term(nif_list(opts, CompareTerm::Nil))]
+                        .into_iter().take(bif_arity(name)).collect();
+                }
                 mode => {
                     let bits = if mode == 2 {
                         draw_finite_float_bits(g)
@@ -16131,10 +16158,11 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             ]
         }
         "erlang:term_to_binary/1" | "erlang:term_to_binary/2" => {
-            let item = match g.index(3) {
+            let item = match g.index(6) {
                 0 => CompareTerm::Int(g.int(-512i64..=512)),
                 1 => CompareTerm::Binary(gen_nif_text(g)),
-                _ => gen_bif_float(g),
+                2 => gen_bif_float(g),
+                _ => g.pick(&nif_etf_vectors()).0.clone(),
             };
             let opt = match g.index(4) {
                 0 => type_atom(b"deterministic"),
@@ -16936,8 +16964,10 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
         | "erlang:float_to_list/2" => {
             let mut opts = Vec::new();
             for _ in 0..g.int(0usize..=3) {
-                let option = match g.index(5) {
+                let option = match g.index(8) {
                     0 => type_atom(b"compact"),
+                    5 | 6 => type_atom(b"short"),
+                    7 => CompareTerm::Tuple(vec![type_atom(b"decimals")]),
                     1..=3 => {
                         let mode = if g.bool_with(0.5) {
                             type_atom(b"scientific")
@@ -16951,8 +16981,13 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 };
                 opts.push(option);
             }
+            let number = if opts.contains(&type_atom(b"short")) {
+                CompareTerm::Float(g.pick(&[-0.0_f64, 1.5, 0.1, 1000.0, 1.0e20]).to_bits())
+            } else {
+                gen_bif_float(g)
+            };
             vec![
-                BifArg::Term(gen_bif_float(g)),
+                BifArg::Term(number),
                 BifArg::Term(nif_list(opts, gen_nif_tail(g))),
             ]
         }
