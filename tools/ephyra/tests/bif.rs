@@ -148,6 +148,7 @@ fn slice_bytes(bytes: &[u8], offset_bits: u32, len: u16) -> Vec<u8> {
 
 fn encode(arg: &BifArg) -> Vec<u8> {
     match arg {
+        BifArg::LastRef | BifArg::ExternalPort(_) => unreachable!("NIF-only arguments"),
         BifArg::Term(term) => encode_compare_desc(&canonical(term)),
         BifArg::Big(value) => {
             let mut out = Vec::new();
@@ -315,7 +316,7 @@ fn compare(a: &BifArg, b: &BifArg, exact: bool) -> Ordering {
         BifArg::Term(term) => term.clone(),
         BifArg::Big(value) if value.neg => CompareTerm::Int(i64::MIN),
         BifArg::Big(_) => CompareTerm::Int(i64::MAX),
-        BifArg::Fun(_)
+        BifArg::LastRef | BifArg::ExternalPort(_) | BifArg::Fun(_)
         | BifArg::LocalFun { .. }
         | BifArg::UnresolvedFun { .. }
         | BifArg::JitStream(_) => unreachable!("compared before"),
@@ -1425,6 +1426,8 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
 }
 
 struct Process {
+    last_alias_active: bool,
+    last_monitor_active: bool,
     registered_name: Option<CompareTerm>,
     node_name: Vec<u8>,
     creation: i64,
@@ -1941,6 +1944,7 @@ fn model(
                         .into_iter().find(|(_, data)| bytes == data) else {
                         return error("badarg");
                     };
+                    insert_atoms(&term, atoms);
                     let term = match term {
                         CompareTerm::ExternalPid => Tuple(vec![atom("ext_pid"), atom("ephyra@nohost"), CompareTerm::Int(77), CompareTerm::Int(1), CompareTerm::Int(7)]),
                         CompareTerm::ExternalRef => Tuple(vec![atom("ext_ref"), atom("ephyra@nohost"), CompareTerm::Int(7), CompareTerm::Int(3), CompareTerm::Int(1), CompareTerm::Int(2), CompareTerm::Int(3)]),
@@ -1998,7 +2002,8 @@ fn model(
         "group_leader/0" => value(process.group_leader.clone()),
         "group_leader/2" => match args {
             [BifArg::Term(leader), BifArg::Term(Pid(1))] if matches!(leader, Pid(_)) => {
-                process.group_leader = leader.clone();
+                // Local id zero is the unset group leader sentinel.
+                process.group_leader = if *leader == Pid(0) { Pid(1) } else { leader.clone() };
                 boolean(true)
             }
             [BifArg::Term(CompareTerm::ExternalPid), BifArg::Term(Pid(1))] => {
@@ -2103,23 +2108,33 @@ fn model(
                     }
                 }
             }
+            process.last_alias_active = name.starts_with("erlang:alias/");
+            process.last_monitor_active = name.starts_with("erlang:monitor/")
+                && matches!(args[1], BifArg::Term(Port(id)) if id > 1 && id <= process.last_process_id);
             *ref_ticks += 1;
             value(Ref(*ref_ticks))
         }
-        // These references have no active monitor or alias on this node.
         "demonitor/1" | "demonitor/2" | "unalias/1" => {
-            if !matches!(args[0], BifArg::Term(Ref(_))) {
+            let last = args[0] == BifArg::LastRef;
+            if name == "erlang:unalias/1" {
+                return match args[0] {
+                    BifArg::LastRef => boolean(std::mem::take(&mut process.last_alias_active)),
+                    BifArg::Term(Ref(_) | CompareTerm::ExternalRef) => boolean(false),
+                    _ => error("badarg"),
+                };
+            }
+            if !last && !matches!(args[0], BifArg::Term(Ref(_))) {
                 return error("badarg");
             }
-            if args.len() == 1 {
-                return boolean(name == "erlang:demonitor/1");
-            }
-            match as_list(&args[1]) {
-                Some((opts, Nil)) if opts.iter().all(|opt| *opt == atom("info")) => {
-                    boolean(opts.is_empty())
+            let info = match args.get(1).map(as_list) {
+                None => false,
+                Some(Some((opts, Nil))) if opts.iter().all(|opt| *opt == atom("info")) => {
+                    !opts.is_empty()
                 }
-                _ => error("badarg"),
-            }
+                _ => return error("badarg"),
+            };
+            let active = last && std::mem::take(&mut process.last_monitor_active);
+            boolean(!info || active)
         }
         // Each generated pack makes the same module available without loading it.
         "atomvm:add_avm_pack_binary/2" | "atomvm:add_avm_pack_file/2" => {
@@ -3881,6 +3896,9 @@ fn universal_time(seconds: i64) -> Option<CompareTerm> {
 
 fn insert_atoms(term: &CompareTerm, atoms: &mut HashSet<Vec<u8>>) {
     match term {
+        CompareTerm::ExternalPid | CompareTerm::ExternalRef => {
+            atoms.insert(b"ephyra@nohost".to_vec());
+        }
         CompareTerm::Atom(name) => {
             atoms.insert(name.clone());
         }
@@ -3908,6 +3926,8 @@ fn check(case: &BifCase) {
     atoms.insert(b"apply".to_vec());
     let mut ref_ticks = case.ref_ticks;
     let mut process = Process {
+        last_alias_active: false,
+        last_monitor_active: false,
         registered_name: None,
         node_name: b"nonode@nohost".to_vec(),
         creation: 0,
@@ -3941,7 +3961,10 @@ fn check(case: &BifCase) {
                 BifArg::UnresolvedFun { module, .. } => {
                     atoms.insert(module.clone());
                 }
-                BifArg::Big(_)
+                BifArg::ExternalPort(_) => {
+                    atoms.insert(b"ephyra@nohost".to_vec());
+                }
+                BifArg::LastRef | BifArg::Big(_)
                 | BifArg::SubBinary { .. }
                 | BifArg::JitStream(_)
                 | BifArg::ConstBinary(_) => {}
@@ -4001,12 +4024,11 @@ fn check(case: &BifCase) {
             _ => assert_eq!(actual.outcome, expected, "call={call:?}"),
         }
         assert!(!actual.leaked, "memory not freed, call={call:?}");
-        let args: Vec<Vec<u8>> = call.args.iter().map(encode).collect();
         let args = match actual.outcome {
             Outcome::Raise { .. } => encode_compare_desc(&CompareTerm::Nil),
             // Registers are not live after a NIF
             _ if NIF_NAMES.contains(&call.name.as_str()) => encode_compare_desc(&CompareTerm::Nil),
-            _ => encode_tuple(&args),
+            _ => encode_tuple(&call.args.iter().map(encode).collect::<Vec<_>>()),
         };
         assert_eq!(
             actual.args,
@@ -6693,6 +6715,24 @@ fn monitor_out_of_memory_when_heap_cannot_grow() {
     assert!(!results[2].leaked);
     error(&results[3]);
     assert!(!results[3].leaked);
+}
+
+#[test]
+fn external_identifiers_share_the_printed_node_index() {
+    let results = run(&BifCase {
+        ref_ticks: 0,
+        calls: vec![
+            BifCall::new("erlang:pid_to_list/1", vec![BifArg::Term(CompareTerm::ExternalPid)]),
+            BifCall::new("erlang:port_to_list/1", vec![BifArg::ExternalPort(4294967297)]),
+            BifCall::new("erlang:ref_to_list/1", vec![BifArg::Term(CompareTerm::ExternalRef)]),
+        ],
+    });
+    let text = |i: usize| String::from_utf8(charlist_bytes(&parse_value(&results[i])).unwrap()).unwrap();
+    let pid = text(0);
+    let node: u32 = pid.strip_prefix('<').unwrap().strip_suffix(".77.1>").unwrap().parse().unwrap();
+    assert_ne!(node, 0);
+    assert_eq!(text(1), format!("#Port<{node}.4294967297>"));
+    assert_eq!(text(2), format!("#Ref<{node}.3.2.1>"));
 }
 
 #[test]

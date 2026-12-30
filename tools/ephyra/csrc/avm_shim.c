@@ -15597,6 +15597,7 @@ bool avm_shim_bif_registry_info(const uint8_t *mfa, size_t len, int *out_type, u
 //   if it raised or is a NIF
 // where terms are the length of a descriptor as u16le and the descriptor.
 #define AVM_SHIM_BIF_DESC_FUN 27
+#define AVM_SHIM_BIF_DESC_LAST_REF 28
 #define AVM_SHIM_BIF_DESC_JIT_STREAM 16
 #define AVM_SHIM_BIF_DESC_CONST_BINARY 17
 #define AVM_SHIM_BIF_DESC_LOCAL_FUN 18
@@ -15728,7 +15729,7 @@ static bool avm_shim_bif_create_dist_connection(Context *ctx)
 }
 
 static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *end,
-    struct AvmShimDescWriter *writer, bool *used_code_load)
+    struct AvmShimDescWriter *writer, bool *used_code_load, RefData *last_ref)
 {
     GlobalContext *glb = ctx->global;
     uint8_t name_len;
@@ -15768,7 +15769,10 @@ static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *en
     size_t heap_words = TUPLE_SIZE(argc);
     avm_shim_dist_handle_seen = false;
     for (uint8_t i = 0; i < argc; i++) {
-        if (scan < end && *scan == AVM_SHIM_BIF_DESC_FUN) {
+        if (scan < end && *scan == AVM_SHIM_BIF_DESC_LAST_REF) {
+            scan++;
+            heap_words += TERM_BOXED_REFERENCE_PROCESS_SIZE;
+        } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_FUN) {
             scan += 2;
             heap_words += FUNCTION_REFERENCE_SIZE;
         } else if (scan < end && *scan == AVM_SHIM_BIF_DESC_JIT_STREAM) {
@@ -15840,7 +15844,10 @@ static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *en
     }
     term args = term_alloc_tuple(argc, &ctx->heap);
     for (uint8_t i = 0; i < argc; i++) {
-        if (**p == AVM_SHIM_BIF_DESC_FUN) {
+        if (**p == AVM_SHIM_BIF_DESC_LAST_REF) {
+            (*p)++;
+            ctx->x[i] = term_from_ref_data(last_ref, &ctx->heap);
+        } else if (**p == AVM_SHIM_BIF_DESC_FUN) {
             term self = globalcontext_make_atom(glb, ATOM_STR("\x4", "self"));
             ctx->x[i] = term_make_function_reference(
                 globalcontext_make_atom(glb, ATOM_STR("\x6", "erlang")), self, term_from_int((*p)[1]), &ctx->heap);
@@ -15984,6 +15991,11 @@ static bool avm_shim_bif_step(Context *ctx, const uint8_t **p, const uint8_t *en
     }
     ctx->has_max_heap_size = 0;
     bool failed = term_is_invalid_term(result);
+    // Keep the identity, never a pointer into the caller's moving heap.
+    if (!failed && term_is_local_reference(result) && !term_is_resource_reference(result)) {
+        last_ref->ref_ticks = term_to_ref_ticks(result);
+        last_ref->process_id = term_is_process_reference(result) ? term_process_ref_to_process_id(result) : INVALID_PROCESS_ID;
+    }
     bool raised = ctx->exception_class != 0;
     uint8_t kind = !failed ? 0 : !fail_label ? 1 : !raised ? 2 : 3;
     if (raised != (failed && !fail_label) && kind != 3) {
@@ -16039,8 +16051,9 @@ bool avm_shim_bif_run(const uint8_t *ops, size_t ops_len, uint64_t ref_ticks, ui
     const uint8_t *end = ops + ops_len;
     bool ok = true;
     bool used_code_load = false;
+    RefData last_ref = { .process_id = INVALID_PROCESS_ID };
     while (ok && p < end) {
-        ok = avm_shim_bif_step(ctx, &p, end, &writer, &used_code_load);
+        ok = avm_shim_bif_step(ctx, &p, end, &writer, &used_code_load, &last_ref);
     }
     avm_shim_bif_dist_connection = NULL;
     context_destroy(ctx);
@@ -21212,8 +21225,9 @@ bool avm_shim_spawn_inspect_run(const uint8_t *ops, size_t ops_len, uint64_t ref
     const uint8_t *end = ops + ops_len;
     bool ok = true;
     bool used_code_load = false;
+    RefData last_ref = { .process_id = INVALID_PROCESS_ID };
     while (ok && p < end) {
-        ok = avm_shim_bif_step(ctx, &p, end, &writer, &used_code_load);
+        ok = avm_shim_bif_step(ctx, &p, end, &writer, &used_code_load, &last_ref);
     }
     // Inspect all spawned child processes (pid > ctx->process_id).
     uint8_t child_count = 0;

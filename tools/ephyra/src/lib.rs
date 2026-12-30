@@ -14192,6 +14192,9 @@ const BIF_DESC_SUB_BINARY: u8 = 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BifArg {
     Term(CompareTerm),
+    /// Most recent local reference result, or the inactive ref zero after shrinking.
+    LastRef,
+    ExternalPort(u64),
     /// An integer that does not fit in 64 bits, others are `CompareTerm::Int`.
     Big(Big),
     /// `fun erlang:self/Arity`
@@ -14249,6 +14252,12 @@ impl BifArg {
 
     fn encode(&self, out: &mut Vec<u8>) {
         match self {
+            BifArg::LastRef => out.push(28), // AVM_SHIM_BIF_DESC_LAST_REF
+            BifArg::ExternalPort(number) => {
+                out.extend_from_slice(&[25, 0]); // AVM_SHIM_DESC_EXTERNAL_PORT_CUSTOM, remote
+                out.extend_from_slice(&number.to_le_bytes());
+                out.extend_from_slice(&7u32.to_le_bytes());
+            }
             // The nested fun tag (18) denotes a local closure at the top level.
             BifArg::Term(CompareTerm::Fun(arity)) | BifArg::Fun(arity) => {
                 out.extend_from_slice(&[BIF_DESC_FUN, *arity]);
@@ -14392,7 +14401,7 @@ pub fn bif_case_support(case: &BifCase) -> bool {
                             && value.mag.len() <= BIF_MAX_INT_LIMBS
                             && value.mag.last() != Some(&0)
                     }
-                    BifArg::Fun(_)
+                    BifArg::LastRef | BifArg::ExternalPort(_) | BifArg::Fun(_)
                     | BifArg::LocalFun { .. }
                     | BifArg::UnresolvedFun { .. }
                     | BifArg::JitStream(_) => true,
@@ -16660,7 +16669,11 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 vec![BifArg::Term(CompareTerm::Ref(100)), opts]
             }
         }
-        "erlang:demonitor/1" | "erlang:unalias/1" => vec![BifArg::Term(CompareTerm::Ref(100))],
+        "erlang:demonitor/1" | "erlang:unalias/1" => vec![BifArg::Term(if g.bool_with(0.5) {
+            CompareTerm::ExternalRef
+        } else {
+            CompareTerm::Ref(100)
+        })],
         "erlang:link/1" | "erlang:unlink/1" | "erlang:send/2" | "erlang:!/2" => {
             let target = match g.index(7) {
                 0 => CompareTerm::Pid(1),
@@ -16722,7 +16735,12 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
             vec![BifArg::Term(pid), flag, value]
         }
         "erlang:group_leader/2" => (0..2)
-            .map(|_| BifArg::Term(CompareTerm::Pid(g.int(1u32..=2))))
+            .map(|_| BifArg::Term(match g.index(5) {
+                0 => CompareTerm::ExternalPid,
+                1 => CompareTerm::Pid(0),
+                2 => CompareTerm::Pid(2),
+                _ => CompareTerm::Pid(1),
+            }))
             .collect(),
         "erlang:function_exported/3" | "erlang:is_builtin/3" => {
             let mfa = if g.bool_with(0.5) {
@@ -17280,6 +17298,34 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
 #[ephyra::generator(bif_case_support, metrics = bif_case_metrics)]
 pub fn nif_cases() -> impl Gen<Value = BifCase> {
     (|g: &mut Source| {
+        if g.bool_with(0.08) {
+            // An echo port stays alive until the end of the stream. Monitoring
+            // self or a nonexistent process would leave no monitor to remove.
+            let mut calls = Vec::new();
+            let alias = g.bool_with(0.5);
+            if alias {
+                calls.push(BifCall::new("erlang:alias/0", vec![]));
+            } else {
+                calls.push(BifCall::new("erlang:open_port/2", vec![
+                    BifArg::Term(CompareTerm::Tuple(vec![type_atom(b"spawn"), CompareTerm::Binary(b"echo".to_vec())])),
+                    BifArg::Term(CompareTerm::Nil),
+                ]));
+                calls.push(BifCall::new("erlang:monitor/2", vec![
+                    BifArg::atom(b"port"), BifArg::Term(CompareTerm::Port(2)),
+                ]));
+            }
+            let info = BifArg::Term(nif_list(vec![type_atom(b"info")], CompareTerm::Nil));
+            for i in 0..g.int(2usize..=5) {
+                calls.push(if alias {
+                    BifCall::new("erlang:unalias/1", vec![BifArg::LastRef])
+                } else if i == 0 && g.bool_with(0.5) {
+                    BifCall::new("erlang:demonitor/1", vec![BifArg::LastRef])
+                } else {
+                    BifCall::new("erlang:demonitor/2", vec![BifArg::LastRef, info.clone()])
+                });
+            }
+            return BifCase { ref_ticks: g.int(0u64..=u32::MAX as u64), calls };
+        }
         let count = g.int(0usize..=16);
         // Draw related calls together so later queries observe earlier changes.
         let process_calls = [
@@ -18328,6 +18374,8 @@ pub fn open_port_case_support(case: &BifCase) -> bool {
                 && call.args.iter().all(|arg| match arg {
                     BifArg::Term(term) => bif_list_len(term) <= 256,
                     BifArg::Big(_)
+                    | BifArg::LastRef
+                    | BifArg::ExternalPort(_)
                     | BifArg::Fun(_)
                     | BifArg::LocalFun { .. }
                     | BifArg::UnresolvedFun { .. }
