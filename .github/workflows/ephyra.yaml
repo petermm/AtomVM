@@ -1,0 +1,706 @@
+#
+# This file is part of AtomVM.
+#
+# Copyright 2026 Peter Madsen-Mygdal <petermm@gmail.com>
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# SPDX-License-Identifier: Apache-2.0 OR LGPL-2.1-or-later
+#
+
+name: Ephyra
+
+on:
+  push:
+    paths:
+      - '.github/workflows/ephyra.yaml'
+      - 'CMakeLists.txt'
+      - 'CMakeModules/**'
+      - 'src/libAtomVM/**'
+      - 'src/platforms/generic_unix/**'
+      - 'src/platforms/emscripten/**'
+      - 'libs/jit/**'
+      - 'tools/ephyra/**'
+  pull_request:
+    paths:
+      - '.github/workflows/ephyra.yaml'
+      - 'CMakeLists.txt'
+      - 'CMakeModules/**'
+      - 'src/libAtomVM/**'
+      - 'src/platforms/generic_unix/**'
+      - 'src/platforms/emscripten/**'
+      - 'libs/jit/**'
+      - 'tools/ephyra/**'
+  workflow_dispatch:
+    inputs:
+      ephyra_tests:
+        description: 'Override EPHYRA_TESTS iteration count (default: 100, or 500 on schedule)'
+        required: false
+        default: ''
+        type: string
+  schedule:
+    - cron: '0 4 * * 0'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+env:
+  DEFAULT_OTP_VERSION: "28"
+  DEFAULT_REBAR3_VERSION: "3.25.1"
+  DEBIAN_FRONTEND: noninteractive
+  TZ: "Etc/UTC"
+  # Use Clang to link its sanitizer runtimes even with rustc's -nodefaultlibs.
+  CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: clang
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+
+jobs:
+  ephyra-host:
+    name: host (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x86_64
+          - name: linux-x86_64-default
+            os: ubuntu-24.04
+            cmake_args: ""
+            libsodium: true
+          - name: linux-x86_64-jit
+            os: ubuntu-24.04
+            cmake_args: "-DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF"
+            libsodium: true
+          - name: linux-x86_64-jit-dwarf
+            os: ubuntu-24.04
+            cmake_args: "-DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF -DAVM_DISABLE_JIT_DWARF=OFF"
+            libsodium: true
+          - name: linux-x86_64-nosmp
+            os: ubuntu-24.04
+            cmake_args: "-DAVM_DISABLE_SMP=ON"
+            libsodium: true
+          - name: linux-x86_64-nosmp-jit
+            os: ubuntu-24.04
+            cmake_args: "-DAVM_DISABLE_SMP=ON -DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF"
+            libsodium: true
+          - name: linux-x86_64-nojit-nolibsodium
+            os: ubuntu-24.04
+            cmake_args: "-DAVM_DISABLE_JIT=ON -DAVM_ENABLE_PRECOMPILED=OFF -DAVM_USE_LIBSODIUM=OFF"
+            libsodium: false
+
+          # Linux aarch64
+          - name: linux-aarch64-default
+            os: ubuntu-24.04-arm
+            cmake_args: ""
+            libsodium: true
+          - name: linux-aarch64-jit
+            os: ubuntu-24.04-arm
+            cmake_args: "-DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF"
+            libsodium: true
+          - name: linux-aarch64-jit-dwarf
+            os: ubuntu-24.04-arm
+            cmake_args: "-DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF -DAVM_DISABLE_JIT_DWARF=OFF"
+            libsodium: true
+          - name: linux-aarch64-nosmp-jit
+            os: ubuntu-24.04-arm
+            cmake_args: "-DAVM_DISABLE_SMP=ON -DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF"
+            libsodium: true
+
+          # macOS aarch64
+          - name: macos-aarch64-default
+            os: macos-15
+            cmake_args: ""
+            libsodium: true
+          - name: macos-aarch64-jit-dwarf
+            os: macos-15
+            cmake_args: "-DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF -DAVM_DISABLE_JIT_DWARF=OFF"
+            libsodium: true
+          - name: macos-aarch64-nosmp-jit
+            os: macos-15
+            cmake_args: "-DAVM_DISABLE_SMP=ON -DAVM_DISABLE_JIT=OFF -DAVM_ENABLE_PRECOMPILED=OFF"
+            libsodium: true
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.DEFAULT_OTP_VERSION }}
+          rebar3-version: ${{ env.DEFAULT_REBAR3_VERSION }}
+          hexpm-mirrors: |
+            https://builds.hex.pm
+            https://repo.hex.pm
+            https://cdn.jsdelivr.net/hex
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/ephyra
+          key: ${{ matrix.name }}
+
+      - name: Install Linux dependencies
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gperf zlib1g-dev libmbedtls-dev locales pkg-config ${{ matrix.libsodium && 'libsodium-dev' || '' }}
+          sudo locale-gen de_DE.UTF-8
+
+      - name: Install macOS dependencies
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          brew update
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install cmake gperf pkg-config mbedtls@3 ${{ matrix.libsodium && 'libsodium' || '' }}
+
+      - name: Setup mbedtls@3 environment (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          MBEDTLS_PREFIX="$(brew --prefix mbedtls@3)"
+          echo "CMAKE_PREFIX_PATH=${MBEDTLS_PREFIX}" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=${MBEDTLS_PREFIX}/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LDFLAGS=-L${MBEDTLS_PREFIX}/lib" >> "$GITHUB_ENV"
+          echo "CPPFLAGS=-I${MBEDTLS_PREFIX}/include" >> "$GITHUB_ENV"
+
+      - name: Run Ephyra test suite
+        shell: bash
+        env:
+          EPHYRA_ATOMVM_CMAKE_ARGS: ${{ matrix.cmake_args }}
+          EPHYRA_TESTS: ${{ inputs.ephyra_tests || (github.event_name == 'schedule' && '500' || '100') }}
+          EPHYRA_REPORT_JSON: ${{ runner.temp }}/ephyra-baseline.jsonl
+        run: cargo test --manifest-path tools/ephyra/Cargo.toml -- --test-threads=1
+
+      # Keep the full baseline: a short time budget can stop slow properties early.
+      - name: Run extra Ephyra cases
+        if: matrix.name == 'linux-x86_64-jit' && github.event_name != 'workflow_dispatch'
+        shell: bash
+        env:
+          EPHYRA_ATOMVM_CMAKE_ARGS: ${{ matrix.cmake_args }}
+          EPHYRA_TESTS: '100000'
+          EPHYRA_BUDGET_MS: ${{ github.event_name == 'schedule' && '5000' || '500' }}
+          EPHYRA_REPORT_JSON: ${{ runner.temp }}/ephyra-extra.jsonl
+        run: |
+          cargo test --manifest-path tools/ephyra/Cargo.toml \
+            --test bitstring --test float --test iff --test intn \
+            --test links --test timer_list --test unicode --test utils \
+            -- --test-threads=1
+
+      - name: Summarize Ephyra searches
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          # Preserve 64-bit seeds even on runners where jq rounds large integers.
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+          from pathlib import Path
+
+          for phase in ("baseline", "extra"):
+              path = Path(os.environ["RUNNER_TEMP"]) / f"ephyra-{phase}.jsonl"
+              if not path.is_file() or not path.stat().st_size:
+                  continue
+              tests = unique = stopped = 0
+              failures = []
+              with path.open(encoding="utf-8") as report:
+                  for count, line in enumerate(report, 1):
+                      row = json.loads(line)
+                      tests += row["tests"]
+                      unique += row["unique_tests"]
+                      stopped += row["stopped_by_budget"]
+                      if row["status"] == "Failed":
+                          failure = row["failure"]
+                          point = failure["replay"]
+                          if point:
+                              replay = f"EPHYRA_REPLAY={point['seed']}:{point['iteration']}"
+                          else:
+                              replay = f"EPHYRA_SEED={failure['seed']} EPHYRA_BUDGET_MS=none"
+                          failures.append(f"  - Failed `{row['name']}`: `{replay}`")
+              print(f"- **{phase}**: {tests} completed cases, {unique} distinct inputs summed across properties, "
+                    f"{stopped}/{count} properties stopped by the time budget.")
+              for failure in failures:
+                  print(failure)
+          PY
+
+  ephyra-generators:
+    name: generator self-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.DEFAULT_OTP_VERSION }}
+          rebar3-version: ${{ env.DEFAULT_REBAR3_VERSION }}
+          hexpm-mirrors: |
+            https://builds.hex.pm
+            https://repo.hex.pm
+            https://cdn.jsdelivr.net/hex
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/ephyra
+          key: generators
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gperf zlib1g-dev libmbedtls-dev libsodium-dev pkg-config
+
+      - name: Run Ephyra generator self-tests
+        env:
+          EPHYRA_TESTS: '10000'
+        run: cargo test --manifest-path tools/ephyra/Cargo.toml --lib -- --ignored --test-threads=1
+
+  ephyra-corpora:
+    name: generate cross-arch corpora
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: ${{ env.DEFAULT_OTP_VERSION }}
+          rebar3-version: ${{ env.DEFAULT_REBAR3_VERSION }}
+          hexpm-mirrors: |
+            https://builds.hex.pm
+            https://repo.hex.pm
+            https://cdn.jsdelivr.net/hex
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/ephyra
+          key: corpora
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake gperf zlib1g-dev libmbedtls-dev libsodium-dev pkg-config
+
+      - name: Build jit_corpus generator
+        run: cargo build --manifest-path tools/ephyra/Cargo.toml --example jit_corpus
+
+      - name: Generate cross-arch JIT and interpreter corpora
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            CASES=100
+          else
+            CASES=40
+          fi
+          mkdir -p corpora
+          gen() {
+            local target="$1"
+            local dwarf="$2"
+            local out="$3"
+            echo "=== Generating ${out} (target=${target}, dwarf=${dwarf}, cases=${CASES}) ==="
+            EPHYRA_JIT_TARGET="${target}" \
+            EPHYRA_JIT_DWARF="${dwarf}" \
+            EPHYRA_JIT_CASES="${CASES}" \
+            EPHYRA_JIT_CORPUS_OUT="corpora/${out}" \
+              cargo run --manifest-path tools/ephyra/Cargo.toml --example jit_corpus
+          }
+          gen armv6m 0 jit_armv6m.evc
+          gen armv6m+thumb2 0 jit_armv6m_thumb2.evc
+          gen armv6m+thumb2 1 jit_armv6m_thumb2_dwarf.evc
+          gen arm32 0 jit_arm32.evc
+          gen arm32 1 jit_arm32_dwarf.evc
+          gen riscv64 0 jit_riscv64.evc
+          gen riscv64 1 jit_riscv64_dwarf.evc
+          gen riscv32 0 jit_riscv32.evc
+          gen riscv32 1 jit_riscv32_dwarf.evc
+          gen xtensa 0 jit_xtensa.evc
+          gen xtensa 1 jit_xtensa_dwarf.evc
+          gen interpreter 0 jit_interpreter.evc
+
+      - name: Upload corpora artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ephyra-cross-corpora
+          path: corpora/*.evc
+          retention-days: 1
+
+  ephyra-cross-arch:
+    name: cross-arch (${{ matrix.name }})
+    needs: ephyra-corpora
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # armhf (Thumb-1, Thumb-2, ARM32, with and without DWARF)
+          - name: armhf-jit-armv6m
+            arch: armhf
+            library-arch: arm-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cxx: arm-linux-gnueabihf-g++
+            cflags: "-mcpu=cortex-a7 -mfloat-abi=hard -O3 -mthumb -mthumb-interwork -D_FILE_OFFSET_BITS=64"
+            compiler_pkgs: "crossbuild-essential-armhf libc6-dbg:armhf zlib1g-dev:armhf libmbedtls-dev:armhf qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_JIT_TARGET_ARCH=armv6m -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/armhf_toolchain.cmake"
+            corpus: jit_armv6m.evc
+          - name: armhf-jit-armv6m-thumb2
+            arch: armhf
+            library-arch: arm-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cxx: arm-linux-gnueabihf-g++
+            cflags: "-mcpu=cortex-a7 -mfloat-abi=hard -O3 -mthumb -mthumb-interwork -D_FILE_OFFSET_BITS=64"
+            compiler_pkgs: "crossbuild-essential-armhf libc6-dbg:armhf zlib1g-dev:armhf libmbedtls-dev:armhf qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_JIT_TARGET_ARCH=armv6m+thumb2 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/armhf_toolchain.cmake"
+            corpus: jit_armv6m_thumb2.evc
+          - name: armhf-jit-armv6m-thumb2-dwarf
+            arch: armhf
+            library-arch: arm-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cxx: arm-linux-gnueabihf-g++
+            cflags: "-mcpu=cortex-a7 -mfloat-abi=hard -O2 -mthumb -mthumb-interwork -D_FILE_OFFSET_BITS=64"
+            compiler_pkgs: "crossbuild-essential-armhf libc6-dbg:armhf zlib1g-dev:armhf libmbedtls-dev:armhf qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_DISABLE_JIT_DWARF=OFF -DAVM_JIT_TARGET_ARCH=armv6m+thumb2 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/armhf_toolchain.cmake"
+            corpus: jit_armv6m_thumb2_dwarf.evc
+          - name: armhf-jit-arm32
+            arch: armhf
+            library-arch: arm-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cxx: arm-linux-gnueabihf-g++
+            cflags: "-mcpu=cortex-a7 -mfloat-abi=hard -O3 -marm -D_FILE_OFFSET_BITS=64"
+            compiler_pkgs: "crossbuild-essential-armhf libc6-dbg:armhf zlib1g-dev:armhf libmbedtls-dev:armhf qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_JIT_TARGET_ARCH=arm32 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/armhf_toolchain.cmake"
+            corpus: jit_arm32.evc
+          - name: armhf-jit-arm32-dwarf
+            arch: armhf
+            library-arch: arm-linux-gnueabihf
+            cc: arm-linux-gnueabihf-gcc
+            cxx: arm-linux-gnueabihf-g++
+            cflags: "-mcpu=cortex-a7 -mfloat-abi=hard -O2 -marm -D_FILE_OFFSET_BITS=64"
+            compiler_pkgs: "crossbuild-essential-armhf libc6-dbg:armhf zlib1g-dev:armhf libmbedtls-dev:armhf qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_DISABLE_JIT_DWARF=OFF -DAVM_JIT_TARGET_ARCH=arm32 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/armhf_toolchain.cmake"
+            corpus: jit_arm32_dwarf.evc
+
+          # riscv64
+          - name: riscv64-jit
+            arch: riscv64
+            library-arch: riscv64-linux-gnu
+            cc: riscv64-linux-gnu-gcc
+            cxx: riscv64-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: "crossbuild-essential-riscv64 libc6-dbg:riscv64 zlib1g-dev:riscv64 libmbedtls-dev:riscv64 qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_JIT_TARGET_ARCH=riscv64 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/riscv64_toolchain.cmake"
+            corpus: jit_riscv64.evc
+          - name: riscv64-jit-dwarf
+            arch: riscv64
+            library-arch: riscv64-linux-gnu
+            cc: riscv64-linux-gnu-gcc
+            cxx: riscv64-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: "crossbuild-essential-riscv64 libc6-dbg:riscv64 zlib1g-dev:riscv64 libmbedtls-dev:riscv64 qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_DISABLE_JIT_DWARF=OFF -DAVM_JIT_TARGET_ARCH=riscv64 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/riscv64_toolchain.cmake"
+            corpus: jit_riscv64_dwarf.evc
+
+          # riscv32 (ILP32)
+          - name: riscv32-jit
+            arch: riscv32
+            library-arch: riscv32-linux-gnu-ilp32
+            cc: riscv32-unknown-linux-gnu-gcc
+            cxx: riscv32-unknown-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: "qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_JIT_TARGET_ARCH=riscv32 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/riscv32_ilp32_toolchain.cmake"
+            corpus: jit_riscv32.evc
+          - name: riscv32-jit-dwarf
+            arch: riscv32
+            library-arch: riscv32-linux-gnu-ilp32
+            cc: riscv32-unknown-linux-gnu-gcc
+            cxx: riscv32-unknown-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: "qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_DISABLE_JIT_DWARF=OFF -DAVM_JIT_TARGET_ARCH=riscv32 -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/riscv32_ilp32_toolchain.cmake"
+            corpus: jit_riscv32_dwarf.evc
+
+          # xtensa (ESP32 LX6)
+          - name: xtensa-jit
+            arch: xtensa
+            library-arch: xtensa-lx6-linux-gnu
+            cc: xtensa-lx6-linux-gnu-gcc
+            cxx: xtensa-lx6-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: ""
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_JIT_TARGET_ARCH=xtensa -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/xtensa_toolchain.cmake"
+            corpus: jit_xtensa.evc
+          - name: xtensa-jit-dwarf
+            arch: xtensa
+            library-arch: xtensa-lx6-linux-gnu
+            cc: xtensa-lx6-linux-gnu-gcc
+            cxx: xtensa-lx6-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: ""
+            cmake_opts: "-DAVM_DISABLE_JIT=OFF -DAVM_DISABLE_JIT_DWARF=OFF -DAVM_JIT_TARGET_ARCH=xtensa -DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/xtensa_toolchain.cmake"
+            corpus: jit_xtensa_dwarf.evc
+
+          # s390x (64-bit big-endian interpreter)
+          - name: s390x-be-interpreter
+            arch: s390x
+            library-arch: s390x-linux-gnu
+            cc: s390x-linux-gnu-gcc
+            cxx: s390x-linux-gnu-g++
+            cflags: "-O2"
+            compiler_pkgs: "crossbuild-essential-s390x libc6-dbg:s390x zlib1g-dev:s390x libmbedtls-dev:s390x qemu-user qemu-user-binfmt binfmt-support"
+            cmake_opts: "-DCMAKE_TOOLCHAIN_FILE=${RUNNER_TEMP}/s390x_toolchain.cmake"
+            corpus: jit_interpreter.evc
+
+          # i386 (32-bit x86 interpreter)
+          - name: i386-interpreter
+            container: "ubuntu:20.04"
+            arch: i386
+            library-arch: ""
+            cc: gcc-10
+            cxx: g++-10
+            cflags: "-m32 -O3"
+            compiler_pkgs: "gcc-10 g++-10 gcc-10-multilib g++-10-multilib libc6-dev-i386 libc6-dbg:i386 zlib1g-dev:i386 libmbedtls-dev:i386"
+            # The shared interpreter corpus inspects caught stacktraces.
+            cmake_opts: "-DAVM_CREATE_STACKTRACES=ON"
+            corpus: jit_interpreter.evc
+
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      CFLAGS: ${{ matrix.cflags }}
+      CXXFLAGS: ${{ matrix.cflags }}
+
+    steps:
+      - name: Install deps for containers
+        if: matrix.container != ''
+        run: apt-get update && apt-get install -y --no-install-recommends sudo unzip git tzdata
+
+      - name: Add i386 architecture
+        if: matrix.arch == 'i386'
+        run: sudo dpkg --add-architecture i386
+
+      - name: Setup cross compilation architecture
+        if: matrix.library-arch != '' && matrix.library-arch != 'riscv32-linux-gnu-ilp32' && matrix.library-arch != 'xtensa-lx6-linux-gnu'
+        run: |
+          sudo sed -i 's|azure\.||g' /etc/apt/sources.list
+          sudo sed -i 's|azure\.||g' /etc/apt/sources.list.d/*.list 2>/dev/null || true
+
+          if [ -f /etc/apt/apt-mirrors.txt ]; then
+            sudo sed -i 's|azure\.||g' /etc/apt/apt-mirrors.txt
+          fi
+
+          sudo dpkg --add-architecture ${{ matrix.arch }}
+          cat > ${RUNNER_TEMP}/cross-compile-sources.list <<EOF
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble main restricted
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble-updates main restricted
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble universe
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble-updates universe
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble multiverse
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble-updates multiverse
+          deb [arch=${{ matrix.arch }}] http://ports.ubuntu.com/ noble-backports main restricted universe multiverse
+          EOF
+          sudo mv ${RUNNER_TEMP}/cross-compile-sources.list /etc/apt/sources.list.d/
+
+          sudo sed -i '/Types: deb/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+
+          cat > ${RUNNER_TEMP}/${{ matrix.arch }}_toolchain.cmake <<EOF
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_C_LIBRARY_ARCHITECTURE ${{ matrix.library-arch }})
+
+          # build_replay.py reads target library paths from CMakeCache.txt.
+          set(ZLIB_LIBRARY /usr/lib/${{ matrix.library-arch }}/libz.so CACHE FILEPATH "")
+          set(MBEDTLS_ROOT_DIR /usr)
+          set(MBEDTLS_LIBRARIES_DIR /usr/lib/${{ matrix.library-arch }} CACHE PATH "")
+          EOF
+
+      - name: Setup cross compilation architecture (riscv32)
+        if: matrix.library-arch == 'riscv32-linux-gnu-ilp32'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo dpkg --add-architecture ${{ matrix.arch }}
+
+          gh release download riscv-toolchain-2025.10.18 \
+            -R pguyot/crossbuild-essential-riscv32 \
+            --pattern 'riscv32-gnu-toolchain-ilp32_2025.10.18_amd64.deb' \
+            --pattern 'libc6-ilp32_2.39-0ubuntu1_riscv32.deb' \
+            --pattern 'libc6-dev-ilp32_2.39-0ubuntu1_riscv32.deb' \
+            --pattern 'libc6-dbg-ilp32_2.39-0ubuntu1_riscv32.deb' \
+            --pattern 'zlib1g-ilp32_1.3.1-0ubuntu1_riscv32.deb' \
+            --pattern 'zlib1g-dev-ilp32_1.3.1-0ubuntu1_riscv32.deb' \
+            --pattern 'libmbedcrypto7-ilp32_2.28.8-0ubuntu1_riscv32.deb' \
+            --pattern 'libmbedtls-dev-ilp32_2.28.8-0ubuntu1_riscv32.deb' \
+            --pattern 'libmbedtls14-ilp32_2.28.8-0ubuntu1_riscv32.deb' \
+            --pattern 'libmbedx509-1-ilp32_2.28.8-0ubuntu1_riscv32.deb'
+
+          sudo dpkg -i riscv32-gnu-toolchain-ilp32_2025.10.18_amd64.deb
+          echo "/opt/riscv32-ilp32/bin" >> "$GITHUB_PATH"
+
+          sudo dpkg -i libc6-ilp32_2.39-0ubuntu1_riscv32.deb
+          sudo dpkg -i libc6-dev-ilp32_2.39-0ubuntu1_riscv32.deb
+          sudo dpkg -i libc6-dbg-ilp32_2.39-0ubuntu1_riscv32.deb
+
+          sudo dpkg -i zlib1g-ilp32_1.3.1-0ubuntu1_riscv32.deb
+          sudo dpkg -i zlib1g-dev-ilp32_1.3.1-0ubuntu1_riscv32.deb
+
+          sudo dpkg -i libmbedcrypto7-ilp32_2.28.8-0ubuntu1_riscv32.deb
+          sudo dpkg -i libmbedx509-1-ilp32_2.28.8-0ubuntu1_riscv32.deb
+          sudo dpkg -i libmbedtls14-ilp32_2.28.8-0ubuntu1_riscv32.deb
+          sudo dpkg -i libmbedtls-dev-ilp32_2.28.8-0ubuntu1_riscv32.deb
+
+          sudo sed -i '/Types: deb/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources
+
+          cat > ${RUNNER_TEMP}/riscv32_ilp32_toolchain.cmake <<'EOF'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR riscv32)
+          set(CMAKE_C_LIBRARY_ARCHITECTURE riscv32-linux-gnu-ilp32)
+
+          set(CMAKE_C_COMPILER riscv32-unknown-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER riscv32-unknown-linux-gnu-g++)
+
+          set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -march=rv32imac -mabi=ilp32" CACHE STRING "" FORCE)
+          set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=rv32imac -mabi=ilp32" CACHE STRING "" FORCE)
+
+          set(ZLIB_LIBRARY /usr/lib/riscv32-linux-gnu-ilp32/libz.so CACHE FILEPATH "")
+          set(ZLIB_INCLUDE_DIR /usr/include/riscv32-linux-gnu CACHE PATH "")
+          set(ZLIB_FOUND TRUE CACHE BOOL "")
+
+          set(MBEDTLS_ROOT_DIR /usr)
+          set(MBEDTLS_LIBRARIES_DIR /usr/lib/riscv32-linux-gnu-ilp32 CACHE PATH "")
+
+          include_directories(SYSTEM /usr/include/riscv32-linux-gnu)
+
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+          EOF
+
+          sudo ln -s /opt/riscv32-ilp32/sysroot/lib/ld-linux-riscv32-ilp32.so.1 /lib/ld-linux-riscv32-ilp32.so.1
+          sudo mkdir -p /usr/gnemul
+          sudo ln -s /opt/riscv32-ilp32/sysroot /usr/gnemul/qemu-riscv32
+
+          sudo cp /usr/lib/${{ matrix.library-arch }}/libz.so.1* /opt/riscv32-ilp32/sysroot/lib/
+          sudo cp /usr/lib/${{ matrix.library-arch }}/libmbedtls.so.14 /opt/riscv32-ilp32/sysroot/lib/
+          sudo cp /usr/lib/${{ matrix.library-arch }}/libmbedcrypto.so.7 /opt/riscv32-ilp32/sysroot/lib/
+          sudo cp /usr/lib/${{ matrix.library-arch }}/libmbedx509.so.1 /opt/riscv32-ilp32/sysroot/lib/
+
+      - name: Setup cross compilation architecture (xtensa)
+        if: matrix.library-arch == 'xtensa-lx6-linux-gnu'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sudo dpkg --add-architecture ${{ matrix.arch }}
+
+          gh release download xtensa-toolchain-14.2.0.20260515 \
+            -R pguyot/crossbuild-essential-xtensa \
+            --pattern 'qemu-xtensa-esp_*.deb' \
+            --pattern 'xtensa-lx6-linux-gnu-toolchain_*.deb' \
+            --pattern 'libc6-lx6_*.deb' \
+            --pattern 'libc6-dev-lx6_*.deb' \
+            --pattern 'libc6-dbg-lx6_*.deb' \
+            --pattern 'zlib1g-lx6_*.deb' \
+            --pattern 'zlib1g-dev-lx6_*.deb' \
+            --pattern 'libmbedcrypto7-lx6_*.deb' \
+            --pattern 'libmbedx509-1-lx6_*.deb' \
+            --pattern 'libmbedtls14-lx6_*.deb' \
+            --pattern 'libmbedtls-dev-lx6_*.deb'
+
+          sudo dpkg -i qemu-xtensa-esp_*.deb
+          sudo dpkg -i xtensa-lx6-linux-gnu-toolchain_*.deb
+          echo "/opt/xtensa-lx6/bin" >> "$GITHUB_PATH"
+
+          sudo dpkg -i libc6-lx6_*.deb
+          sudo dpkg -i libc6-dev-lx6_*.deb
+          sudo dpkg -i libc6-dbg-lx6_*.deb
+          sudo dpkg -i zlib1g-lx6_*.deb
+          sudo dpkg -i zlib1g-dev-lx6_*.deb
+          sudo dpkg -i libmbedcrypto7-lx6_*.deb
+          sudo dpkg -i libmbedx509-1-lx6_*.deb
+          sudo dpkg -i libmbedtls14-lx6_*.deb
+          sudo dpkg -i libmbedtls-dev-lx6_*.deb
+
+          cat > ${RUNNER_TEMP}/xtensa_toolchain.cmake <<'EOF'
+          set(CMAKE_SYSTEM_NAME Linux)
+          set(CMAKE_SYSTEM_PROCESSOR xtensa)
+
+          set(CMAKE_C_COMPILER /opt/xtensa-lx6/bin/xtensa-lx6-linux-gnu-gcc)
+          set(CMAKE_CXX_COMPILER /opt/xtensa-lx6/bin/xtensa-lx6-linux-gnu-g++)
+
+          set(CMAKE_SYSROOT /opt/xtensa-lx6/xtensa-lx6-linux-gnu/sysroot)
+          list(APPEND CMAKE_FIND_ROOT_PATH /usr)
+          set(CMAKE_C_LIBRARY_ARCHITECTURE xtensa-lx6-linux-gnu)
+
+          include_directories(SYSTEM /usr/xtensa-lx6-linux-gnu/include)
+
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+
+          set(ZLIB_LIBRARY /usr/xtensa-lx6-linux-gnu/lib/libz.so CACHE FILEPATH "")
+          set(MBEDTLS_ROOT_DIR /usr)
+          set(MBEDTLS_LIBRARIES_DIR /usr/xtensa-lx6-linux-gnu/lib CACHE PATH "")
+          EOF
+
+          if [ ! -f /proc/sys/fs/binfmt_misc/qemu-xtensa-esp32 ]; then
+            echo ':qemu-xtensa-esp32:M::\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x5e\x00:\xff\xff\xff\xff\xff\xff\xff\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/usr/local/bin/qemu-xtensa:' | sudo tee /proc/sys/fs/binfmt_misc/register || true
+          fi
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ${{ matrix.compiler_pkgs }} cmake gperf python3 zlib1g-dev libmbedtls-dev
+
+      - name: Checkout repo
+        uses: actions/checkout@v7
+        with:
+          submodules: 'recursive'
+
+      - name: Download corpora artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ephyra-cross-corpora
+          path: corpora
+
+      - name: Configure AtomVM runtime
+        shell: bash
+        run: |
+          cmake -S . -B build \
+            -DAVM_BUILD_RUNTIME_ONLY=ON \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            ${{ matrix.cmake_opts }}
+
+      - name: Build AtomVM runtime libraries
+        shell: bash
+        run: cmake --build build --target AtomVM -j"$(nproc)"
+
+      - name: Build standalone replay runner
+        shell: bash
+        run: python3 tools/ephyra/sim/build_replay.py --build-dir build --out build/ephyra_replay
+
+      - name: Replay corpus
+        shell: bash
+        run: ./build/ephyra_replay "corpora/${{ matrix.corpus }}"
