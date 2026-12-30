@@ -533,6 +533,7 @@ fn main() {
     let mut generic_unix_shim = cc::Build::new();
     generic_unix_shim
         .file(manifest_dir.join("csrc/generic_unix_shim.c"))
+        .file(manifest_dir.join("csrc/net_shim.c"))
         .include(atomvm_root.join("src"))
         .include(atomvm_root.join("src/platforms/generic_unix/lib"))
         .flag("-std=gnu11")

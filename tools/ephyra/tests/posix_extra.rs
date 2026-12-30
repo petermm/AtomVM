@@ -3000,6 +3000,28 @@ fn ssl_and_posix_extra_allocation_and_validation_paths() {
 }
 
 #[test]
+fn resolver_string_allocation_errors() {
+    let _fd_lock = fd_lock();
+    warmup_getaddrinfo_fd();
+    let lookup = RawCall::new(
+        "net:getaddrinfo_nif/2",
+        0,
+        vec![Arg::Desc(binary(b"127.0.0.1")), Arg::Desc(binary(b"80"))],
+    );
+    // Each binary needs a C string. Both conversion failures are badarg.
+    let (outcomes, left, leaked) = run(&[
+        lookup.clone().with_malloc_fail_at(1),
+        lookup.clone().with_malloc_fail_at(2),
+        lookup,
+    ]);
+    assert!(!left);
+    assert_eq!(leaked, 0);
+    expect_raise(&outcomes[0], "badarg");
+    expect_raise(&outcomes[1], "badarg");
+    assert!(matches!(&outcomes[2], Outcome::Value(CompareTerm::Tuple(pair)) if pair[0] == atom("ok")));
+}
+
+#[test]
 fn net_getaddrinfo_and_socket_extra_paths() {
     let _fd_lock = fd_lock();
     warmup_getaddrinfo_fd();

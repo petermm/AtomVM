@@ -114,6 +114,28 @@ fn numeric_address(case: (u32, Option<u16>)) {
 }
 
 #[test]
+fn platform_resolver_errors() {
+    let _lock = lock();
+    unsafe extern "C" {
+        fn avm_shim_check_eai_errors() -> libc::c_int;
+    }
+    assert_eq!(unsafe { avm_shim_check_eai_errors() }, 0, "incorrect EAI mapping");
+}
+
+#[test]
+fn resolver_accepts_mixed_iolists() {
+    let _lock = lock();
+    let lookup = "net:getaddrinfo_nif/2";
+    let expected = call(lookup, &[string("127.0.0.1"), string("80")]);
+    ok_value(&expected, lookup);
+    let mixed = |prefix: &str, suffix: &[u8]| CompareTerm::List(
+        vec![string(prefix), CompareTerm::Binary(suffix.to_vec())],
+        Box::new(CompareTerm::Nil),
+    );
+    assert_eq!(call(lookup, &[mixed("127.", b"0.0.1"), mixed("8", b"0")]), expected);
+}
+
+#[test]
 fn bad_arguments_and_hostname() {
     let _lock = lock();
     let missing = atom("undefined");
