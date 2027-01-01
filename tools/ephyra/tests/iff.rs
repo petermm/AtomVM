@@ -10,9 +10,8 @@
 use atomvm_ephyra::{
     encode_beam, encode_module_table_case, ffi, iff_align4, iff_cases, iff_malformed_cases,
     module_table_cases, IffCase, IffChunk, IffRawCase, ModuleTableCase,
+    IFF_TABLE_LEN as MAX_OFFS,
 };
-
-const MAX_OFFS: usize = 12;
 
 fn is_valid_beam(buf: &[u8]) -> bool {
     unsafe { ffi::avm_shim_iff_is_valid_beam(buf.as_ptr(), buf.len()) }
@@ -210,6 +209,7 @@ fn known_index(name: &[u8; 4]) -> Option<usize> {
         b"Line" => 9,
         b"avmN" => 10,
         b"Type" => 11,
+        b"Recs" => 12,
         _ => return None,
     })
 }

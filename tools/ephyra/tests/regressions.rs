@@ -13,7 +13,7 @@ use atomvm_ephyra::{
     encode_module_beam, encode_module_beam_with_chunks, encode_module_beam_with_line,
     encode_term_reuse_case, ffi, parse_compare_desc_prefix, BeamCase, CompareTerm, IffCase,
     IffChunk, LiteralChunkKind, LiteralSpec, TermReuseCase, BUF_TO_INT64_REJECT_SIGN,
-    INTN_NEGATIVE, INTN_POSITIVE,
+    IFF_TABLE_LEN, INTN_NEGATIVE, INTN_POSITIVE,
 };
 
 const SENTINEL: u32 = 0xDEAD_BEEF;
@@ -825,9 +825,9 @@ fn term_compare_improper_list_tails_compare_against_nil() {
 // iff.c
 // ---------------------------------------------------------------------------
 
-fn scan_iff_tables(buf: &[u8]) -> (bool, [usize; 12], [usize; 12]) {
-    let mut offsets = [usize::MAX; 12];
-    let mut sizes = [usize::MAX; 12];
+fn scan_iff_tables(buf: &[u8]) -> (bool, [usize; IFF_TABLE_LEN], [usize; IFF_TABLE_LEN]) {
+    let mut offsets = [usize::MAX; IFF_TABLE_LEN];
+    let mut sizes = [usize::MAX; IFF_TABLE_LEN];
     let ok = unsafe {
         ffi::avm_shim_scan_iff(
             buf.as_ptr(),
@@ -847,8 +847,8 @@ fn scan_iff_header_only_beam_does_not_read_past_buffer() {
     let boxed: Box<[u8]> = beam.into_boxed_slice();
     let (ok, offsets, sizes) = scan_iff_tables(&boxed);
     assert!(ok);
-    assert_eq!(offsets, [0; 12]);
-    assert_eq!(sizes, [0; 12]);
+    assert_eq!(offsets, [0; IFF_TABLE_LEN]);
+    assert_eq!(sizes, [0; IFF_TABLE_LEN]);
 }
 
 #[test]
@@ -865,9 +865,9 @@ fn scan_iff_wrapping_chunk_size_does_not_loop_forever() {
     let (ok, offsets, sizes) = scan_iff_tables(&beam);
     assert!(!ok);
     assert_eq!(offsets[0], 12);
-    assert_eq!(&offsets[1..], &[0; 11]);
+    assert_eq!(&offsets[1..], &[0; IFF_TABLE_LEN - 1]);
     assert_eq!(sizes[0], 0xFFFF_FFF8);
-    assert_eq!(&sizes[1..], &[0; 11]);
+    assert_eq!(&sizes[1..], &[0; IFF_TABLE_LEN - 1]);
 }
 
 // ---------------------------------------------------------------------------

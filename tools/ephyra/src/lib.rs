@@ -6207,6 +6207,9 @@ pub fn values_hash_cases() -> impl Gen<Value = ValuesHashCase> {
 // BEAM IFF scanning
 // ---------------------------------------------------------------------------
 
+/// Number of offset and size entries written by the IFF scanner.
+pub const IFF_TABLE_LEN: usize = 13;
+
 /// One chunk of a generated BEAM file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IffChunk {
@@ -6293,7 +6296,7 @@ pub fn iff_cases() -> impl Gen<Value = IffCase> {
                     1 => *b"Code",
                     2 => *g.pick(&[*b"ExpT", *b"LocT", *b"ImpT", *b"FunT"]),
                     3 => *g.pick(&[*b"LitT", *b"LitU", *b"StrT", *b"Line"]),
-                    4 => *g.pick(&[*b"avmN", *b"Type"]),
+                    4 => *g.pick(&[*b"avmN", *b"Type", *b"Recs"]),
                     5 => *b"Xyz1",
                     6 => *b"FOR1",
                     _ => [
@@ -14657,7 +14660,8 @@ fn gen_bif_binary_part(g: &mut Source) -> Vec<BifArg> {
 
 /// Arguments that the BIF mostly accepts.
 fn gen_bif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
-    let function = &name["erlang:".len()..name.len() - "/1".len()];
+    let function = name.strip_prefix("erlang:").unwrap_or(name);
+    let function = &function[..function.len() - "/1".len()];
     match (function, bif_arity(name)) {
         ("+" | "-" | "*" | "/", 2) => vec![gen_bif_number(g), gen_bif_number(g)],
         ("div" | "rem" | "band" | "bor" | "bxor", _) => {
@@ -14698,7 +14702,8 @@ fn gen_bif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 BifArg::int(gen_bif_big(g))
             },
         ],
-        ("is_record", _) | ("element", _) | ("tuple_size", _) => {
+        ("is_record", 1) => vec![gen_bif_any(g)],
+        ("is_record" | "element" | "tuple_size", argc) => {
             let arity = g.int(0usize..=4);
             let mut items: Vec<CompareTerm> = (0..arity).map(|_| gen_compare_term(g, 1)).collect();
             if function == "tuple_size" {
@@ -14709,7 +14714,15 @@ fn gen_bif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 if arity > 0 && g.bool_with(0.6) {
                     items[0] = tag.clone();
                 }
-                return vec![BifArg::Term(CompareTerm::Tuple(items)), BifArg::Term(tag)];
+                let mut args = vec![BifArg::Term(CompareTerm::Tuple(items)), BifArg::Term(tag)];
+                if argc == 3 {
+                    args.push(BifArg::Term(match g.index(3) {
+                        0 => gen_compare_atom(g),
+                        1 => CompareTerm::Int(arity as i64),
+                        _ => CompareTerm::Int(g.int(-1i64..=5)),
+                    }));
+                }
+                return args;
             }
             let index = g.int(-1i64..=5);
             let index = match g.index(6) {
@@ -26117,9 +26130,9 @@ pub fn iff_malformed_cases() -> impl Gen<Value = IffRawCase> {
             }
             4 => {
                 // Duplicate & unknown chunks + optional avmN
-                let names: [&[u8; 4]; 14] = [
+                let names = [
                     b"AtU8", b"Code", b"ExpT", b"LocT", b"ImpT", b"LitT", b"LitU", b"FunT",
-                    b"StrT", b"Line", b"avmN", b"Type", b"ZZZZ", b"Dbgi",
+                    b"StrT", b"Line", b"avmN", b"Type", b"Recs", b"ZZZZ", b"Dbgi",
                 ];
                 let count = g.int(0usize..=6);
                 let mut chunks = Vec::with_capacity(count);

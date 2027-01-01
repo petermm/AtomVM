@@ -2869,13 +2869,30 @@ fn model(
                 boolean(min.cmp_signed(&value) <= 0 && value.cmp_signed(&max) <= 0)
             }
         },
-        "is_record/2" => match (&args[0], &args[1]) {
-            (BifArg::Term(Tuple(items)), BifArg::Term(tag @ Atom(_))) => {
-                boolean(items.first() == Some(tag))
+        // Generated terms include tagged tuples but no native records or definitions.
+        "is_record/1" => boolean(false),
+        "is_record/2" | "is_record/3" => {
+            let BifArg::Term(tag @ Atom(_)) = &args[1] else {
+                return error("badarg");
+            };
+            let size = match args.get(2) {
+                None => None,
+                Some(BifArg::Term(Atom(_))) => return boolean(false),
+                Some(arg) => match small_int(arg) {
+                    Some(n) => Some(n),
+                    None => return error("badarg"),
+                },
+            };
+            match &args[0] {
+                BifArg::Term(Tuple(items)) => boolean(
+                    items.first() == Some(tag) && size.is_none_or(|n| n == items.len() as i64),
+                ),
+                _ => boolean(false),
             }
-            (_, BifArg::Term(Atom(_))) => boolean(false),
-            _ => error("badarg"),
-        },
+        }
+        "records:get/2" | "records:get_module/1" | "records:get_name/1"
+        | "records:get_definition/2" => error("badarg"),
+        "records:get_field_names/1" | "records:is_exported/1" => error_with("badrecord", &args[0]),
 
         "is_map_key/2" => match &args[1] {
             BifArg::Term(Map(entries)) => boolean(map_lookup(&args[0], entries).is_some()),

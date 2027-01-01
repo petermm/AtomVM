@@ -1084,6 +1084,8 @@ bool avm_shim_iff_is_valid_beam(const uint8_t *buf, size_t len)
     return iff_is_valid_beam(buf);
 }
 
+_Static_assert(MAX_OFFS == 13 && MAX_SIZES == 13, "Update IFF_TABLE_LEN and the Rust IFF model");
+
 bool avm_shim_scan_iff(const uint8_t *buf, size_t size, uintptr_t *offsets, uintptr_t *sizes)
 {
     return scan_iff(buf, size, (unsigned long *) offsets, (unsigned long *) sizes);
