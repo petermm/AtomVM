@@ -304,7 +304,8 @@ existing C test suite.
   through external terms, messages, garbage collection and ETS. Its model
   follows OTP 29. Another property corrupts the table of records (`Recs`): the
   loader must reject the module, or its records must be safe to read.
-  `code_server:record_resolver/2` is not covered.
+  `tests/bif.rs` checks the definitions that `code_server:record_resolver/2`
+  gives to the JIT compiler.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.

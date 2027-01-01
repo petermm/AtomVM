@@ -14927,7 +14927,7 @@ pub fn bif_cases() -> impl Gen<Value = BifCase> {
 }
 
 /// NIFs that are called like the BIFs.
-pub const NIF_NAMES: [&str; 203] = [
+pub const NIF_NAMES: [&str; 204] = [
     "atomvm:add_avm_pack_binary/2",
     "atomvm:add_avm_pack_file/2",
     "atomvm:close_avm_pack/2",
@@ -14968,6 +14968,7 @@ pub const NIF_NAMES: [&str; 203] = [
     "code_server:import_resolver/2",
     "code_server:is_loaded/1",
     "code_server:literal_resolver/2",
+    "code_server:record_resolver/2",
     "code_server:resume/2",
     "code_server:set_native_code/3",
     "code_server:type_resolver/2",
@@ -16462,6 +16463,15 @@ fn gen_nif_args(g: &mut Source, name: &str) -> Vec<BifArg> {
                 _ => BifArg::Term(CompareTerm::Binary(vec![0])),
             };
             vec![module, index]
+        }
+        "code_server:record_resolver/2" => {
+            let arg = |g: &mut Source, atoms: &[&[u8]]| match g.index(8) {
+                0..=4 => BifArg::atom(*g.pick(atoms)),
+                5 => int(g.int(-2i64..=2)),
+                6 => BifArg::Term(CompareTerm::Nil),
+                _ => BifArg::Term(CompareTerm::Binary(atoms[0].to_vec())),
+            };
+            vec![arg(g, &[b"loaded", b"ephyra_loaded", b"missing"]), arg(g, &[b"pair", b"missing"])]
         }
         "code_server:resume/2" => {
             let pid = match g.index(8) {

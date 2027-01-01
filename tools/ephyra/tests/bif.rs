@@ -17,6 +17,8 @@
 //!   frequency would overflow an int64
 
 use atomvm_ephyra::big::{arithmetic_shift_right, normalize, Big};
+use atomvm_ephyra::bytecode::records::code_server_record_resolver_cases;
+use atomvm_ephyra::bytecode::{Module, RecordDefault};
 use atomvm_ephyra::{
     avm_pack_binary_cases, avm_pack_fixture_path, avm_pack_file_cases, bif_cases,
     code_load_abs_cases,
@@ -1125,6 +1127,8 @@ struct LoadedModule {
     imports: Vec<(Vec<u8>, Vec<u8>, u32)>,
     /// Literal entries in table order, or `None` when an entry is not a valid term.
     literals: Vec<Option<LiteralSpec>>,
+    /// Name, whether it is exported, and fields of each native record
+    records: Vec<(Vec<u8>, bool, Vec<Vec<u8>>)>,
     /// Raw Type chunk payload, when the module has one.
     type_chunk: Option<Vec<u8>>,
     /// Raw Code chunk payload, when the module has one.
@@ -1217,6 +1221,58 @@ fn decode_literal_table(table: &[u8]) -> Option<Vec<Option<LiteralSpec>>> {
     (pos == table.len()).then_some(entries)
 }
 
+/// Decodes the value of a compact term and returns it with its tag.
+fn take_record_value(table: &mut &[u8]) -> Option<(u8, u64)> {
+    let (&first, rest) = table.split_first()?;
+    let (len, high) = match first >> 3 & 3 {
+        0 | 2 => (0, u64::from(first >> 4)),
+        1 => (1, u64::from(first >> 5)),
+        _ => (usize::from(first >> 5) + 2, 0),
+    };
+    // Only defaults have more than 8 bytes, whose value is not checked
+    let (len, rest) = if len == 9 {
+        let (_, extra) = take_record_value(&mut { rest })?;
+        (9 + extra as usize, &rest[if rest[0] & 8 == 0 { 1 } else { 2 }..])
+    } else {
+        (len, rest)
+    };
+    let bytes = rest.get(..len)?;
+    *table = &rest[len..];
+    Some((first & 7, bytes.iter().fold(high, |value, byte| value << 8 | u64::from(*byte))))
+}
+
+/// Decodes the records of a `Recs` chunk, or returns `None` if it is corrupt.
+fn decode_records(
+    chunk: &[u8],
+    atoms: &[Vec<u8>],
+) -> Option<Vec<(Vec<u8>, bool, Vec<Vec<u8>>)>> {
+    let count = read_be_u32(chunk, 4)?;
+    let mut table = chunk.get(12..)?;
+    let take_atom = |table: &mut &[u8]| match take_record_value(table)? {
+        (2, index) => atoms.get((index as usize).checked_sub(1)?).cloned(),
+        _ => None,
+    };
+    let mut records = Vec::new();
+    for _ in 0..count {
+        table = table.get(1..)?;
+        let name = take_atom(&mut table)?;
+        let exported = take_atom(&mut table)? == b"true";
+        table = table.strip_prefix(&[0x17])?;
+        let (_, items) = take_record_value(&mut table)?;
+        let mut fields = Vec::new();
+        for _ in 0..items / 2 {
+            fields.push(take_atom(&mut table)?);
+            if table.first() == Some(&0x47) {
+                // Index of a literal
+                table = &table[1..];
+            }
+            take_record_value(&mut table)?;
+        }
+        records.push((name, exported, fields));
+    }
+    Some(records)
+}
+
 fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     if beam.len() < 12 || &beam[..4] != b"FOR1" {
         return None;
@@ -1240,6 +1296,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     let mut litt_chunk = None;
     let mut litu_chunk = None;
     let mut type_chunk = None;
+    let mut recs_chunk = None;
     let mut pos = 12usize;
     while pos + 8 <= scan_limit {
         let name = beam.get(pos..pos + 4)?;
@@ -1256,6 +1313,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
             b"LitT" => litt_chunk = Some(chunk),
             b"LitU" => litu_chunk = Some(chunk),
             b"Type" => type_chunk = Some(chunk),
+            b"Recs" => recs_chunk = Some(chunk),
             _ => {}
         }
         if size > scan_limit - pos - 8 {
@@ -1406,6 +1464,10 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
     } else {
         Vec::new()
     };
+    let records = match recs_chunk {
+        Some(chunk) => decode_records(chunk_data(chunk)?, &atoms)?,
+        None => Vec::new(),
+    };
     let type_chunk = match type_chunk {
         Some(chunk) => Some(chunk_data(chunk)?.to_vec()),
         None => None,
@@ -1419,6 +1481,7 @@ fn code_load_beam_module(beam: &[u8]) -> Option<LoadedModule> {
         atoms,
         imports: import_entries,
         literals,
+        records,
         type_chunk,
         code,
         native_code: native_chunk.is_some(),
@@ -2460,6 +2523,28 @@ fn model(
                 CompareTerm::Int(*arity as i64),
             ]))
         }
+        "code_server:record_resolver/2" => {
+            let [BifArg::Term(Atom(module_name)), BifArg::Term(Atom(name))] = &args[..] else {
+                return error("badarg");
+            };
+            let Some(module) = process
+                .loaded_modules
+                .iter()
+                .find(|loaded| loaded.name == *module_name)
+            else {
+                return error("badarg");
+            };
+            match module.records.iter().find(|(record, ..)| record == name) {
+                Some((_, exported, fields)) => {
+                    let fields = list(fields.iter().cloned().map(Atom).collect(), Nil);
+                    value(CompareTerm::Map(vec![
+                        (atom("fields"), fields),
+                        (atom("is_exported"), atom(if *exported { "true" } else { "false" })),
+                    ]))
+                }
+                None => value(atom("undefined")),
+            }
+        }
         "code:all_available/0" => {
             let entry = Tuple(vec![
                 Binary(b"ephyra_probe".to_vec()),
@@ -2595,6 +2680,7 @@ fn model(
                 | "code_server:literal_resolver/2"
                 | "code_server:type_resolver/2"
                 | "code_server:import_resolver/2"
+                | "code_server:record_resolver/2"
                 | "code_server:set_native_code/3" => !atomvm_ephyra::avm_no_jit(),
                 name => registered_bif_names().contains(&mfa) || NIF_NAMES.contains(&name),
             };
@@ -4312,6 +4398,14 @@ fn code_server_type_resolver_cases_match_model(case: BifCase) {
     check(&case);
 }
 
+#[ephyra::test(gen = code_server_record_resolver_cases())]
+fn code_server_record_resolver_cases_match_model(case: BifCase) {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
+    check(&case);
+}
+
 #[ephyra::test(gen = code_server_code_chunk_cases())]
 fn code_server_code_chunk_cases_match_model(case: BifCase) {
     if atomvm_ephyra::avm_no_jit() {
@@ -5137,6 +5231,37 @@ fn code_server_import_resolver_out_of_memory_when_heap_cannot_grow() {
         }
         other => panic!("expected module load, got {other:?}"),
     }
+    match &results[1].outcome {
+        Outcome::Raise { class, reason, .. } => {
+            assert_eq!(parse_compare_desc(class), Some(atom("error")));
+            assert_eq!(parse_compare_desc(reason), Some(atom("out_of_memory")));
+        }
+        other => panic!("expected out_of_memory, got {other:?}"),
+    }
+}
+
+#[test]
+fn code_server_record_resolver_out_of_memory_when_heap_cannot_grow() {
+    if atomvm_ephyra::avm_no_jit() {
+        return;
+    }
+    let mut module = Module::new("resolver_mod");
+    module.record("pair", true, &[("a", RecordDefault::None), ("b", RecordDefault::None)]);
+    let load = BifCall::new(
+        "code:load_binary/3",
+        vec![
+            BifArg::atom(b"resolver_mod"),
+            BifArg::Term(CompareTerm::Nil),
+            BifArg::Term(CompareTerm::Binary(module.encode())),
+        ],
+    );
+    let mut query = BifCall::new(
+        "code_server:record_resolver/2",
+        vec![BifArg::atom(b"resolver_mod"), BifArg::atom(b"pair")],
+    );
+    query.deny_growth = true;
+    let results = run(&BifCase { ref_ticks: 0, calls: vec![load, query] });
+    assert!(results.iter().all(|r| !r.leaked));
     match &results[1].outcome {
         Outcome::Raise { class, reason, .. } => {
             assert_eq!(parse_compare_desc(class), Some(atom("error")));

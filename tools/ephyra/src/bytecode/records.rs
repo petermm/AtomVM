@@ -10,7 +10,7 @@ use super::data::{
     Registers, Test, OUTER_CATCH, SAVED, X_COUNT, Y_COUNT,
 };
 use super::{Arg, Module, RecordDefault};
-use crate::CompareTerm;
+use crate::{shrink_bif_case, BifArg, BifCall, BifCase, CompareTerm};
 use ephyra::{Gen, GenExt, Source};
 
 /// Module of the instructions, and module of the other records
@@ -1046,4 +1046,82 @@ pub fn corrupt_records_cases() -> impl Gen<Value = CorruptRecordsCase> {
         case
     })
     .with_shrink(shrink_corrupt_records_case)
+}
+
+/// A module that only has records, whose table sometimes is corrupt, and the
+/// names of its records.
+fn gen_records_module(g: &mut Source, name: &'static str) -> (Module, Vec<&'static str>) {
+    let mut m = Module::new(name);
+    let mut names = Vec::new();
+    for _ in 0..g.int(0usize..=4) {
+        // Names can be repeated
+        let record = *g.pick(&NAMES);
+        let def = gen_definition(g, name, record);
+        let default = |(field, value): &(&'static str, _)| (*field, default_arg(&mut m, value));
+        let fields: Vec<_> = def.fields.iter().map(default).collect();
+        m.record(def.name, def.exported, &fields);
+        names.push(record);
+    }
+    let atoms = m.atoms.len();
+    let (count, _, table) = &mut m.records;
+    if *count > 0 && g.bool_with(0.3) {
+        // The first record has its name and `exported` after one byte
+        match g.index(5) {
+            0 => table.truncate(g.int(0..table.len())),
+            1 => *count += g.int(1u32..=2),
+            2 if atoms < 15 => table[g.int(1usize..=2)] = 0xf2,
+            3 if table[1] & 0x08 == 0 => table[1] = 0x02,
+            // Any atom but `true` is as `false`
+            _ if table[1] & 0x08 == 0 && table[2] & 0x08 == 0 => table[2] = table[1],
+            _ => {}
+        }
+    }
+    (m, names)
+}
+
+/// Modules loaded through `code:load_binary/3`, whose records are queried
+/// through `code_server:record_resolver/2`, also after loading a module again.
+#[ephyra::generator(crate::bif_case_support, metrics = crate::bif_case_metrics)]
+pub fn code_server_record_resolver_cases() -> impl Gen<Value = BifCase> {
+    (|g: &mut Source| {
+        let mut calls = Vec::new();
+        for _ in 0..g.int(1usize..=3) {
+            let loaded = MODULES[usize::from(g.bool_with(0.3))];
+            let (m, names) = gen_records_module(g, loaded);
+            calls.push(BifCall::new(
+                "code:load_binary/3",
+                vec![
+                    BifArg::atom(loaded.as_bytes()),
+                    BifArg::Term(CompareTerm::Nil),
+                    BifArg::Term(CompareTerm::Binary(m.encode())),
+                ],
+            ));
+            for _ in 0..g.int(1usize..=4) {
+                let not_atom = |g: &mut Source, name: &str| {
+                    BifArg::Term(match g.index(4) {
+                        0 => CompareTerm::Nil,
+                        1 => CompareTerm::Int(g.int(-2i64..=2)),
+                        2 => CompareTerm::Binary(name.as_bytes().to_vec()),
+                        _ => tuple(&[atom(name)]),
+                    })
+                };
+                let module = match g.index(20) {
+                    0 => not_atom(g, loaded),
+                    1 => BifArg::atom(b"missing"),
+                    2..=4 => BifArg::atom(g.pick(&MODULES).as_bytes()),
+                    _ => BifArg::atom(loaded.as_bytes()),
+                };
+                let name = match g.index(20) {
+                    0 => not_atom(g, NAMES[0]),
+                    // Atoms of the module that are not names of records
+                    1 => BifArg::atom(g.pick(&FIELDS).as_bytes()),
+                    2..=14 if !names.is_empty() => BifArg::atom(g.pick(&names).as_bytes()),
+                    _ => BifArg::atom(g.pick(&NAMES).as_bytes()),
+                };
+                calls.push(BifCall::new("code_server:record_resolver/2", vec![module, name]));
+            }
+        }
+        BifCase { ref_ticks: 0, calls }
+    })
+    .with_shrink(shrink_bif_case)
 }
