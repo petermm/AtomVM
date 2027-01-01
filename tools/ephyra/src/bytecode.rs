@@ -4,6 +4,7 @@ pub mod binary;
 pub mod calls;
 pub mod data;
 pub mod exceptions;
+pub mod records;
 
 use crate::big::Big;
 use crate::{
@@ -36,6 +37,14 @@ pub enum Arg {
     List(u32),
 }
 
+/// Default value of a field of a native record
+pub enum RecordDefault {
+    None,
+    Arg(Arg),
+    /// Big endian integer with more than 8 bytes, whose first bit is its sign
+    BigInt(Vec<u8>),
+}
+
 /// A module without imports of missing functions, that starts at label 1.
 #[derive(Default)]
 pub struct Module {
@@ -48,6 +57,8 @@ pub struct Module {
     code: Vec<u8>,
     labels: u32,
     line_chunk: Option<Vec<u8>>,
+    /// Number of records, number of their fields, and their encoding
+    records: (u32, u32, Vec<u8>),
 }
 
 impl Module {
@@ -94,6 +105,35 @@ impl Module {
         let index = self.funs.len() as u32;
         self.funs.push([name, arity + free, label, index, free, 0]);
         Arg::U(index)
+    }
+
+    /// Adds the definition of a native record, with its fields and defaults.
+    pub fn record(
+        &mut self,
+        name: &'static str,
+        exported: bool,
+        fields: &[(&'static str, RecordDefault)],
+    ) {
+        // Encoded as the operands of an instruction
+        let code = std::mem::take(&mut self.code);
+        let exported = Arg::Atom(if exported { "true" } else { "false" });
+        self.op(5, &[Arg::Atom(name), exported, Arg::List(2 * fields.len() as u32)]);
+        for (field, default) in fields {
+            self.arg(Arg::Atom(field));
+            match default {
+                RecordDefault::None => self.code.push(0),
+                RecordDefault::Arg(arg) => self.arg(*arg),
+                RecordDefault::BigInt(bytes) => {
+                    self.code.push(0xf9);
+                    self.operand(0, bytes.len() as u32 - 9);
+                    self.code.extend(bytes);
+                }
+            }
+        }
+        let encoded = std::mem::replace(&mut self.code, code);
+        self.records.0 += 1;
+        self.records.1 += fields.len() as u32;
+        self.records.2.extend(encoded);
     }
 
     pub fn new_label(&mut self) -> Arg {
@@ -166,41 +206,43 @@ impl Module {
 
     pub fn op(&mut self, opcode: u8, args: &[Arg]) {
         self.code.push(opcode);
-        for arg in args {
-            match *arg {
-                Arg::U(value) => self.integer(0, value as i64),
-                Arg::Int(value) => self.integer(1, value),
-                Arg::Nil => self.operand(2, 0),
-                Arg::Atom(name) => {
-                    let atom = self.atom(name);
-                    self.operand(2, atom);
-                }
-                Arg::X(value) => self.operand(3, value),
-                Arg::Y(value) => self.operand(4, value),
-                Arg::TypedX(value) | Arg::TypedY(value) => {
-                    self.code.push(0x57);
-                    self.operand(if matches!(arg, Arg::TypedX(_)) { 3 } else { 4 }, value);
-                    self.operand(0, 0);
-                }
-                Arg::Fr(value) => {
-                    self.code.push(0x27);
+        args.iter().for_each(|arg| self.arg(*arg));
+    }
+
+    fn arg(&mut self, arg: Arg) {
+        match arg {
+            Arg::U(value) => self.integer(0, value as i64),
+            Arg::Int(value) => self.integer(1, value),
+            Arg::Nil => self.operand(2, 0),
+            Arg::Atom(name) => {
+                let atom = self.atom(name);
+                self.operand(2, atom);
+            }
+            Arg::X(value) => self.operand(3, value),
+            Arg::Y(value) => self.operand(4, value),
+            Arg::TypedX(value) | Arg::TypedY(value) => {
+                self.code.push(0x57);
+                self.operand(if matches!(arg, Arg::TypedX(_)) { 3 } else { 4 }, value);
+                self.operand(0, 0);
+            }
+            Arg::Fr(value) => {
+                self.code.push(0x27);
+                self.operand(0, value);
+            }
+            Arg::Alloc { words, floats } => {
+                self.code.push(0x37);
+                for value in [2, 0, words, 1, floats] {
                     self.operand(0, value);
                 }
-                Arg::Alloc { words, floats } => {
-                    self.code.push(0x37);
-                    for value in [2, 0, words, 1, floats] {
-                        self.operand(0, value);
-                    }
-                }
-                Arg::Label(value) => self.operand(5, value),
-                Arg::Literal(value) => {
-                    self.code.push(0x47);
-                    self.operand(0, value);
-                }
-                Arg::List(value) => {
-                    self.code.push(0x17);
-                    self.operand(0, value);
-                }
+            }
+            Arg::Label(value) => self.operand(5, value),
+            Arg::Literal(value) => {
+                self.code.push(0x47);
+                self.operand(0, value);
+            }
+            Arg::List(value) => {
+                self.code.push(0x17);
+                self.operand(0, value);
             }
         }
     }
@@ -237,7 +279,7 @@ impl Module {
             atoms.push(atom.len() as u8);
             atoms.extend_from_slice(atom.as_bytes());
         }
-        let header = words(&[16, 0, 184, self.labels + 1, self.exports.len() as u32]);
+        let header = words(&[16, 0, 193, self.labels + 1, self.exports.len() as u32]);
         let chunk = |name: &[u8; 4], data: Vec<u8>| IffChunk { name: *name, data };
         let mut chunks = vec![
             chunk(b"AtU8", table(&atoms, self.atoms.len())),
@@ -250,6 +292,10 @@ impl Module {
         ];
         if let Some(line) = self.line_chunk {
             chunks.push(chunk(b"Line", line));
+        }
+        let (records, fields, encoded) = self.records;
+        if records > 0 {
+            chunks.push(chunk(b"Recs", [words(&[0, records, fields]), encoded].concat()));
         }
         encode_beam(&IffCase { chunks })
     }

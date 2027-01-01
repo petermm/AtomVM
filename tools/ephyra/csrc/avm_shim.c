@@ -1699,6 +1699,7 @@ int64_t avm_shim_int64_cond_neg_unsigned(uint64_t u64, bool negative)
 #define AVM_SHIM_DESC_EXTERNAL_REF_CUSTOM 24
 #define AVM_SHIM_DESC_EXTERNAL_PORT_CUSTOM 25
 #define AVM_SHIM_DESC_RESOURCE_REF 26
+#define AVM_SHIM_DESC_RECORD 27
 #define AVM_SHIM_DESC_EXTERNAL_PID 14
 #define AVM_SHIM_DESC_EXTERNAL_REF 15
 #define AVM_SHIM_DESC_MAX_ATOM_LEN 4095
@@ -4399,6 +4400,25 @@ static bool avm_shim_write_term_desc(
         for (int i = 0; i < size; i++) {
             if (!avm_shim_write_term_desc(writer, term_get_map_key(t, i), glb, depth + 1)
                 || !avm_shim_write_term_desc(writer, term_get_map_value(t, i), glb, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    } else if (term_is_record(t)) {
+        const struct RecordDef *def = term_get_record_def(t);
+        size_t count = term_get_record_num_fields(t);
+        if (count != def->num_fields || count > 1024
+            || !avm_shim_desc_write_u8(writer, AVM_SHIM_DESC_RECORD)
+            || !avm_shim_write_term_desc(writer, def->module, glb, depth + 1)
+            || !avm_shim_write_term_desc(writer, def->name, glb, depth + 1)
+            || !avm_shim_desc_write_u8(writer, def->is_exported ? 1 : 0)
+            || !avm_shim_desc_write_u16le(writer, (uint16_t) count)) {
+            return false;
+        }
+        for (size_t i = 0; i < count; i++) {
+            if (!avm_shim_write_term_desc(writer, def->fields[i].name, glb, depth + 1)
+                || !avm_shim_write_term_desc(
+                    writer, term_get_record_value(t, i), glb, depth + 1)) {
                 return false;
             }
         }

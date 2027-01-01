@@ -12,6 +12,10 @@ use atomvm_ephyra::bytecode::calls::{
     calls_cases, calls_expected, encode_calls_module, CallsCase,
 };
 use atomvm_ephyra::bytecode::data::{data_cases, data_expected, encode_data_module, DataCase};
+use atomvm_ephyra::bytecode::records::{
+    corrupt_records_cases, encode_corrupt_records_module, encode_record_modules, record_cases,
+    record_expected, CorruptRecordsCase, RecordCase,
+};
 use atomvm_ephyra::{ffi, jit, parse_compare_desc_prefix, CompareTerm};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
@@ -65,6 +69,11 @@ fn compile(beam: &[u8], description: &str) -> Option<Vec<u8>> {
 /// Runs `start/0` of a module and returns the descriptor of its value. A
 /// process that waits forever cannot be stopped, so that aborts all the tests.
 fn run_module(beam: &[u8], other_beam: &[u8], description: &str) -> Vec<u8> {
+    try_run_module(beam, other_beam, description).expect("module shim failed")
+}
+
+/// Returns `None` if a module is not valid.
+fn try_run_module(beam: &[u8], other_beam: &[u8], description: &str) -> Option<Vec<u8>> {
     let (_done, finished) = channel::<()>();
     let desc_clone = description.to_string();
     std::thread::spawn(move || {
@@ -86,9 +95,8 @@ fn run_module(beam: &[u8], other_beam: &[u8], description: &str) -> Vec<u8> {
             &mut out_len,
         )
     };
-    assert!(ok, "module shim failed");
     out.truncate(out_len);
-    out
+    ok.then_some(out)
 }
 
 fn atom(name: &str) -> CompareTerm {
@@ -126,6 +134,35 @@ fn data_instructions_match_model(case: DataCase) {
     // X and then Y registers
     for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         assert_eq!(actual, expected, "register={i} case={case:?}");
+    }
+}
+
+#[ephyra::test(gen = record_cases())]
+fn record_instructions_match_model(case: RecordCase) {
+    let [beam, other_beam] = encode_record_modules(&case);
+    let actual = run(&beam, &other_beam, format!("{case:?}"));
+    let expected = record_expected(&case).unwrap();
+    let (CompareTerm::Tuple(actual), CompareTerm::Tuple(expected)) = (&actual, &expected) else {
+        panic!("not a tuple: {actual:?}");
+    };
+    assert_eq!(actual.len(), expected.len());
+    // X and then Y registers
+    for (i, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual, expected, "register={i} case={case:?}");
+    }
+}
+
+/// The loader must reject a corrupt table of records, or else its records must
+/// be safe to use.
+#[ephyra::test(gen = corrupt_records_cases())]
+fn corrupt_records_are_rejected_or_safe(case: CorruptRecordsCase) {
+    if atomvm_ephyra::avm_no_emu() {
+        return;
+    }
+    let beam = encode_corrupt_records_module(&case).unwrap();
+    let loaded = try_run_module(&beam, &[], &format!("{case:?}")).is_some();
+    if case.len.is_some() || case.more_records > 0 {
+        assert!(!loaded, "the table is truncated: case={case:?}");
     }
 }
 

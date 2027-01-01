@@ -154,7 +154,7 @@ fn predicate(kind: u8, term: &CompareTerm) -> bool {
         CompareTerm::Fun(_) => {
             matches!(kind, TQ_IS_FUNCTION | TQ_IS_FUN | TQ_IS_EXTERNAL_FUN | TQ_IS_BOXED)
         }
-        CompareTerm::DistHandle => matches!(kind, TQ_IS_BOXED),
+        CompareTerm::DistHandle | CompareTerm::Record { .. } => matches!(kind, TQ_IS_BOXED),
         CompareTerm::ExternalPid => {
             matches!(kind, TQ_IS_PID | TQ_IS_EXTERNAL | TQ_IS_EXTERNAL_PID | TQ_IS_BOXED)
         }

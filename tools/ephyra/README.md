@@ -298,7 +298,13 @@ existing C test suite.
   frames that are trimmed and processes that are scheduled out. The model of
   segments was compared with OTP 26 to 29; unlike OTP, a size in a register
   can be `all`. The instructions of modules compiled with `no_bs_create_bin`
-  are not covered.
+  are not covered. `src/bytecode/records.rs` creates, updates, reads, matches
+  and compares native records of two modules, with the instructions of OTP 29
+  and 30, calls `is_record` and the `records` module, and copies records
+  through external terms, messages, garbage collection and ETS. Its model
+  follows OTP 29. Another property corrupts the table of records (`Recs`): the
+  loader must reject the module, or its records must be safe to read.
+  `code_server:record_resolver/2` is not covered.
 - `tests/scheduler.rs` drives fresh process contexts through
   make-ready/terminate flag transitions (`Ready` set unless Killed,
   terminate sets `Killed` and frees the context) against a flag model.
@@ -337,7 +343,8 @@ existing C test suite.
   missing or truncated chunk, a bad table count, atom length or atom index,
   or a label past the labels count. The loader must reject exactly the
   corrupt ones, and `code:load_binary/3`, called through its NIF, must
-  return `{error, badfile}` for them.
+  return `{error, badfile}` for them. A module whose native records have atom
+  indexes past the atoms must be rejected too.
 - `tests/generic_unix_main.rs` calls the `main` function of the generic_unix
   VM, through `csrc/generic_unix_shim.c`, with missing, empty and corrupt
   `.beam` and `.avm` files. It must return a failure status.

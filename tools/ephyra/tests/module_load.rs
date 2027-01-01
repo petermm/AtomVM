@@ -982,6 +982,33 @@ fn native_only_beam(payload: Vec<u8>) -> Vec<u8> {
 }
 
 #[test]
+fn module_load_rejects_record_atom_past_the_atoms() {
+    // `-record #m{m = m}.` in a module whose only atom is `m`, as compact terms.
+    // The name, `exported`, the field and its default are atoms.
+    let record = [5u8, 0x12, 0x12, 0x17, 0x20, 0x12, 0x12];
+    let load = |record: &[u8]| {
+        let header = [0u32, 1, 1].into_iter().flat_map(u32::to_be_bytes);
+        let data = header.chain(record.iter().copied()).collect();
+        load_beam(&beam_with_code(&[3], vec![IffChunk { name: *b"Recs", data }]))
+    };
+    assert!(load(&record).is_some());
+    for position in [1, 2, 5, 6] {
+        // 2, then 1000 with two bytes, then 2^24 with more
+        for atom in [&[0x22u8][..], &[0x6a, 0xe8], &[0x5a, 1, 0, 0, 0]] {
+            let mut record = record.to_vec();
+            record.splice(position..=position, atom.iter().copied());
+            assert!(load(&record).is_none(), "position={position} atom={atom:?}");
+        }
+    }
+    // Only a default can be nil
+    for position in [1, 2, 5] {
+        let mut record = record;
+        record[position] = 0x02;
+        assert!(load(&record).is_none(), "position={position}");
+    }
+}
+
+#[test]
 fn module_load_native_chunk_version_and_architecture_errors() {
     if atomvm_ephyra::avm_no_jit() {
         return;

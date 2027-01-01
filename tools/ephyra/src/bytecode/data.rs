@@ -10,9 +10,9 @@ pub const X_COUNT: usize = 19;
 pub const Y_COUNT: usize = 20;
 
 /// Y registers after those of the model: for `catch` and for a result.
-const CATCH: Arg = Arg::Y(20);
-const OUTER_CATCH: Arg = Arg::Y(21);
-const SAVED: Arg = Arg::Y(22);
+pub(super) const CATCH: Arg = Arg::Y(20);
+pub(super) const OUTER_CATCH: Arg = Arg::Y(21);
+pub(super) const SAVED: Arg = Arg::Y(22);
 const FRAME: u32 = 23;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,19 +96,19 @@ pub struct DataCase {
     pub ops: Vec<DataOp>,
 }
 
-fn atom(name: &str) -> CompareTerm {
+pub(super) fn atom(name: &str) -> CompareTerm {
     CompareTerm::Atom(name.as_bytes().to_vec())
 }
 
-fn boolean(value: bool) -> CompareTerm {
+pub(super) fn boolean(value: bool) -> CompareTerm {
     atom(if value { "true" } else { "false" })
 }
 
-fn tuple(items: &[CompareTerm]) -> CompareTerm {
+pub(super) fn tuple(items: &[CompareTerm]) -> CompareTerm {
     CompareTerm::Tuple(items.to_vec())
 }
 
-fn equal(a: &CompareTerm, b: &CompareTerm) -> bool {
+pub(super) fn equal(a: &CompareTerm, b: &CompareTerm) -> bool {
     compare_term_values(a, b, true) == Ordering::Equal
 }
 
@@ -123,6 +123,9 @@ fn term_size(term: &CompareTerm) -> (usize, usize) {
         CompareTerm::List(heads, tail) => heads.iter().chain([&**tail]).fold((1, 1), add),
         CompareTerm::Map(entries) => {
             entries.iter().flat_map(|(key, value)| [key, value]).fold((1, 1), add)
+        }
+        CompareTerm::Record { fields, .. } => {
+            fields.iter().map(|(_, value)| value).fold((1, 1), add)
         }
         _ => (1, 1),
     }
@@ -179,8 +182,19 @@ pub fn encode_etf(term: &CompareTerm, out: &mut Vec<u8>) {
                 encode_etf(value, out);
             }
         }
-        CompareTerm::BigInt { .. }
-        | CompareTerm::Ref(_)
+        CompareTerm::BigInt { neg, digits } => {
+            out.extend([110, 4 * digits.len() as u8, u8::from(*neg)]);
+            out.extend(digits.iter().flat_map(|digit| digit.to_le_bytes()));
+        }
+        CompareTerm::Record { module, name, exported, fields } => {
+            out.push(67);
+            out.extend(count(fields.len()));
+            out.push(u8::from(*exported));
+            let names = [module, name].into_iter().chain(fields.iter().map(|(name, _)| name));
+            names.for_each(|name| encode_etf(&CompareTerm::Atom(name.clone()), out));
+            fields.iter().for_each(|(_, value)| encode_etf(value, out));
+        }
+        CompareTerm::Ref(_)
         | CompareTerm::Fun(_)
         | CompareTerm::Pid(_)
         | CompareTerm::Port(_)
@@ -204,8 +218,8 @@ use Outcome::{Fail, Raise, Value};
 /// Values of the registers.
 #[derive(Clone)]
 pub struct Registers {
-    x: Vec<CompareTerm>,
-    y: Vec<CompareTerm>,
+    pub(super) x: Vec<CompareTerm>,
+    pub(super) y: Vec<CompareTerm>,
 }
 
 impl Default for Registers {
@@ -218,14 +232,14 @@ impl Default for Registers {
 }
 
 impl Registers {
-    fn get(&self, reg: Reg) -> &CompareTerm {
+    pub(super) fn get(&self, reg: Reg) -> &CompareTerm {
         match reg {
             Reg::X(i) => &self.x[i as usize],
             Reg::Y(i) => &self.y[i as usize],
         }
     }
 
-    fn set(&mut self, reg: Reg, value: CompareTerm) -> Option<()> {
+    pub(super) fn set(&mut self, reg: Reg, value: CompareTerm) -> Option<()> {
         let (size, depth) = term_size(&value);
         if size > 48 || depth > 5 {
             return None;
@@ -237,7 +251,7 @@ impl Registers {
         Some(())
     }
 
-    fn read(&self, operand: &Operand) -> CompareTerm {
+    pub(super) fn read(&self, operand: &Operand) -> CompareTerm {
         match operand {
             Operand::Reg(reg) | Operand::Typed(reg) => self.get(*reg).clone(),
             Operand::Term(term) => term.clone(),
@@ -245,18 +259,18 @@ impl Registers {
     }
 
     /// The value of an operand that is read after garbage collection.
-    fn read_live(&self, operand: &Operand, live: u8) -> Option<CompareTerm> {
+    pub(super) fn read_live(&self, operand: &Operand, live: u8) -> Option<CompareTerm> {
         match operand {
             Operand::Reg(Reg::X(i)) | Operand::Typed(Reg::X(i)) if *i >= live => None,
             _ => Some(self.read(operand)),
         }
     }
 
-    fn read_all(&self, operands: &[Operand], live: u8) -> Option<Vec<CompareTerm>> {
+    pub(super) fn read_all(&self, operands: &[Operand], live: u8) -> Option<Vec<CompareTerm>> {
         operands.iter().map(|operand| self.read_live(operand, live)).collect()
     }
 
-    fn keep(&mut self, live: u8) {
+    pub(super) fn keep(&mut self, live: u8) {
         self.x[live as usize..].fill(CompareTerm::Int(0));
     }
 
@@ -279,7 +293,7 @@ impl Registers {
 
     /// Runs an instruction, or returns `None` if the compiler would not
     /// generate it.
-    fn step(&mut self, op: &DataOp) -> Option<()> {
+    pub(super) fn step(&mut self, op: &DataOp) -> Option<()> {
         match op {
             DataOp::Move(from, to) => self.set(*to, self.read(from)),
             DataOp::Swap(a, b) => {
@@ -490,12 +504,14 @@ impl Registers {
     fn test(&self, test: &Test) -> Option<bool> {
         Some(match test {
             Test::Type(opcode, value) => {
-                use CompareTerm::{Atom, Binary, Bitstring, Float, Int, List, Map, Nil, Tuple};
+                use CompareTerm::{
+                    Atom, BigInt, Binary, Bitstring, Float, Int, List, Map, Nil, Tuple,
+                };
                 let value = self.read(value);
                 match opcode {
-                    45 => matches!(value, Int(_)),
+                    45 => matches!(value, Int(_) | BigInt { .. }),
                     46 => matches!(value, Float(_)),
-                    47 => matches!(value, Int(_) | Float(_)),
+                    47 => matches!(value, Int(_) | BigInt { .. } | Float(_)),
                     48 => matches!(value, Atom(_)),
                     // is_pid, is_reference, is_port and is_function
                     49 | 50 | 51 | 77 => false,
@@ -642,14 +658,14 @@ pub fn data_expected(case: &DataCase) -> Option<CompareTerm> {
     Some(CompareTerm::Tuple([registers.x, registers.y].concat()))
 }
 
-fn reg_arg(reg: Reg) -> Arg {
+pub(super) fn reg_arg(reg: Reg) -> Arg {
     match reg {
         Reg::X(i) => Arg::X(i as u32),
         Reg::Y(i) => Arg::Y(i as u32),
     }
 }
 
-fn term_arg(m: &mut Module, term: &CompareTerm) -> Arg {
+pub(super) fn term_arg(m: &mut Module, term: &CompareTerm) -> Arg {
     match term {
         CompareTerm::Nil => Arg::Nil,
         CompareTerm::Int(value) => Arg::Int(*value),
@@ -661,7 +677,7 @@ fn term_arg(m: &mut Module, term: &CompareTerm) -> Arg {
     }
 }
 
-fn operand_arg(m: &mut Module, operand: &Operand) -> Arg {
+pub(super) fn operand_arg(m: &mut Module, operand: &Operand) -> Arg {
     match operand {
         Operand::Reg(reg) => reg_arg(*reg),
         Operand::Typed(Reg::X(i)) => Arg::TypedX(*i as u32),
@@ -670,12 +686,12 @@ fn operand_arg(m: &mut Module, operand: &Operand) -> Arg {
     }
 }
 
-fn operand_args(m: &mut Module, operands: &[Operand]) -> Vec<Arg> {
+pub(super) fn operand_args(m: &mut Module, operands: &[Operand]) -> Vec<Arg> {
     operands.iter().map(|operand| operand_arg(m, operand)).collect()
 }
 
 /// Sets the X registers that are not live to 0.
-fn emit_keep(m: &mut Module, live: u8, to: Reg) {
+pub(super) fn emit_keep(m: &mut Module, live: u8, to: Reg) {
     for i in live..X_COUNT as u8 {
         if to != Reg::X(i) {
             m.op(64, &[Arg::Int(0), Arg::X(i as u32)]); // move
@@ -685,7 +701,7 @@ fn emit_keep(m: &mut Module, live: u8, to: Reg) {
 
 /// Emits instructions that may raise. `emit` gets the label to jump to in
 /// order to fail.
-fn emit_protected(m: &mut Module, to: Reg, live: u8, emit: impl FnOnce(&mut Module, Arg)) {
+pub(super) fn emit_protected(m: &mut Module, to: Reg, live: u8, emit: impl FnOnce(&mut Module, Arg)) {
     let [catch, fail, done] = std::array::from_fn(|_| m.new_label());
     m.op(104, &[CATCH, catch]); // try
     emit(m, fail);
@@ -939,35 +955,38 @@ fn emit_put_tuple(m: &mut Module, items: &[Operand], to: Reg, live: u8) {
     m.op(164, &[&[reg_arg(to), Arg::List(count)], &args[..]].concat());
 }
 
-/// A module whose `start/0` returns a tuple with all the registers.
-pub fn encode_data_module(case: &DataCase) -> Vec<u8> {
-    use Arg::{List, U, X, Y};
-    let mut m = Module::new("m");
-    m.set_line_info(b"probe.erl", 7);
-    let mut registers = Registers::default();
+/// Starts `start/0`, with the initial values of the registers.
+pub(super) fn emit_start(m: &mut Module) {
+    use Arg::{List, U, Y};
     m.function("start", 0);
     m.op(12, &[U(FRAME), U(0)]); // allocate
     let mut init = vec![List(FRAME)];
     init.extend((0..FRAME).map(Y));
     m.op(172, &init); // init_yregs
-    emit_keep(&mut m, 0, Reg::Y(0));
-    for op in &case.ops {
-        if let DataOp::UpdateRecord { reuse, src, updates, to, live } = op {
-            let size = registers.items(*src).unwrap().len() as u32;
-            m.op(16, &[U(1 + size), U(*live as u32)]);
-            let hint = Arg::Atom(if *reuse { "reuse" } else { "copy" });
-            let mut args = vec![hint, U(size), reg_arg(*src), reg_arg(*to)];
-            args.push(List(2 * updates.len() as u32));
-            for (index, value) in updates {
-                args.extend([U(*index + 1), operand_arg(&mut m, value)]);
-            }
-            m.op(181, &args);
-            emit_keep(&mut m, *live, *to);
-        } else {
-            emit(&mut m, op);
-        }
-        registers.step(op).unwrap();
+    emit_keep(m, 0, Reg::Y(0));
+}
+
+/// Emits an operation, that starts with the values of the registers.
+pub(super) fn emit_op(m: &mut Module, op: &DataOp, registers: &Registers) {
+    let DataOp::UpdateRecord { reuse, src, updates, to, live } = op else {
+        return emit(m, op);
+    };
+    use Arg::{List, U};
+    let size = registers.items(*src).unwrap().len() as u32;
+    m.op(16, &[U(1 + size), U(*live as u32)]);
+    let hint = Arg::Atom(if *reuse { "reuse" } else { "copy" });
+    let mut args = vec![hint, U(size), reg_arg(*src), reg_arg(*to)];
+    args.push(List(2 * updates.len() as u32));
+    for (index, value) in updates {
+        args.extend([U(*index + 1), operand_arg(m, value)]);
     }
+    m.op(181, &args);
+    emit_keep(m, *live, *to);
+}
+
+/// Returns a tuple with all the registers.
+pub(super) fn emit_return(m: &mut Module) {
+    use Arg::{List, U, X, Y};
     let count = (X_COUNT + Y_COUNT) as u32;
     m.op(16, &[U(1 + count), U(X_COUNT as u32)]);
     let mut result = vec![X(0), List(count)];
@@ -976,6 +995,19 @@ pub fn encode_data_module(case: &DataCase) -> Vec<u8> {
     m.op(164, &result); // put_tuple2
     m.op(18, &[U(FRAME)]); // deallocate
     m.op(19, &[]); // return
+}
+
+/// A module whose `start/0` returns a tuple with all the registers.
+pub fn encode_data_module(case: &DataCase) -> Vec<u8> {
+    let mut m = Module::new("m");
+    m.set_line_info(b"probe.erl", 7);
+    let mut registers = Registers::default();
+    emit_start(&mut m);
+    for op in &case.ops {
+        emit_op(&mut m, op, &registers);
+        registers.step(op).unwrap();
+    }
+    emit_return(&mut m);
     m.encode()
 }
 
@@ -1052,7 +1084,7 @@ fn gen_list(g: &mut Source, depth: usize) -> CompareTerm {
     CompareTerm::List(heads, Box::new(tail))
 }
 
-fn gen_term(g: &mut Source, depth: usize) -> CompareTerm {
+pub(super) fn gen_term(g: &mut Source, depth: usize) -> CompareTerm {
     if depth >= 2 || g.bool_with(0.6) {
         return gen_leaf(g);
     }
@@ -1063,7 +1095,7 @@ fn gen_term(g: &mut Source, depth: usize) -> CompareTerm {
     }
 }
 
-fn gen_reg(g: &mut Source) -> Reg {
+pub(super) fn gen_reg(g: &mut Source) -> Reg {
     // Reuse a few registers, that have other ways to be encoded or to be kept
     match g.index(4) {
         0 => Reg::X(g.int(0u8..X_COUNT as u8)),
@@ -1094,7 +1126,7 @@ fn gen_reg_with(
     reg
 }
 
-fn gen_operand(g: &mut Source) -> Operand {
+pub(super) fn gen_operand(g: &mut Source) -> Operand {
     match g.index(5) {
         0 => Operand::Term(gen_term(g, 0)),
         1 => Operand::Typed(gen_reg(g)),
@@ -1102,13 +1134,32 @@ fn gen_operand(g: &mut Source) -> Operand {
     }
 }
 
+/// Whether a term can be a literal operand of a module. Records only exist
+/// at runtime in generated modules, since older OTP releases cannot decode
+/// their external term format in the compiler.
+fn is_literal_term(term: &CompareTerm) -> bool {
+    match term {
+        CompareTerm::Record { .. } => false,
+        CompareTerm::Tuple(items) => items.iter().all(is_literal_term),
+        CompareTerm::List(heads, tail) => {
+            heads.iter().all(is_literal_term) && is_literal_term(tail)
+        }
+        CompareTerm::Map(entries) => entries
+            .iter()
+            .all(|(key, value)| is_literal_term(key) && is_literal_term(value)),
+        _ => true,
+    }
+}
+
 /// A key that is often in the map.
 fn gen_key(g: &mut Source, entries: &[(CompareTerm, CompareTerm)], found: f64) -> Operand {
     if !entries.is_empty() && g.bool_with(found) {
-        Operand::Term(g.pick(entries).0.clone())
-    } else {
-        gen_operand(g)
+        let key = g.pick(entries).0.clone();
+        if is_literal_term(&key) {
+            return Operand::Term(key);
+        }
     }
+    gen_operand(g)
 }
 
 fn is_list(term: &CompareTerm) -> bool {
@@ -1119,7 +1170,7 @@ fn is_tuple(term: &CompareTerm) -> bool {
     matches!(term, CompareTerm::Tuple(_))
 }
 
-fn gen_op(g: &mut Source, registers: &mut Registers, ops: &mut Vec<DataOp>) -> DataOp {
+pub(super) fn gen_op(g: &mut Source, registers: &mut Registers, ops: &mut Vec<DataOp>) -> DataOp {
     let to = gen_reg(g);
     let live = if g.bool() { X_COUNT as u8 } else { g.int(0u8..=X_COUNT as u8) };
     let gen_tuple = |g: &mut Source| CompareTerm::Tuple(gen_items(g, 0, 0));
@@ -1158,7 +1209,11 @@ fn gen_op(g: &mut Source, registers: &mut Registers, ops: &mut Vec<DataOp>) -> D
                 if g.bool() {
                     // The hint matters if values do not change
                     let same = g.bool();
-                    let value = if same { Operand::Term(item) } else { gen_operand(g) };
+                    let value = if same && is_literal_term(&item) {
+                        Operand::Term(item)
+                    } else {
+                        gen_operand(g)
+                    };
                     updates.push((i as u32, value));
                 }
             }
@@ -1174,7 +1229,7 @@ fn gen_op(g: &mut Source, registers: &mut Registers, ops: &mut Vec<DataOp>) -> D
                 2 | 3 => {
                     let a = gen_operand(g);
                     let b = match (g.index(3), registers.read(&a)) {
-                        (0, value) => Operand::Term(value),
+                        (0, value) if is_literal_term(&value) => Operand::Term(value),
                         (1, CompareTerm::Int(value)) => {
                             Operand::Term(CompareTerm::Float((value as f64).to_bits()))
                         }
@@ -1211,7 +1266,10 @@ fn gen_op(g: &mut Source, registers: &mut Registers, ops: &mut Vec<DataOp>) -> D
             }
             if !choices.is_empty() && g.bool() {
                 let i = g.int(0..choices.len());
-                choices[i] = registers.read(&value);
+                let choice = registers.read(&value);
+                if is_literal_term(&choice) {
+                    choices[i] = choice;
+                }
             }
             DataOp::SelectVal(value, choices, to)
         }
@@ -1236,12 +1294,12 @@ fn gen_op(g: &mut Source, registers: &mut Registers, ops: &mut Vec<DataOp>) -> D
             let pairs = (0..count)
                 .map(|_| (gen_key(g, &entries, if exact { 0.95 } else { 0.5 }), gen_operand(g)))
                 .collect();
-            let src =
-                if g.bool_with(0.8) {
-                    Operand::Reg(src)
-                } else {
-                    Operand::Term(CompareTerm::Map(entries))
-                };
+            let entries = CompareTerm::Map(entries);
+            let src = if g.bool_with(0.8) || !is_literal_term(&entries) {
+                Operand::Reg(src)
+            } else {
+                Operand::Term(entries)
+            };
             DataOp::UpdateMap { exact, src, pairs, to, live }
         }
         17 => {

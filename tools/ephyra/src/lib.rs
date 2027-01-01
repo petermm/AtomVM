@@ -3333,6 +3333,7 @@ const COMPARE_DESC_PORT: u8 = 12;
 const COMPARE_DESC_DIST_HANDLE: u8 = 13;
 const COMPARE_DESC_EXTERNAL_PID: u8 = 14;
 const COMPARE_DESC_EXTERNAL_REF: u8 = 15;
+const COMPARE_DESC_RECORD: u8 = 27;
 
 /// A term model that mirrors the ordering implemented by `term_compare`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3359,6 +3360,14 @@ pub enum CompareTerm {
     Tuple(Vec<CompareTerm>),
     List(Vec<CompareTerm>, Box<CompareTerm>),
     Map(Vec<(CompareTerm, CompareTerm)>),
+    /// A native record. Only modules with its definition can create it.
+    Record {
+        module: Vec<u8>,
+        name: Vec<u8>,
+        exported: bool,
+        /// Names and values, in the order of the definition
+        fields: Vec<(Vec<u8>, CompareTerm)>,
+    },
 }
 
 impl CompareTerm {
@@ -3372,11 +3381,12 @@ impl CompareTerm {
             CompareTerm::Port(_) => 6,
             CompareTerm::Pid(_) | CompareTerm::ExternalPid => 7,
             CompareTerm::Tuple(_) => 8,
-            CompareTerm::Map(_) => 9,
-            CompareTerm::Nil => 10,
-            CompareTerm::List(_, _) => 11,
-            CompareTerm::Binary(_) | CompareTerm::Bitstring { .. } => 12,
-            CompareTerm::DistHandle => 13,
+            CompareTerm::Record { .. } => 9,
+            CompareTerm::Map(_) => 10,
+            CompareTerm::Nil => 11,
+            CompareTerm::List(_, _) => 12,
+            CompareTerm::Binary(_) | CompareTerm::Bitstring { .. } => 13,
+            CompareTerm::DistHandle => 14,
         }
     }
 
@@ -3601,6 +3611,16 @@ pub fn compare_term_values(a: &CompareTerm, b: &CompareTerm, exact: bool) -> std
             compare_cons(a_heads, a_tail, b_heads, b_tail, exact)
         }
         (CompareTerm::Map(a), CompareTerm::Map(b)) => compare_map_entries(a, b, exact),
+        (
+            CompareTerm::Record { module: a_module, name: a_name, fields: a, .. },
+            CompareTerm::Record { module: b_module, name: b_name, fields: b, .. },
+        ) => {
+            // Records with the same module and name have the same definition
+            let values = a.iter().zip(b).map(|((_, a), (_, b))| compare_term_values(a, b, exact));
+            (a_module, a_name)
+                .cmp(&(b_module, b_name))
+                .then_with(|| values.fold(Ordering::Equal, Ordering::then))
+        }
         _ => unreachable!("same-rank terms of different shape"),
     }
 }
@@ -3745,6 +3765,21 @@ fn parse_compare_term_at(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<
         COMPARE_DESC_DIST_HANDLE => Some(CompareTerm::DistHandle),
         COMPARE_DESC_EXTERNAL_PID => Some(CompareTerm::ExternalPid),
         COMPARE_DESC_EXTERNAL_REF => Some(CompareTerm::ExternalRef),
+        COMPARE_DESC_RECORD => {
+            let atom = |pos: &mut usize| match parse_compare_term_at(bytes, pos, depth + 1)? {
+                CompareTerm::Atom(name) => Some(name),
+                _ => None,
+            };
+            let (module, name) = (atom(pos)?, atom(pos)?);
+            let exported = *bytes.get(*pos)? != 0;
+            *pos += 1;
+            let count = read_compare_u16(bytes, pos)?;
+            let mut fields = Vec::new();
+            for _ in 0..count {
+                fields.push((atom(pos)?, parse_compare_term_at(bytes, pos, depth + 1)?));
+            }
+            Some(CompareTerm::Record { module, name, exported, fields })
+        }
         EXT_DESC_FUN => {
             let arity = *bytes.get(*pos)?;
             *pos += 1;
@@ -4046,6 +4081,7 @@ fn encode_compare_term(term: &CompareTerm, out: &mut Vec<u8>) {
             out.push(EXT_DESC_FUN);
             out.push(*arity);
         }
+        CompareTerm::Record { .. } => unreachable!("needs a module with its definition"),
     }
 }
 
@@ -4664,6 +4700,7 @@ pub fn compare_term_heap_words(term: &CompareTerm, term_bytes: usize) -> u64 {
                     })
                     .sum::<u64>()
         }
+        CompareTerm::Record { .. } => unreachable!("not in a descriptor"),
     }
 }
 
@@ -4809,6 +4846,7 @@ fn compare_term_platform_independent(term: &CompareTerm) -> bool {
         CompareTerm::Map(entries) => entries.iter().all(|(key, value)| {
             compare_term_platform_independent(key) && compare_term_platform_independent(value)
         }),
+        CompareTerm::Record { .. } => unreachable!("not in a descriptor"),
     }
 }
 
