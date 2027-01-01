@@ -1305,7 +1305,11 @@ static Context *jit_process_signal_messages(Context *ctx, JITState *jit_state)
         return jit_terminate_context(ctx, jit_state);
     }
     if (handle_error) {
-        return jit_handle_error(ctx, jit_state, 0);
+        Context *result = jit_handle_error(ctx, jit_state, 0);
+        // With a catch handler the same context must return to the dispatcher to
+        // jump to the continuation set by jit_handle_error. Use a sentinel
+        // distinct from the termination return value of jit_terminate_context.
+        return result == ctx ? (Context *) (jit_state + 1) : result;
     }
     if (context_get_flags(ctx, Trap)) {
         return jit_schedule_wait_cp(ctx, jit_state);

@@ -145,6 +145,17 @@ test_resume() ->
             {'DOWN', ErrorRef, process, ErrorPid, normal} -> ok
         after 5000 -> timeout
         end,
+    % A resume exception raised before entering receive must be caught.
+    caught =
+        try
+            true = code_server:resume(self(), resume_error),
+            receive
+                never -> unexpected
+            after 1 -> missed
+            end
+        catch
+            error:resume_error -> caught
+        end,
     ok.
 
 %% Test code_server:atom_resolver/2
