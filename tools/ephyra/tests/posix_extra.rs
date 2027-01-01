@@ -414,8 +414,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(atom("bad")),
                 Arg::Desc(list(vec![binary(b"/bin/echo")])),
                 Arg::Desc(atom("undefined")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new(
             "atomvm:subprocess/4",
@@ -424,8 +424,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/bin/echo")),
                 Arg::Desc(atom("bad")),
                 Arg::Desc(atom("undefined")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new(
             "atomvm:subprocess/4",
@@ -437,8 +437,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                     Box::new(int(1)),
                 )),
                 Arg::Desc(atom("undefined")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new(
             "atomvm:subprocess/4",
@@ -447,8 +447,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/bin/echo")),
                 Arg::Desc(list(vec![int(1)])),
                 Arg::Desc(atom("undefined")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new(
             "atomvm:subprocess/4",
@@ -457,8 +457,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/bin/echo")),
                 Arg::Desc(list(vec![binary(b"/bin/echo")])),
                 Arg::Desc(atom("bad")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new(
             "atomvm:subprocess/4",
@@ -467,8 +467,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/bin/echo")),
                 Arg::Desc(list(vec![binary(b"/bin/echo")])),
                 Arg::Desc(list(vec![int(1)])),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         // Subprocess not found.
         RawCall::new(
@@ -478,8 +478,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/no/such/ephyra-program")),
                 Arg::Desc(list(vec![binary(b"/no/such/ephyra-program")])),
                 Arg::Desc(atom("undefined")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         // Successful subprocess with inherited environment, read output, close.
         RawCall::new(
@@ -489,8 +489,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/bin/echo")),
                 Arg::Desc(list(vec![binary(b"/bin/echo"), binary(b"hello")])),
                 Arg::Desc(atom("undefined")),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new(
             "atomvm:posix_read/2",
@@ -506,8 +506,8 @@ fn posix_subprocess_kill_clock_and_getcwd() {
                 Arg::Desc(binary(b"/bin/echo")),
                 Arg::Desc(list(vec![binary(b"/bin/echo"), binary(b"env")])),
                 Arg::Desc(list(vec![binary(b"EPHYRA_TEST=1")])),
-            
-                Arg::Desc(atom("undefined")),],
+                Arg::Desc(atom("undefined")),
+            ],
         ),
         RawCall::new("atomvm:posix_close/1", 1, vec![Arg::Slot(1)]),
         // Kill validation and calls.
