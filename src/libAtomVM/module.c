@@ -1059,7 +1059,16 @@ static inline size_t record_compact_term_byte_len(const uint8_t *pc, const uint8
         }                                                                      \
     } while (0)
 
-static enum ModuleLoadResult module_load_records_table(Module *mod, const uint8_t *recs_chunk, unsigned long recs_size)
+// Atom index 0 is nil, which is only valid as a default value.
+static inline bool record_is_valid_atom(const uint8_t *pc, uint32_t atoms_count, bool allow_nil)
+{
+    uint32_t index;
+    DECODE_VALUE32(index, pc);
+    return index <= atoms_count && (allow_nil || index > 0);
+}
+
+static enum ModuleLoadResult module_load_records_table(
+    Module *mod, const uint8_t *recs_chunk, unsigned long recs_size, uint32_t atoms_count)
 {
     mod->records_count = 0;
     mod->records_table = NULL;
@@ -1104,12 +1113,18 @@ static enum ModuleLoadResult module_load_records_table(Module *mod, const uint8_
 
         term record_name;
         RECS_RANGE_CHECK_VALUE(pc, pc_end, COMPACT_ATOM, truncated);
+        if (UNLIKELY(!record_is_valid_atom(pc, atoms_count, false))) {
+            goto truncated;
+        }
         DECODE_ATOM(record_name, pc);
         table[r].module = module_atom;
         table[r].name = record_name;
 
         term exported_atom;
         RECS_RANGE_CHECK_VALUE(pc, pc_end, COMPACT_ATOM, truncated);
+        if (UNLIKELY(!record_is_valid_atom(pc, atoms_count, false))) {
+            goto truncated;
+        }
         DECODE_ATOM(exported_atom, pc);
         table[r].is_exported = (exported_atom == TRUE_ATOM);
 
@@ -1143,6 +1158,9 @@ static enum ModuleLoadResult module_load_records_table(Module *mod, const uint8_
         for (size_t f = 0; f < num_fields; f++) {
             term field_name;
             RECS_RANGE_CHECK_VALUE(pc, pc_end, COMPACT_ATOM, truncated);
+            if (UNLIKELY(!record_is_valid_atom(pc, atoms_count, false))) {
+                goto truncated;
+            }
             DECODE_ATOM(field_name, pc);
             fields[f].name = field_name;
 
@@ -1156,6 +1174,11 @@ static enum ModuleLoadResult module_load_records_table(Module *mod, const uint8_
                 size_t default_len = record_compact_term_byte_len(pc, pc_end);
                 if (UNLIKELY(default_len == 0
                         || (size_t) (pc_end - pc) < default_len)) {
+                    goto truncated;
+                }
+                // Atom indices are 32-bit: longer encodings are not valid
+                if ((*pc & 0x7) == COMPACT_ATOM
+                    && UNLIKELY(default_len > 5 || !record_is_valid_atom(pc, atoms_count, true))) {
                     goto truncated;
                 }
                 fields[f].default_encoded = pc;
@@ -1799,7 +1822,10 @@ enum ModuleLoadResult module_load_from_iff_binary(
     }
 
     const uint8_t *recs_chunk = offsets[RECS] ? beam_file + offsets[RECS] : NULL;
-    result = module_load_records_table(mod, recs_chunk, sizes[RECS]);
+    // Negative with the long encoding of atoms
+    int32_t atoms_count = (int32_t) READ_32_UNALIGNED(beam_file + offsets[AT8U] + IFF_SECTION_HEADER_SIZE);
+    result = module_load_records_table(
+        mod, recs_chunk, sizes[RECS], (uint32_t) (atoms_count < 0 ? -atoms_count : atoms_count));
     if (UNLIKELY(result != MODULE_LOAD_OK)) {
         fprintf(stderr, "Error: Failed to load native records table: %s:%i.\n", __FILE__, __LINE__);
         module_destroy(mod);
