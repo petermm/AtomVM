@@ -140,7 +140,7 @@ stop() ->
     end.
 
 %%-----------------------------------------------------------------------------
-%% @param   GPIO pid that was returned from gpio:start/0
+%% @param   GPIO native pid or gpio_hal provider pid or registered name
 %% @param   Pin number of the pin to read
 %% @returns high | low | error | {error, Reason}
 %% @doc     Read the digital state of a GPIO pin
@@ -150,12 +150,13 @@ stop() ->
 %%          `gpio:set_direction/3' it will always read as low.
 %% @end
 %%-----------------------------------------------------------------------------
--spec read(GPIO :: gpio(), Pin :: pin()) -> high | low | {error, Reason :: atom()} | error.
-read(_GPIO, Pin) ->
-    digital_read(Pin).
+-spec read(GPIO :: gpio_hal:provider(), Pin :: pin()) ->
+    high | low | {error, Reason :: term()} | error.
+read(GPIO, Pin) ->
+    gpio_hal:call(GPIO, {read, Pin}).
 
 %%-----------------------------------------------------------------------------
-%% @param   GPIO pid that was returned from `gpio:start/0'
+%% @param   GPIO native pid or gpio_hal provider pid or registered name
 %% @param   Pin number of the pin to configure
 %% @param   Direction is `input', `output', or `output_od'
 %% @returns ok | error | {error, Reason}
@@ -164,14 +165,13 @@ read(_GPIO, Pin) ->
 %%          Pins can be used for input, output, or output with open drain.
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_direction(GPIO :: gpio(), Pin :: pin(), Direction :: direction()) ->
-    ok | {error, Reason :: atom()} | error.
-set_direction(_GPIO, Pin, Direction) ->
-    init(Pin),
-    set_pin_mode(Pin, Direction).
+-spec set_direction(GPIO :: gpio_hal:provider(), Pin :: pin(), Direction :: direction()) ->
+    ok | {error, Reason :: term()} | error.
+set_direction(GPIO, Pin, Direction) ->
+    gpio_hal:call(GPIO, {set_direction, Pin, Direction}).
 
 %%-----------------------------------------------------------------------------
-%% @param   GPIO pid that was returned from `gpio:start/0'
+%% @param   GPIO native pid or gpio_hal provider pid or registered name
 %% @param   Pin number of the pin to write
 %% @param   Level the desired output level to set
 %% @returns ok | error | {error, Reason}
@@ -180,10 +180,10 @@ set_direction(_GPIO, Pin, Direction) ->
 %%          Set a pin to `high' (1) or `low' (0).
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_level(GPIO :: gpio(), Pin :: pin(), Level :: level()) ->
-    ok | {error, Reason :: atom()} | error.
-set_level(_GPIO, Pin, Level) ->
-    digital_write(Pin, Level).
+-spec set_level(GPIO :: gpio_hal:provider(), Pin :: pin(), Level :: level()) ->
+    ok | {error, Reason :: term()} | error.
+set_level(GPIO, Pin, Level) ->
+    gpio_hal:call(GPIO, {set_level, Pin, Level}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO pid that was returned from `gpio:start/0'
@@ -322,7 +322,27 @@ digital_read(_Pin) ->
 %% @private
 gpio_loop() ->
     receive
+        {'$gen_call', From, Request} ->
+            %% A bad pin must not take down the shared native driver.
+            Reply =
+                try
+                    native_request(Request)
+                catch
+                    error:Reason -> {error, Reason}
+                end,
+            gen_server:reply(From, Reply),
+            gpio_loop();
         {'$call', {Pid, Ref}, {close}} ->
             unregister(gpio),
             Pid ! {Ref, ok}
     end.
+
+native_request({read, Pin}) ->
+    digital_read(Pin);
+native_request({set_direction, Pin, Direction}) ->
+    init(Pin),
+    set_pin_mode(Pin, Direction);
+native_request({set_level, Pin, Level}) ->
+    digital_write(Pin, Level);
+native_request(_) ->
+    {error, not_supported}.

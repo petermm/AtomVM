@@ -66,6 +66,23 @@
 %% <li>`remove_int/2' - Remove a previously set GPIO interrupt</li>
 %% </ul>
 %%
+%% <h3>Process-backed pins</h3>
+%%
+%% `gpio:read/2', `gpio:set_direction/3' and `gpio:set_level/3' also accept
+%% a local gen_server or gen_statem pid or registered name instead of a native
+%% handle. No native driver needs to be opened. A name follows restarts.
+%% The process receives synchronous calls with the same requests as a port:
+%% `{read, Pin}', `{set_direction, Pin, Direction}' and `{set_level, Pin, Level}'.
+%% Reply with `high' or `low' for reads, `ok' for setters, or `error' or
+%% `{error, Reason}' on failure. The provider owns pin validation and lifetime;
+%% close and interrupt operations remain native only.
+%% Process calls time out after five seconds. A timeout does not cancel a pending write.
+%%
+%% ```
+%% ok = gpio:set_direction(panel, 3, output),
+%% ok = gpio:set_level(panel, 3, high).
+%% '''
+%%
 %% <h3>Pin definitions</h3>
 %%
 %% Pin definitions vary by platform:
@@ -128,6 +145,8 @@
 %%-----------------------------------------------------------------------------
 -module(gpio_hal).
 
+-export([call/2]).
+
 -type direction() :: input | output | output_od.
 %% The direction is used to set the mode of operation for a GPIO pin,
 %% either as an input, an output, or output with open drain.
@@ -149,7 +168,12 @@
 %% Handle returned by `start/0' or `open/0'.
 %% On ESP32 and STM32, this is a port. On RP2, this is a pid.
 
--export_type([direction/0, pull/0, level/0, trigger/0, gpio/0]).
+-type provider() :: pid() | atom().
+%% Local GPIO process or its registered name.
+-type handle() :: port() | provider().
+-type request() :: {read, term()} | {set_direction, term(), term()} | {set_level, term(), level()}.
+
+-export_type([direction/0, pull/0, level/0, trigger/0, gpio/0, provider/0, handle/0]).
 
 %% NIF-based API
 
@@ -225,22 +249,22 @@
 %
 % Returns `high' or `low'. The pin should be configured as an input
 % using `set_direction/3' first; otherwise it may always read as `low'.
--callback read(GPIO :: gpio(), Pin :: term()) ->
-    high | low | {error, Reason :: atom()} | error.
+-callback read(GPIO :: handle(), Pin :: term()) ->
+    high | low | {error, Reason :: term()} | error.
 
 % Set the operational mode of a pin using the port-based API.
 %
 % Configures a pin as `input', `output', or `output_od' (output with
 % open drain).
--callback set_direction(GPIO :: gpio(), Pin :: term(), Direction :: direction()) ->
-    ok | {error, Reason :: atom()} | error.
+-callback set_direction(GPIO :: handle(), Pin :: term(), Direction :: direction()) ->
+    ok | {error, Reason :: term()} | error.
 
 % Set the digital output level of a pin using the port-based API.
 %
 % Sets the pin to `high' (or `1') or `low' (or `0'). The pin should
 % be configured as an output using `set_direction/3' first.
--callback set_level(GPIO :: gpio(), Pin :: term(), Level :: level()) ->
-    ok | {error, Reason :: atom()} | error.
+-callback set_level(GPIO :: handle(), Pin :: term(), Level :: level()) ->
+    ok | {error, Reason :: term()} | error.
 
 % Set a GPIO interrupt on a pin.
 %
@@ -270,3 +294,21 @@
 % Not supported on all platforms. RP2 returns `{error, not_supported}'.
 -callback remove_int(GPIO :: gpio(), Pin :: term()) ->
     ok | {error, Reason :: atom()} | error.
+
+%% @private
+-spec call(handle(), request()) -> high | low | ok | error | {error, term()}.
+call(Port, Request) when is_port(Port) ->
+    port:call(Port, Request);
+call(Name, Request) when is_atom(Name) ->
+    case whereis(Name) of
+        Pid when is_pid(Pid) -> call(Pid, Request);
+        _ -> {error, noproc}
+    end;
+call(Pid, _Request) when Pid =:= self() ->
+    {error, calling_self};
+call(Pid, Request) when is_pid(Pid) ->
+    try gen_server:call(Pid, Request, 5000) of
+        Reply -> Reply
+    catch
+        exit:{Reason, {gen_server, call, _}} -> {error, Reason}
+    end.

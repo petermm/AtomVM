@@ -28,6 +28,9 @@
 -module(gpio).
 
 -export([
+    read/2,
+    set_direction/3,
+    set_level/3,
     init/1,
     deinit/1,
     set_pin_mode/2,
@@ -46,6 +49,21 @@
 %% A pin level, as an atom or integer.
 
 -define(DEFAULT_SYSFS_BASE, "/sys/class/gpio").
+
+%% @doc Read a process-backed pin using the gpio_hal protocol.
+-spec read(gpio_hal:provider(), pin()) -> high | low | error | {error, term()}.
+read(GPIO, Pin) ->
+    gpio_hal:call(GPIO, {read, Pin}).
+
+%% @doc Configure a process-backed pin using the gpio_hal protocol.
+-spec set_direction(gpio_hal:provider(), pin(), direction()) -> ok | error | {error, term()}.
+set_direction(GPIO, Pin, Direction) ->
+    gpio_hal:call(GPIO, {set_direction, Pin, Direction}).
+
+%% @doc Write a process-backed pin using the gpio_hal protocol.
+-spec set_level(gpio_hal:provider(), pin(), level()) -> ok | error | {error, term()}.
+set_level(GPIO, Pin, Level) ->
+    gpio_hal:call(GPIO, {set_level, Pin, Level}).
 
 %%-----------------------------------------------------------------------------
 %% @param   Pin GPIO number to export
