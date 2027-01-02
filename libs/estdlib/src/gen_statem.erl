@@ -56,10 +56,10 @@
 
 -type options() :: list({atom(), term()}).
 -type server_ref() :: atom() | pid().
--type from() :: {pid(), reference()}.
+-type from() :: gen_server:from().
 
 -type action() ::
-    {reply, From :: pid(), Reply :: any()}
+    {reply, From :: from(), Reply :: any()}
     | {state_timeout, Timeout :: timeout(), Msg :: any()}.
 
 -type init_result(StateType, DataType) ::
