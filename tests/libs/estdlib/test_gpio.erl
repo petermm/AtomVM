@@ -22,19 +22,17 @@
 -export([test/0, test_provider/0]).
 -export([init/1, callback_mode/0, pin/3, terminate/3]).
 
-%% The sysfs GPIO `gpio' module is generic_unix-only
 test() ->
-    case
-        erlang:system_info(machine) == "ATOM" andalso
-            atomvm:platform() == generic_unix
-    of
-        true ->
+    case erlang:system_info(machine) == "ATOM" andalso atomvm:platform() of
+        generic_unix ->
             ok = test_provider(),
             ok = test_missing_base_no_crash(),
             ok = test_set_pin_mode_error_propagates(),
             ok = test_roundtrip(),
             ok;
-        false ->
+        Platform when Platform =:= esp32; Platform =:= pico; Platform =:= stm32 ->
+            test_provider();
+        _ ->
             io:format("test_gpio: not supported on this platform, skipping~n"),
             ok
     end.
@@ -54,7 +52,24 @@ test_provider() ->
     {ok, Replacement} = gen_statem:start({local, test_panel}, ?MODULE, [], []),
     {error, noproc} = gpio:read(Pid, 3),
     low = gpio:read(test_panel, 3),
-    ok = gen_statem:stop(Replacement).
+    ok = gen_statem:stop(Replacement),
+    {error, calling_self} = gpio:read(self(), 3),
+    Failed = spawn(fun() ->
+        receive
+            {'$gen_call', _, {read, 3}} -> exit({shutdown, bus_lost})
+        end
+    end),
+    {error, {shutdown, bus_lost}} = gpio:read(Failed, 3),
+    %% A provider's registration must never select the RP2 hardware NIFs.
+    case whereis(gpio) of
+        undefined ->
+            {ok, Panel} = gen_statem:start({local, gpio}, ?MODULE, [], []),
+            low = gpio:read(gpio, 3),
+            {error, input} = gpio:set_level(Panel, 3, high),
+            ok = gen_statem:stop(Panel);
+        _ ->
+            ok
+    end.
 
 callback_mode() -> state_functions.
 
@@ -65,11 +80,12 @@ pin({call, From}, {set_direction, 3, Dir}, {_, Level}) ->
 pin({call, From}, {set_level, 3, _}, {input, _} = State) ->
     {next_state, pin, State, [{reply, From, {error, input}}]};
 pin({call, From}, {set_level, 3, Value}, {output, _}) ->
-    Level = case Value of
-        1 -> high;
-        0 -> low;
-        Atom -> Atom
-    end,
+    Level =
+        case Value of
+            1 -> high;
+            0 -> low;
+            Atom -> Atom
+        end,
     {next_state, pin, {output, Level}, [{reply, From, ok}]};
 pin({call, From}, {read, 3}, {_, Level} = State) ->
     {next_state, pin, State, [{reply, From, Level}]};

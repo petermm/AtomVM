@@ -27,6 +27,7 @@ set(ERLANG_MODULES
     avm_pubsub
     console
     gpio_hal
+    gpio_provider
     i2c_hal
     logger_manager
     port
