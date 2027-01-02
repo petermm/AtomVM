@@ -77,6 +77,9 @@
 %% `{error, Reason}' on failure. The provider owns pin validation and lifetime;
 %% close and interrupt operations remain native only.
 %% Process calls time out after five seconds. A timeout does not cancel a pending write.
+%% Reserve the name `gpio' for the native driver. If a provider owns it,
+%% `gpio:start/0' raises `name_conflict' and `gpio:stop/0' returns
+%% `{error, name_conflict}' without contacting the provider.
 %%
 %% ```
 %% ok = gpio:set_direction(panel, 3, output),

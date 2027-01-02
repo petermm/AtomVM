@@ -90,8 +90,11 @@ start() ->
     case whereis(gpio) of
         undefined ->
             open();
-        GPIO ->
-            GPIO
+        Pid ->
+            case is_driver(Pid) of
+                true -> Pid;
+                false -> error(name_conflict)
+            end
     end.
 
 %%-----------------------------------------------------------------------------
@@ -105,9 +108,34 @@ start() ->
 %%-----------------------------------------------------------------------------
 -spec open() -> gpio().
 open() ->
-    Pid = spawn(fun gpio_loop/0),
-    register(gpio, Pid),
-    Pid.
+    Parent = self(),
+    {Pid, Ref} = spawn_opt(
+        fun() ->
+            ets:new(gpio_driver, [named_table, protected]),
+            ets:insert(gpio_driver, {self()}),
+            register(gpio, self()),
+            Parent ! {self(), ready},
+            gpio_loop()
+        end,
+        [monitor]
+    ),
+    receive
+        {Pid, ready} ->
+            demonitor(Ref, [flush]),
+            Pid;
+        {'DOWN', Ref, process, Pid, {badarg, _}} ->
+            error(badarg);
+        {'DOWN', Ref, process, Pid, Reason} ->
+            error(Reason)
+    end.
+
+%% The driver owns this table, so its identity disappears even on a crash.
+is_driver(Pid) ->
+    try
+        ets:member(gpio_driver, Pid)
+    catch
+        error:badarg -> false
+    end.
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO pid that was returned from gpio:start/0
@@ -117,12 +145,17 @@ open() ->
 %%-----------------------------------------------------------------------------
 -spec close(GPIO :: gpio()) -> ok | {error, Reason :: atom()} | error.
 close(GPIO) ->
-    Ref = make_ref(),
-    GPIO ! {'$call', {self(), Ref}, {close}},
-    receive
-        {Ref, Result} -> Result
-    after 5000 ->
-        {error, timeout}
+    case is_driver(GPIO) of
+        true ->
+            Ref = make_ref(),
+            GPIO ! {'$call', {self(), Ref}, {close}},
+            receive
+                {Ref, Result} -> Result
+            after 5000 ->
+                {error, timeout}
+            end;
+        false ->
+            {error, name_conflict}
     end.
 
 %%-----------------------------------------------------------------------------
@@ -135,7 +168,7 @@ stop() ->
     case whereis(gpio) of
         undefined ->
             ok;
-        Pid when is_pid(Pid) ->
+        Pid ->
             close(Pid)
     end.
 
@@ -333,7 +366,11 @@ gpio_loop() ->
             gen_server:reply(From, Reply),
             gpio_loop();
         {'$call', {Pid, Ref}, {close}} ->
-            unregister(gpio),
+            case whereis(gpio) of
+                Driver when Driver =:= self() -> unregister(gpio);
+                _ -> ok
+            end,
+            ets:delete(gpio_driver),
             Pid ! {Ref, ok}
     end.
 

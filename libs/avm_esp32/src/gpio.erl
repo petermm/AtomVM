@@ -86,8 +86,10 @@ start() ->
     case whereis(gpio) of
         undefined ->
             open();
-        GPIO ->
-            GPIO
+        Port when is_port(Port) ->
+            Port;
+        _ ->
+            error(name_conflict)
     end.
 
 %%-----------------------------------------------------------------------------
@@ -132,7 +134,9 @@ stop() ->
         undefined ->
             ok;
         Port when is_port(Port) ->
-            close(Port)
+            close(Port);
+        _ ->
+            {error, name_conflict}
     end.
 
 %%-----------------------------------------------------------------------------

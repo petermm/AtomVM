@@ -30,7 +30,19 @@ test() ->
             ok = test_set_pin_mode_error_propagates(),
             ok = test_roundtrip(),
             ok;
-        Platform when Platform =:= esp32; Platform =:= pico; Platform =:= stm32 ->
+        pico ->
+            ok = test_provider(),
+            case whereis(gpio) of
+                undefined ->
+                    Driver = gpio:open(),
+                    Driver = gpio:start(),
+                    ok = gpio:stop(),
+                    undefined = whereis(gpio),
+                    ok = gpio:close(gpio:start());
+                _ ->
+                    ok
+            end;
+        Platform when Platform =:= esp32; Platform =:= stm32 ->
             test_provider();
         _ ->
             io:format("test_gpio: not supported on this platform, skipping~n"),
@@ -66,6 +78,18 @@ test_provider() ->
             {ok, Panel} = gen_statem:start({local, gpio}, ?MODULE, [], []),
             low = gpio:read(gpio, 3),
             {error, input} = gpio:set_level(Panel, 3, high),
+            case erlang:function_exported(gpio, start, 0) of
+                true ->
+                    try gpio:start() of
+                        _ -> error(provider_as_native_driver)
+                    catch
+                        error:name_conflict -> ok
+                    end,
+                    {error, name_conflict} = gpio:stop(),
+                    low = gpio:read(Panel, 3);
+                false ->
+                    ok
+            end,
             ok = gen_statem:stop(Panel);
         _ ->
             ok
