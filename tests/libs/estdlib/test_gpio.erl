@@ -35,6 +35,8 @@ test() ->
             case whereis(gpio) of
                 undefined ->
                     Driver = gpio:open(),
+                    Driver ! {'$gen_call', bad_from, unknown},
+                    Driver ! {'$gen_call', {not_a_pid, make_ref()}, unknown},
                     Driver = gpio:start(),
                     ok = gpio:stop(),
                     undefined = whereis(gpio),

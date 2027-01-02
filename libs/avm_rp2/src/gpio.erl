@@ -91,9 +91,9 @@ start() ->
         undefined ->
             open();
         Pid ->
-            case is_driver(Pid) of
-                true -> Pid;
-                false -> error(name_conflict)
+            case driver_call(Pid, identify) of
+                ok -> Pid;
+                {error, Reason} -> error(Reason)
             end
     end.
 
@@ -108,34 +108,25 @@ start() ->
 %%-----------------------------------------------------------------------------
 -spec open() -> gpio().
 open() ->
-    Parent = self(),
-    {Pid, Ref} = spawn_opt(
-        fun() ->
-            ets:new(gpio_driver, [named_table, protected]),
-            ets:insert(gpio_driver, {self()}),
-            register(gpio, self()),
-            Parent ! {self(), ready},
-            gpio_loop()
-        end,
-        [monitor]
-    ),
-    receive
-        {Pid, ready} ->
-            demonitor(Ref, [flush]),
-            Pid;
-        {'DOWN', Ref, process, Pid, {badarg, _}} ->
-            error(badarg);
-        {'DOWN', Ref, process, Pid, Reason} ->
+    Pid = spawn(fun gpio_loop/0),
+    try register(gpio, Pid) of
+        true -> Pid
+    catch
+        error:Reason ->
+            exit(Pid, kill),
             error(Reason)
     end.
 
-%% The driver owns this table, so its identity disappears even on a crash.
-is_driver(Pid) ->
-    try
-        ets:member(gpio_driver, Pid)
+%% OTP processes reject unknown system requests without invoking provider callbacks.
+driver_call(Pid, Op) when is_pid(Pid), Pid =/= self() ->
+    try gen:call(Pid, system, {gpio, Op}, 5000) of
+        {ok, {gpio, Pid}} -> ok;
+        _ -> {error, name_conflict}
     catch
-        error:badarg -> false
-    end.
+        exit:Reason -> {error, Reason}
+    end;
+driver_call(_, _) ->
+    {error, name_conflict}.
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO pid that was returned from gpio:start/0
@@ -145,18 +136,7 @@ is_driver(Pid) ->
 %%-----------------------------------------------------------------------------
 -spec close(GPIO :: gpio()) -> ok | {error, Reason :: atom()} | error.
 close(GPIO) ->
-    case is_driver(GPIO) of
-        true ->
-            Ref = make_ref(),
-            GPIO ! {'$call', {self(), Ref}, {close}},
-            receive
-                {Ref, Result} -> Result
-            after 5000 ->
-                {error, timeout}
-            end;
-        false ->
-            {error, name_conflict}
-    end.
+    driver_call(GPIO, close).
 
 %%-----------------------------------------------------------------------------
 %% @returns ok | error | {error, Reason}
@@ -355,7 +335,7 @@ digital_read(_Pin) ->
 %% @private
 gpio_loop() ->
     receive
-        {'$gen_call', From, Request} ->
+        {'$gen_call', {Pid, _} = From, Request} when is_pid(Pid) ->
             %% A bad pin must not take down the shared native driver.
             Reply =
                 try
@@ -365,13 +345,17 @@ gpio_loop() ->
                 end,
             gen_server:reply(From, Reply),
             gpio_loop();
-        {'$call', {Pid, Ref}, {close}} ->
+        {system, {Pid, _} = From, {gpio, identify}} when is_pid(Pid) ->
+            gen:reply(From, {gpio, self()}),
+            gpio_loop();
+        {system, {Pid, _} = From, {gpio, close}} when is_pid(Pid) ->
             case whereis(gpio) of
                 Driver when Driver =:= self() -> unregister(gpio);
                 _ -> ok
             end,
-            ets:delete(gpio_driver),
-            Pid ! {Ref, ok}
+            gen:reply(From, {gpio, self()});
+        _ ->
+            gpio_loop()
     end.
 
 native_request({read, Pin}) ->

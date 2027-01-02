@@ -79,7 +79,7 @@
 %% Process calls time out after five seconds. A timeout does not cancel a pending write.
 %% Reserve the name `gpio' for the native driver. If a provider owns it,
 %% `gpio:start/0' raises `name_conflict' and `gpio:stop/0' returns
-%% `{error, name_conflict}' without contacting the provider.
+%% `{error, name_conflict}' without invoking the provider's pin callbacks.
 %%
 %% ```
 %% ok = gpio:set_direction(panel, 3, output),
