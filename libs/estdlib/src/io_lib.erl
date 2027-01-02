@@ -310,10 +310,10 @@ format_spw(#format{control = s, mod = Mod}, L) when is_list(L) ->
 format_spw(#format{control = p} = Format, L) when is_list(L) ->
     case test_string_class(L) of
         latin1_printable -> write_string(L, $");
-        _ -> [$[, lists:join($,, [format_spw(Format, E) || E <- L]), $]]
+        _ -> format_list(Format, L)
     end;
 format_spw(#format{control = w} = Format, L) when is_list(L) ->
-    [$[, lists:join($,, [format_spw(Format, E) || E <- L]), $]];
+    format_list(Format, L);
 format_spw(#format{control = s}, _) ->
     error(badarg);
 format_spw(_Format, T) when is_bitstring(T) ->
@@ -373,6 +373,18 @@ format_spw(Format, T) ->
         false ->
             error(function_clause, [Format, T])
     end.
+
+format_list(_Format, []) ->
+    "[]";
+format_list(Format, [Head | Tail]) ->
+    [$[, format_spw(Format, Head) | format_tail(Format, Tail)].
+
+format_tail(_Format, []) ->
+    "]";
+format_tail(Format, [Head | Tail]) ->
+    [$,, format_spw(Format, Head) | format_tail(Format, Tail)];
+format_tail(Format, Tail) ->
+    [$|, format_spw(Format, Tail), $]].
 
 -define(RESERVED_KEYWORDS, [
     'after',

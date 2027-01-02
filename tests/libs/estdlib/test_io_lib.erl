@@ -58,6 +58,8 @@ test_format() ->
     ?ASSERT_MATCH(?FLT(io_lib:format("~tp", [[]])), "[]"),
     ?ASSERT_MATCH(?FLT(io_lib:format("~s", [[]])), ""),
     ?ASSERT_MATCH(?FLT(io_lib:format("~ts", [[]])), ""),
+    ?ASSERT_MATCH(?FLT(io_lib:format("~p", [{from, [alias | tag]}])), "{from,[alias|tag]}"),
+    ?ASSERT_MATCH(?FLT(io_lib:format("~w", [[65, 66 | tail]])), "[65,66|tail]"),
     % printable binaries
     ?ASSERT_MATCH(?FLT(io_lib:format("foo: ~p~n", [<<"bar">>])), "foo: <<\"bar\">>\n"),
     ?ASSERT_MATCH(?FLT(io_lib:format("foo: ~s~n", [<<"bar">>])), "foo: bar\n"),
