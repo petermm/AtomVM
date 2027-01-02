@@ -19,7 +19,8 @@
 
 -module(test_gpio).
 
--export([test/0]).
+-export([test/0, test_provider/0]).
+-export([init/1, callback_mode/0, pin/3, terminate/3]).
 
 %% The sysfs GPIO `gpio' module is generic_unix-only
 test() ->
@@ -28,6 +29,7 @@ test() ->
             atomvm:platform() == generic_unix
     of
         true ->
+            ok = test_provider(),
             ok = test_missing_base_no_crash(),
             ok = test_set_pin_mode_error_propagates(),
             ok = test_roundtrip(),
@@ -36,6 +38,45 @@ test() ->
             io:format("test_gpio: not supported on this platform, skipping~n"),
             ok
     end.
+
+%% The same calls work on a state machine without opening a native GPIO driver.
+test_provider() ->
+    {ok, Pid} = gen_statem:start({local, test_panel}, ?MODULE, [], []),
+    {error, input} = gpio:set_level(Pid, 3, high),
+    ok = gpio:set_direction(test_panel, 3, output),
+    ok = gpio:set_level(Pid, 3, 1),
+    high = gpio:read(test_panel, 3),
+    ok = gpio:set_level(test_panel, 3, low),
+    low = gpio:read(Pid, 3),
+    {error, bad_pin} = gpio:read(Pid, 4),
+    ok = gen_statem:stop(Pid),
+    {error, noproc} = gpio:read(test_panel, 3),
+    {ok, Replacement} = gen_statem:start({local, test_panel}, ?MODULE, [], []),
+    {error, noproc} = gpio:read(Pid, 3),
+    low = gpio:read(test_panel, 3),
+    ok = gen_statem:stop(Replacement).
+
+callback_mode() -> state_functions.
+
+init([]) -> {ok, pin, {input, low}}.
+
+pin({call, From}, {set_direction, 3, Dir}, {_, Level}) ->
+    {next_state, pin, {Dir, Level}, [{reply, From, ok}]};
+pin({call, From}, {set_level, 3, _}, {input, _} = State) ->
+    {next_state, pin, State, [{reply, From, {error, input}}]};
+pin({call, From}, {set_level, 3, Value}, {output, _}) ->
+    Level = case Value of
+        1 -> high;
+        0 -> low;
+        Atom -> Atom
+    end,
+    {next_state, pin, {output, Level}, [{reply, From, ok}]};
+pin({call, From}, {read, 3}, {_, Level} = State) ->
+    {next_state, pin, State, [{reply, From, Level}]};
+pin({call, From}, _, State) ->
+    {next_state, pin, State, [{reply, From, {error, bad_pin}}]}.
+
+terminate(_, _, _) -> ok.
 
 %% A base that does not exist: every public function must return a clean error
 %% tuple, never crash.

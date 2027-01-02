@@ -136,7 +136,7 @@ stop() ->
     end.
 
 %%-----------------------------------------------------------------------------
-%% @param   GPIO port that was returned from gpio:start/0
+%% @param   GPIO native port or gpio_hal provider pid or registered name
 %% @param   Pin number of the pin to read
 %% @returns high | low | error | {error, Reason}
 %% @doc     Read the digital state of a GPIO pin
@@ -146,12 +146,15 @@ stop() ->
 %%          `gpio:set_direction/3' it will always read as low.
 %% @end
 %%-----------------------------------------------------------------------------
--spec read(GPIO :: gpio(), Pin :: pin()) -> high | low | {error, Reason :: atom()} | error.
+-spec read(GPIO :: gpio() | gpio_hal:provider(), Pin :: pin()) ->
+    high | low | {error, Reason :: atom()} | error.
+read(GPIO, Pin) when is_port(GPIO) ->
+    port:call(GPIO, {read, Pin});
 read(GPIO, Pin) ->
-    port:call(GPIO, {read, Pin}).
+    gpio_hal:call(GPIO, {read, Pin}).
 
 %%-----------------------------------------------------------------------------
-%% @param   GPIO port that was returned from `gpio:start/0'
+%% @param   GPIO native port or gpio_hal provider pid or registered name
 %% @param   Pin number of the pin to configure
 %% @param   Direction is `input', `output', or `output_od'
 %% @returns ok | error | {error, Reason}
@@ -160,13 +163,15 @@ read(GPIO, Pin) ->
 %%          Pins can be used for input, output, or output with open drain.
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_direction(GPIO :: gpio(), Pin :: pin(), Direction :: direction()) ->
+-spec set_direction(GPIO :: gpio() | gpio_hal:provider(), Pin :: pin(), Direction :: direction()) ->
     ok | {error, Reason :: atom()} | error.
+set_direction(GPIO, Pin, Direction) when is_port(GPIO) ->
+    port:call(GPIO, {set_direction, Pin, Direction});
 set_direction(GPIO, Pin, Direction) ->
-    port:call(GPIO, {set_direction, Pin, Direction}).
+    gpio_hal:call(GPIO, {set_direction, Pin, Direction}).
 
 %%-----------------------------------------------------------------------------
-%% @param   GPIO port that was returned from `gpio:start/0'
+%% @param   GPIO native port or gpio_hal provider pid or registered name
 %% @param   Pin number of the pin to write
 %% @param   Level the desired output level to set
 %% @returns ok | error | {error, Reason}
@@ -175,10 +180,12 @@ set_direction(GPIO, Pin, Direction) ->
 %%          Set a pin to `high' (1) or `low' (0).
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_level(GPIO :: gpio(), Pin :: pin(), Level :: level()) ->
+-spec set_level(GPIO :: gpio() | gpio_hal:provider(), Pin :: pin(), Level :: level()) ->
     ok | {error, Reason :: atom()} | error.
+set_level(GPIO, Pin, Level) when is_port(GPIO) ->
+    port:call(GPIO, {set_level, Pin, Level});
 set_level(GPIO, Pin, Level) ->
-    port:call(GPIO, {set_level, Pin, Level}).
+    gpio_hal:call(GPIO, {set_level, Pin, Level}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO port that was returned from `gpio:start/0'
