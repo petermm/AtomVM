@@ -84,16 +84,24 @@ test_ping_from_beam(Platform) ->
     {ok, _NetKernelPid} = net_kernel:start(atomvm, #{name_domain => shortnames}),
     Node = node(),
     erlang:set_cookie('AtomVM'),
+    %% OTP sends an alias tag for remote calls. Check the reply with a finite
+    %% timeout before net_adm:ping/1 makes the same call with infinity.
     Result = execute_command(
         Platform,
         "erl -sname " ++ ?OTP_SNAME ++
-            " -setcookie AtomVM -kernel net_setuptime 60 -eval \"R = net_adm:ping('" ++
+            " -setcookie AtomVM -kernel net_setuptime 60 -eval \"N = '" ++
             atom_to_list(Node) ++
-            "'), erlang:display(R).\" -s init stop -noshell"
+            "', true = net_kernel:connect_node(N), "
+            "R = try gen_server:call({net_kernel, N}, {is_auth, node()}, 5000) of "
+            "yes -> net_adm:ping(N) catch exit:{timeout, _} -> reply_timeout end, "
+            "erlang:display(R).\" -s init stop -noshell"
     ),
-    "pong" ++ _ = Result,
     net_kernel:stop(),
-    ok.
+    case Result of
+        "pong" ++ _ -> ok;
+        "reply_timeout" ++ _ -> error(reply_timeout);
+        _ -> error({unexpected_ping_result, Result})
+    end.
 
 test_fail_with_wrong_cookie(Platform) ->
     {ok, _NetKernelPid} = net_kernel:start(atomvm, #{name_domain => shortnames}),
@@ -558,10 +566,16 @@ test_alias_send(Platform) ->
     first = RemoteAlias ! first,
     Send = fun erlang:send/2,
     second = Send(RemoteAlias, second),
+    %% OTP multi_call wraps the shared alias with a per-node monitor reference.
+    MultiTag = [[alias | RemoteAlias] | make_ref()],
+    ok = gen_server:reply({BeamMainPid, MultiTag}, live),
     true = call_apply_loop(BeamMainPid, {self(), apply, erlang, unalias, [RemoteAlias]}),
     dropped = RemoteAlias ! dropped,
+    %% A late reply must not bypass the deactivated alias via the caller's pid.
+    ok = gen_server:reply({BeamMainPid, [alias | RemoteAlias]}, late),
+    ok = gen_server:reply({BeamMainPid, MultiTag}, late_multi),
     %% The loop selectively receives commands, leaving alias messages in order.
-    {messages, [first, second]} = call_apply_loop(
+    {messages, [first, second, {MultiTag, live}]} = call_apply_loop(
         BeamMainPid, {self(), apply, erlang, process_info, [BeamMainPid, messages]}
     ),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),

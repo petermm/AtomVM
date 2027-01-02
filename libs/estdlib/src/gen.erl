@@ -37,7 +37,6 @@
 ]).
 
 -type server_ref() :: atom() | pid().
--type from() :: {pid(), reference()}.
 -type linkage() :: link | nolink | monitor.
 -type emgr_name() :: {local, atom()}.
 
@@ -118,10 +117,20 @@ monitor_return({Error, Mon}) ->
 -spec call(ServerRef :: server_ref(), Label :: atom(), Request :: term(), Timeout :: timeout()) ->
     {ok, Reply :: term()} | {error, Reason :: term()}.
 call(ServerRef, Label, Request, Timeout) ->
-    MonitorRef = monitor(process, ServerRef),
+    %% Match OTP's alias tag for bounded calls. Removing the monitor also
+    %% disables the reply address, without hiding the caller's pid in From.
+    {MonitorRef, Tag} =
+        case Timeout of
+            infinity ->
+                Ref = monitor(process, ServerRef),
+                {Ref, Ref};
+            _ ->
+                Ref = erlang:monitor(process, ServerRef, [{alias, demonitor}]),
+                {Ref, [alias | Ref]}
+        end,
     ok =
         try
-            ServerRef ! {Label, {self(), MonitorRef}, Request},
+            ServerRef ! {Label, {self(), Tag}, Request},
             ok
         catch
             error:badarg ->
@@ -129,20 +138,18 @@ call(ServerRef, Label, Request, Timeout) ->
                 ok
         end,
     receive
-        {'DOWN', MonitorRef, process, _, {E, []} = _Reason} ->
-            exit(E);
-        {'DOWN', MonitorRef, process, _, {_E, _L} = Reason} ->
+        {'DOWN', MonitorRef, process, _, Reason} ->
             exit(Reason);
-        {'DOWN', MonitorRef, process, _, Atom} when is_atom(Atom) ->
-            exit(Atom);
-        {MonitorRef, Reply} ->
+        {Tag, Reply} ->
             demonitor(MonitorRef, [flush]),
             {ok, Reply}
     after Timeout ->
-        % If Timeout is small enough (0), the error message might be timeout
-        % instead of noproc as there could be a race condition with the monitor.
         demonitor(MonitorRef, [flush]),
-        exit(timeout)
+        %% A reply may have arrived between the timeout and demonitor.
+        receive
+            {Tag, Reply} -> {ok, Reply}
+        after 0 -> exit(timeout)
+        end
     end.
 
 %% @private
@@ -158,7 +165,13 @@ cast(ServerRef, Message) ->
     end.
 
 %% @private
--spec reply(From :: from(), Reply :: any()) -> ok.
+-spec reply(From :: gen_server:from(), Reply :: any()) -> ok.
+reply({_Pid, [alias | Alias] = Tag}, Reply) when is_reference(Alias) ->
+    Alias ! {Tag, Reply},
+    ok;
+reply({_Pid, [[alias | Alias] | _] = Tag}, Reply) when is_reference(Alias) ->
+    Alias ! {Tag, Reply},
+    ok;
 reply({Pid, Ref}, Reply) ->
     try
         Pid ! {Ref, Reply},

@@ -407,7 +407,7 @@ test_late_reply() ->
     %% this one should time out
     %%
     timeout =
-        try gen_server:call(Pid, {reply_after, 300, ok}, 200) of
+        try gen_server:call(Pid, {defer, self()}, 20) of
             unexpected -> unexpected
         catch
             exit:{timeout, _Location} ->
@@ -416,31 +416,16 @@ test_late_reply() ->
                 erlang:display({unexpected, T, V}),
                 unexpected
         end,
-    %%
-    %% flush the late message in the mailbox
-    %% OTP's gen_server(3) man page says it's a two element tuple with a ref as
-    %% a first element.
-    %%
-    %% Starting with OTP 24, gen_server:call uses process aliases, so late
-    %% replies will not be received.
-    %%
-    ProcessAliases =
-        case erlang:system_info(machine) of
-            "BEAM" -> true;
-            "ATOM" -> false
-        end,
-    ok =
-        case ProcessAliases of
-            true ->
-                ok;
-            false ->
-                receive
-                    {Ref, _} when is_reference(Ref) -> ok;
-                    Other -> {unexpected_other, Other}
-                after 1000 ->
-                    timeout
-                end
-        end,
+    %% Only reply after the caller timed out. A subsequent reply from the
+    %% same process establishes that the late send has completed.
+    receive
+        {deferred, From} -> ok = gen_server:call(Pid, {finish, From})
+    after 1000 -> error(no_deferred_call)
+    end,
+    receive
+        {_, late_reply} -> error(leaked_reply)
+    after 0 -> ok
+    end,
     ok = gen_server:call(Pid, {reply_after, 0, ok}),
     gen_server:stop(Pid),
     ok.
@@ -653,13 +638,17 @@ test_normal_exit_call() ->
     end.
 
 test_abnormal_exit_call() ->
+    ok = test_abnormal_exit_call(abnormal),
+    ok = test_abnormal_exit_call({shutdown, []}).
+
+test_abnormal_exit_call(Reason) ->
     {ok, Pid} = gen_server:start(?MODULE, [], []),
 
     try
-        gen_server:call(Pid, abnormal_exit),
+        gen_server:call(Pid, {abnormal_exit, Reason}),
         fail
     catch
-        exit:{abnormal, _Location} ->
+        exit:{Reason, _Location} ->
             ok
     end.
 
@@ -815,6 +804,12 @@ handle_call(reply_ping, From, State) ->
 handle_call(async_ping, From, State) ->
     erlang:spawn(gen_server, reply, [From, pong]),
     {noreply, State};
+handle_call({defer, Caller}, From, State) ->
+    Caller ! {deferred, From},
+    {noreply, State};
+handle_call({finish, Deferred}, _From, State) ->
+    gen_server:reply(Deferred, late_reply),
+    {reply, ok, State};
 handle_call({reply_after, Ms, Reply}, From, State) ->
     spawn(fun() ->
         timer:sleep(Ms),
@@ -835,8 +830,8 @@ handle_call({call_noreply_timeout, Timeout, Client, Ref}, _From, State) ->
     {noreply, State#state{info_timeout = {infinity, Client, Ref, 0}}, Timeout};
 handle_call(normal_exit, _From, State) ->
     {stop, normal, State};
-handle_call(abnormal_exit, _From, State) ->
-    {stop, abnormal, State};
+handle_call({abnormal_exit, Reason}, _From, State) ->
+    {stop, Reason, State};
 handle_call(crash_me, _From, State) ->
     exit(crash_me),
     {reply, noop, State};

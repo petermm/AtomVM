@@ -260,6 +260,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed a memory leak in `binary_to_atom/2` and `binary_to_existing_atom/2` with `latin1`
   encoding and non-ASCII characters
 - Fixed `io_lib:format/2` raising `bad_generator` when printing improper lists with `~p` or `~w`
+- Fixed late replies to timed-out `gen_server:call/3` and `gen_statem:call/3` requests
+  reaching the caller's mailbox, including replies to remote OTP callers using
+  `gen_server:multi_call/4`
+- Fixed `gen:call/4` dropping part of a server's exit reason, for example reporting
+  `{shutdown, []}` as `shutdown`
 
 ## [0.7.0-beta.0] - 2026-09-28
 

@@ -72,7 +72,10 @@
 -type start_mon_ret() ::
     {ok, {Pid :: pid(), MonRef :: reference()}} | ignore | {error, Reason :: term()}.
 -type server_ref() :: atom() | pid().
--type from() :: {pid(), reference()}.
+-type alias_tag() :: nonempty_improper_list(alias, reference()).
+-type from() :: {
+    pid(), reference() | alias_tag() | nonempty_improper_list(alias_tag(), reference())
+}.
 
 -type init_result(StateType) ::
     {ok, State :: StateType}
