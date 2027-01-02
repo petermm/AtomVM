@@ -153,9 +153,9 @@ stop() ->
 %%-----------------------------------------------------------------------------
 -spec read
     (gpio(), pin()) -> high | low | {error, atom()} | error;
-    (gpio_provider:provider(), non_neg_integer()) -> high | low | {error, term()} | error.
+    (gpio_hal:provider(), non_neg_integer()) -> high | low | {error, term()} | error.
 read(GPIO, Pin) ->
-    gpio_provider:call(GPIO, {read, Pin}).
+    gpio_hal:call(GPIO, {read, Pin}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO native port or gpio_hal provider pid or registered name
@@ -169,9 +169,9 @@ read(GPIO, Pin) ->
 %%-----------------------------------------------------------------------------
 -spec set_direction
     (gpio(), pin(), direction() | mode_config()) -> ok | {error, atom()} | error;
-    (gpio_provider:provider(), non_neg_integer(), direction()) -> ok | {error, term()} | error.
+    (gpio_hal:provider(), non_neg_integer(), direction()) -> ok | {error, term()} | error.
 set_direction(GPIO, Pin, Direction) ->
-    gpio_provider:call(GPIO, {set_direction, Pin, Direction}).
+    gpio_hal:call(GPIO, {set_direction, Pin, Direction}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO native port or gpio_hal provider pid or registered name
@@ -185,9 +185,9 @@ set_direction(GPIO, Pin, Direction) ->
 %%-----------------------------------------------------------------------------
 -spec set_level
     (gpio(), pin(), level()) -> ok | {error, atom()} | error;
-    (gpio_provider:provider(), non_neg_integer(), level()) -> ok | {error, term()} | error.
+    (gpio_hal:provider(), non_neg_integer(), level()) -> ok | {error, term()} | error.
 set_level(GPIO, Pin, Level) ->
-    gpio_provider:call(GPIO, {set_level, Pin, Level}).
+    gpio_hal:call(GPIO, {set_level, Pin, Level}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO port that was returned from `gpio:start/0'

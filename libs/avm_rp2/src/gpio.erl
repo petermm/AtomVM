@@ -150,10 +150,10 @@ stop() ->
 %%          `gpio:set_direction/3' it will always read as low.
 %% @end
 %%-----------------------------------------------------------------------------
--spec read(GPIO :: gpio_provider:provider(), Pin :: pin()) ->
+-spec read(GPIO :: gpio_hal:provider(), Pin :: pin()) ->
     high | low | {error, Reason :: term()} | error.
 read(GPIO, Pin) ->
-    gpio_provider:call(GPIO, {read, Pin}).
+    gpio_hal:call(GPIO, {read, Pin}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO native pid or gpio_hal provider pid or registered name
@@ -165,10 +165,10 @@ read(GPIO, Pin) ->
 %%          Pins can be used for input, output, or output with open drain.
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_direction(GPIO :: gpio_provider:provider(), Pin :: pin(), Direction :: direction()) ->
+-spec set_direction(GPIO :: gpio_hal:provider(), Pin :: pin(), Direction :: direction()) ->
     ok | {error, Reason :: term()} | error.
 set_direction(GPIO, Pin, Direction) ->
-    gpio_provider:call(GPIO, {set_direction, Pin, Direction}).
+    gpio_hal:call(GPIO, {set_direction, Pin, Direction}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO native pid or gpio_hal provider pid or registered name
@@ -180,10 +180,10 @@ set_direction(GPIO, Pin, Direction) ->
 %%          Set a pin to `high' (1) or `low' (0).
 %% @end
 %%-----------------------------------------------------------------------------
--spec set_level(GPIO :: gpio_provider:provider(), Pin :: pin(), Level :: level()) ->
+-spec set_level(GPIO :: gpio_hal:provider(), Pin :: pin(), Level :: level()) ->
     ok | {error, Reason :: term()} | error.
 set_level(GPIO, Pin, Level) ->
-    gpio_provider:call(GPIO, {set_level, Pin, Level}).
+    gpio_hal:call(GPIO, {set_level, Pin, Level}).
 
 %%-----------------------------------------------------------------------------
 %% @param   GPIO pid that was returned from `gpio:start/0'
