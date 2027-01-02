@@ -182,13 +182,13 @@ static void dist_enqueue_reg_send_message(int32_t local_process_id, term remote_
     END_WITH_STACK_HEAP(heap, global)
 }
 
-static void dist_enqueue_send_sender_message(int32_t local_process_id, term remote_process_id, term payload, struct DistConnection *connection, GlobalContext *global)
+static void dist_enqueue_send_message(int32_t local_process_id, term target, term payload, struct DistConnection *connection, GlobalContext *global)
 {
     BEGIN_WITH_STACK_HEAP(TUPLE_SIZE(3), heap)
     term control_message = term_alloc_tuple(3, &heap);
-    term_put_tuple_element(control_message, 0, term_from_int(OPERATION_SEND_SENDER));
+    term_put_tuple_element(control_message, 0, term_from_int(term_is_external_reference(target) ? OPERATION_ALIAS_SEND : OPERATION_SEND_SENDER));
     term_put_tuple_element(control_message, 1, term_from_local_process_id(local_process_id));
-    term_put_tuple_element(control_message, 2, remote_process_id);
+    term_put_tuple_element(control_message, 2, target);
 
     dist_enqueue_message(control_message, payload, connection, global);
     END_WITH_STACK_HEAP(heap, global)
@@ -740,18 +740,19 @@ static void dist_net_kernel_send_connect(term net_kernel_proc, struct DistConnec
 
 term dist_send_message(term target, term payload, Context *ctx)
 {
-    if (UNLIKELY(!term_is_external_pid(target) && !term_is_tuple(target))) {
-        RAISE_ERROR(BADARG_ATOM);
-    }
-
     int node_atom_index;
     uint32_t node_creation = 0; // required for not smart-enough gcc
     term registered_name_atom = term_invalid_term();
-    if (term_is_external_pid(target)) {
-        node_atom_index = term_to_atom_index(term_get_external_node(target));
+    if (term_is_external_pid(target) || term_is_external_reference(target)) {
+        term node = term_get_external_node(target);
+        // A stale local alias or an alias without distribution cannot be reached.
+        if (term_is_external_reference(target) && (ctx->global->node_name == NONODE_AT_NOHOST_ATOM || node == ctx->global->node_name)) {
+            return payload;
+        }
+        node_atom_index = term_to_atom_index(node);
         node_creation = term_get_external_node_creation(target);
     } else {
-        if (UNLIKELY(term_get_tuple_arity(target) != 2)) {
+        if (UNLIKELY(!term_is_tuple(target) || term_get_tuple_arity(target) != 2)) {
             RAISE_ERROR(BADARG_ATOM);
         }
         registered_name_atom = term_get_tuple_element(target, 0);
@@ -772,8 +773,10 @@ term dist_send_message(term target, term payload, Context *ctx)
                 dist_enqueue_reg_send_message(ctx->process_id, registered_name_atom, payload, dist_connection, ctx->global);
                 synclist_unlock(&ctx->global->dist_connections);
                 return payload;
-            } else if (dist_connection->node_creation == node_creation) {
-                dist_enqueue_send_sender_message(ctx->process_id, target, payload, dist_connection, ctx->global);
+            } else if (dist_connection->node_creation == node_creation
+                || (term_is_external_reference(target) && dist_connection->connection_process_id == INVALID_PROCESS_ID)) {
+                // Only alias sends can rely on the peer to discard a stale target during autoconnect.
+                dist_enqueue_send_message(ctx->process_id, target, payload, dist_connection, ctx->global);
                 synclist_unlock(&ctx->global->dist_connections);
                 return payload;
             } else {
@@ -793,10 +796,10 @@ term dist_send_message(term target, term payload, Context *ctx)
     }
 
     // Enqueue message
-    if (!term_is_external_pid(target)) {
+    if (!term_is_invalid_term(registered_name_atom)) {
         dist_enqueue_reg_send_message(ctx->process_id, registered_name_atom, payload, new_conn_obj, ctx->global);
     } else {
-        dist_enqueue_send_sender_message(ctx->process_id, target, payload, new_conn_obj, ctx->global);
+        dist_enqueue_send_message(ctx->process_id, target, payload, new_conn_obj, ctx->global);
     }
 
     // We can unlock list now

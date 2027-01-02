@@ -2357,7 +2357,7 @@ schedule_in:
             case OP_SEND: {
 
                 term recipient_term = x_regs[0];
-                if (UNLIKELY(term_is_external_pid(recipient_term) || term_is_tuple(recipient_term))) {
+                if (UNLIKELY(term_is_external_pid(recipient_term) || term_is_external_reference(recipient_term) || term_is_tuple(recipient_term))) {
                     term return_value = dist_send_message(recipient_term, x_regs[1], ctx);
                     if (UNLIKELY(term_is_invalid_term(return_value))) {
                         HANDLE_ERROR();
@@ -2386,7 +2386,6 @@ schedule_in:
                         globalcontext_send_message_to_alias(ctx->global, target_process_id, recipient_term, x_regs[1]);
                     }
                     // Silently dropped, as OTP does for a send to a non-active-alias reference.
-                    // Outbound distributed aliases are unsupported.
                     x_regs[0] = x_regs[1];
                 }
                 break;

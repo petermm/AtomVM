@@ -1086,7 +1086,7 @@ static bool jit_send(Context *ctx, JITState *jit_state)
 {
     TRACE("jit_send: recipient=%p message=%p\n", (void *) ctx->x[0], (void *) ctx->x[1]);
     term recipient_term = ctx->x[0];
-    if (UNLIKELY(term_is_external_pid(recipient_term) || term_is_tuple(recipient_term))) {
+    if (UNLIKELY(term_is_external_pid(recipient_term) || term_is_external_reference(recipient_term) || term_is_tuple(recipient_term))) {
         term return_value = dist_send_message(recipient_term, ctx->x[1], ctx);
         if (UNLIKELY(term_is_invalid_term(return_value))) {
             return false;
@@ -1114,7 +1114,7 @@ static bool jit_send(Context *ctx, JITState *jit_state)
         ctx->x[0] = ctx->x[1];
     } else {
         // Drop the send but still return the message in x0, as OTP does for a non-active-alias
-        // reference. Outbound distributed aliases are unsupported.
+        // reference.
         ctx->x[0] = ctx->x[1];
     }
 
