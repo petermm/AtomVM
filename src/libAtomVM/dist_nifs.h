@@ -50,7 +50,7 @@ struct DistConnection;
 /**
  * @brief Enqueue a message to be sent to a remote process.
  * This function may raise a badarg error following OTP if target is incorrect.
- * @param target external pid or a tuple {atom(), node()} to refer to a remote
+ * @param target external pid, external alias or a tuple {atom(), node()} to refer to a remote
  * registered process
  * @param payload message to send
  * @param ctx process that sends the message.

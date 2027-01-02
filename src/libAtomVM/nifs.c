@@ -1869,8 +1869,8 @@ static term nif_erlang_send_2(Context *ctx, int argc, term argv[])
     term target = argv[0];
     GlobalContext *glb = ctx->global;
 
-    if (UNLIKELY(term_is_external_pid(argv[0]) || term_is_tuple(argv[0]))) {
-        return dist_send_message(argv[0], argv[1], ctx);
+    if (UNLIKELY(term_is_external_pid(target) || term_is_external_reference(target) || term_is_tuple(target))) {
+        return dist_send_message(target, argv[1], ctx);
     } else if (term_is_local_pid_or_port(target)) {
         int32_t local_process_id = term_to_local_process_id(target);
 
@@ -1908,8 +1908,6 @@ static term nif_erlang_send_2(Context *ctx, int argc, term argv[])
     }
     // else: a non-local-process reference is silently dropped, as OTP drops a send to a
     // non-active-alias reference.
-    // TODO: route sends to external references over distribution. Outbound distributed aliases are
-    // unsupported, so the message is currently lost.
 
     return argv[1];
 }

@@ -30,6 +30,7 @@ start() ->
 
 test() ->
     Platform = erlang:system_info(machine),
+    ok = test_alias_autoconnect(Platform),
     case has_command(Platform, "erl") andalso has_epmd(Platform) of
         true ->
             ok = ensure_epmd(Platform),
@@ -44,7 +45,7 @@ test() ->
             ok = test_link_remote_exit_local(Platform),
             ok = test_link_local_unlink_remote(Platform),
             ok = test_link_local_unlink_local(Platform),
-            ok = test_alias_send_from_beam(Platform),
+            ok = test_alias_send(Platform),
             ok = test_is_alive(),
             ok = test_ping_with_avm_dist_opts(Platform),
             ok;
@@ -183,6 +184,37 @@ test_autoconnect_fail() ->
     {beam, OTPNode} ! {self(), ping},
     net_kernel:stop(),
     ok.
+
+test_alias_autoconnect("BEAM") ->
+    ok;
+test_alias_autoconnect("ATOM") ->
+    %% Stand in for net_kernel so the handshake cannot finish between sends.
+    {Pid, Monitor} = spawn_monitor(fun() ->
+        register(net_kernel, self()),
+        true = erlang:setnode(local@host, 11),
+        %% NEWER_REFERENCE_EXT and NEW_PID_EXT from different incarnations of peer@host.
+        Alias = binary_to_term(<<131, 90, 3:16, 119, 9, "peer@host", 42:32, 0:32, 1:32, 2:32>>),
+        StalePid = binary_to_term(<<131, 88, 119, 9, "peer@host", 1:32, 0:32, 41:32>>),
+        Alias ! first,
+        Alias ! second,
+        StalePid ! stale,
+        Handle = erlang:setnode(peer@host, self(), {0, 42}),
+        Control = term_to_binary({33, self(), Alias}),
+        lists:foreach(
+            fun(Message) ->
+                Payload = term_to_binary(Message),
+                Packet = <<112, Control/binary, Payload/binary>>,
+                Packet = erlang:dist_ctrl_get_data(Handle)
+            end,
+            [first, second]
+        ),
+        none = erlang:dist_ctrl_get_data(Handle)
+    end),
+    receive
+        {'DOWN', Monitor, process, Pid, normal} -> ok;
+        {'DOWN', Monitor, process, Pid, Reason} -> error(Reason)
+    after 5000 -> error(timeout)
+    end.
 
 test_autoconnect_to_beam(Platform) ->
     OtpSname = ?OTP_SNAME,
@@ -499,7 +531,7 @@ test_link_local_unlink_local(Platform) ->
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.
 
-test_alias_send_from_beam(Platform) ->
+test_alias_send(Platform) ->
     {BeamMainPid, Pid, MonitorRef} = start_apply_loop(Platform),
     Alias = alias(),
     {via_alias, Alias} = call_apply_loop(
@@ -522,6 +554,16 @@ test_alias_send_from_beam(Platform) ->
             {via_alias, _} = Unexpected -> {unexpected_alias_message, Unexpected}
         after 0 -> ok
         end,
+    RemoteAlias = call_apply_loop(BeamMainPid, {self(), apply, erlang, alias, []}),
+    first = RemoteAlias ! first,
+    Send = fun erlang:send/2,
+    second = Send(RemoteAlias, second),
+    true = call_apply_loop(BeamMainPid, {self(), apply, erlang, unalias, [RemoteAlias]}),
+    dropped = RemoteAlias ! dropped,
+    %% The loop selectively receives commands, leaving alias messages in order.
+    {messages, [first, second]} = call_apply_loop(
+        BeamMainPid, {self(), apply, erlang, process_info, [BeamMainPid, messages]}
+    ),
     ok = stop_apply_loop(BeamMainPid, Pid, MonitorRef),
     ok.
 
